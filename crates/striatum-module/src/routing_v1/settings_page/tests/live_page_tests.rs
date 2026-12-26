@@ -1,5 +1,5 @@
 use cortexkit_claustrum_client::{
-    ListedCredential, ListedCredentialCondition, ListedGrant, ScopedCredentialListing,
+    ListedCredential, ListedCredentialCondition, ScopedCredentialListing,
 };
 use striatum_core::ModelFact;
 
@@ -249,11 +249,7 @@ async fn ready_accounts_show_headroom_without_hiding_usage_for_other_states() {
                 ..Default::default()
             })
             .collect(),
-        grant_tuples: vec![ListedGrant {
-            selector_kind: "category".into(),
-            selector: "llm-provider".into(),
-            operation: "list".into(),
-        }],
+        grant_tuples: crate::broca_credentials::every_permission(),
         ..Default::default()
     };
     harness

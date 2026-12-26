@@ -389,11 +389,7 @@ async fn select_then_account_for_keeps_resolved_membership_across_runner_declara
         let listing = ScopedCredentialListing {
             view: "runner-fixture".into(),
             credentials: vec![row.clone()],
-            grant_tuples: vec![cortexkit_claustrum_client::ListedGrant {
-                selector_kind: "category".into(),
-                selector: "llm-provider".into(),
-                operation: "list".into(),
-            }],
+            grant_tuples: crate::broca_credentials::every_permission(),
             ..Default::default()
         };
         let mut state = crate::account_quota::AccountQuotaState::default();

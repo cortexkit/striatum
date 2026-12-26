@@ -1,7 +1,7 @@
 //! One account in each state that the page can report.
 
 use cortexkit_claustrum_client::{
-    ListedCredential, ListedCredentialCondition, ListedGrant, ScopedCredentialListing,
+    ListedCredential, ListedCredentialCondition, ScopedCredentialListing,
 };
 use striatum_core::route_state_store::CredentialRefusal;
 use striatum_store::AccountRouteFence;
@@ -57,11 +57,7 @@ pub(super) fn computer() -> Arc<Harness> {
                 ..Default::default()
             })
             .collect(),
-        grant_tuples: vec![ListedGrant {
-            selector_kind: "category".into(),
-            selector: "llm-provider".into(),
-            operation: "list".into(),
-        }],
+        grant_tuples: crate::broca_credentials::every_permission(),
         ..Default::default()
     };
     harness
@@ -147,6 +143,34 @@ async fn an_account_that_cannot_be_used_says_why() {
             "{account}"
         );
     }
+}
+
+/// The page shows the plans that routing sees and says which keys it doesn't.
+#[tokio::test]
+async fn the_page_names_the_groups_of_keys_that_routing_may_not_list() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = computer();
+    let shown = page(&harness).await;
+    assert!(shown.get("keys_withheld").is_none(), "{shown}");
+
+    let shared = harness.credentials();
+    let credentials = shared.lock().unwrap().listed_credentials().to_vec();
+    let mut grant_tuples = crate::broca_credentials::every_permission();
+    grant_tuples.retain(|grant| grant.selector == "llm-provider");
+    shared.lock().unwrap().apply_listing(
+        &ScopedCredentialListing {
+            view: "example-two-withheld".into(),
+            credentials,
+            grant_tuples,
+            ..Default::default()
+        },
+        NOW,
+    );
+    let shown = page(&harness).await;
+    assert_eq!(
+        shown["keys_withheld"],
+        json!(["llm-gateway", "media-provider"])
+    );
 }
 
 /// Its reading still shows room, but the provider refused its only model for a

@@ -53,6 +53,9 @@ struct Page<'a> {
     /// There only while its question is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     paid_choice: Option<PaidChoice>,
+    /// Groups of keys that a person keeps from routing, there only if any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    keys_withheld: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changes: Option<comparison::Comparison>,
 }
@@ -274,6 +277,13 @@ impl Work {
             notices,
             quick_setup,
             paid_choice: paid_choice(shown, &view),
+            keys_withheld: self
+                .deps
+                .borrow()
+                .broca_credentials
+                .lock()
+                .map(|credentials| credentials.withheld_groups().to_vec())
+                .unwrap_or_default(),
             changes,
         };
         let reply = serde_json::to_value(page).map_err(store_refusal)?;

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use cortexkit_claustrum_client::{ListedCredential, ListedGrant, ScopedCredentialListing};
+use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use cortexkit_role_routing_conformance::{
     fixture, run_suite, Catalog, CatalogModule, ConsumerConfig, ConsumerMode, HoldLimits, Reply,
     RouteFailure, RouteStamp, RoutingRoute, RoutingSubject, CHECKS,
@@ -955,11 +955,7 @@ fn account_state(
                 ..Default::default()
             })
             .collect(),
-        grant_tuples: vec![ListedGrant {
-            selector_kind: "category".into(),
-            selector: "llm-provider".into(),
-            operation: "list".into(),
-        }],
+        grant_tuples: crate::broca_credentials::every_permission(),
         view: "conformance-vault-view".into(),
         ..Default::default()
     };
@@ -1919,11 +1915,7 @@ impl RoutingSubject for KitSubject {
                         .unwrap()
                 ),
                 credentials: rows,
-                grant_tuples: vec![cortexkit_claustrum_client::ListedGrant {
-                    selector_kind: "category".into(),
-                    selector: "media-provider".into(),
-                    operation: "list".into(),
-                }],
+                grant_tuples: crate::broca_credentials::every_permission(),
                 ..Default::default()
             },
             crate::now_ms(),

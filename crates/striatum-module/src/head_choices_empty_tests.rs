@@ -346,6 +346,76 @@ async fn picker_gateway_key_counts_only_on_the_harness_that_lists_it() {
     assert!(reply.get("empty").is_none(), "{reply}");
 }
 
+/// The vault leaves out the keys that routing may not list, without a refusal.
+#[tokio::test]
+async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
+    use crate::routing_v1::gateway_tests::{fixture, RUNNER};
+
+    const GATEWAY: &str = "anthropic-gw-acme";
+    let harness = fixture();
+    let rows = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .iter()
+        .filter(|row| row.auth_method.as_deref() != Some("gateway"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let (every, withheld) = (
+        crate::broca_credentials::every_permission(),
+        json!(["llm-gateway"]),
+    );
+    let without_gateways = every
+        .iter()
+        .filter(|grant| grant.selector != "llm-gateway")
+        .cloned()
+        .collect();
+    for (view, grant_tuples, reason) in [
+        ("example-withheld", without_gateways, "keys_withheld"),
+        ("example-key-deleted", every, "no_login_fits"),
+    ] {
+        harness.credentials().lock().unwrap().apply_listing(
+            &ScopedCredentialListing {
+                view: view.into(),
+                credentials: rows.clone(),
+                grant_tuples,
+                ..Default::default()
+            },
+            crate::now_ms(),
+        );
+        let is_withheld = reason == "keys_withheld";
+        let reply = query_harness(&harness, RUNNER, Some("claude-code")).await;
+        assert_eq!(reply["models"], json!([]), "{reply}");
+        assert_eq!(reply["empty"]["reason"], reason, "{reply}");
+        assert_eq!(
+            reply["empty"].get("categories"),
+            is_withheld.then_some(&withheld),
+            "{reply}"
+        );
+
+        let (ty, refused) = runner
+            .call(
+                "route.account_for",
+                &json!({"provider":GATEWAY, "model":"claude",
+                    "conversation_key":view, "admission_id":view}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Error, "{refused}");
+        if is_withheld {
+            assert_eq!(refused["code"], "auth_required", "{refused}");
+            assert_eq!(
+                refused["detail"],
+                json!({"cause":"keys_withheld", "categories":withheld}),
+                "{refused}"
+            );
+        } else {
+            assert!(refused["detail"].get("cause").is_none(), "{refused}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn serving_bytes_match_empty_picker_vectors() {
     use sha2::{Digest, Sha256};

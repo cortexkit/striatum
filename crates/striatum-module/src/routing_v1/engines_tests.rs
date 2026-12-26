@@ -544,6 +544,29 @@ async fn engine_accounts_fail_closed_without_media_grant_or_eligible_key_and_nev
             assert_eq!(reply.1["code"], code, "{}", reply.1);
         }
     }
+
+    // The vault named the permission before, so somebody took it back, and asking
+    // again wouldn't help.
+    for granted in [true, false] {
+        let mut list = listing(vec![], granted);
+        list.view = format!("example-permission-{granted}");
+        harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .apply_listing(&list, crate::now_ms());
+    }
+    let reply = route
+        .call("route.account_for", &admission("taken-back"))
+        .await;
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
+    assert_eq!(
+        reply.1["detail"],
+        json!({"cause":"keys_withheld", "categories":["media-provider"]}),
+        "{}",
+        reply.1
+    );
 }
 
 /// The vault's list ages by the wall clock, and its reader's timer stands still

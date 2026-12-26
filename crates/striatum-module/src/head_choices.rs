@@ -273,6 +273,13 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                     // is switched off; the runner doesn't say which.
                     return Ok(reply);
                 } else {
+                    // Routing can't see whether a fitting login is among the keys
+                    // that it may not list.
+                    let withheld = credentials.withheld_chat_groups();
+                    if !withheld.is_empty() {
+                        reply["empty"] = json!({"reason": "keys_withheld", "categories": withheld});
+                        return Ok(reply);
+                    }
                     EmptyReason::NoLoginFits
                 }
             }

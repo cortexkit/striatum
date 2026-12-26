@@ -31,6 +31,7 @@ use super::{
 };
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
+use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
 /// A store or serialization failure inside `route.account_for`. The contract
@@ -377,6 +378,42 @@ pub(super) async fn account_for_with_budget(
             }
         }
     }
+}
+
+/// Say so when a missing login may be one that routing isn't allowed to see.
+/// A company gateway is known only by its key, so without that permission its
+/// provider looks like a name that nobody knows.
+fn name_withheld_keys(refusal: Refusal, deps: &Deps<'_>) -> Refusal {
+    let unknown_provider = refusal.code == RefusalCode::InvalidRequest
+        && refusal
+            .detail
+            .get("field")
+            .is_some_and(|field| field == "provider");
+    let no_login =
+        refusal.code == RefusalCode::AuthRequired && !refusal.detail.contains_key("cause");
+    if !unknown_provider && !no_login {
+        return refusal;
+    }
+    let withheld = deps
+        .broca_credentials
+        .lock()
+        .map(|credentials| credentials.withheld_chat_groups())
+        .unwrap_or_default();
+    if withheld.is_empty() || unknown_provider && !withheld.contains(&GATEWAY_KEYS) {
+        return refusal;
+    }
+    keys_withheld(&refusal.message, &withheld)
+}
+
+fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
+    Refusal::with(
+        RefusalCode::AuthRequired,
+        format!(
+            "{what} Routing may not list the vault's keys of the group {}, so it can't tell whether a fitting one is there. A person can allow it on the permissions page.",
+            groups.join(" and ")
+        ),
+        &json!({"cause": "keys_withheld", "categories": groups}),
+    )
 }
 
 /// One attempt under the settings of `deps`. `reached` is the spending answer
@@ -797,10 +834,16 @@ fn account_for_inner(
         }
         if engine_decision || media_caller {
             let credentials = deps.broca_credentials.lock().map_err(store_unavailable)?;
+            if credentials.withheld_groups().contains(&MEDIA_KEYS) {
+                return Err(keys_withheld(
+                    "Routing chooses no key for this engine.",
+                    &[MEDIA_KEYS],
+                ));
+            }
             if !credentials.media_listing_ready(now_ms()) {
                 return Err(super::provider_refusal(
                     "account_selection_unavailable",
-                    "Routing can't read the media-provider credential list right now: its listing grant is missing or the last listing is stale or failed. Retry shortly; if it persists, the vault's media-provider list grant for routing needs checking.",
+                    "Routing can't read the vault's list of media keys right now: the last list is stale, or reading it failed. Retry shortly.",
                 ));
             }
             if !credentials.listed_credentials().iter().any(|row| {
@@ -845,7 +888,8 @@ fn account_for_inner(
         ) {
             OpReply::Result(result) => Ok(Some(result)),
             error if account_selection::admission::needs_rekey_retry(&error) => Ok(None),
-            error => Err(op_refusal(error)),
+            error if engine_decision || media_caller => Err(op_refusal(error)),
+            error => Err(name_withheld_keys(op_refusal(error), deps)),
         }
     };
     let admit = |opened: saved_reset::Opened| match attempt(opened.clone(), None) {

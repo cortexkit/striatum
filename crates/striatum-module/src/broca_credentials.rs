@@ -353,6 +353,30 @@ impl ServingRefreshInputs {
     }
 }
 
+const MODEL_KEYS: &str = "llm-provider";
+pub(crate) const GATEWAY_KEYS: &str = "llm-gateway";
+pub(crate) const MEDIA_KEYS: &str = "media-provider";
+
+/// Whether the vault lets routing list the keys of a group.
+fn may_list(listing: &ScopedCredentialListing, group: &str) -> bool {
+    listing.grant_tuples.iter().any(|grant| {
+        grant.selector_kind == "category" && grant.selector == group && grant.operation == "list"
+    })
+}
+
+/// The permissions that setup gives routing, as the vault's list names them.
+#[cfg(test)]
+pub(crate) fn every_permission() -> Vec<cortexkit_claustrum_client::ListedGrant> {
+    [MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS]
+        .into_iter()
+        .map(|group| cortexkit_claustrum_client::ListedGrant {
+            selector_kind: "category".into(),
+            selector: group.into(),
+            operation: "list".into(),
+        })
+        .collect()
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct CredentialData {
@@ -388,6 +412,11 @@ pub struct CredentialData {
     pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
     gateway_grant_warned: bool,
+    /// The groups of keys that routing may not list. A person can take such a
+    /// permission back; the vault then only leaves the keys out.
+    withheld_groups: Vec<&'static str>,
+    /// Whether a vault list has named a permission yet.
+    permissions_named: bool,
     catalog_providers: AuthCatalog,
     pub(crate) runner_declarations: BTreeMap<String, crate::routing_v1::runners::RunnerDeclaration>,
     // Process-lifetime marks prevent an expired declaration from becoming a
@@ -1186,6 +1215,20 @@ impl CredentialData {
 
     /// Every successful poll renews freshness. Only a changed view rebuilds the
     /// join, even if tokens refreshed or the previous call failed.
+    /// The groups of keys that routing may not list, by the vault's name for them.
+    pub(crate) fn withheld_groups(&self) -> &[&'static str] {
+        &self.withheld_groups
+    }
+
+    /// Those of them that a chat could use.
+    pub(crate) fn withheld_chat_groups(&self) -> Vec<&'static str> {
+        self.withheld_groups
+            .iter()
+            .copied()
+            .filter(|group| *group != MEDIA_KEYS)
+            .collect()
+    }
+
     /// Ask the runners for their lists again, because somebody looks at a picker
     /// without models and may just have installed the program. The reader asks
     /// several times over half a minute, so a page that stays open doesn't start
@@ -1222,13 +1265,7 @@ impl CredentialData {
         self.list_reads.send_replace(());
         *self.listing_loaded.0.lock().unwrap() = true;
         self.listing_loaded.1.notify_all();
-        if !self.gateway_grant_warned
-            && !listing.grant_tuples.iter().any(|grant| {
-                grant.selector_kind == "category"
-                    && grant.selector == "llm-gateway"
-                    && grant.operation == "list"
-            })
-        {
+        if !self.gateway_grant_warned && !may_list(listing, GATEWAY_KEYS) {
             // list_scoped returns the granted view without category parameters;
             // an absent gateway grant must not discard the other credentials.
             tracing::warn!(
@@ -1236,11 +1273,18 @@ impl CredentialData {
             );
             self.gateway_grant_warned = true;
         }
-        self.media_list_granted = listing.grant_tuples.iter().any(|grant| {
-            grant.selector_kind == "category"
-                && grant.selector == "media-provider"
-                && grant.operation == "list"
-        });
+        self.media_list_granted = may_list(listing, MEDIA_KEYS);
+        self.permissions_named |= !listing.grant_tuples.is_empty();
+        // A list that never named a permission says nothing about them, and nor
+        // does one with a permission that couldn't be read.
+        self.withheld_groups.clear();
+        if self.permissions_named && listing.undecodable_grants.is_empty() {
+            self.withheld_groups.extend(
+                [MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS]
+                    .into_iter()
+                    .filter(|group| !may_list(listing, group)),
+            );
+        }
         let incomplete = std::mem::take(&mut self.listing_incomplete);
         if !incomplete && self.view.as_deref() == Some(&listing.view) {
             return false;
@@ -1871,6 +1915,53 @@ impl CredentialData {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withheld_groups_follow_the_permissions_that_the_vault_names() {
+        let mut cache = BrocaCredentials::default();
+        let mut now = 1_000;
+        let mut withheld = |change: &dyn Fn(&mut ScopedCredentialListing)| {
+            let mut rows = listing(vec![]);
+            rows.grant_tuples = every_permission();
+            change(&mut rows);
+            now += 1;
+            cache.apply_listing(&rows, now);
+            (
+                cache.withheld_groups().to_vec(),
+                cache.withheld_chat_groups(),
+            )
+        };
+        let nothing = (vec![], vec![]);
+        // Nobody can tell yet whether this vault names permissions at all.
+        assert_eq!(withheld(&|rows| rows.grant_tuples.clear()), nothing);
+        assert_eq!(withheld(&|_| {}), nothing);
+        assert_eq!(
+            withheld(&|rows| rows
+                .grant_tuples
+                .retain(|grant| grant.selector != GATEWAY_KEYS)),
+            (vec![GATEWAY_KEYS], vec![GATEWAY_KEYS])
+        );
+        // Permission to read keys isn't permission to list them.
+        assert_eq!(
+            withheld(&|rows| rows.grant_tuples[2].operation = "read".into()),
+            (vec![MEDIA_KEYS], vec![])
+        );
+        assert_eq!(
+            withheld(&|rows| rows.grant_tuples.clear()),
+            (
+                vec![MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS],
+                vec![MODEL_KEYS, GATEWAY_KEYS]
+            )
+        );
+        assert_eq!(
+            withheld(&|rows| {
+                rows.grant_tuples.pop();
+                rows.undecodable_grants.push("example".into());
+            }),
+            nothing
+        );
+        assert_eq!(withheld(&|_| {}), nothing);
+    }
+
     #[test]
     fn quiet_confirmed_watch_keeps_every_listing_age_gate_open() {
         let mut cache = BrocaCredentials::default();

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use cortexkit_claustrum_client::{ListedCredential, ListedGrant, ScopedCredentialListing};
+use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use serde_json::json;
 use striatum_core::{
     billing::{BillingPlane, BillingRate},
@@ -219,14 +219,7 @@ fn fixture_for_catalog(served_provider: &str, model: &str) -> Arc<Harness> {
                 ..Default::default()
             })
             .collect(),
-            grant_tuples: ["llm-provider", "llm-gateway"]
-                .into_iter()
-                .map(|category| ListedGrant {
-                    selector_kind: "category".into(),
-                    selector: category.into(),
-                    operation: "list".into(),
-                })
-                .collect(),
+            grant_tuples: crate::broca_credentials::every_permission(),
             ..Default::default()
         },
         crate::now_ms(),

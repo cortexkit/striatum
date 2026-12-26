@@ -158,8 +158,10 @@ consumer without its own title, including a dotted child of a titled parent
 and a name only settings list. Media previews (`kind`) do the same. In what-if,
 each head model adds the diagnostic fields `effort_source`, `variant` and
 `grade` to the public picker shape. Like `route.head_choices`, the preview can
-explain an empty picker in `empty.reason`: `list_pending`, `no_login_fits` or
-`switched_off`. Each `results` row contains:
+explain an empty picker in `empty.reason`: `list_pending`, `no_login_fits`,
+`switched_off` or `keys_withheld`. The last one comes with `empty.categories`,
+the vault's names of the key groups that a person keeps from routing. Each
+`results` row contains:
 
 ```json
 {
