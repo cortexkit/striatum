@@ -793,11 +793,13 @@ impl ClassContext {
             })
             .max_by_key(|refusal| refusal.observed_at_ms);
         if let Some(refusal) = refusal {
-            return Some(if refusal.code == "billing_exhausted" {
-                UnusableReason::NoCredit
-            } else {
-                UnusableReason::Refused
-            });
+            return Some(
+                if crate::credential_fences::is_billing_code(&refusal.code) {
+                    UnusableReason::NoCredit
+                } else {
+                    UnusableReason::Refused
+                },
+            );
         }
         self.transient_route_fences
             .iter()

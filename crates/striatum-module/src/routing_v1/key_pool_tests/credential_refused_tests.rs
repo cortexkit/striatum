@@ -702,5 +702,80 @@ async fn credential_refused_extends_never_shortens_and_operator_clears() {
             )
             .await;
         assert_eq!(after.0, FrameType::Response, "{after:?}");
+
+        // The same for a person who names the login instead of the model.
+        seed(start + 60_001);
+        let cleared = result(
+            operator
+                .call(
+                    "route.clear_credential_fences",
+                    &json!({"credentialId":credential}),
+                )
+                .await,
+        );
+        assert_eq!(cleared["listed"], true, "{cleared}");
+        let blocks = cleared["cleared"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{cleared}");
+        assert_eq!(blocks[0]["providerId"], provider, "{cleared}");
+        let after = runner
+            .call(
+                "route.account_for",
+                &admit("cleared-login", provider, model, credential),
+            )
+            .await;
+        assert_eq!(after.0, FrameType::Response, "{after:?}");
+    }
+}
+
+/// The person tops up an empty balance, but has to replace a refused key.
+#[tokio::test]
+async fn an_empty_balance_is_told_apart_from_a_refused_key() {
+    for (provider, model, credential) in [
+        (POOL, POOL_MODEL_SHORT, POOL_KEY),
+        (BORROWED, "model-a", PLAIN_KEY),
+    ] {
+        for (reported, empty) in [
+            (Some("billing_exhausted"), true),
+            (Some("credit_insufficient"), true),
+            (None, false),
+        ] {
+            let _clock = crate::InjectedClock::set(1_800_000_000_000);
+            let harness = harness_with_routed_accounts(Some(&["apikey"]));
+            let runner = harness.bind(reserved("zeta-runner"), None).await;
+            result(
+                runner
+                    .call(
+                        "route.account_for",
+                        &admit("first", provider, model, credential),
+                    )
+                    .await,
+            );
+            let mut refusal = json!({"event_id":"refused", "kind":"credential_refused",
+                "admission_id":"first"});
+            if let Some(code) = reported {
+                refusal["provider_code"] = json!(code);
+            }
+            observe(&runner, refusal).await;
+            let block = crate::account_selection::ClassContext::load(
+                harness.store(),
+                &harness.credentials(),
+                harness.operator_config(),
+                crate::ACCOUNT_QUOTA.get(),
+                crate::now_ms() as i64,
+            )
+            .unwrap()
+            .blocked_account(provider, model, false)
+            .expect("the only key of the provider is blocked");
+            let expected = if empty {
+                "credential_billing_exhausted"
+            } else {
+                "credential_unentitled"
+            };
+            assert_eq!(
+                super::super::select::blocked_pin_reason_for_test(&block),
+                expected,
+                "{provider}: {reported:?}"
+            );
+        }
     }
 }

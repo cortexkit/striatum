@@ -567,6 +567,14 @@ fn apply_credential_refused(
             )
         })
         .flatten();
+    // The person tops up an empty balance, but replaces a refused key. A plan's
+    // login keeps the generic code: with a billing code, its refusal could be
+    // taken for the plan's used-up quota.
+    let empty_key = crate::credential_fences::is_billing_code(code)
+        && classes.credentials.listed_credentials().iter().any(|row| {
+            row.id == credential
+                && row.auth_method.as_deref().unwrap_or(&row.credential_type) == "apikey"
+        });
     for provider in providers {
         // A provider with no catalog rows borrows a vendor's rows through its
         // active API keys. Even if the refused key is now invalid and no longer
@@ -597,13 +605,13 @@ fn apply_credential_refused(
                 fingerprint.as_deref(),
             )?;
         } else {
-            // Unlinked refusals keep their original generic code and timed
-            // recheck. A linked billing wall instead waits for more credit.
+            // Both kinds of refusal keep their timed recheck. A billing wall
+            // with a linked balance instead waits for more credit.
             tx.record_credential_refusal(
                 &striatum_core::route_state_store::CredentialRefusal {
                     provider_id: provider.clone(),
                     credential_id: credential.into(),
-                    code: if console_credit.is_some() {
+                    code: if console_credit.is_some() || empty_key {
                         code
                     } else {
                         "credential_refused"

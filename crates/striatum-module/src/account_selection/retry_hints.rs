@@ -263,6 +263,8 @@ impl ClassContext {
             return block;
         };
         let mut non_quota = false;
+        let mut refused_key = None;
+        let mut paused_key = false;
         for row in self.class(fact, priced).rows {
             let account = self.account_id(row);
             for origin in self.indexed_origins(provider, account, &row.id, model) {
@@ -295,7 +297,13 @@ impl ClassContext {
                         })
                         .map(|refusal| refusal.code.clone());
                 }
+                refused_key = origin.refused_key_code().or(refused_key);
+                paused_key |= origin.kind == "pool_rate";
             }
+        }
+        // A key at its rate limit serves again soon, whatever another one lacks.
+        if !paused_key {
+            block.credential_code = block.credential_code.or(refused_key);
         }
         block
     }

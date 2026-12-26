@@ -79,6 +79,8 @@ mod tool_need_tests;
 use attempt::Attempt;
 use choose::Decided;
 pub(super) use prepared::PricedInputs;
+#[cfg(test)]
+pub(super) use refusals::blocked_pin_reason_for_test;
 use refusals::*;
 
 /// The members a v1 select may carry.

@@ -235,7 +235,7 @@ async fn engine_media_refusal_sequence_falls_back_but_keeps_healthy_siblings_and
         observe(&route, "first", "run_finished", json!({})).await;
         let fences = harness.store().credential_entitlement_fences().unwrap();
         assert_eq!(fences.len(), 1);
-        assert_eq!(fences[0].code, "credential_refused");
+        assert_eq!(fences[0].code, "insufficient_quota");
         let (kind, next) = route.call("route.select_engine", &request()).await;
         if sibling || fallback {
             assert_eq!(kind, FrameType::Response, "{next}");

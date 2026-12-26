@@ -460,7 +460,7 @@ async fn billing_refusal_without_console_credit_reading_keeps_hourly_probe() {
             .await;
         assert_eq!(held.0, FrameType::Error, "{}", held.1);
         let (why, reset_at) = if direct_catalog {
-            ("credential_refused", json!(NOW + 3_600_000))
+            ("billing_exhausted", json!(NOW + 3_600_000))
         } else {
             ("pool_backoff", Value::Null)
         };
