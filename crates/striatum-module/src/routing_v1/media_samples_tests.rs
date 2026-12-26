@@ -601,10 +601,7 @@ impl Samples {
     }
 }
 
-#[tokio::test]
-async fn serving_bytes_match_transcription_bias_vectors() {
-    let _clock = crate::InjectedClock::set(NOW as u64);
-    let _ids = striatum_store::replay::Inputs::new(NOW).install();
+fn transcription_fixture() -> Arc<Harness> {
     let harness = fixture_for_realtime(true);
     harness.edit_config(|config| {
         config["consumers"][VOICE] = json!({"mode":"demand","iq":40});
@@ -637,6 +634,105 @@ async fn serving_bytes_match_transcription_bias_vectors() {
         80.0,
     );
     harness.credentials().lock().unwrap().catalog_snapshot = Some(Arc::new(snapshot));
+    harness
+}
+
+fn declare_speech(media: Value) {
+    consumers::replace_catalog(&json!([{
+        "module_id":"colliculus", "nonce_verified":true, "role_declarations":{
+            "routing/v1":{"consumers":[{"name":VOICE,"kind":"transcribe","selectors":["callosum"]}]},
+            "media-provider/v1":media
+        }
+    }]));
+    assert_eq!(consumers::health()["issues"], json!([]));
+}
+
+#[tokio::test]
+async fn local_speech_declarations_put_only_a_preferred_engine_ahead_of_online() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let harness = transcription_fixture();
+    let phone = harness.bind(reserved("callosum"), None).await;
+    let preferred =
+        include_str!("../../fixtures/colliculus-local-speech-v1/declaration_preferred.json");
+    let listed = include_str!("../../fixtures/colliculus-local-speech-v1/declaration_listed.json");
+    let without =
+        include_str!("../../fixtures/colliculus-local-speech-v1/declaration_without.json");
+    let model = "qwen3-asr-1.7b";
+    // The person can change the order or remove the model while a chat is open.
+    for (recording, first) in [(preferred, true), (listed, false), (without, false)] {
+        declare_speech(serde_json::from_str(recording).unwrap());
+        let mut params = voice_request();
+        // The example online engine advertises WAV but no duration limit.
+        // Only the local engine can promise to handle a 30-second message.
+        if first {
+            let mut timed = params.clone();
+            let local = super::select(&phone, &timed).await;
+            assert_eq!(local["engine"]["model"], model);
+            timed["exclude"] = json!([format!("local/{model}")]);
+            super::refuse(&phone, &timed, "no_route", None).await;
+        }
+        params["requirements"] = json!({"format":"audio/wav"});
+        let answer = super::select(&phone, &params).await;
+        assert_eq!(answer["engine"]["module"], "colliculus");
+        assert_eq!(answer["engine"]["local"], first);
+        assert_eq!(answer.get("price").is_none(), first);
+        if first {
+            assert_eq!(answer["engine"]["model"], model);
+            params["exclude"] = json!([format!("local/{model}")]);
+            let retry = super::select(&phone, &params).await;
+            assert_eq!(retry["engine"]["model"], "gpt-transcribe");
+        } else {
+            assert_eq!(answer["engine"]["model"], "gpt-transcribe");
+        }
+        let mut private = voice_request();
+        private["privacy"] = json!("local_only");
+        if recording == without {
+            super::refuse(&phone, &private, "no_route", None).await;
+        } else {
+            let local = super::select(&phone, &private).await;
+            assert_eq!(local["engine"]["model"], model);
+            assert!(local.get("price").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_uses_the_online_engines_declared_duration_size_and_word_list() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let harness = transcription_fixture();
+    let phone = harness.bind(reserved("callosum"), None).await;
+    // Keep the new local entry and pair it with the full online declaration,
+    // not the shortened example that omits its limits.
+    let mut media: Value = serde_json::from_str(include_str!(
+        "../../fixtures/colliculus-local-speech-v1/declaration_preferred.json"
+    ))
+    .unwrap();
+    let full: Value = serde_json::from_str(include_str!(
+        "../../fixtures/colliculus-5b/media-role-describe.json"
+    ))
+    .unwrap();
+    assert_eq!(media["engines"][0]["model"], "gpt-transcribe");
+    assert_eq!(full["engines"][0]["model"], "gpt-transcribe");
+    media["engines"][0] = full["engines"][0].clone();
+    declare_speech(media);
+    let mut params = voice_request();
+    params["requirements"]["input_bytes"] = json!(1_000_000);
+    params["requirements"]["bias"] = json!(true);
+    let local = super::select(&phone, &params).await;
+    assert_eq!(local["engine"]["model"], "qwen3-asr-1.7b");
+    params["exclude"] = json!(["local/qwen3-asr-1.7b"]);
+    let retry = super::select(&phone, &params).await;
+    assert_eq!(retry["engine"]["model"], "gpt-transcribe");
+    assert!(retry["price"].is_object());
+    params["privacy"] = json!("local_only");
+    super::refuse(&phone, &params, "no_route", None).await;
+}
+
+#[tokio::test]
+async fn serving_bytes_match_transcription_bias_vectors() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let _ids = striatum_store::replay::Inputs::new(NOW).install();
+    let harness = transcription_fixture();
     let phone = harness.bind(reserved("callosum"), None).await;
     let base: Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/route-select-media-v1/voice-message-caller-local-en.json"
