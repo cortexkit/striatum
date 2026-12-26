@@ -15,8 +15,9 @@
 //!   omits keeps its reading and keeps aging on its producer date. Only a reply
 //!   that lists the provider in `completeProviders` may tombstone an absent
 //!   account, and a tombstone keeps the row.
-//! * Entries are taken whole. A windowless error may retain the same account's
-//!   last-good entry for less than 30 minutes from fetchedAt, disclosed as stale.
+//! * Entries are taken whole. An error without windows may retain the same account's
+//!   last-good entry, its windows or its balances, for less than 30 minutes from
+//!   fetchedAt, disclosed as stale.
 //!   Accounts' windows are never mixed, and duplicate lanes resolve deterministically.
 //! * Accounts join the vault by account id, never by email or provider aliases.
 //! * General windows come from the reading, never from a provider table; a
@@ -392,7 +393,7 @@ fn keep_last_good(previous: &StoredReading, incoming: &AccountEntry, now_ms: i64
     if previous.tombstoned_at_ms.is_some()
         || old.has_error()
         || !old.understood_stale()
-        || !(old.has_usable_windows() || old.has_unmetered_pools())
+        || !(old.has_usable_windows() || old.has_unmetered_pools() || !old.spend.is_empty())
         || !(0..LAST_GOOD_MAX_AGE_MS).contains(&now_ms.saturating_sub(fetched))
         || !incoming.has_error()
         || incoming.has_usable_windows()

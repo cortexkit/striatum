@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AccountView, CreditExpiry, EpochMs, Fence, PoolKey};
+use super::{AccountView, CreditExpiry, EpochMs, Fence, PoolKey, QuotaReading};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +94,12 @@ pub struct AllocationContext {
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,
     pub credits: BTreeMap<String, CreditReading>,
+    /// Accounts that are missing in [`Self::credits`], because their last known
+    /// reading is marked as an older value or left out for its age, although it
+    /// showed credit that can be spent. That is enough to ask whether a request
+    /// may cost money, but never to open credit. The value is the reading itself
+    /// where the account's view leaves it out.
+    pub older_credit: BTreeMap<String, Option<QuotaReading>>,
     /// For the strategies that spread work by runs in progress. Without them,
     /// the admissions of [`super::types::AllocatorState`] are counted.
     pub runs: BTreeMap<String, AccountRuns>,

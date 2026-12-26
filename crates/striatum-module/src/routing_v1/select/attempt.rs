@@ -77,6 +77,7 @@ impl ReadingWalls<'_> {
         {
             state.quota_exhausted_until = None;
             state.needs_purchased_credit = false;
+            state.purchased_credit_unread = false;
         }
         if let Some(pool) = state.subscription_pool.as_mut().filter(|_| subscription) {
             // The owner's own sessions may use a share that is kept free, so
@@ -535,7 +536,13 @@ pub(super) fn prepare(
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
-            if admission.is_ok() && walls.stand(&snapshot, fact) {
+            let withheld = walls.purchased_credit.withholds(fact).then(|| {
+                let class = classes.class(fact, priced_per_token);
+                classes.only_bought_credit(class.rows, &fact.provider_id, &fact.model_id)
+            });
+            if let Some(credit) = withheld.flatten() {
+                purchased_credit::close_route(&mut snapshot, fact, credit);
+            } else if admission.is_ok() && walls.stand(&snapshot, fact) {
                 let class = classes.class(fact, priced_per_token);
                 // The allocator doesn't know a key's balances, so one without
                 // money left must not open the route.

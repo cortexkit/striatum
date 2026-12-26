@@ -483,3 +483,25 @@ async fn engine_media_selection_checks_pool_walls_and_account_route_fences() {
         );
     }
 }
+
+/// A media job gets no key whose balances nobody read either, so it isn't sent
+/// to an engine that has only such keys.
+#[tokio::test]
+async fn an_engine_isnt_offered_on_credit_that_a_setting_keeps() {
+    for (entry, offered) in [
+        (Value::Null, true),
+        (json!([]), false),
+        (json!([request()["consumer"]]), true),
+    ] {
+        let harness = providers(false, false);
+        if !entry.is_null() {
+            harness.edit_config(|config| config["purchased_credit_for"]["openai"] = entry.clone());
+        }
+        let route = harness.bind(reserved("colliculus"), None).await;
+        let (kind, reply) = route.call("route.select_engine", &request()).await;
+        assert_eq!(kind == FrameType::Response, offered, "{entry}: {reply}");
+        if offered {
+            admit(&route, &reply["result"], "media-job").await;
+        }
+    }
+}

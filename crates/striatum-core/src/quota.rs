@@ -342,6 +342,12 @@ pub struct StaleDisclosure {
 }
 
 impl Usage {
+    /// Whether the reading names anything of a plan that pays before bought
+    /// credit does.
+    pub fn names_a_plan(&self) -> bool {
+        self.has_usable_windows() || crate::accounts::unmetered::usage_names_unmetered_pools(self)
+    }
+
     fn has_usable_windows(&self) -> bool {
         self.primary.is_some()
             || self.secondary.is_some()
@@ -623,23 +629,127 @@ pub fn balance_is_used_up(spend: &[SpendPool]) -> bool {
         .any(|pool| pool.has_supported_funding() && pool.is_used_up())
 }
 
-/// Whether bought credit pays for the account's next request: it's all the
-/// account has, or a granted or subscription balance beside it is used up.
-pub fn next_request_spends_purchased_credit(spend: &[SpendPool], usage: Option<&Usage>) -> bool {
-    if !spend.iter().any(SpendPool::holds_open_purchased_credit) {
-        return false;
-    }
-    let mut others = spend
+/// Whether bought credit pays for the account's next request on this model: it's
+/// all the account has, or what stands beside it is used up.
+pub fn next_request_spends_purchased_credit(
+    spend: &[SpendPool],
+    usage: Option<&Usage>,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+    now_ms: f64,
+) -> bool {
+    spend.iter().any(SpendPool::holds_open_purchased_credit)
+        && !included_pays(spend, usage, capacity_key, model_pools, now_ms)
+}
+
+/// Whether nobody can tell if bought credit pays for the account's next request
+/// on this model: the reading names such a balance without its amount, and
+/// nothing beside it pays.
+pub fn purchased_credit_is_unstated(
+    spend: &[SpendPool],
+    usage: Option<&Usage>,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+    now_ms: f64,
+) -> bool {
+    spend.iter().any(|pool| {
+        pool.funding == "purchased" && pool.producer_allows_spend() && pool.remaining.is_none()
+    }) && !included_pays(spend, usage, capacity_key, model_pools, now_ms)
+}
+
+/// A granted or subscription balance, or a plan's window, pays for the next
+/// request on this model before bought credit does.
+fn included_pays(
+    spend: &[SpendPool],
+    usage: Option<&Usage>,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+    now_ms: f64,
+) -> bool {
+    let mut balances = spend
         .iter()
         .filter(|pool| pool.has_supported_funding())
         .peekable();
-    if others.peek().is_some() {
-        return others.any(SpendPool::is_used_up);
+    if balances.peek().is_some() {
+        return !balances.any(SpendPool::is_used_up);
     }
-    // A plan's windows can stand beside a bought balance. They pay first.
-    !usage.is_some_and(|usage| {
-        usage.has_usable_windows() || crate::accounts::unmetered::usage_names_unmetered_pools(usage)
+    usage.is_some_and(|usage| {
+        crate::accounts::unmetered::usage_names_unmetered_pools(usage)
+            || matches!(
+                plan_room(usage, capacity_key, model_pools, now_ms),
+                PlanRoom::Left
+            )
     })
+}
+
+/// When a plan that is used up pays for this model again, so that a request
+/// kept from bought credit can wait for it. `None` when no wait helps, or when
+/// nobody knows how long it is.
+pub fn plan_pays_again_at(
+    spend: &[SpendPool],
+    usage: Option<&Usage>,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+    now_ms: f64,
+) -> Option<f64> {
+    if spend.iter().any(SpendPool::has_supported_funding) {
+        return None;
+    }
+    match plan_room(usage?, capacity_key, model_pools, now_ms) {
+        PlanRoom::UsedUp { until } => until,
+        PlanRoom::NoWindow | PlanRoom::Left => None,
+    }
+}
+
+/// How the plan's windows that count for one model stand.
+enum PlanRoom {
+    NoWindow,
+    Left,
+    /// One full window is enough. `until` is the last reset of the full ones.
+    UsedUp {
+        until: Option<f64>,
+    },
+}
+
+fn plan_room(
+    usage: &Usage,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+    now_ms: f64,
+) -> PlanRoom {
+    let general =
+        crate::quota_extract::account_rate_windows(usage, Some(capacity_key), model_pools)
+            .into_iter()
+            .map(|(_, window)| window);
+    let scoped = usage
+        .extra_rate_windows
+        .iter()
+        .flatten()
+        .filter(|extra| {
+            !crate::quota_extract::is_account_pool_window(extra)
+                && extra.id.as_deref().is_some_and(|scope| {
+                    crate::accounts::types::model_matches_scope(capacity_key, scope)
+                })
+        })
+        .filter_map(|extra| extra.window.clone());
+    let mut room = PlanRoom::NoWindow;
+    for window in general.chain(scoped) {
+        let reset = window
+            .resets_at
+            .as_deref()
+            .and_then(crate::quota_extract::parse_rfc3339_ms)
+            .map(|at| at as f64);
+        let full = window.measured_percent() >= 100.0 && reset.is_none_or(|reset| reset > now_ms);
+        room = match (room, full) {
+            (PlanRoom::UsedUp { until }, true) => PlanRoom::UsedUp {
+                until: until.zip(reset).map(|(until, reset)| until.max(reset)),
+            },
+            (used_up @ PlanRoom::UsedUp { .. }, false) => used_up,
+            (_, true) => PlanRoom::UsedUp { until: reset },
+            (_, false) => PlanRoom::Left,
+        };
+    }
+    room
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1022,12 +1132,19 @@ fn merge_quota_overlay_by_window(
                         continue;
                     }
                     PurchasedCredit::Ignore => {}
-                    PurchasedCredit::Withhold => withheld_caps.push(cap.clone()),
+                    PurchasedCredit::Withhold => {
+                        if next_request_spends_purchased_credit(
+                            &entry.spend,
+                            entry.usage.as_ref(),
+                            cap,
+                            model_pools,
+                            now_ms,
+                        ) {
+                            withheld_caps.push(cap.clone());
+                        }
+                    }
                 }
                 unpaid_caps.push(cap.clone());
-            }
-            if !next_request_spends_purchased_credit(&entry.spend, entry.usage.as_ref()) {
-                withheld_caps.clear();
             }
             // This account can serve, so one beside it that is used up must not
             // close the provider.
@@ -1080,7 +1197,21 @@ fn merge_quota_overlay_by_window(
         if !withheld_caps.is_empty() {
             let account = signals.entry(account_key).or_default();
             for cap in withheld_caps {
-                account.entry(cap).or_default().needs_purchased_credit = true;
+                let again = plan_pays_again_at(
+                    &entry.spend,
+                    entry.usage.as_ref(),
+                    &cap,
+                    model_pools,
+                    now_ms,
+                );
+                let signal = account.entry(cap).or_default();
+                match again {
+                    Some(at) => {
+                        signal.exhausted_until =
+                            Some(signal.exhausted_until.map_or(at, |until| until.max(at)));
+                    }
+                    None => signal.needs_purchased_credit = true,
+                }
             }
         }
     }

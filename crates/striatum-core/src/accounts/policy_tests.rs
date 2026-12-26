@@ -919,6 +919,77 @@ fn a_conversation_on_credit_is_marked_and_returns_to_a_free_plan() {
     assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, false));
 }
 
+/// With credit switched off nobody's next run stays where it is charged. What
+/// already runs there goes on, and is still marked as paid.
+#[test]
+fn without_paid_credits_a_next_run_leaves_the_account_that_charges_them() {
+    use AccountStrategy::{Hybrid, Ordered, RoundRobin, Sticky};
+    for strategy in [Sticky, Hybrid, Ordered, RoundRobin] {
+        for age in [0, 16 * 60_000] {
+            let mut state = state(&["a", "b"]);
+            state.policy.paid_credits = false;
+            state.policy.strategy = strategy;
+            state.affinity = Some(affinity());
+            let accounts = &mut state.roster.as_mut().unwrap().accounts;
+            accounts[0].quota = Some(weekly(100.0));
+            accounts[1].quota = Some(weekly(10.0));
+            let mut inputs = AllocationContext::default();
+            inputs.credits.insert("a".into(), credit(true));
+            inputs.credits.get_mut("a").unwrap().observed_at_ms = NOW - age;
+            let case = format!("{strategy:?}, {age}");
+            let decide = |state: &AllocatorState, inputs: &AllocationContext| {
+                decide_with_context(&request(), state, NOW, inputs)
+            };
+            assert_eq!(chosen(decide(&state, &inputs)), "b", "{case}");
+
+            let mut running = AllocationContext {
+                renewal: true,
+                mid_run: true,
+                ..inputs.clone()
+            };
+            let paid = |decision: Decision| match decision.outcome {
+                Outcome::Admit(admission) => (admission.account_id, admission.uses_paid_credits),
+                other => panic!("{case}: {other:?}"),
+            };
+            assert_eq!(paid(decide(&state, &running)), ("a".into(), true));
+            running.renewal = false;
+            if matches!(strategy, Sticky | Hybrid) {
+                assert_eq!(paid(decide(&state, &running)), ("a".into(), true));
+            }
+
+            state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(100.0));
+            state.affinity = None;
+            let new_work = decide(&state, &inputs);
+            state.affinity = Some(affinity());
+            let refused = decide(&state, &inputs);
+            assert!(
+                matches!(&refused.outcome, Outcome::Refuse(refusal)
+                    if refusal.retry_after_s.unwrap() * 1_000 > 86_400_000),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(refused.outcome, new_work.outcome, "{case}");
+        }
+    }
+    // An older value never opens credit, but still says that this one pays.
+    let mut state = state(&["a"]);
+    state.policy.paid_credits = true;
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(100.0));
+    let mut inputs = AllocationContext::default();
+    inputs.older_credit.insert("a".into(), None);
+    assert!(matches!(
+        decide_with_context(&request(), &state, NOW, &inputs).outcome,
+        Outcome::Refuse(_)
+    ));
+    state.affinity = Some(affinity());
+    assert!(matches!(
+        decide_with_context(&request(), &state, NOW, &inputs).outcome,
+        Outcome::Admit(Admission {
+            uses_paid_credits: true,
+            ..
+        })
+    ));
+}
+
 fn finished_long_ago(account: &str, count: i64) -> Vec<AdmissionDemand> {
     (1..=count)
         .map(|n| AdmissionDemand {

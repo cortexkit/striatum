@@ -323,7 +323,7 @@ impl Transport {
             }
             Err(reason) => {
                 if !std::mem::replace(&mut state.outage, true) {
-                    crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; proceeding without a spending verdict (reason={reason:?})"));
+                    crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; first questions go on without a spending verdict, refused runs keep waiting (reason={reason:?})"));
                 }
                 if endpoint
                     .as_ref()

@@ -490,7 +490,12 @@ async fn account_for_under(
 
 /// Leave out the keys whose bought credit the settings keep from this request.
 /// A request without a decision names no task, so no list can allow it.
-fn withhold_credit(ctx: &mut account_selection::Ctx<'_>, deps: &Deps<'_>, consumer: Option<&str>) {
+fn withhold_credit(
+    ctx: &mut account_selection::Ctx<'_>,
+    deps: &Deps<'_>,
+    model: &str,
+    consumer: Option<&str>,
+) {
     let Some(classes) = &mut ctx.classes else {
         return;
     };
@@ -498,7 +503,7 @@ fn withhold_credit(ctx: &mut account_selection::Ctx<'_>, deps: &Deps<'_>, consum
     if !config.limits_any_purchased_credit() {
         return;
     }
-    classes.withhold_credit(|provider| {
+    classes.withhold_credit(model, |provider| {
         config.limits_purchased_credit(provider)
             && !consumer.is_some_and(|consumer| config.purchased_credit_for(provider, consumer))
     });
@@ -824,7 +829,7 @@ fn account_for_inner(
             .lock()
             .is_ok_and(|credentials| credentials.awaiting_first_catalog());
         let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
-        withhold_credit(&mut ctx, deps, consumer.as_deref());
+        withhold_credit(&mut ctx, deps, &request.model, consumer.as_deref());
         if let (Some(bound), Some(classes)) = (&bound_model, &ctx.classes) {
             let provider = account_selection::normalize(&request.provider);
             if classes.are_distinct_models(&provider, bound, &request.model) {
@@ -1168,6 +1173,7 @@ fn continue_account(
     withhold_credit(
         &mut ctx,
         deps,
+        selection.map_or("", |selection| selection.model.as_str()),
         selection.map(|selection| selection.consumer.as_str()),
     );
     checking("continuation_allocation");

@@ -752,7 +752,7 @@
         },
         "paid_credits": {
           "default": true,
-          "description": "Allow calls to draw on the account's paid credits.",
+          "description": "Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -1521,7 +1521,7 @@
           "x-ck-required": false
         },
         "paid_credits": {
-          "description": "Allow calls to draw on the account's paid credits. Leave unset to use the default account setting.",
+          "description": "Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset. Leave unset to use the default account setting.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -2362,7 +2362,7 @@
     },
     "purchased_credit_for": {
       "default": {},
-      "description": "Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task.",
+      "description": "Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task. With an entry, a key whose balances Usage Limits can't read counts as one that spends bought credit.",
       "patternProperties": {
         "^[^/\\s]+$": {
           "description": "The only tasks that may spend this provider's bought API credit, on runs that name its model. An empty list means no task.",

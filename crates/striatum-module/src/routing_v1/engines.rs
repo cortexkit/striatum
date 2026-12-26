@@ -591,7 +591,16 @@ fn select_request(
                         &candidate.engine.provider,
                         &candidate.engine.model,
                     )
-                    .map_err(store_refusal)?;
+                    .map_err(store_refusal)?
+                    && !(config.limits_purchased_credit(&candidate.engine.provider)
+                        && !config
+                            .purchased_credit_for(&candidate.engine.provider, &request.consumer)
+                        && accounts
+                            .engine_on_bought_credit(
+                                &candidate.engine.provider,
+                                &candidate.engine.model,
+                            )
+                            .is_some());
             candidate.fenced |= !reachable;
             if !reachable && evaluation.is_some() {
                 excluded

@@ -106,7 +106,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Stop drawing on credit balances.** When every subscription account for a provider has used up its quota, routing may let new work draw on credits held on those accounts. Turn that off with `"accounts": { "paid_credits": false }`, for all providers or under one provider's `accounts`.
+**Stop drawing on credit balances.** When every subscription account for a provider has used up its quota, routing may let new work draw on credits held on those accounts. Turn that off with `"accounts": { "paid_credits": false }`, for all providers or under one provider's `accounts`. That also ends the use of credits by conversations that already run: at its next run such a conversation moves to an account with room, or it waits for the plan's reset. A run in the middle of its work goes on to its end, and a short side question that branches off it stays on the same account.
 
 **Cap parallel requests.** Set limits under `concurrency`. To count requests against the limits without blocking any, set `concurrency.enforcement_enabled` to `false`.
 
@@ -142,7 +142,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 **Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
 
 - Subscription quota is used automatically.
-- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. If an account that still has quota is only paused for a short time, the run waits for it. A conversation that runs on credits goes back to an account with quota at its next run. Turn credits off with `/accounts/paid_credits`.
+- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. If an account that still has quota is only paused for a short time, the run waits for it. A conversation that runs on credits goes back to an account with quota at its next run. Each of its requests is checked against your spending limit, also when the last reading of the balance is old. Turn credits off with `/accounts/paid_credits`.
 - Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines are an exception; see the known limits below. Set per-sign-in spending limits on the Spending page.
 - A model that costs nothing is used only when a caller names it, or when you allow it with `pin_only: false` or `automatic_for`, because some free models train on the texts they get. That means a model that needs no login, or one whose published input and output prices are both zero. If a plan covers the login, a zero counts only when the same provider states a price for another model: some plans list every model at zero because the fee includes the usage.
 
@@ -219,7 +219,7 @@ For the ordered strategy, whether your preferred account order is tried from the
 
 ### `/accounts/paid_credits`
 
-Allow runs to draw on credits held on a subscription account once every usable subscription account has used up its quota or is held back by routing's reserve. `true` or `false`. Default: `true`.
+Allow runs to draw on credits held on a subscription account once every usable subscription account has used up its quota or is held back by routing's reserve. With `false`, a conversation that already runs on credits leaves that account at its next run, or waits for the plan's reset. `true` or `false`. Default: `true`.
 
 ### `/accounts/soft_quota_remaining_percent`
 
@@ -829,8 +829,10 @@ Divide the estimated cost of using this provider's subscription by this number, 
 Who may spend the API credit you bought at a provider, as a map from provider ID to a list of task (consumer) names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Some API keys hold two balances, one the provider granted and one you bought. This setting says what happens once the granted one, or one that belongs to a subscription, is used up.
 
 - **No entry for the provider** (the default): the balance you bought is spent like any other pay-per-use money. Naming one of the provider's models is enough. Tasks pick the key by themselves only if you allowed that, and the Spending Tracker is asked before each run.
-- **An empty list**, `{"deepseek": []}`: no task spends it. A run that would need it is refused with the name of this setting.
+- **An empty list**, `{"deepseek": []}`: no task spends it. A run that would need it is refused with the name of this setting. If the key belongs to a plan whose limit is full, the refusal also says when the limit resets.
 - **A list of tasks**: only these may spend it, and only when they name one of the provider's models. At your spending limit such a run is refused instead of asking you. All other tasks are refused as with an empty list.
+
+An entry needs Usage Limits: as long as there is no reading of the key's balances, nobody can tell which money pays, so they count as bought. Then only the tasks you list may use the key, and the refusal of the others names the missing reading. After a failed reading the last balances count for up to 30 minutes, as limits do. Without an entry a missing reading changes nothing.
 
 Names match exactly; a task's dotted subgroups are not included. Granted and subscription balances stay open to every task. If you marked the key as covered by a plan, its bought balance stays closed except for the tasks you list. Once all balances of a key are empty, its provider refuses requests, whatever you set here. Quota limits, billing refusals from the provider and concurrency limits still apply. This setting only applies on this computer and is never shared with your other computers. Default: empty.
 
@@ -971,7 +973,7 @@ Two values follow the sentence: `pricingReady` says whether the prices have arri
 - **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
 - **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
 - **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers whose model routing picks are refused on accounts with no reading that counts.
-- **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
+- **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set. A run that asks for the first time goes on without a spending check. A run that was already refused, or that waits for your approval, keeps waiting: the last answer holds until there is a new one, the run ends, or the limit starts a new period. The log says so once for each such run.
 
 **Common problems.**
 

@@ -236,6 +236,7 @@ mod block_parity_tests;
 
 mod account_catalog;
 use account_catalog::AccountCatalog;
+pub(crate) use class_context::BoughtCredit;
 mod fact_index;
 pub(crate) use fact_index::{catalog_spelling, SpellingIndex};
 mod limit_blocks;

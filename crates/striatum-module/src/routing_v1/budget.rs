@@ -80,11 +80,32 @@ pub(crate) struct Budget(Arc<Mutex<State>>, transport::Transport);
 #[derive(Debug, Default)]
 struct State {
     flights: HashMap<Key, Weak<Flight>>,
+    /// The questions about which the Spending Tracker asks the person right now,
+    /// with an approval card. The person answers exactly that question, so it is
+    /// repeated unchanged. A refusal without a card needs no entry: budget/v1
+    /// checks a repeated question again, so a raised limit admits the same run.
     standing: HashMap<Key, Standing>,
     holds: HashMap<Key, RunHold>,
     continuation_pending: HashMap<Key, Standing>,
+    refused: HashMap<Key, LastRefusal>,
     pending_cards: HashMap<Key, HashMap<String, PendingCard>>,
     unpriced: HashSet<(String, String)>,
+}
+
+/// More refused runs than a computer has at once. Only runs whose end nobody
+/// reports can add up to it.
+const MAX_REFUSED: usize = 4_096;
+
+/// The latest answer about an admission, when it was a refusal. It holds while
+/// the Spending Tracker is silent, until the period it is about ends.
+#[derive(Debug)]
+struct LastRefusal {
+    limit: SpendLimitReached,
+    /// The run that a renewal or reassignment asked for, as in [`PendingCard`].
+    run: Option<Key>,
+    asked_at_ms: u64,
+    /// The log says once per run that this answer stood in for a missing one.
+    logged: bool,
 }
 
 #[derive(Debug)]
@@ -114,7 +135,6 @@ struct Standing {
     /// The question went out without the estimate that `request` holds.
     unpriced: bool,
     estimate: Estimate,
-    limit: SpendLimitReached,
 }
 
 #[derive(Clone, Debug)]
@@ -680,6 +700,9 @@ impl Budget {
             let mut state = self.0.lock().unwrap();
             state.standing.remove(&original);
             state.continuation_pending.remove(&original);
+            state.refused.retain(|admission, refused| {
+                *admission != original && refused.run.as_ref() != Some(&original)
+            });
             let asked_for_run: Vec<_> = state
                 .pending_cards
                 .iter()
@@ -771,9 +794,72 @@ impl Budget {
         let cards = {
             let mut state = self.0.lock().unwrap();
             state.standing.remove(original);
+            if let Some(refused) = state.refused.get_mut(original) {
+                refused.limit.card_id = None;
+            }
             state.pending_cards.remove(original)
         };
         self.withdraw_cards(cards.unwrap_or_default()).await;
+    }
+
+    fn remember_refusal(
+        &self,
+        original: &Key,
+        limit: &SpendLimitReached,
+        run: Option<Key>,
+        now: u64,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        let logged = state
+            .refused
+            .get(original)
+            .is_some_and(|refused| refused.logged);
+        state.refused.insert(
+            original.clone(),
+            LastRefusal {
+                limit: limit.clone(),
+                run,
+                asked_at_ms: now,
+                logged,
+            },
+        );
+        if state.refused.len() > MAX_REFUSED {
+            let oldest = state
+                .refused
+                .iter()
+                .min_by_key(|(_, refused)| refused.asked_at_ms)
+                .map(|(admission, _)| admission.clone());
+            if let Some(oldest) = oldest {
+                state.refused.remove(&oldest);
+            }
+        }
+    }
+
+    /// What the Spending Tracker last said about this admission, if that was a
+    /// refusal. Its silence is no permission: it holds for the run whatever
+    /// login, price or model the run asks for now, because only the Spending
+    /// Tracker knows whether the person or a new period changed the answer.
+    fn last_refusal(&self, original: &Key, now: u64) -> Option<SpendLimitReached> {
+        let (limit, first) = {
+            let mut state = self.0.lock().unwrap();
+            let refused = state.refused.get_mut(original)?;
+            refused.asked_at_ms = now;
+            let first = !std::mem::replace(&mut refused.logged, true);
+            (refused.limit.clone(), first)
+        };
+        if first {
+            let answer = if limit.card_id.is_some() {
+                "is still waiting for your approval"
+            } else {
+                "is still stopped by its spending limit"
+            };
+            crate::warn_operator(format!(
+                "[striatum] WARN: the Spending Tracker didn't answer, so its last answer stays: run {:?} {answer}. Routing asks again whenever the run does, and lets it go on after an approval or when the limit starts anew at {}",
+                original.1,
+                crate::account_selection::rfc3339(limit.limit.resets_at_ms as i64),
+            ));
+        }
+        Some(limit)
     }
 
     /// Give back the hold of a request that starts again and doesn't ask.
@@ -829,11 +915,9 @@ impl Budget {
         let (previous, existing_hold) = {
             let mut state = self.0.lock().unwrap();
             state.holds.retain(|_, run| run.hold.expires_at_ms > now);
-            // Only an open card stands for an admission: budget/v1 checks a
-            // repeated refusal again, so a raised limit admits the same run.
             state
-                .standing
-                .retain(|_, standing| standing.limit.card_id.is_some());
+                .refused
+                .retain(|_, refused| refused.limit.limit.resets_at_ms > now);
             (
                 if continuation {
                     state.continuation_pending.get(&original)
@@ -994,6 +1078,9 @@ impl Budget {
         }
         if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
             let mut state = self.0.lock().unwrap();
+            if matches!(verdict, Verdict::Allow { .. }) {
+                state.refused.remove(&original);
+            }
             match verdict {
                 Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. } => {
                     state
@@ -1020,13 +1107,32 @@ impl Budget {
                 }
             }
         }
-        let limit = match &verdict {
+        let answered = match &verdict {
             Some(Verdict::Refuse { limit }) => Some(SpendLimitReached::new(limit.clone())),
             Some(Verdict::Pending { limit, card_id }) => {
                 Some(SpendLimitReached::new(limit.clone()).with_card_id(card_id))
             }
             _ => None,
         };
+        let has_answer = answered.is_some() || matches!(verdict, Some(Verdict::Allow { .. }));
+        let limit = if let Some(limit) = answered {
+            self.remember_refusal(&original, &limit, run_key.clone(), now);
+            Some(limit)
+        } else if has_answer {
+            None
+        } else {
+            self.last_refusal(&original, now)
+        };
+        if !has_answer && limit.is_none() {
+            // The period of a card's limit is over, so its question is a first
+            // one again: nothing keeps this run from going on without an answer.
+            let mut state = self.0.lock().unwrap();
+            if continuation {
+                state.continuation_pending.remove(&original);
+            } else {
+                state.standing.remove(&original);
+            }
+        }
         if let Some(limit) = limit {
             if continuation {
                 let mut state = self.0.lock().unwrap();
@@ -1038,7 +1144,6 @@ impl Budget {
                             request,
                             unpriced,
                             estimate,
-                            limit: limit.clone(),
                         },
                     );
                 } else {
@@ -1050,7 +1155,9 @@ impl Budget {
                     phase: Phase::Hold(limit),
                 }));
             }
-            if let Some(settings) = replaced_settings() {
+            // Without a new answer nothing changes: the runner asks again soon,
+            // and that attempt starts under the new settings.
+            if let Some(settings) = has_answer.then(replaced_settings).flatten() {
                 // An open card asks about a login that the old settings chose.
                 self.withdraw_question(&original).await;
                 return Attempt::SettingsChanged {
@@ -1091,7 +1198,6 @@ impl Budget {
                         request,
                         unpriced,
                         estimate,
-                        limit,
                     },
                 );
             } else {
