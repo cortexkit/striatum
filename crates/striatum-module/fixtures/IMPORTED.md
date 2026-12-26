@@ -1030,3 +1030,11 @@ names, keys and ids are invented. Every copy matched the set's own `SHA256SUMS`.
 | `broca-second-admission-v1/moved.routing.jsonl` | `fe57d163e66b5cb16709e7764dfdd9a7d8e7383c1f96b4cc6482d17445ccf858` |
 | `broca-second-admission-v1/moved.spending.jsonl` | `1fa235ff722603421061c8677b43be85a85a6e4caf6d16fbc1dd6c6f2973e5b1` |
 | `broca-second-admission-v1/moved.usage.jsonl` | `f6130146362ee4d233b9b9ec728e6eaa595049e777cf3aed5baf6ff94d788b08` |
+
+`broca-second-admission-v2/` contains the three routing exchanges from Model Runner's `broca-second-admission-v2-pretag-2` set (SHA256SUMS `2229d9e22294a86a3f20a1242ec6196a0eb7637abf13d80715b6f18dba5d3a25`). The runner gives back an unused admission with `route.account_release`. Its spending and usage files match `broca-second-admission-v1/` and are not copied again.
+
+| File | SHA-256 |
+| --- | --- |
+| `broca-second-admission-v2/asked-again.routing.jsonl` | `5bad9611298d90b66177cf4d2b1204298e72ff3e7fcd58a33d252800af3d003d` |
+| `broca-second-admission-v2/conflict.routing.jsonl` | `bf4eae088374d9d7488b372cc3e8b2a2ce7d73116553e7f8b0210ff37346472d` |
+| `broca-second-admission-v2/moved.routing.jsonl` | `b7a4aa87fc411d33fe9d6a1fdfd2673ca9b330b76b42e644aa9b7753c87bdbb6` |
