@@ -1,0 +1,76 @@
+use std::collections::BTreeMap;
+
+use fusiform_protocol::{CreditBillingWire, CreditUsage};
+use striatum_core::BillingRate;
+
+use super::CatalogSnapshot;
+
+#[cfg(test)]
+mod credit_billing_tests;
+
+pub(crate) fn step_rates(
+    timeline: &[CreditBillingWire],
+    catalog: &CatalogSnapshot,
+    route: &str,
+    method: &str,
+    tier: Option<&str>,
+    input_tokens: u64,
+    at_ms: i64,
+) -> Option<(f64, f64)> {
+    let (provider, _) = route.split_once('/')?;
+    let rule = CreditBillingWire::in_force(timeline, provider, method, at_ms)?;
+    // Login-filtered rates describe included usage, not the cost of extras.
+    let rates = catalog.stated_rates(route);
+    let price = |class| {
+        extra_rate(
+            rule,
+            &rates,
+            CreditUsage {
+                class,
+                lifetime: None,
+                level: tier,
+                prompt_tokens: input_tokens,
+            },
+        )
+    };
+    Some((price("rate.input")?, price("rate.output")?))
+}
+
+fn extra_rate<'a>(
+    rule: &CreditBillingWire,
+    rates: &'a BTreeMap<String, BillingRate>,
+    mut usage: CreditUsage<'a>,
+) -> Option<f64> {
+    // Resolve the model row's own aliases before the provider's credit rule
+    // chooses the exact level, context band, and cache lifetime key.
+    let class = row_target(rates, usage.class)?;
+    if class != usage.class {
+        usage.class = class;
+        usage.lifetime = None;
+    }
+    // The billing rule applies one substitution. A cycle in the rule is not a
+    // valid substitution, even if its first target has a numeric list price.
+    let mut target = Some(usage.class);
+    for _ in 0..=rule.billed_as.len() {
+        target = target.and_then(|key| rule.billed_as.get(key).map(String::as_str));
+        if target.is_none() {
+            let selected = rule.rate_key(usage, rates.keys().map(String::as_str));
+            return match rates.get(row_target(rates, &selected.key)?)? {
+                BillingRate::Priced { rate } if rate.is_finite() && *rate >= 0.0 => Some(*rate),
+                BillingRate::NotBilled => Some(0.0),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn row_target<'a>(rates: &'a BTreeMap<String, BillingRate>, mut key: &'a str) -> Option<&'a str> {
+    for _ in 0..=rates.len() {
+        match rates.get(key) {
+            Some(BillingRate::BilledAs { key: target }) => key = target,
+            _ => return Some(key),
+        }
+    }
+    None
+}

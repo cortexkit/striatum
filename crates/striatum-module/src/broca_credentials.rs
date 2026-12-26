@@ -458,6 +458,7 @@ pub struct CredentialData {
     pub(crate) runner_describe_logs: crate::account_refusal_log::LogLimiter,
     pub(crate) classifier_models: BTreeMap<String, Vec<crate::routing_v1::classifier::ServedModel>>,
     pub(crate) plan_prices: serde_json::Value,
+    pub(crate) credit_billing: Arc<[fusiform_protocol::CreditBillingWire]>,
     pub(crate) concurrency_caps: crate::concurrency_caps::CapInputs,
     pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Endpoint presence from served `wire.api`; `wire_apis` stores `wire.family`.
@@ -1142,6 +1143,11 @@ impl CredentialData {
         let now_ms = crate::now_ms() as i64;
         self.concurrency_caps.publish_catalog(prices, now_ms);
         crate::service_tiers::warn_malformed_model_rates(prices, now_ms);
+        // The call date, not a catalog refresh, activates a scheduled rule.
+        let timeline: Option<Vec<_>> = prices
+            .get("credit_billing")
+            .and_then(|rows| serde::Deserialize::deserialize(rows).ok());
+        self.credit_billing = timeline.map(Arc::from).unwrap_or_default();
         self.plan_prices = prices.clone();
         self.subscription_plan_providers = prices
             .get("prices")
