@@ -256,17 +256,20 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         let reason = match runner.picker_lists(credentials, harness, now_ms) {
             PickerLists::Pending => EmptyReason::ListPending,
             PickerLists::Unknown => return Ok(reply),
-            PickerLists::Ready => {
+            PickerLists::Ready { any_entry } => {
                 // Check the same picker with only the admission rules removed.
                 // A credential alone does not establish that the runner places a model.
                 if !choices(PickerMode::FindSettingsExclusion).is_empty() {
                     EmptyReason::SwitchedOff
                 } else if !credentials.listing_serves_selection(now_ms)
                     || a_login_serves_a_listed_model(&facts, runner, credentials, config)
+                    || (!any_entry && credentials.has_working_model_login())
                 {
                     // Either the vault's list is too old to judge its logins, or
                     // a login works and the models are what a chat can't use.
-                    // Another login would change nothing.
+                    // Another login would change nothing. An empty list beside a
+                    // working login can mean that the program isn't installed or
+                    // is switched off; the runner doesn't say which.
                     return Ok(reply);
                 } else {
                     EmptyReason::NoLoginFits

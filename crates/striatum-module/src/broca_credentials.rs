@@ -1183,6 +1183,19 @@ impl CredentialData {
 
     /// Every successful poll renews freshness. Only a changed view rebuilds the
     /// join, even if tokens refreshed or the previous call failed.
+    /// Whether the vault holds a login for language models that nobody has to
+    /// renew first, whatever provider it's for.
+    pub(crate) fn has_working_model_login(&self) -> bool {
+        self.listed.iter().any(|row| {
+            row.state == "active"
+                && row.condition.is_none()
+                && row
+                    .categories
+                    .iter()
+                    .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
+        })
+    }
+
     pub fn apply_listing(&mut self, listing: &ScopedCredentialListing, at_ms: u64) -> bool {
         self.reached_at_ms = Some(at_ms);
         self.last_error = None;

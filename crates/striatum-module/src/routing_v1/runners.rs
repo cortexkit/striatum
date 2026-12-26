@@ -40,7 +40,11 @@ pub(crate) use serves_cache::{ListAbsences, RunnerServes};
 
 pub(crate) enum PickerLists {
     Pending,
-    Ready,
+    /// At least one harness has a current list. `any_entry` says whether one of
+    /// those lists names a provider at all.
+    Ready {
+        any_entry: bool,
+    },
     Unknown,
 }
 
@@ -110,7 +114,8 @@ impl EffectiveRunner {
         now_ms: u64,
     ) -> PickerLists {
         let absences = credentials.runner_list_absences.get(&self.policy.module);
-        let mut current = false;
+        let serves = credentials.runner_serves.get(&self.policy.module);
+        let (mut current, mut any_entry) = (false, false);
         for (harness, status) in &self.serves_status {
             let relevant = match selected {
                 Some(selected) => Some(selected) == harness.as_deref(),
@@ -123,12 +128,13 @@ impl EffectiveRunner {
             }
             if matches!(status, ListStatus::Ready) {
                 current = true;
+                any_entry |= serves.is_some_and(|serves| serves.lists_any(harness.as_deref()));
             } else if absences.is_some_and(|absences| absences.pending(harness, now_ms as i64)) {
                 return PickerLists::Pending;
             }
         }
         if current {
-            PickerLists::Ready
+            PickerLists::Ready { any_entry }
         } else {
             PickerLists::Unknown
         }

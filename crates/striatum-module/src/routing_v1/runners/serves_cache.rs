@@ -237,6 +237,13 @@ impl RunnerServes {
         }
     }
 
+    /// Whether the harness's last list names a provider.
+    pub(super) fn lists_any(&self, harness: Option<&str>) -> bool {
+        self.lists
+            .iter()
+            .any(|(name, list)| name.as_deref() == harness && !list.entries.is_empty())
+    }
+
     pub(super) fn status(&self, harness: Option<&str>, now: i64) -> ListStatus {
         match self
             .lists

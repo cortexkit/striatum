@@ -133,10 +133,52 @@ async fn picker_reports_no_login_and_settings_exclusions_with_current_lists() {
             Some("switched_off"),
         );
     }
-    check_empty(
-        &query_harness(&harness, RUNNER, Some(SECOND)).await,
-        Some("no_login_fits"),
-    );
+    // The second program lists nothing although a login works: it may not be
+    // installed, and then no login would help.
+    check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
+}
+
+/// A program that isn't installed lists no provider at all.
+#[tokio::test]
+async fn picker_names_a_missing_login_for_an_empty_list_only_without_a_working_login() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let logins = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .to_vec();
+    publish(&harness, json!({FIRST:[], SECOND:[]}));
+    for selected in [None, Some(FIRST)] {
+        check_empty(&query_harness(&harness, RUNNER, selected).await, None);
+    }
+
+    let mut signed_out = logins
+        .iter()
+        .find(|row| row.id == "openai-account")
+        .unwrap()
+        .clone();
+    signed_out.condition = Some(ListedCredentialCondition {
+        reason: "needs_reauth".into(),
+        since_ms: NOW as _,
+    });
+    let mut no_model_key = logins[0].clone();
+    no_model_key.id = "example-search-key".into();
+    no_model_key.categories = vec!["web-search".into()];
+    for (view, rows) in [
+        ("example-no-login", vec![]),
+        ("example-signed-out", vec![signed_out]),
+        ("example-search-only", vec![no_model_key]),
+    ] {
+        relist(&harness, view, rows);
+        for selected in [None, Some(FIRST)] {
+            check_empty(
+                &query_harness(&harness, RUNNER, selected).await,
+                Some("no_login_fits"),
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -344,11 +386,7 @@ async fn picker_gives_no_reason_when_a_working_login_serves_unusable_models() {
         for selected in [None, Some(FIRST)] {
             check_empty(&query_harness(&harness, RUNNER, selected).await, None);
         }
-        // Nothing on this list needs a login of that provider.
-        check_empty(
-            &query_harness(&harness, RUNNER, Some(SECOND)).await,
-            Some("no_login_fits"),
-        );
+        check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
     }
     relist(&harness, "example-no-login", vec![]);
     check_empty(

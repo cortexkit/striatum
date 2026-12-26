@@ -7,7 +7,9 @@ Response body, including `result`.
 - `list-pending`: routing has noticed a missing model list within the last
   three minutes. A fresh list from the runner can change the answer.
 - `no-login-fits`: routing has a current list, but no usable login reaches a
-  pickable model on it, and there is no keyless choice.
+  pickable model on it, and there is no keyless choice. When the list names no
+  provider at all, this reason comes only while the vault has no working login
+  for language models: otherwise the program may be missing or switched off.
 - `switched-off`: the runner lists a model the picker could offer, but a
   settings rule keeps it out.
 - `unknown-runner`: there is no `empty` member. With no models and no `empty`,
