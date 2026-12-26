@@ -138,13 +138,25 @@ pub fn resolve_price_rates(
     };
     let mut cache_write_ttl = BTreeMap::new();
     if let Some(plane) = plane {
+        // A lifetime is the last selector. First choose the cache-write
+        // band across all levels and lifetimes. If the combination is
+        // missing there, neither the short nor the default rate applies.
+        let mut prefix = String::from("rate.cache_write");
+        if let Some(band) = cache_write_band(plane, input_size) {
+            prefix.push_str(&format!(".above_context.{band}"));
+        }
+        if let Some(level) = tier {
+            prefix.push_str(".mode.");
+            prefix.push_str(level);
+        }
+        prefix.push_str(".ttl.");
         for key in plane.rates.keys() {
-            if let Some(lifetime) = key.strip_prefix("rate.cache_write.ttl.") {
-                let lifetime = lifetime.split('.').next().unwrap_or_default();
-                if !lifetime.is_empty() {
-                    if let Some(value) = rate(&format!("rate.cache_write.ttl.{lifetime}")) {
-                        cache_write_ttl.insert(lifetime.to_string(), value);
-                    }
+            if let Some(lifetime) = key
+                .strip_prefix(&prefix)
+                .filter(|s| !s.is_empty() && !s.contains('.'))
+            {
+                if let Some(value) = plane.rate(key).and_then(valid_rate) {
+                    cache_write_ttl.insert(lifetime.to_owned(), value);
                 }
             }
         }
@@ -187,6 +199,18 @@ fn known_value(pricing: &SubscriptionPricing) -> Option<f64> {
 /// whole request and not only for the tokens above that size.
 pub fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {
     plane.rate(plane_rate_key(plane, key, tier, input)?)
+}
+
+fn cache_write_band(plane: &BillingPlane, input: f64) -> Option<u64> {
+    plane
+        .rates
+        .keys()
+        .filter_map(|key| {
+            let tail = key.strip_prefix("rate.cache_write.above_context.")?;
+            let threshold = tail.split('.').next()?.parse::<u64>().ok()?;
+            (input > threshold as f64).then_some(threshold)
+        })
+        .max()
 }
 
 /// Whether the standard rates of a prompt with `input` tokens are other ones

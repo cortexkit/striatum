@@ -158,8 +158,17 @@ async fn api_key_combined_rates_keep_current_picks_and_tiers_but_change_long_quo
             assert_rates(&new, long_with[i]);
             if tier == "standard" {
                 assert_eq!(old, new);
+                if model == SOL_CURRENT.route {
+                    let short = &normal["rates_per_mtok"]["cache_write_ttl"];
+                    let long = &new["rates_per_mtok"]["cache_write_ttl"];
+                    assert_eq!(short["30m"].as_f64(), Some(2.5));
+                    assert_eq!(short["12h"].as_f64(), Some(5.0));
+                    assert_eq!(long["30m"].as_f64(), Some(5.0));
+                    assert_eq!(long["12h"].as_f64(), Some(10.0));
+                }
             } else {
                 assert_eq!(normal, old);
+                assert!(new["rates_per_mtok"].get("cache_write_ttl").is_none());
             }
         }
 

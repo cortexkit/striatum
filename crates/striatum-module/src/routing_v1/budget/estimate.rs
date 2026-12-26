@@ -1,4 +1,3 @@
-use striatum_core::billing::BillingRate;
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
@@ -28,18 +27,7 @@ pub(super) fn attach_mode_rates(fact: &mut ModelFact, catalog: &PlaneCatalog, ti
         return;
     };
     let key = format!("{}/{}", plane.provider_id, fact.model_id);
-    let modes = catalog.mode_rates(&key, Some(&plane.auth_method), tier);
-    let suffix = format!(".mode.{tier}");
-    plane.rates.retain(|key, _| !key.ends_with(&suffix));
-    for (key, mut rate) in modes.iter().map(|(key, rate)| (key, rate.clone())) {
-        // Put aliases to dimensions of the same mode back in its namespace.
-        if let BillingRate::BilledAs { key } = &mut rate {
-            if modes.contains_key(key) {
-                key.push_str(&suffix);
-            }
-        }
-        plane.rates.insert(format!("{key}{suffix}"), rate);
-    }
+    catalog.attach_mode_rates(plane, &key, tier);
 }
 
 fn nanos(dollars: f64) -> u64 {

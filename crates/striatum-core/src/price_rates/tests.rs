@@ -270,7 +270,7 @@ fn above_context_uses_positive_estimate_then_context_then_fresh_input_and_strict
         priced("rate.input.above_context.200000", 5.0),
         priced("rate.input.above_context.400000", 7.5),
         priced("rate.output.above_context.200000", 30.0),
-        priced("rate.cache_write.ttl.30m.above_context.200000", 6.25),
+        priced("rate.cache_write.above_context.200000.ttl.30m", 6.25),
         (
             "rate.cache_write.above_context.200000".into(),
             BillingRate::BilledAs {
@@ -356,7 +356,7 @@ fn nonstandard_tier_requires_its_own_catalog_rates_including_thresholds_and_life
         priced("rate.input.mode.fast", 5.0),
         priced("rate.output.mode.fast", 30.0),
         priced("rate.input.above_context.200000.mode.fast", 10.0),
-        priced("rate.cache_write.ttl.30m.mode.fast", 6.25),
+        priced("rate.cache_write.mode.fast.ttl.30m", 6.25),
     ]);
     let request = PriceRateRequest {
         service_tier: Some("fast"),
@@ -415,6 +415,69 @@ fn nonstandard_tier_requires_its_own_catalog_rates_including_thresholds_and_life
         .input,
         2.5
     );
+}
+
+#[test]
+fn a_band_on_input_alone_does_not_change_cache_write_lifetimes() {
+    let mut model = model();
+    model
+        .billing_plane
+        .as_mut()
+        .unwrap()
+        .rates
+        .extend([priced("rate.input.above_context.100", 7.5)]);
+    let price = resolve(
+        &model,
+        PriceBilling::default(),
+        PriceRateRequest {
+            input_tokens: Some(101),
+            ..Default::default()
+        },
+    );
+    assert_eq!(price.input, 7.5);
+    assert_eq!(price.cache_write_ttl["12h"], 5.0);
+}
+
+#[test]
+fn a_cache_write_needs_the_exact_band_level_and_lifetime() {
+    let mut model = model();
+    model.billing_plane.as_mut().unwrap().rates.extend([
+        priced("rate.input.mode.fast", 5.0),
+        priced("rate.output.mode.fast", 30.0),
+        priced("rate.cache_write.mode.fast.ttl.30m", 6.25),
+        priced("rate.cache_write.above_context.200000.mode.fast", 7.0),
+        priced(
+            "rate.cache_write.above_context.200000.mode.fast.ttl.1h",
+            8.0,
+        ),
+        priced("rate.cache_write.above_context.200000.ttl.12h", 10.0),
+        priced(
+            "rate.cache_write.above_context.400000.mode.fast.ttl.1h",
+            12.0,
+        ),
+    ]);
+    for (tokens, level, lifetime, price) in [
+        (200_000, "fast", "30m", 6.25),
+        (200_001, "standard", "12h", 10.0),
+        (200_001, "fast", "1h", 8.0),
+        (400_000, "fast", "1h", 8.0),
+        (400_001, "fast", "1h", 12.0),
+    ] {
+        let rates = resolve(
+            &model,
+            PriceBilling::default(),
+            PriceRateRequest {
+                input_tokens: Some(tokens),
+                service_tier: Some(level),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rates.cache_write_ttl,
+            BTreeMap::from([(lifetime.into(), price)]),
+            "{level} {tokens}"
+        );
+    }
 }
 
 #[test]

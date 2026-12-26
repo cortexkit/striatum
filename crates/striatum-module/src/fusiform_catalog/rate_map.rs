@@ -6,6 +6,21 @@ use striatum_core::BillingRate;
 
 use crate::account_state::SharedText;
 
+/// A level follows the context band but precedes the optional cache lifetime.
+fn split_lifetime(key: &str) -> (&str, &str) {
+    key.split_at(key.find(".ttl.").unwrap_or(key.len()))
+}
+
+pub(super) fn without_mode<'a>(key: &'a str, mode: &str) -> Option<(&'a str, &'a str)> {
+    let (base, lifetime) = split_lifetime(key);
+    Some((base.strip_suffix(mode)?, lifetime))
+}
+
+pub(super) fn with_mode(key: &str, mode: &str) -> String {
+    let (base, lifetime) = split_lifetime(key);
+    format!("{base}{mode}{lifetime}")
+}
+
 /// Rates by fact key, in key order. The catalog holds one of these for each of
 /// its thousands of models, most with fewer than ten rates: an exactly sized
 /// list takes a fraction of a `BTreeMap`, whose smallest node has room for

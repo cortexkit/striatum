@@ -245,22 +245,11 @@ pub(super) fn for_selection(
             let key = format!("{}/{}", model.provider_id, model.model_id);
             for fact in [&mut model, &mut metered] {
                 if let Some(plane) = &mut fact.billing_plane {
-                    let modes = classes.credentials.billing_catalog.mode_rates(
+                    classes.credentials.billing_catalog.attach_mode_rates(
+                        plane,
                         &key,
-                        Some(&plane.auth_method),
                         tier.as_str(),
                     );
-                    let suffix = format!(".mode.{}", tier.as_str());
-                    plane.rates.retain(|key, _| !key.ends_with(&suffix));
-                    for (key, rate) in &modes {
-                        let mut rate = rate.clone();
-                        if let striatum_core::billing::BillingRate::BilledAs { key } = &mut rate {
-                            if modes.contains_key(key) {
-                                key.push_str(&suffix);
-                            }
-                        }
-                        plane.rates.insert(format!("{key}{suffix}"), rate);
-                    }
                 }
             }
         }

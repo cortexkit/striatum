@@ -461,8 +461,9 @@ fn price_rate_lifetimes_survive_catalog_and_plane_ingestion_verbatim() {
         let mut entry = readable_entry(200_000);
         for (lifetime, rate) in lifetimes {
             entry[format!("rate.cache_write.ttl.{lifetime}")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 1_000_000.0) as i64});
-            entry[format!("rate.cache_write.ttl.{lifetime}.above_context.200000")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 2_000_000.0) as i64});
-            entry[format!("rate.cache_write.ttl.{lifetime}.mode.fast")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 3_000_000.0) as i64});
+            entry[format!("rate.cache_write.above_context.200000.ttl.{lifetime}")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 2_000_000.0) as i64});
+            entry[format!("rate.cache_write.mode.fast.ttl.{lifetime}")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 3_000_000.0) as i64});
+            entry[format!("rate.cache_write.above_context.200000.mode.fast.ttl.{lifetime}")] = json!({"state": "priced", "currency": "USD", "exponent": 6, "units": (rate * 4_000_000.0) as i64});
         }
         let snapshot = isolation_catalog(1, json!({model: entry.clone()}));
         let plane_page = model_rates(&json!({model: entry})).unwrap();
@@ -472,17 +473,33 @@ fn price_rate_lifetimes_survive_catalog_and_plane_ingestion_verbatim() {
         };
         assert_eq!(catalog.base, plane_page);
         let mode = catalog.mode_rates(model, None, "fast");
+        let mut plane = BillingPlane {
+            provider_id: model.split_once('/').unwrap().0.to_owned(),
+            auth_method: "apikey".into(),
+            kind: "upstream".into(),
+            selection_reason: "catalog test".into(),
+            rates: BTreeMap::new(),
+        };
+        catalog.attach_mode_rates(&mut plane, model, "fast");
         for (lifetime, rate) in lifetimes {
             let key = format!("rate.cache_write.ttl.{lifetime}");
             assert_eq!(
                 catalog.base[model].rates[&key],
                 BillingRate::Priced { rate }
             );
+            let long = format!("rate.cache_write.above_context.200000.ttl.{lifetime}");
             assert_eq!(
-                catalog.base[model].rates[&format!("{key}.above_context.200000")],
+                catalog.base[model].rates[&long],
                 BillingRate::Priced { rate: rate * 2.0 }
             );
             assert_eq!(mode[&key], BillingRate::Priced { rate: rate * 3.0 });
+            assert_eq!(mode[&long], BillingRate::Priced { rate: rate * 4.0 });
+            assert_eq!(
+                plane.rate(&format!(
+                    "rate.cache_write.above_context.200000.mode.fast.ttl.{lifetime}"
+                )),
+                Some(rate * 4.0)
+            );
         }
     }
 }

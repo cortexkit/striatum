@@ -921,7 +921,7 @@ impl PlaneCatalog {
         auth_method: Option<&str>,
         tier: &str,
     ) -> BTreeMap<String, BillingRate> {
-        let suffix = format!(".mode.{tier}");
+        let mode = format!(".mode.{tier}");
         let served = model.split_once('/').and_then(|(provider, _)| {
             match self.pages.get(&(provider.into(), auth_method?.into())) {
                 Some(PlaneReply::Served(page)) => page.rates.get(model),
@@ -929,19 +929,43 @@ impl PlaneCatalog {
             }
         });
         served
-            .filter(|rates| rates.rates.keys().any(|key| key.ends_with(&suffix)))
+            .filter(|rates| {
+                rates
+                    .rates
+                    .keys()
+                    .any(|key| rate_map::without_mode(key, &mode).is_some())
+            })
             .or_else(|| self.base.get(model))
             .map(|rates| {
                 rates
                     .rates
                     .iter()
                     .filter_map(|(key, rate)| {
-                        key.strip_suffix(&suffix)
-                            .map(|base| (base.to_owned(), rate.clone()))
+                        rate_map::without_mode(key, &mode)
+                            .map(|(base, lifetime)| (format!("{base}{lifetime}"), rate.clone()))
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Selection quotes and spending checks must use the same source for
+    /// every dimension of the chosen level, including aliases and lifetimes.
+    pub(crate) fn attach_mode_rates(&self, plane: &mut BillingPlane, model: &str, tier: &str) {
+        let rates = self.mode_rates(model, Some(&plane.auth_method), tier);
+        let mode = format!(".mode.{tier}");
+        plane
+            .rates
+            .retain(|key, _| rate_map::without_mode(key, &mode).is_none());
+        for (key, rate) in &rates {
+            let mut rate = rate.clone();
+            if let BillingRate::BilledAs { key } = &mut rate {
+                if rates.contains_key(key) {
+                    *key = rate_map::with_mode(key, &mode);
+                }
+            }
+            plane.rates.insert(rate_map::with_mode(key, &mode), rate);
+        }
     }
 
     /// A served plane is authoritative, including when it has no wire fact.
