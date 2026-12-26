@@ -148,6 +148,38 @@ fn damage_schema(path: &Path) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// SQLite reports a disk that fails to read for a moment as a damaged file.
+#[test]
+fn a_history_file_is_read_twice_before_it_counts_as_damaged() {
+    let folder = Folder::used("set-aside-second-look");
+    let state = folder.state();
+    let owner = History::descriptor(state.to_str().unwrap(), false, "set-aside-test")
+        .0
+        .module_id;
+    let binding = inspect_state(state.to_str().unwrap()).unwrap();
+    for (failures, sound) in [(1, true), (2, false)] {
+        let looks = std::cell::Cell::new(0);
+        let found = look_at(&folder.archive(), &owner, binding.as_ref(), false, |file| {
+            looks.set(looks.get() + 1);
+            if looks.get() > failures {
+                return open_to_judge(file);
+            }
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            ))
+        })
+        .unwrap();
+        assert_eq!(looks.get(), 2);
+        assert_eq!(matches!(found, Found::Paired), sound, "{found:?}");
+        assert_eq!(
+            matches!(found, Found::Unusable(Problem::Damaged(_))),
+            !sound,
+            "{found:?}"
+        );
+    }
+}
+
 #[test]
 fn an_unusable_archive_is_set_aside_unchanged_and_routing_starts() {
     type Spoil = fn(&Folder);

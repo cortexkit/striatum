@@ -30,6 +30,7 @@ const SIDE_FILES: [&str; 3] = ["-journal", "-wal", "-shm"];
 const SET_ASIDE: &str = ".set-aside-";
 const UNFINISHED: &str = ".part";
 const CHECK_MARK: &str = ".check-at-start";
+const SECOND_LOOK: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// `path` with `suffix` added to its file name.
 pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -216,7 +217,7 @@ pub(crate) fn look_at(
     owner: &str,
     state: Option<&Binding>,
     whole_file: bool,
-    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
+    open: impl Fn(&Path) -> rusqlite::Result<Connection>,
 ) -> RouteStateResult<Found> {
     let refuse = |reason: RouteStateStoreError| reason.within(archive.display());
     let length = match std::fs::metadata(archive) {
@@ -242,25 +243,38 @@ pub(crate) fn look_at(
             "the file is empty, but its write-ahead log is not".into(),
         )));
     }
-    let judged = open(archive).and_then(|conn| {
-        let found = judge(&conn, owner, state)?;
-        if whole_file
-            && matches!(
-                found,
-                Found::Paired | Found::Unused | Found::RepairIndexes(_)
-            )
-        {
-            if let Some(problem) = quick_check(&conn)? {
-                return Ok(Found::Unusable(problem));
+    let read = || {
+        let judged = open(archive).and_then(|conn| {
+            let found = judge(&conn, owner, state)?;
+            if whole_file
+                && matches!(
+                    found,
+                    Found::Paired | Found::Unused | Found::RepairIndexes(_)
+                )
+            {
+                if let Some(problem) = quick_check(&conn)? {
+                    return Ok(Found::Unusable(problem));
+                }
             }
-        }
-        Ok(found)
-    });
-    judged.or_else(|error| {
-        problem_in(error)
-            .map(Found::Unusable)
-            .map_err(|error| refuse(err(error)))
-    })
+            Ok(found)
+        });
+        judged.or_else(|error| {
+            problem_in(error)
+                .map(Found::Unusable)
+                .map_err(|error| refuse(err(error)))
+        })
+    };
+    let first = read()?;
+    if matches!(
+        first,
+        Found::Unusable(Problem::Damaged(_) | Problem::NotADatabase)
+    ) {
+        // SQLite calls a file damaged, too, when the disk failed to read it for a
+        // moment. A sound file must not lose its place for that.
+        std::thread::sleep(SECOND_LOOK);
+        return read();
+    }
+    Ok(first)
 }
 
 struct Replaced {
