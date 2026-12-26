@@ -267,14 +267,17 @@ pub(super) async fn what_if_with_profile_lookup(
         store: deps.store,
         settings: deps.settings.clone(),
     };
-    let head_choices = params
-        .head_choices
-        .as_ref()
-        .map(|request| super::reads::head_choices_with_config(request, &deps, &operator, true))
-        .transpose()?;
     // Retain repairs in a private account-state copy for the whole sweep.
     // Never publish preview classification or healing into the live state.
     let accounts = crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
+    let head_choices = params
+        .head_choices
+        .as_ref()
+        .map(|request| {
+            let blocks = Some(&accounts.initial.blocks);
+            super::reads::head_choices_with_config(request, &deps, &operator, blocks)
+        })
+        .transpose()?;
     #[cfg(test)]
     let captured = accounts.fork();
     let mut inputs =

@@ -254,7 +254,7 @@ pub(super) fn ladder_choices(
 }
 
 pub(super) fn head_choices(params: &Value, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    let reply = head_choices_with_config(params, deps, &super::operator_config(deps), false)?;
+    let reply = head_choices_with_config(params, deps, &super::operator_config(deps), None)?;
     if let Ok(credentials) = deps.broca_credentials.lock() {
         crate::head_choices::follow_empty_answer(&reply, &credentials);
     }
@@ -265,7 +265,7 @@ pub(super) fn head_choices_with_config(
     params: &Value,
     deps: &Deps<'_>,
     config: &crate::config_overrides::LiveConfig,
-    effort_detail: bool,
+    preview: Option<&striatum_store::BlockState>,
 ) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["runner_module", "harness"])?;
     let request = cortexkit_role_routing::head_choices::parse_head_choices_request(params)?;
@@ -274,13 +274,13 @@ pub(super) fn head_choices_with_config(
         .lock()
         .map_err(store_refusal)?
         .snapshot();
-    crate::head_choices::choices_for_harness_with_effort_detail(
+    crate::head_choices::choices_with_preview(
         deps.store,
         config,
         &credentials,
         &request.runner_module,
         request.harness.as_deref(),
-        effort_detail,
+        preview,
     )
     .map_err(choice_error)
 }

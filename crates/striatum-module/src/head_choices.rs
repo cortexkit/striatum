@@ -185,16 +185,19 @@ pub(crate) fn choices_for_harness(
     module: &str,
     harness: Option<&str>,
 ) -> Result<serde_json::Value, ErrorBody> {
-    choices_for_harness_with_effort_detail(store, config, credentials, module, harness, false)
+    choices_with_preview(store, config, credentials, module, harness, None)
 }
 
-pub(crate) fn choices_for_harness_with_effort_detail(
+/// The same list for a preview, with the details of each effort. The preview
+/// passes the blocks it has captured, so that all its answers describe one
+/// moment.
+pub(crate) fn choices_with_preview(
     store: &SqliteRouteStateStore,
     config: &config_overrides::LiveConfig,
     credentials: &BrocaCredentials,
     module: &str,
     harness: Option<&str>,
-    effort_detail: bool,
+    preview: Option<&striatum_store::BlockState>,
 ) -> Result<serde_json::Value, ErrorBody> {
     let snapshot = ready_catalog(credentials)?;
     let (catalog_version, _) = snapshot.provider_index();
@@ -208,9 +211,12 @@ pub(crate) fn choices_for_harness_with_effort_detail(
     facts.retain(|fact| fact.mode_of.is_none());
     config.apply(&mut facts);
     let now_ms = now_ms();
-    crate::account_state::published(store, now_ms as i64)
-        .map_err(store_error)?
-        .overlay_model_retirements(&mut facts);
+    match preview {
+        Some(blocks) => blocks.overlay_model_retirements(&mut facts),
+        None => crate::account_state::published(store, now_ms as i64)
+            .map_err(store_error)?
+            .overlay_model_retirements(&mut facts),
+    }
     let registry = routing_v1::runners::Registry::build_for_harness(
         config,
         credentials,
@@ -247,7 +253,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
             config,
             module,
             now_ms,
-            effort_detail,
+            preview.is_some(),
             mode,
         )
     };

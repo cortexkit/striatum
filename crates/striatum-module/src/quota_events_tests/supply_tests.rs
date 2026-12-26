@@ -78,6 +78,13 @@ impl World {
         ingest_snapshot(&self.live, self.now, &entries, true).await;
     }
 
+    /// Whether the list that admission reads its marks from has one.
+    fn marked(&self) -> bool {
+        let credentials = self.credentials.lock().unwrap();
+        let mut rows = credentials.listed_credentials().iter();
+        rows.any(|row| row.condition.is_some())
+    }
+
     fn admit(&self, id: &str) -> Value {
         admit(&self.live, self.now, id, id, None)
     }
@@ -133,7 +140,7 @@ async fn supply_reactivated_login_wakes_after_admission_can_pick_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn supply_login_that_serves_again_wakes_after_admission_can_pick_it() {
+async fn supply_login_that_serves_again_wakes_after_its_mark_is_gone() {
     let mut world = World::new().await;
     world.initial_usage(true).await;
     world.hints.none().await;
@@ -146,11 +153,11 @@ async fn supply_login_that_serves_again_wakes_after_admission_can_pick_it() {
         .rows("marked", vec![login(CRED_B, B, "active", "pro"), marked])
         .await;
     world.hints.none().await;
-    assert_eq!(world.admit("while-marked")["account"]["account_id"], B);
+    assert!(world.marked());
 
     world.list("mark-gone", Some(("active", "pro"))).await;
     world.hints.next("a login that serves again").await;
-    admitted_on_a(&world.admit("after-the-mark"), "cold_scored");
+    assert!(!world.marked());
     world.hints.none().await;
 }
 

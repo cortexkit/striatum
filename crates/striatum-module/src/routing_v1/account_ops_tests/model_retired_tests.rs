@@ -523,6 +523,13 @@ async fn the_command_in_the_finding_undoes_a_wrong_retirement_report() {
 
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, runner, consumer) = thalamus_retirement_fixture().await;
+    // The picker answers only from a catalog that has been read.
+    let catalog = json!({"catalog_version": 1, "resolved_at_ms": NOW, "models": {
+        format!("{GO_PROVIDER}/{GO_MODEL}"): {"existence": "present", "capability.tool_call": true},
+    }});
+    let catalog = serde_json::to_vec(&catalog).unwrap();
+    harness.credentials().lock().unwrap().catalog_snapshot =
+        Some(crate::fusiform_catalog::decode_catalog_get(&catalog).unwrap());
     open_thalamus_retirement_admissions(&runner).await;
     assert_offered_to_chats(&harness, &consumer, true).await;
     replay_thalamus_retirement(&runner).await;
