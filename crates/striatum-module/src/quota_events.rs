@@ -135,6 +135,49 @@ fn reading_key(entry: &crate::ProviderUsage) -> ReadingKey {
     )
 }
 
+/// Let each fresh reading take over the cached windows of its login that go by
+/// another key. Usage Limits can name a login by its account or only by its
+/// credential, and one login must not count twice in a pick. A window moves to
+/// the new key instead of being dropped, because the merge may have to keep it
+/// as the last good one when the fresh reading is an error.
+fn follow_renamed_logins(
+    cache: &mut crate::QuotaCache,
+    accounts: &account_quota::AccountQuotaState,
+    fresh: &[crate::ProviderUsage],
+) {
+    for reading in fresh {
+        let Some(account) = accounts.account_of(reading) else {
+            continue;
+        };
+        let key = crate::quota_cache_key(reading);
+        let mut held = cache
+            .windows
+            .iter()
+            .any(|window| crate::quota_cache_key(window) == key);
+        let degraded = &mut cache.retained_degraded_since_ms;
+        cache.windows.retain_mut(|window| {
+            if window.provider != reading.provider || accounts.account_of(window) != Some(account) {
+                return true;
+            }
+            let old_key = crate::quota_cache_key(window);
+            if old_key == key {
+                return true;
+            }
+            let degraded_since = degraded.remove(&old_key);
+            if held {
+                return false;
+            }
+            held = true;
+            window.account.clone_from(&reading.account);
+            window.credential_ref.clone_from(&reading.credential_ref);
+            if let Some(since) = degraded_since {
+                degraded.insert(key.clone(), since);
+            }
+            true
+        });
+    }
+}
+
 /// Generations belong to one live cache, not the persisted snapshot format.
 /// Only flush workers take `written_generation`; request readers never do.
 #[derive(Clone, Default)]
@@ -196,28 +239,32 @@ impl LiveQuota {
         let mut decoded = account_quota::decode_usage_envelope_value(&envelope)?;
         let binding = account_quota::bindings::stage_new_bindings(&mut accounts, &decoded);
         let discarded = account_quota::choose_usage_readings(&accounts, &mut decoded);
-        let window_rows: Vec<_> = windows
-            .into_iter()
-            .zip(envelope["result"].as_array().unwrap())
-            .enumerate()
-            .filter_map(|(position, row)| (!discarded.contains(&position)).then_some(row))
-            .collect();
         let updated = incremental
-            .then(|| window_rows.first().map(|(entry, _)| reading_key(entry)))
+            .then(|| windows.first().map(reading_key))
             .flatten();
         let baseline = (!incremental).then(|| InventoryCoverage {
-            entries: window_rows
+            entries: windows
                 .iter()
-                .map(|(entry, raw)| {
-                    (
-                        reading_key(entry),
+                .zip(envelope["result"].as_array().unwrap())
+                .enumerate()
+                .filter_map(|(position, (entry, raw))| {
+                    let key = reading_key(entry);
+                    // A login listed under two keys has one reading, and a later
+                    // notice under either key is measured against that one. Its
+                    // sequence number still belongs to the key it came with.
+                    let kept = discarded.get(&position).map(|&kept| &windows[kept]);
+                    if kept.is_some_and(|kept| reading_key(kept) == key) {
+                        return None;
+                    }
+                    Some((
+                        key,
                         InventoryReading {
-                            entry: entry.clone(),
+                            entry: kept.unwrap_or(entry).clone(),
                             person: raw["personId"].as_str().map(str::to_owned),
                             watermark: sample_watermark(raw)
                                 .map(|(epoch, seq)| (epoch.to_owned(), seq)),
                         },
-                    )
+                    ))
                 })
                 .collect(),
             // An undecodable row could be the missing account. The account
@@ -230,8 +277,13 @@ impl LiveQuota {
         });
         let (rows, completeness) =
             account_quota::apply_decoded_usage_reply(&mut accounts, decoded, at_ms as i64);
-        let windows: Vec<_> = window_rows.into_iter().map(|(entry, _)| entry).collect();
+        let windows: Vec<_> = windows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(position, entry)| (!discarded.contains_key(&position)).then_some(entry))
+            .collect();
         let log_rows = crate::quota_reading_rows(self.store.as_ref(), &windows, at_ms)?;
+        follow_renamed_logins(&mut cache, &accounts, &windows);
         if let Some(coverage) = &baseline {
             // Only a complete inventory can say a login left. Keep listed
             // degraded rows eligible for last-good windows in the merge below.

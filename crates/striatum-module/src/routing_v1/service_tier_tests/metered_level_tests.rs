@@ -410,6 +410,45 @@ async fn metered_report_prices_the_reported_level_and_flex_spot_at_standard_unti
     }
 }
 
+/// The cap allows what the input costs at Standard, but not at the level that
+/// the request asks for.
+#[tokio::test]
+async fn a_dollar_cap_is_checked_with_the_price_of_the_chosen_level() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture(Fixture {
+        rows: vec![key("apikey:openai:direct", "openai")],
+        permitted: &["openai"],
+        plan_marked: false,
+        omit: None,
+    });
+    let route = harness.bind(reserved("tier-owner"), None).await;
+    // A thousand input tokens cost $0.002 at Standard and $0.005 at Priority.
+    let capped = |level: Option<&str>, cap: f64| {
+        let mut request = pinned("openai", level);
+        request["requirements"]["input_tokens"] = json!(1_000);
+        request["requirements"]["max_cost_usd"] = json!(cap);
+        request
+    };
+    for (level, cap, rate) in [(None, 0.004, 2.0), (Some("priority"), 0.005, 5.0)] {
+        let (kind, reply) = route.call("route.select", &capped(level, cap)).await;
+        assert_eq!(kind, FrameType::Response, "{level:?}: {reply}");
+        assert_eq!(
+            reply["result"]["price"]["rates_per_mtok"]["input"].as_f64(),
+            Some(rate),
+            "{level:?}: {reply}"
+        );
+    }
+    let (kind, reply) = route
+        .call("route.select", &capped(Some("priority"), 0.004))
+        .await;
+    assert_eq!(kind, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "no_route", "{reply}");
+    assert!(
+        reply["message"].as_str().unwrap().contains("max_cost_usd"),
+        "{reply}"
+    );
+}
+
 /// A provider prices each call by its own prompt size, and a report states only
 /// what all calls of a run add up to.
 #[tokio::test]

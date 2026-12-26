@@ -207,7 +207,7 @@ pub(super) fn prepare(
     evaluation: Option<&Evaluation<'_>>,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
-    unpriceable: &BTreeSet<String>,
+    unpriceable: &price_answer::Unpriceable,
 ) -> Result<Attempt, Refusal> {
     let live_config = &shared.live_config;
     let operator_config = &shared.operator_config;
@@ -391,6 +391,7 @@ pub(super) fn prepare(
             deps.broca_credentials.lock().ok().as_deref(),
             cap.as_f64(),
             requirements.input_tokens.unwrap_or(0),
+            unpriceable,
             |fact| {
                 // Chat checks vision and context in the scorer. A route that
                 // would fail those checks cannot establish a cost-only refusal.
@@ -503,9 +504,9 @@ pub(super) fn prepare(
     );
     let mut rejections = candidates.rejected;
     let mut available = candidates.available;
-    for key in unpriceable {
+    for (key, refused) in unpriceable {
         available.remove(key);
-        rejections.insert(key.clone(), price_answer::UNKNOWN.into());
+        rejections.insert(key.clone(), refused.reason().into());
     }
     let mut usable = available.clone();
     let mut runtime_unavailable: HashSet<String> = statically_available

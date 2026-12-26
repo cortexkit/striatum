@@ -1481,7 +1481,8 @@ async fn prepare_selection(
 enum SelectionAttempt {
     Selected(Value),
     ProbeLost(i64),
-    PriceUnknown(String),
+    /// A capped request can't take this route at its final price.
+    PriceRefused(String, price_answer::PriceRefusal),
     /// Try once more with these accounts open.
     Opened(account_selection::saved_reset::Opened),
 }
@@ -1509,7 +1510,7 @@ async fn select_at_tier(
     const MAX_LOST_PROBE_RETRIES: usize = 16;
     let mut lost_until: Option<i64> = None;
     let mut lost = 0;
-    let mut unpriceable = BTreeSet::new();
+    let mut unpriceable = price_answer::Unpriceable::new();
     loop {
         // A tier attempt carries the scoring and account snapshots across
         // awaits. Keep that state off the stack of the callers that poll it.
@@ -1531,11 +1532,11 @@ async fn select_at_tier(
         .await
         {
             Ok(SelectionAttempt::Selected(answer)) => return Ok(answer),
-            Ok(SelectionAttempt::PriceUnknown(route)) => {
+            Ok(SelectionAttempt::PriceRefused(route, refused)) => {
                 // Each quote retry excludes one candidate from this tier. Fail
                 // closed if an ordering path returns an excluded route again.
-                if !unpriceable.insert(route) {
-                    return Err(price_answer::unknown_refusal());
+                if unpriceable.insert(route, refused).is_some() {
+                    return Err(refused.refusal());
                 }
             }
             Ok(SelectionAttempt::Opened(opened)) => inputs.opened = opened,
@@ -1580,7 +1581,7 @@ async fn select_at_tier_attempt(
     evaluation: Option<&Evaluation<'_>>,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
-    unpriceable: &BTreeSet<String>,
+    unpriceable: &price_answer::Unpriceable,
 ) -> Result<SelectionAttempt, Refusal> {
     #[cfg(test)]
     count_input_build(&shared.operator_config, 2);
@@ -2046,15 +2047,17 @@ async fn select_at_tier_attempt(
     };
     let required_price =
         if evaluation.is_none() && !panel_seat && requirements.max_cost_usd.is_some() {
-            let Some(price) = quote(chosen_tier) else {
-                // Do not record or bind a decision the caller cannot send. Put
-                // back the account view taken for this attempt before retrying.
-                if service_tier.is_none() {
-                    inputs.priced.classes = attempt::take_classes(&mut attempt);
+            match price_answer::Quote::for_capped(quote(chosen_tier), requirements) {
+                Ok(price) => Some(price),
+                Err(refused) => {
+                    // Do not record or bind a decision the caller cannot send. Put
+                    // back the account view taken for this attempt before retrying.
+                    if service_tier.is_none() {
+                        inputs.priced.classes = attempt::take_classes(&mut attempt);
+                    }
+                    return Ok(SelectionAttempt::PriceRefused(selected.route_key, refused));
                 }
-                return Ok(SelectionAttempt::PriceUnknown(selected.route_key));
-            };
-            Some(price)
+            }
         } else {
             None
         };
@@ -2131,7 +2134,7 @@ async fn select_at_tier_attempt(
                 explanation,
             );
             selection.service_tier_chosen = service_tier.map(|tier| tier.as_str().to_owned());
-            selection.price = quote(service_tier);
+            selection.price = quote(service_tier).map(|quote| quote.price);
             selection.detail = (request.detail == Some(true)).then(|| json!({
                 "basis": basis.as_str(), "explanation": selected.explanation,
                 "rejected": selected.rejected, "score": selected.score, "reasoning": catalog_choice,
@@ -2373,7 +2376,7 @@ async fn select_at_tier_attempt(
     if let Some(tier) = service_tier {
         answer = answer.with_service_tier_chosen(tier);
     }
-    let price = required_price.or_else(|| quote(service_tier));
+    let price = required_price.or_else(|| quote(service_tier).map(|quote| quote.price));
     let facts = DecisionFacts {
         kind: DecisionKind::Model,
         chosen_by,
@@ -2506,7 +2509,7 @@ struct Selection<'a> {
     available: &'a HashSet<String>,
     /// The available routes that an account can serve right now.
     usable: &'a HashSet<String>,
-    unpriceable: &'a BTreeSet<String>,
+    unpriceable: &'a price_answer::Unpriceable,
     /// Routes a runner serves only outside the requested harness.
     other_harness_routes: &'a HashSet<String>,
     statically_available: &'a HashSet<String>,
@@ -3418,12 +3421,8 @@ impl<'a> Selection<'a> {
         }
         let variant = parsed.variant.as_deref();
         let (pin_key, pin_capacity) = work_model_pin::route_keys(&parsed, self.facts);
-        if self
-            .rejections
-            .get(&pin_key)
-            .is_some_and(|reason| reason == price_answer::UNKNOWN)
-        {
-            return Err(price_answer::unknown_refusal());
+        if let Some(refused) = self.unpriceable.get(&pin_key) {
+            return Err(refused.refusal());
         }
         let mut snapshot = self.snapshot.clone();
         let keep_free_exempt =

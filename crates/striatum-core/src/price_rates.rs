@@ -49,6 +49,18 @@ pub struct PriceBilling<'a> {
     pub list_rates_for_unmeasured_plan: bool,
 }
 
+impl PriceBilling<'_> {
+    /// A key that is paid per use may stand in for the plan, so its rates count.
+    fn mixed_fallback(&self) -> bool {
+        self.covering_subscription && self.metered_fallback && self.covering_metered
+    }
+
+    /// Whether the resolved rates are those of a plan, not of a pay-per-use login.
+    pub fn on_plan(&self) -> bool {
+        self.covering_subscription && !self.priced_per_token_only && !self.mixed_fallback()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PriceRateRequest<'a> {
     pub service_tier: Option<&'a str>,
@@ -78,10 +90,8 @@ pub fn resolve_price_rates(
     billing: PriceBilling<'_>,
     request: PriceRateRequest<'_>,
 ) -> Option<PriceRates> {
-    let mixed_fallback =
-        billing.covering_subscription && billing.metered_fallback && billing.covering_metered;
-    let subscription =
-        billing.covering_subscription && !billing.priced_per_token_only && !mixed_fallback;
+    let mixed_fallback = billing.mixed_fallback();
+    let subscription = billing.on_plan();
     let multiplier = if subscription {
         let known = billing.subscription_pricing.and_then(known_value);
         if known.is_none() && !billing.list_rates_for_unmeasured_plan {
