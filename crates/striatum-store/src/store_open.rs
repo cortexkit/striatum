@@ -1248,7 +1248,7 @@ pub(super) mod tests {
         let refused = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 96)
             .err()
             .expect("open refused");
-        assert!(refused.0.contains("migration 58"), "{}", refused.0);
+        assert!(refused.text.contains("migration 58"), "{refused}");
         let connection = Connection::open(scratch.join("store.db")).unwrap();
         assert_eq!(route_state_version(&connection).unwrap(), 57);
         assert_eq!(history_foreign_keys(&connection).len(), 6);

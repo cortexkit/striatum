@@ -2882,19 +2882,30 @@ pub(super) fn serve_with_details(
                     .as_ref()
                     .filter(|_| params.mode != RequestMode::Admit)
                 {
-                    budget.note_run(
+                    // A person can answer a card after hours. The run that waits
+                    // for it is silent meanwhile and stops counting as live, but
+                    // the hold is still its own until it ends.
+                    let asked = match budget.asked_run() {
+                        Some(run) if tx.open_admission(principal, &run.key)?.is_some() => {
+                            Some(run.clone())
+                        }
+                        _ => None,
+                    };
+                    budget.note_run(asked.or_else(|| {
                         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
                             // A run that never reported its start isn't counted
                             // as live for long, but it's still the renewed one.
                             .or_else(|| params.renewed_run.running().map(str::to_owned))
                             .map(|key| crate::routing_v1::budget::ServedRun {
                                 admission_id: crate::routing_v1::accounts::sent_admission_id(
-                                    principal, key,
+                                    principal,
+                                    key.clone(),
                                 ),
+                                key,
                                 stays: pin.credential_id == admission.credential_id
                                     && pin.account_id == admission.account_id,
-                            }),
-                    );
+                            })
+                    }));
                 }
             }
             // Check before inserting the reservation, which would make the

@@ -140,8 +140,7 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
-        /// The run on the pin when this attempt began, and the one there now.
-        seen_run: Option<String>,
+        /// The run that the pin serves now, to compare with the proposal's.
         run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
@@ -175,6 +174,8 @@ struct Proposal {
 #[derive(Clone, Debug)]
 pub(crate) struct ServedRun {
     pub(crate) admission_id: String,
+    /// What that admission is stored under.
+    pub(crate) key: String,
     /// The run stays on the sign-in that it was admitted on.
     pub(crate) stays: bool,
 }
@@ -230,12 +231,18 @@ struct Allowed {
     releasable: bool,
     /// The hold of the run that the question was about, as it was before.
     run_hold: Option<RunHold>,
-    seen_run: Option<String>,
     proposal: Proposal,
     asked: VerdictRequest,
     asked_unpriced: bool,
     unpriced: bool,
     estimate: Estimate,
+}
+
+impl Proposal {
+    /// The run that its question is about.
+    fn run_id(&self) -> Option<&str> {
+        self.run.as_ref().map(|run| run.admission_id.as_str())
+    }
 }
 
 impl Allowed {
@@ -244,7 +251,6 @@ impl Allowed {
     fn mismatch(
         &self,
         proposal: &Proposal,
-        seen_run: Option<&str>,
         request: &VerdictRequest,
         unpriced: bool,
     ) -> Option<Refusal> {
@@ -256,7 +262,7 @@ impl Allowed {
         if self.proposal.chosen_tier != proposal.chosen_tier {
             return Some(tier_moved());
         }
-        if self.seen_run.as_deref() != seen_run {
+        if self.proposal.run_id() != proposal.run_id() {
             return Some(run_moved());
         }
         let mut asked = self.asked.clone();
@@ -422,6 +428,14 @@ impl Pass {
         )
     }
 
+    /// The run that the answered question was about.
+    pub(crate) fn asked_run(&self) -> Option<&ServedRun> {
+        match &self.phase {
+            Phase::Commit { proposal, .. } => proposal.run.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
         if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = &self.phase {
             *run.lock().unwrap() = served;
@@ -568,7 +582,6 @@ impl Pass {
             }
             Phase::Commit {
                 proposal,
-                seen_run,
                 run,
                 changed,
                 ..
@@ -581,7 +594,7 @@ impl Pass {
                     Some(moved())
                 } else if chosen_tier != proposal.chosen_tier.as_deref() {
                     Some(tier_moved())
-                } else if live.map(|run| run.admission_id) != *seen_run {
+                } else if live.as_ref().map(|run| run.admission_id.as_str()) != proposal.run_id() {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
                     Some(run_moved())
@@ -851,15 +864,13 @@ impl Budget {
             self.release_unused(allowed).await;
             return Attempt::Answered(reply);
         };
-        let seen_run = proposal.run.as_ref().map(|run| run.admission_id.clone());
         if let Some(prior) = &previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 self.release_unused(allowed).await;
                 return Attempt::Answered(R::refused(admission_conflict()));
             }
             // Ask the card's original question, even if a different login has
-            // become the best placement since the card was opened, or the run
-            // that it was about has been silent for too long to count as running.
+            // become the best placement since the card was opened.
             let prior = prior.proposal.clone();
             if continuation {
                 proposal.credential_id = prior.credential_id;
@@ -949,9 +960,9 @@ impl Budget {
         let asked_unpriced = unpriced;
         let (endpoint, verdict) = match allowed {
             Some(mut allowed) => {
-                let refusal = allowed.mismatch(&proposal, seen_run.as_deref(), &request, unpriced);
+                let refusal = allowed.mismatch(&proposal, &request, unpriced);
                 if let Some(refusal) = refusal {
-                    allowed.releasable |= allowed.seen_run != seen_run
+                    allowed.releasable |= allowed.proposal.run_id() != proposal.run_id()
                         && self.left_behind(allowed.run_hold.as_ref(), &allowed.hold);
                     self.release_unused(Some(allowed)).await;
                     return Attempt::Answered(R::refused(refusal));
@@ -1101,7 +1112,6 @@ impl Budget {
                     hold,
                     releasable,
                     run_hold,
-                    seen_run,
                     proposal,
                     asked: request,
                     asked_unpriced,
@@ -1131,7 +1141,6 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
-                seen_run: seen_run.clone(),
                 run: live_run.clone(),
                 changed: changed.clone(),
             },
@@ -1139,7 +1148,8 @@ impl Budget {
         if !answer.placed(continuation) {
             let changed = changed.lock().unwrap().take();
             let live = live_run.lock().unwrap().take();
-            let run_changed = changed.is_some() && live.map(|run| run.admission_id) != seen_run;
+            let run_changed = changed.is_some()
+                && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
             if run_changed {
                 // A card for the other run's question answers no later one.
                 self.0.lock().unwrap().standing.remove(&original);
