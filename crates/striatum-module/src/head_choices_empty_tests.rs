@@ -63,6 +63,41 @@ fn relist(harness: &super::Harness, view: &str, rows: Vec<ListedCredential>) {
     ));
 }
 
+/// Compare `cases` byte for byte with `file` of a published sample set. With
+/// `variable` set, write them instead: to the folder it names, or for `1` to the
+/// set itself.
+fn check_samples(set: &str, file: &str, variable: &str, cases: &serde_json::Map<String, Value>) {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(set);
+    let output = std::env::var_os(variable).map(|path| {
+        if path == "1" {
+            directory.clone()
+        } else {
+            PathBuf::from(path)
+        }
+    });
+    let bytes = serde_json::to_vec(cases).unwrap();
+    let sums = format!("{:x}  {file}\n", Sha256::digest(&bytes));
+    if let Some(output) = output {
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join(file), bytes).unwrap();
+        fs::write(output.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(bytes, fs::read(directory.join(file)).unwrap());
+        assert_eq!(
+            sums,
+            fs::read_to_string(directory.join("SHA256SUMS")).unwrap()
+        );
+    }
+}
+
 fn check_empty(reply: &Value, reason: Option<&str>) {
     assert_eq!(reply["models"], json!([]), "{reply}");
     assert_eq!(
@@ -353,7 +388,9 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
     use crate::routing_v1::gateway_tests::{fixture, RUNNER};
 
     const GATEWAY: &str = "anthropic-gw-acme";
+    let _clock = InjectedClock::set(NOW);
     let harness = fixture();
+    let mut cases = serde_json::Map::new();
     let rows = harness
         .credentials()
         .lock()
@@ -396,15 +433,25 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
             "{reply}"
         );
 
-        let (ty, refused) = runner
-            .call(
-                "route.account_for",
-                &json!({"provider":GATEWAY, "model":"claude",
-                    "conversation_key":view, "admission_id":view}),
-            )
-            .await;
+        let params = json!({"provider":GATEWAY, "model":"claude",
+            "conversation_key":view, "admission_id":view});
+        let (ty, refused) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{refused}");
         if is_withheld {
+            for (case, method, params, reply) in [
+                (
+                    "head-choices",
+                    "route.head_choices",
+                    picker_params(RUNNER, Some("claude-code")),
+                    json!({"result":reply}),
+                ),
+                ("account-for", "route.account_for", params, refused.clone()),
+            ] {
+                cases.insert(
+                    case.into(),
+                    json!({"request":{"method":method, "params":params}, "reply":reply}),
+                );
+            }
             assert_eq!(refused["code"], "auth_required", "{refused}");
             assert_eq!(
                 refused["detail"],
@@ -415,16 +462,16 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
             assert!(refused["detail"].get("cause").is_none(), "{refused}");
         }
     }
+    check_samples(
+        "route-keys-withheld-v1",
+        "withheld.json",
+        "UPDATE_ROUTE_KEYS_WITHHELD_VECTORS",
+        &cases,
+    );
 }
 
 #[tokio::test]
 async fn serving_bytes_match_empty_picker_vectors() {
-    use sha2::{Digest, Sha256};
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-    };
-
     let _clock = InjectedClock::set(NOW);
     let harness = picker();
     let logins = harness
@@ -460,28 +507,12 @@ async fn serving_bytes_match_empty_picker_vectors() {
         check_empty(&reply["result"], reason);
         cases.insert(case.into(), json!({"request":request,"reply":reply}));
     }
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/route-head-choices-empty-v1");
-    let output = std::env::var_os("UPDATE_ROUTE_HEAD_CHOICES_EMPTY_VECTORS").map(|path| {
-        if path == "1" {
-            directory.clone()
-        } else {
-            PathBuf::from(path)
-        }
-    });
-    let bytes = serde_json::to_vec(&cases).unwrap();
-    let sums = format!("{:x}  empty.json\n", Sha256::digest(&bytes));
-    if let Some(output) = output {
-        fs::create_dir_all(&output).unwrap();
-        fs::write(output.join("empty.json"), bytes).unwrap();
-        fs::write(output.join("SHA256SUMS"), sums).unwrap();
-    } else {
-        assert_eq!(bytes, fs::read(directory.join("empty.json")).unwrap());
-        assert_eq!(
-            sums,
-            fs::read_to_string(directory.join("SHA256SUMS")).unwrap()
-        );
-    }
+    check_samples(
+        "route-head-choices-empty-v1",
+        "empty.json",
+        "UPDATE_ROUTE_HEAD_CHOICES_EMPTY_VECTORS",
+        &cases,
+    );
 }
 
 /// Another login would change nothing for a model that a chat can't use.

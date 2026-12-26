@@ -12,9 +12,9 @@ Response body, including `result`.
   for language models: otherwise the program may be missing or switched off.
 - `switched-off`: the runner lists a model the picker could offer, but a
   settings rule keeps it out.
-- Not recorded here yet: `keys_withheld` with `categories`. It takes the place of
-  `no_login_fits` while the vault doesn't let routing list a group of keys that a
-  chat could use, for example `["llm-gateway"]`.
+- Recorded in `../route-keys-withheld-v1`: `keys_withheld` with `categories`. It
+  takes the place of `no_login_fits` while the vault doesn't let routing list a
+  group of keys that a chat could use, for example `["llm-gateway"]`.
 - `unknown-runner`: there is no `empty` member. With no models and no `empty`,
   routing can't say why. Readers should treat an unrecognized reason the same
   way. For example, routing stops saying `list_pending` after three minutes
