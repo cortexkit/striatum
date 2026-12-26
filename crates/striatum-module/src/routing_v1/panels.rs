@@ -996,6 +996,9 @@ fn field(
                 .filter(|fact| keyless.is_empty() || !keyless.contains(&fact_route_key(fact)))
         };
         classes.apply_eligibility(&mut snapshot, credentialed(), metered, false);
+        // Asked of the logins that offer the service level chosen above. While
+        // they pause, the model returns in a moment, even if another login of it
+        // is free: that one can't serve this level.
         pausing = classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
     }
     let required = request.requirements.as_ref();

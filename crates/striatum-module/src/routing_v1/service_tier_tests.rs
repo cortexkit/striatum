@@ -28,6 +28,7 @@ const RUNNER: &str = "tier-runner";
 
 mod metered_level_tests;
 mod observation_tests;
+mod panel_marks_tests;
 mod provider_level_tests;
 
 fn served() -> Value {
