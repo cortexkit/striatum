@@ -7,6 +7,8 @@ use super::account_change_tests::{key_refused, started, under_pin};
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod scoped_move_tests;
+
 const RUN: &str = "fixture-run";
 const SILENT: Reply = Reply::Refuse("internal");
 
@@ -309,15 +311,15 @@ async fn a_move_without_a_hold_asks_about_the_new_key_under_the_runs_id() {
 
 const INHERITED: &str = "fixture-inherited";
 
-async fn scoped_head(subject: &KitSubject) -> Route {
+async fn scoped_head(subject: &KitSubject, reference: &str) -> Route {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     super::super::super::consumers::replace_catalog(&json!([{
         "module_id":"fixture-head-host","nonce_verified":true,"provides":["agent-host/v1"]
     }]));
     let mut attributes = ScopeAttributes::default();
-    attributes.agent_id = Some("fixture-head-agent".into());
+    attributes.agent_id = Some(format!("{reference}-agent"));
     let owner = serde_json::from_value(reserved("fixture-head-host")).unwrap();
-    let mut scope = json!(ScopeStamp::new(owner, "fixture-head", 1, ScopeKind::Head)
+    let mut scope = json!(ScopeStamp::new(owner, reference, 1, ScopeKind::Head)
         .with_owner_authorized(true)
         .with_attributes(attributes));
     scope["project_id"] = json!("fixture-head-project");
@@ -386,7 +388,7 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
         three_keys().await
     };
     let runner = if renew {
-        scoped_head(&subject).await
+        scoped_head(&subject, "fixture-head").await
     } else {
         runner
     };
@@ -517,9 +519,14 @@ async fn a_move_does_not_recover_an_expired_inherited_hold() {
 #[tokio::test]
 async fn a_late_extension_does_not_revive_a_run_with_an_inherited_hold() {
     let (subject, runner) = three_keys().await;
+    check_late_extension(&subject, &runner).await;
+    no_admission(&subject, "fixture-inherited-move");
+}
+
+async fn check_late_extension(subject: &KitSubject, runner: &Route) {
     let (verdict, waiting) = tokio::sync::oneshot::channel();
     let owner = tracker(
-        &subject,
+        subject,
         vec![
             Reply::Now(allow()),
             Reply::Now(allow()),
@@ -527,19 +534,18 @@ async fn a_late_extension_does_not_revive_a_run_with_an_inherited_hold() {
         ],
     )
     .await;
-    let (_, inherited) = start_inherited_hold(&runner, false).await;
-    restart(&subject, &owner);
-    let params = move_from_inherited(&runner, &inherited, Reassign).await;
+    let (_, inherited) = start_inherited_hold(runner, false).await;
+    restart(subject, &owner);
+    let params = move_from_inherited(runner, &inherited, Reassign).await;
     let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
         while owner.calls.lock().unwrap().len() < 3 {
             owner.received.notified().await;
         }
         assert_eq!(calls(&owner)[2]["params"]["hold_id"], HOLD);
-        finish(&runner, INHERITED, "fixture-inherited-finished-during-move").await;
+        finish(runner, INHERITED, "fixture-inherited-finished-during-move").await;
         verdict.send(allow()).unwrap();
     });
     login_changed(&answer);
-    no_admission(&subject, "fixture-inherited-move");
     assert_eq!(
         calls(&owner).len(),
         3,
