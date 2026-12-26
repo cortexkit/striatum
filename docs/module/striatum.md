@@ -502,7 +502,7 @@ Multiplies the speed used to compare this model with others. A number greater th
 
 ### `/models/subscription`
 
-`true` treats this model as covered by a flat-rate subscription, so routing may choose it automatically. `false` treats it as pay-per-use. Omit it to follow the provider's setting. If neither setting is present, routing uses each direct API key's cost setting in the vault.
+`true` treats this model as covered by a flat-rate subscription, so routing may choose it automatically. `false` treats it as pay-per-use. Omit it to follow the provider's setting. If neither setting is present, routing uses the cost setting of each API key or company gateway key in the vault.
 
 ### `/models/subscription_multiplier`
 
@@ -820,9 +820,9 @@ Service speed to request for this provider: `standard`, `fast` or `ultrafast`. O
 
 `true` treats this provider as a flat-rate subscription. Routing may choose its models automatically unless you set `pin_only: true`. `false` treats it as pay-per-use. A model's own setting takes precedence.
 
-If neither setting is present, routing uses each direct API key's cost setting in **Sign-ins & keys** or `ck auth set-charge-basis`. This applies even when the key uses a different provider name, such as `anthropic-platform` for Anthropic models. Routing may choose a key marked as included in a subscription automatically and skips the Spending Tracker check for that key. A metered key or one with an unknown cost is pay-per-use.
+If neither setting is present, account sign-ins default to subscription coverage. For API keys and company gateway keys, routing uses the cost setting of each key in **Sign-ins & keys** or `ck auth set-charge-basis`. This applies even when the key uses a different provider name, such as `anthropic-platform` for Anthropic models.
 
-Account sign-ins default to subscription coverage. Company gateways default to pay-per-use. A gateway does not inherit the upstream provider's subscription.
+Mark a key as included only if the plan covers its use. Routing may then choose it automatically without checking your spending limits. A metered key or one with an unknown cost stays pay-per-use, even if another key for the same provider is covered. A company gateway does not inherit the upstream provider's subscription.
 
 ### `/providers/subscription_multiplier`
 
