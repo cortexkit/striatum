@@ -1504,6 +1504,7 @@ pub const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) mod recent_pace;
 mod reconcile;
 pub(crate) mod stable_readings;
+mod supply_readings;
 #[cfg(test)]
 pub(crate) use reconcile::apply_listing as apply_and_persist_listing;
 mod watch;

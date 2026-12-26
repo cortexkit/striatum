@@ -153,10 +153,10 @@ impl FirstReadings {
         self.seen.contains(key)
     }
 
-    pub(crate) fn publish(&mut self, keys: Vec<ReadingKey>, complete: bool) {
+    pub(crate) fn publish(&mut self, keys: Vec<ReadingKey>, reopened: bool, complete: bool) {
         let before = self.seen.len();
         self.seen.extend(keys);
-        if self.loaded && self.seen.len() != before {
+        if reopened || (self.loaded && self.seen.len() != before) {
             self.wake.changed();
         }
         self.loaded |= complete;

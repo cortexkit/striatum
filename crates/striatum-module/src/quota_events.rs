@@ -105,6 +105,7 @@ struct CommittedQuota {
     baseline: Option<InventoryCoverage>,
     updated: Option<ReadingKey>,
     first_readings: Vec<crate::supply_changed::ReadingKey>,
+    reopened: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +307,19 @@ impl LiveQuota {
                 .map_err(|e| e.to_string())?;
         }
         let mut live = self.accounts.lock().map_err(|_| "account cache poisoned")?;
+        // Check the old reading against the vault that published it, before
+        // any bindings learned from this reply replace that vault.
+        let next_bindings = if binding.is_some() { &accounts } else { &live };
+        let reopened = rows.iter().any(|row| {
+            let key = (row.provider.clone(), row.account_id.clone());
+            live.readings
+                .readings
+                .get(&key)
+                .zip(accounts.readings.readings.get(&key))
+                .is_some_and(|(old, new)| {
+                    live.reading_reopened(next_bindings, old, new, at_ms as i64)
+                })
+        });
         if binding.is_some() {
             live.roster = accounts.roster;
             live.credential_identities = accounts.credential_identities;
@@ -335,6 +349,7 @@ impl LiveQuota {
             baseline,
             updated,
             first_readings,
+            reopened,
         })
     }
 
@@ -413,7 +428,7 @@ impl LiveQuota {
         self.supply
             .lock()
             .map_err(|_| "quota supply poisoned")?
-            .publish(committed.first_readings, complete);
+            .publish(committed.first_readings, committed.reopened, complete);
         Ok(())
     }
 
