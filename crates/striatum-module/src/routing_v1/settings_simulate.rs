@@ -805,7 +805,7 @@ pub(super) fn refused_code(refusal: &PreviewRefusal) -> Result<Option<String>, R
     ))
 }
 
-/// Whether a refusal only says that no account has quota left or a free place.
+/// Whether a refusal only says that every account is out of quota, paused or full.
 pub(super) fn out_of_quota(refusal: &Refusal) -> bool {
     matches!(
         refused_code(&PreviewRefusal::from(refusal)),

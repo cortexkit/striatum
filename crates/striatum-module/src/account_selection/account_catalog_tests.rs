@@ -309,6 +309,8 @@ fn pool_walls_equal_the_key_states_of_the_providers_with_pools() {
     }
 }
 
+/// Needs a process of its own, as nextest gives every test. A process keeps only
+/// one newest catalog, so a test beside this one could put another in its place.
 #[test]
 fn every_change_of_the_catalog_or_the_logins_shows_in_the_next_request() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
@@ -363,6 +365,9 @@ fn every_change_of_the_catalog_or_the_logins_shows_in_the_next_request() {
     }
 }
 
+/// Needs a process of its own, as nextest gives every test. The newest catalog
+/// and both counts belong to the process, so a test beside this one would change
+/// them.
 #[tokio::test]
 async fn account_requests_between_two_changes_copy_no_catalog_row() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);

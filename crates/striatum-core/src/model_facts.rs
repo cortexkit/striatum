@@ -91,7 +91,8 @@ pub struct ModelScores {
 }
 
 /// Every clone of a fact clones its scores, so this counts cloned facts, whoever
-/// clones them.
+/// clones them. One count for the whole process, because a request handler runs
+/// on another thread than the test that sends the request.
 #[cfg(feature = "test-support")]
 static FACTS_CLONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
