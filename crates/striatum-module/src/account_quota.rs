@@ -487,16 +487,17 @@ fn lane_order_key(
 }
 
 /// Keep one whole reading per login after resolving credential-only lanes.
-/// The discarded positions also exclude those lanes from picks and event
-/// coverage without discarding unrelated rows the account view cannot use.
+/// Returns the position of each discarded lane with that of the lane kept in its
+/// place, which also excludes those lanes from picks without discarding
+/// unrelated rows the account view cannot use.
 pub(super) fn choose_usage_readings(
     state: &AccountQuotaState,
     envelope: &mut DecodedEnvelope,
-) -> BTreeSet<usize> {
+) -> BTreeMap<usize, usize> {
     resolve_credential_refs(envelope, &state.credential_identities);
     let mut chosen: BTreeMap<_, &DecodedEntry> = BTreeMap::new();
     let mut seen_twice = BTreeSet::new();
-    let mut discarded = BTreeSet::new();
+    let mut discarded = BTreeMap::new();
     for row in &envelope.entries {
         let account = row.entry.reading_account_id();
         let Some(identity) = account.or_else(|| row.entry.credential_ref()) else {
@@ -513,10 +514,10 @@ pub(super) fn choose_usage_readings(
                 seen_twice.insert(key);
                 let kept = *slot.get();
                 if lane_order_key(row) > lane_order_key(kept) {
-                    discarded.insert(kept.position);
+                    discarded.insert(kept.position, key);
                     slot.insert(row);
                 } else {
-                    discarded.insert(row.position);
+                    discarded.insert(row.position, key);
                 }
             }
         }
@@ -526,9 +527,13 @@ pub(super) fn choose_usage_readings(
         let note = format!("{provider} account {account}: kept the {source} lane");
         tracing::info!(note = %note, "account quota: duplicate Insula lanes");
     }
+    let discarded: BTreeMap<_, _> = discarded
+        .into_iter()
+        .map(|(position, key)| (position, chosen[&key].position))
+        .collect();
     envelope
         .entries
-        .retain(|row| !discarded.contains(&row.position));
+        .retain(|row| !discarded.contains_key(&row.position));
     discarded
 }
 
@@ -1611,6 +1616,20 @@ impl AccountQuotaState {
             .iter()
             .any(|vendor| vendor == provider)
         }))
+    }
+}
+
+impl AccountQuotaState {
+    /// The account that a quota reading is about, also when the reading names
+    /// only its vault credential. `None` when the vault doesn't list that one.
+    pub(super) fn account_of<'a>(&'a self, usage: &'a crate::ProviderUsage) -> Option<&'a str> {
+        let named = |name: &'a Option<String>| name.as_deref().filter(|name| !name.is_empty());
+        named(&usage.account).or_else(|| {
+            let identity = self
+                .credential_identities
+                .get(named(&usage.credential_ref)?)?;
+            Some(identity.account_id.as_str())
+        })
     }
 }
 

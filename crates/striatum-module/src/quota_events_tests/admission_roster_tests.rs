@@ -352,10 +352,69 @@ async fn complete_inventory_keeps_only_the_winning_spelling_of_a_resolved_login(
     assert_eq!(cache.windows.len(), 1);
     assert_eq!(cache.windows[0].account_identity(), Some(CRED_A));
     let coverage = live.snapshot_baseline.lock().unwrap();
-    assert_eq!(coverage.entries.len(), 1);
-    assert!(coverage
-        .entries
-        .contains_key(&("claude".into(), Some(CRED_A.into()))));
+    assert_eq!(coverage.entries.len(), 2);
+    let kept: crate::ProviderUsage = serde_json::from_value(credential_only).unwrap();
+    for name in [CRED_A, A] {
+        assert_eq!(
+            coverage.entries[&("claude".into(), Some(name.into()))].entry,
+            kept
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_notice_under_a_logins_other_name_replaces_only_an_older_reading() {
+    let (_scratch, live) = fixture();
+    list_logins(&live, false);
+    let at = NOW + 60_000;
+    let by_account = claude(A, at);
+    let by_credential = |fetched_at: i64, used: f64| {
+        let mut reading = claude(A, fetched_at);
+        reading["account"] = Value::Null;
+        reading["usage"]["primary"]["usedPercent"] = json!(used);
+        reading
+    };
+    ingest_snapshot(
+        &live,
+        at,
+        &[by_account.clone(), by_credential(NOW, 5.0)],
+        true,
+    )
+    .await;
+
+    // The inventory's row under this name is older than this notice, but the
+    // reading it kept for the login is newer.
+    assert!(live
+        .covered_by_snapshot(&by_credential(NOW + 30_000, 90.0), false)
+        .unwrap());
+
+    let store_sample = |at: i64, sample: &Value| {
+        let _clock = crate::InjectedClock::set(at as u64);
+        assert!(!live.covered_by_snapshot(sample, false).unwrap());
+        live.store_sample(sample.clone()).unwrap();
+    };
+    let newer = by_credential(at + 30_000, 40.0);
+    store_sample(at + 30_000, &newer);
+    let mut expected: crate::ProviderUsage = serde_json::from_value(newer).unwrap();
+    assert_eq!(
+        live.cache.lock().unwrap().windows.as_slice(),
+        std::slice::from_ref(&expected)
+    );
+
+    // An error keeps the last good window, whichever name it comes under.
+    let mut failed = by_account;
+    failed["fetchedAt"] = json!(rfc3339(at + 60_000));
+    failed["usage"] = Value::Null;
+    failed["error"] = json!("upstream read timed out");
+    failed["errorClass"] = json!("upstream_failed");
+    store_sample(at + 60_000, &failed);
+    expected.account = Some(A.into());
+    let cache = live.cache.lock().unwrap();
+    assert_eq!(cache.windows.as_slice(), std::slice::from_ref(&expected));
+    assert_eq!(
+        cache.retained_degraded_since_ms.keys().collect::<Vec<_>>(),
+        [&crate::quota_cache_key(&expected)]
+    );
 }
 
 async fn ingest_sample(live: &LiveQuota, at: i64, sample: Value) {
