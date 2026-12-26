@@ -147,9 +147,9 @@ impl World {
         );
         assert!(
             !self.command("continuation/keyed consumed replay", move |tx| {
-                striatum_store::AccountTx::use_continuation(tx, &new, now)?;
+                striatum_store::AccountTx::use_continuation(tx.sql_for_test(), &new, now)?;
                 striatum_store::AccountTx::use_observed_continuation(
-                    tx,
+                    tx.sql_for_test(),
                     &p,
                     &a,
                     &r,
@@ -166,7 +166,12 @@ impl World {
         });
         self.command("continuation/finished SQL replay", move |tx| {
             striatum_store::AccountTx::finish_continuations(
-                tx, &principal, &original, &run, now, None,
+                tx.sql_for_test(),
+                &principal,
+                &original,
+                &run,
+                now,
+                None,
             )
         });
     }

@@ -38,7 +38,7 @@ pub(crate) fn clear_credential_for_id(
 ) -> rusqlite::Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
     let lifted = tx
         .current_blocks()
-        .map_err(crate::fence_rechecks::command_error)?
+        .map_err(crate::storage_fault::carried)?
         .entitlement_fences()
         .into_iter()
         .filter(|row| row.credential_id == credential)

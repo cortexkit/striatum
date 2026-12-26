@@ -2377,9 +2377,7 @@ fn attempts_refresh_only_named_admission_and_its_started_reservations() {
     let failed: RouteStateResult<()> = crate::account_writer::repair(fixture.store(), move |tx| {
         let original = tx.admission(BROCA, "original")?.unwrap();
         tx.observe_admission(&original, later + 100)?;
-        Err(striatum_core::route_state_store::RouteStateStoreError(
-            "rollback".into(),
-        ))
+        Err(striatum_core::route_state_store::RouteStateStoreError::other("rollback"))
     });
     assert!(failed.is_err());
     assert_eq!(row(&fixture, "moved").last_observed_at, Some(later));

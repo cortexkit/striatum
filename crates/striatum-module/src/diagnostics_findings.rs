@@ -45,6 +45,7 @@ use striatum_store::{
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
+use crate::storage_answers::StoreFailure;
 use crate::{render_age, routing_v1, send, ModuleError, SharedStore};
 
 /// The operation name, shared with prefrontal's operation of the same
@@ -139,17 +140,12 @@ impl Evidence {
         store: &SqliteRouteStateStore,
         now_ms: i64,
         window_ms: i64,
-    ) -> Result<Self, String> {
-        fn text(error: impl std::fmt::Display) -> String {
-            error.to_string()
-        }
-        let decisions = store
-            .diagnostic_decisions(
-                now_ms.saturating_sub(window_ms),
-                now_ms,
-                DECISION_SCAN_LIMIT + 1,
-            )
-            .map_err(text)?;
+    ) -> Result<Self, StoreFailure> {
+        let decisions = store.diagnostic_decisions(
+            now_ms.saturating_sub(window_ms),
+            now_ms,
+            DECISION_SCAN_LIMIT + 1,
+        )?;
         let decisions_truncated = decisions.len() > DECISION_SCAN_LIMIT;
         let decisions = if decisions_truncated {
             decisions[decisions.len() - DECISION_SCAN_LIMIT..].to_vec()
@@ -160,29 +156,25 @@ impl Evidence {
             dormant_model_keys: Vec::new(),
             manual_upsert_model_keys: BTreeSet::new(),
             catalog_version: store
-                .fusiform_catalog_cursor()
-                .map_err(text)?
+                .fusiform_catalog_cursor()?
                 .map(|cursor| cursor.catalog_version),
             unscored_admissible_models: store
-                .unscored_admissible_models(now_ms.saturating_sub(window_ms), now_ms)
-                .map_err(text)?,
+                .unscored_admissible_models(now_ms.saturating_sub(window_ms), now_ms)?,
             unscored_reachable_models: Vec::new(),
-            fences: store.credential_entitlement_fences().map_err(text)?,
-            route_walls: store.diagnostic_route_walls(now_ms).map_err(text)?,
-            model_retirements: crate::account_state::snapshot(store)
-                .map_err(text)?
+            fences: store.credential_entitlement_fences()?,
+            route_walls: store.diagnostic_route_walls(now_ms)?,
+            model_retirements: crate::account_state::snapshot(store)?
                 .blocks
                 .model_retirements()
                 .cloned()
                 .collect(),
-            holds: store.diagnostic_account_holds(now_ms).map_err(text)?,
-            account_blocks: store.diagnostic_account_blocks().map_err(text)?,
-            key_walls: store.diagnostic_key_walls(now_ms).map_err(text)?,
+            holds: store.diagnostic_account_holds(now_ms)?,
+            account_blocks: store.diagnostic_account_blocks()?,
+            key_walls: store.diagnostic_key_walls(now_ms)?,
             decisions,
             decisions_truncated,
             catalog_models: store
-                .get_facts()
-                .map_err(text)?
+                .get_facts()?
                 .iter()
                 .map(|fact| striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id))
                 .collect(),
@@ -1219,9 +1211,8 @@ pub(crate) async fn handle(
     send(writer, response).await
 }
 
-fn store_error(message: String) -> ErrorBody {
-    crate::storage_answers::body(&message)
-        .unwrap_or_else(|| ErrorBody::new("store_error", format!("{OP}: {message}")))
+fn store_error(failure: StoreFailure) -> ErrorBody {
+    failure.within(OP).body()
 }
 
 fn answer(

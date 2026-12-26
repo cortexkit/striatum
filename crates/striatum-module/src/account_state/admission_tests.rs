@@ -639,7 +639,7 @@ fn apply(
             let failed = both(store, oracle, move |tx| {
                 admit(tx, &admission, true)?;
                 tx.release_expired_continuations(now)?;
-                Err::<(), _>(RouteStateStoreError("generated rollback".into()))
+                Err::<(), _>(RouteStateStoreError::other("generated rollback"))
             });
             assert!(failed.is_err());
             Ok(())
@@ -651,7 +651,9 @@ fn apply(
         }
         19 => {
             let (before, limit) = (now - rng.below(60) as i64, 1 + rng.below(6) as usize);
-            let expected = run_oracle(oracle, |tx| tx.prune_account_pins(before, limit));
+            let expected = run_oracle(oracle, |tx| {
+                tx.sql_for_test().prune_account_pins(before, limit)
+            });
             crate::account_writer::prune_account_pins(store, before, limit)
                 .map(|pruned| assert_eq!(pruned, expected.unwrap()))
         }
@@ -1485,6 +1487,67 @@ fn a_batch_with_a_diverged_command_runs_again_on_fresh_state() {
         Some(&2),
         "A and B ran in one batch"
     );
+}
+
+/// A grant, a move to another account, a command that fails after it wrote and
+/// a command that runs again on a reloaded state: after each of them the
+/// published state is what a load of the tables gives.
+#[test]
+fn every_end_of_a_command_publishes_what_the_tables_hold() {
+    let (_scratch, store) = fixture("published-equals-tables");
+    let _owner = install(&store);
+    let first = admission("p", "first", "pin-1", 1, 1_000, 60_000);
+    run(&store, move |tx| admit(tx, &first, true)).unwrap();
+    assert_published_equals_fresh_load(&store, "grant");
+
+    let moved = Admission {
+        account: "b".into(),
+        credential: "b-key".into(),
+        ..admission("p", "second", "pin-2", 2, 2_000, 60_000)
+    };
+    let hash = moved.hash.clone();
+    let account = run(&store, move |tx| {
+        tx.end_lease("pin-1", 2_000)?;
+        admit(tx, &moved, true)?;
+        Ok(tx.affinity("p", &hash, PROVIDER)?.unwrap().account_id)
+    })
+    .unwrap();
+    assert_eq!(account, "b");
+    assert_published_equals_fresh_load(&store, "move");
+
+    let refused = admission("p", "refused", "pin-3", 3, 3_000, 60_000);
+    run(&store, move |tx| {
+        admit(tx, &refused, true)?;
+        Err::<(), _>(RouteStateStoreError::other(
+            "a check after the writes failed",
+        ))
+    })
+    .unwrap_err();
+    assert_published_equals_fresh_load(&store, "rollback");
+    assert!(run(&store, |tx| tx.open_admission("p", "refused"))
+        .unwrap()
+        .is_none());
+
+    // The writer's own connection doesn't report this change, so the state
+    // still holds the old lease and the command below finds a difference.
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE account_affinity SET lease_valid_until = lease_valid_until + 5000",
+                [],
+            )
+        })
+        .unwrap();
+    let runs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = Arc::clone(&runs);
+    let ended = run(&store, move |tx| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        tx.end_lease("pin-2", 63_000)
+    })
+    .unwrap();
+    assert!(ended);
+    assert_eq!(runs.load(Ordering::Relaxed), 2, "the first run diverged");
+    assert_published_equals_fresh_load(&store, "retry");
 }
 
 /// The lease-end write a continuation decides must name the pin, generation

@@ -1,6 +1,7 @@
 //! Run continuation uses the admission allocator, with the previous selection's boundaries.
 use super::*;
 use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits, AdmissionLimits};
+use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
 };
@@ -45,11 +46,9 @@ fn refuse(code: &str, detail: &str) -> ContinueAnswer {
     ContinueAnswer::Refuse(ContinueRefusal::new(code, json!(detail)))
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Refusal {
-    Refusal::new(
-        cortexkit_role_routing::errors::RefusalCode::AccountSelectionUnavailable,
-        error.to_string(),
-    )
+fn unavailable(error: impl Into<StoreFailure>) -> Refusal {
+    let failure: StoreFailure = error.into();
+    failure.account_refusal(ToString::to_string)
 }
 
 fn invalid_stored_state() -> ContinueAnswer {
@@ -569,7 +568,7 @@ pub(crate) fn continue_account_with_call(
                     "resets_at_ms":request.exhausted.resets_at_ms, "retry_after_s":request.exhausted.retry_after_s,
                     "resets_at_source":reported_reset.map(|_| "body"),
                     "observed_at_ms":request.exhausted.observed_at_ms});
-                let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError(e.to_string()))?;
+                let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
             }
             if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
@@ -765,7 +764,7 @@ pub(crate) fn continue_account_with_call(
                     }
                     reservation=Some((id.to_owned(),params.admission_id.clone(),row.admission_valid_until));
                     let mut offer = ContinueOffer::new(row.credential_id,row.account_id,id,row.admission_valid_until.max(0) as u64);
-                    if let Some(limits) = recorded_limits(&result).map_err(|error| RouteStateStoreError(error.to_string()))? {
+                    if let Some(limits) = recorded_limits(&result).map_err(|error| RouteStateStoreError::other(error.to_string()))? {
                         offer = offer.with_limits(limits);
                     }
                     Ok(ContinueAnswer::Offer(offer))
@@ -817,7 +816,7 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let answer_json=serde_json::to_string(&answer).map_err(|e|RouteStateStoreError(e.to_string()))?;
+        let answer_json=serde_json::to_string(&answer).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
         tx.record_continuation(principal,&request.selection_id,&V1Recorded {body_json:body_json.clone(),answer_json:answer_json.clone()},
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
         Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::from_str(&answer_json).map_err(unavailable))

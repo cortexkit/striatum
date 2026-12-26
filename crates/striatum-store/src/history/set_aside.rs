@@ -218,19 +218,22 @@ pub(crate) fn look_at(
     whole_file: bool,
     open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
 ) -> RouteStateResult<Found> {
-    let refuse = |reason: &dyn std::fmt::Display| err(format!("{}: {reason}", archive.display()));
+    let refuse = |reason: RouteStateStoreError| reason.within(archive.display());
     let length = match std::fs::metadata(archive) {
         Ok(file) if file.is_file() => file.len(),
-        Ok(_) => return Err(refuse(&"this is not a regular file")),
+        Ok(_) => return Err(refuse(err("this is not a regular file"))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // A link into a folder that isn't mounted right now.
             return if std::fs::symlink_metadata(archive).is_ok() {
-                Err(refuse(&crate::storage_fault::LINK_TARGET_MISSING))
+                Err(refuse(RouteStateStoreError::new(
+                    StoreErrorKind::ReadOnly,
+                    "the file this link points to is not there",
+                )))
             } else {
                 Ok(Found::Unusable(Problem::Missing))
             };
         }
-        Err(error) => return Err(refuse(&error)),
+        Err(error) => return Err(refuse(err(error))),
     };
     // SQLite deletes the log of a database that has no pages. Here that log
     // may be all that is left, so don't let SQLite open the pair.
@@ -256,7 +259,7 @@ pub(crate) fn look_at(
     judged.or_else(|error| {
         problem_in(error)
             .map(Found::Unusable)
-            .map_err(|error| refuse(&error))
+            .map_err(|error| refuse(err(error)))
     })
 }
 
@@ -272,9 +275,10 @@ fn make_room(
     state: Option<&Binding>,
     whole_file: bool,
 ) -> RouteStateResult<Option<Replaced>> {
-    let named = |error: &dyn std::fmt::Display| err(format!("{}: {error}", archive.display()));
-    let _lease = cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(&error))?;
-    let interrupted = finish_interrupted(archive).map_err(|error| named(&error))?;
+    let named = |error: RouteStateStoreError| error.within(archive.display());
+    let _lease =
+        cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(err(error)))?;
+    let interrupted = finish_interrupted(archive).map_err(|error| named(err(error)))?;
     // The archive's lease is held already.
     super::stray_journal::move_aside(archive, || Ok(()))?;
     let marked = check_is_due(archive);
@@ -305,7 +309,7 @@ fn make_room(
             }
         }
         Found::Unusable(problem) => {
-            let copy = move_out(archive).map_err(|error| named(&error))?;
+            let copy = move_out(archive).map_err(|error| named(err(error)))?;
             drop_older_copies(archive);
             Some(Replaced {
                 reason: problem.to_string(),

@@ -506,9 +506,9 @@ pub(crate) fn prune_retired_fence_origins(
     store.prune_retired_fence_origins(before, limit)
 }
 
-/// Apply the shared repair decision on the live writer transaction.
+/// Apply the shared repair decision in the live writer command.
 pub(crate) fn apply_block_repair(
-    tx: &AccountTx<'_>,
+    tx: &AccountCommand<'_>,
     repair: DryRunRepair,
     now: i64,
 ) -> RouteStateResult<bool> {

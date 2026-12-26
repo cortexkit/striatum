@@ -68,7 +68,7 @@ impl World {
                     let (p, c) = (admission.provider.clone(), admission.credential_id.clone());
                     let result = self.command("claim/credential alias", move |tx| {
                         striatum_store::AccountTx::claim_credential_probe(
-                            tx,
+                            tx.sql_for_test(),
                             &p,
                             &c,
                             now - 900_000,
@@ -78,18 +78,25 @@ impl World {
                     assert_eq!(result, striatum_store::CredentialProbeClaim::Claimed);
                 }
                 1 => assert!(self.command("claim/unowned origin", move |tx| {
-                    striatum_store::AccountTx::claim_fence_rechecks(tx, &origins, now)
+                    striatum_store::AccountTx::claim_fence_rechecks(
+                        tx.sql_for_test(),
+                        &origins,
+                        now,
+                    )
                 })),
                 2 => assert!(self.command("claim/admission origin", move |tx| {
                     striatum_store::AccountTx::claim_fence_rechecks_for_admission(
-                        tx, &origins, now, None,
+                        tx.sql_for_test(),
+                        &origins,
+                        now,
+                        None,
                     )
                 })),
                 3..=5 => {
                     let authorized = owner.clone();
                     assert!(self.command("claim/authorized admission", move |tx| {
                         striatum_store::AccountTx::claim_fence_rechecks_for_authorized_admission(
-                            tx,
+                            tx.sql_for_test(),
                             &origins,
                             now,
                             None,
@@ -105,14 +112,14 @@ impl World {
             match mode {
                 1 => assert!(
                     !self.command("claim/not-due unowned origin is refused", move |tx| {
-                        striatum_store::AccountTx::claim_fence_rechecks(tx, &claimed, now)
+                        striatum_store::AccountTx::claim_fence_rechecks(tx.sql_for_test(), &claimed, now)
                     }),
                     "a plain claim reused its newly renewed quota clock, reload={reload}"
                 ),
                 2 => assert!(
                     !self.command("claim/not-due admission origin is refused", move |tx| {
                         striatum_store::AccountTx::claim_fence_rechecks_for_admission(
-                            tx, &claimed, now, None,
+                            tx.sql_for_test(), &claimed, now, None,
                         )
                     }),
                     "an unowned admission claim reused its newly renewed quota clock, reload={reload}"
@@ -122,7 +129,7 @@ impl World {
                     assert!(
                         !self.command("claim/not-due authorized admission is refused", move |tx| {
                             striatum_store::AccountTx::claim_fence_rechecks_for_authorized_admission(
-                                tx, &claimed, now, None, &authorized,
+                                tx.sql_for_test(), &claimed, now, None, &authorized,
                             )
                         }),
                         "an unowned authorized claim reused its newly renewed clock, reload={reload}"

@@ -241,7 +241,7 @@ fn shutdown_stops_a_cold_demand_read_between_days() {
         }
         store.recorded_demand_reads_stopped()
     });
-    assert_eq!(result.unwrap_err().0, "recorded demand reads stopped");
+    assert_eq!(result.unwrap_err().text, "recorded demand reads stopped");
     assert_eq!(checkpoints, 3);
     assert!(counts.last_row.is_none());
     assert!(counts.days.is_empty());

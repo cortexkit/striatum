@@ -17,17 +17,17 @@ impl SqliteRouteStateStore {
             .iter()
             .any(|migration| migration.version == history::STATE_MIGRATION.version);
         // SQLite's own messages don't say which of the two files they are about.
-        let named = |error: &dyn std::fmt::Display| err(format!("{path}: {error}"));
+        let named = |error: RouteStateStoreError| error.within(path);
         if split && !memory {
             history::stray_journal::move_aside(std::path::Path::new(path), || {
-                cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(&error))
+                cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(err(error)))
             })?;
             history::inspect_state(path)?;
         }
-        let store = open_sqlite(descriptor).map_err(|error| named(&error))?;
+        let store = open_sqlite(descriptor).map_err(|error| named(err(error)))?;
         let recorded = store
             .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))
-            .map_err(|error| named(&error))?;
+            .map_err(|error| named(err(error)))?;
         let mut archive = if split {
             if recorded > 0 && recorded < history::STATE_MIGRATION.version {
                 let before_split = migrations
@@ -35,7 +35,7 @@ impl SqliteRouteStateStore {
                     .position(|migration| migration.version == history::STATE_MIGRATION.version)
                     .unwrap();
                 migrate_route_state(&store, &migrations[..before_split])
-                    .map_err(|error| named(&error))?;
+                    .map_err(|error| named(err(error)))?;
             }
             // Check again with the state writer lease held. For example,
             // migration 082 can create archived retry clocks in fence_recheck.
@@ -60,13 +60,14 @@ impl SqliteRouteStateStore {
             };
             // Binding history first makes an interrupted first open retryable
             // only while its archive is still empty.
-            history::migrate_split(&store, migrations, identity).map_err(|error| named(&error))?;
+            history::migrate_split(&store, migrations, identity)
+                .map_err(|error| named(err(error)))?;
             Some(archive)
         } else {
-            migrate_route_state(&store, migrations).map_err(|error| named(&error))?;
+            migrate_route_state(&store, migrations).map_err(|error| named(err(error)))?;
             None
         };
-        validate_family_spellings(&store).map_err(|error| named(&error))?;
+        validate_family_spellings(&store).map_err(|error| named(err(error)))?;
         if !memory
             && migrations
                 .last()
@@ -80,9 +81,7 @@ impl SqliteRouteStateStore {
             store
                 .with_conn(history::checkpoint_after_migrations)
                 .map_err(|error| {
-                    err(format!(
-                        "checkpointing migrated routing state {path}: {error}"
-                    ))
+                    err(error).within(format_args!("checkpointing migrated routing state {path}"))
                 })?;
         }
         // Changing temp_store discards existing TEMP objects, so configure it
@@ -865,7 +864,10 @@ pub(super) mod tests {
             Ok(_) => panic!("unknown family spelling was accepted"),
             Err(error) => error,
         };
-        assert!(error.0.contains("openai/gpt-5.4=mystery-family"), "{error}");
+        assert!(
+            error.text.contains("openai/gpt-5.4=mystery-family"),
+            "{error}"
+        );
         remove_observed_speed_test_store(&path);
     }
 

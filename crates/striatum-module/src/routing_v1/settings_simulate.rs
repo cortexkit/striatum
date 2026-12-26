@@ -781,7 +781,7 @@ pub(super) fn refused_code(refusal: &PreviewRefusal) -> Result<Option<String>, R
     Ok(Some(
         match (refusal.code.as_str(), refusal.reason.as_deref()) {
             ("routing_not_ready", Some(crate::storage_answers::CAUSE)) => {
-                return Err(store_refusal(crate::storage_answers::UNNAMED))
+                return Err(super::passing_refusal(crate::storage_answers::UNNAMED))
             }
             ("routing_not_ready", _) => return Ok(None),
             ("store_error", _) => {

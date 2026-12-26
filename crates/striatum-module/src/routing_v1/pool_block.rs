@@ -3,6 +3,7 @@
 
 use super::{quota_retry_hint, Caller, Deps};
 use crate::account_selection::{ClassContext, Ctx, Sweep};
+use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::pool_block::{parse_pool_block_request, PoolBlockAnswer};
 use serde_json::{value::RawValue, Value};
@@ -31,7 +32,7 @@ fn authorize(caller: &Caller) -> Result<(), Refusal> {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Refusal {
+fn unavailable(error: impl Into<StoreFailure>) -> Refusal {
     let mut refusal = super::store_refusal(error);
     if refusal.code.as_str() == "store_error" {
         refusal.message = "The pool check could not read routing state.".into();

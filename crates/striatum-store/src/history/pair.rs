@@ -338,7 +338,7 @@ pub(crate) fn inspect_state(
     if !state.exists() {
         return Ok(None);
     }
-    let named = |error: rusqlite::Error| err(format!("{path}: {error}"));
+    let named = |error: rusqlite::Error| err(error).within(path);
     let connection = open(state).map_err(named)?;
     let recorded = version(&connection, ROUTE_STATE_NAMESPACE).map_err(named)?;
     let binding = state_binding(&connection, path, recorded)?;
@@ -366,7 +366,7 @@ impl History {
                 }
                 Ok(())
             })
-            .map_err(|error| err(format!("{}: {error}", path.display())))
+            .map_err(|error| err(error).within(path.display()))
     }
 
     /// Return the identity the archive shares with the store, binding an unused
@@ -403,7 +403,7 @@ impl History {
                     |r| r.get(0),
                 )
             })
-            .map_err(|error| err(format!("{}: {error}", path.display())))
+            .map_err(|error| err(error).within(path.display()))
     }
 }
 

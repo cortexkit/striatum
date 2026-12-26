@@ -91,7 +91,7 @@ impl World {
         for row in &rows {
             let row = row.clone();
             self.command("shared account/record independent fence id", move |tx| {
-                tx.insert_fence(&row)
+                tx.sql_for_test().insert_fence(&row)
             });
         }
         if reload {
@@ -137,7 +137,7 @@ impl World {
                     let error = crate::account_writer::execute(
                         store,
                         striatum_store::AccountCommandKind::Repair,
-                        move |tx| tx.insert_fence(&row),
+                        move |tx| tx.sql_for_test().insert_fence(&row),
                     )
                     .unwrap_err();
                     assert!(
@@ -158,7 +158,7 @@ impl World {
         delayed.created_at = self.now as i64;
         self.command(
             "shared account/delayed evidence with its own fresh id",
-            move |tx| tx.insert_fence(&delayed),
+            move |tx| tx.sql_for_test().insert_fence(&delayed),
         );
         self.assert_active_fence_ids(&["shared-account-delayed"]);
         self.assert_shared_key_blocked("after-delayed-account-evidence", 4_096)

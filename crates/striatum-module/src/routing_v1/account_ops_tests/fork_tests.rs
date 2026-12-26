@@ -465,6 +465,7 @@ fn parent_recheck(harness: &Harness) -> (striatum_store::FenceRecheck, Vec<Strin
                 })
                 .unwrap();
             let owners = tx
+                .sql_for_test()
                 .probe_authorizations_for_origins(std::slice::from_ref(&clock))?
                 .into_iter()
                 .map(|entry| entry.owner)
@@ -547,7 +548,7 @@ async fn admission_recheck_projection_does_not_visit_unrelated_provider_rows() {
                 move |tx| {
                     for provider in 0..providers {
                         for credential in 0..credentials {
-                            tx.record_credential_entitlement_fence(
+                            tx.sql_for_test().record_credential_entitlement_fence(
                                 &CredentialRefusal {
                                     provider_id: format!("unrelated-{provider}"),
                                     credential_id: format!("oauth:unrelated-{credential}"),

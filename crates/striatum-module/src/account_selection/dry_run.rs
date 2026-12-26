@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::account_state::{AccountState, Published};
+use crate::storage_answers::StoreFailure;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use striatum_store::DryRunRepair;
@@ -131,7 +132,7 @@ impl Sweep {
         config: &Arc<crate::config_overrides::LiveConfig>,
         catalog: &striatum_store::CatalogFactsSnapshot,
         providers: &BTreeSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreFailure> {
         self.assumed.store(true, Ordering::Relaxed);
         // On a shared clock, so the limits aren't in the future of later readers.
         let now = crate::account_selection::now_ms();
@@ -178,7 +179,7 @@ impl Sweep {
                 provider,
                 account_id,
                 scope_json: "null".into(),
-                fence_json: serde_json::to_string(&fence).map_err(|error| error.to_string())?,
+                fence_json: serde_json::to_string(&fence)?,
                 source: "assumed".into(),
                 observed_at: now,
                 principal: "routing".into(),
@@ -195,8 +196,7 @@ impl Sweep {
                     recovery_set: Vec::new(),
                 }),
                 now,
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
         }
         Ok(())
     }
@@ -245,11 +245,12 @@ impl Sweep {
         &self,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
         now: i64,
-    ) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, String> {
+    ) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, StoreFailure>
+    {
         use crate::broca_credentials::ListingLookup;
         let mut state = self.state.lock().unwrap();
         let state = Arc::make_mut(&mut state);
-        let credentials = credentials.lock().map_err(|e| e.to_string())?;
+        let credentials = credentials.lock()?;
         let mut live = Vec::new();
         let mut changes = Vec::new();
         for mut fence in state.blocks.entitlement_fences() {
@@ -283,22 +284,15 @@ impl Sweep {
                 };
             if !keep {
                 let prefix = crate::credential_fences::quota_hold_prefix(&fence);
-                for hold in state
-                    .blocks
-                    .active_pool_fences(&fence.provider_id)
-                    .map_err(|e| e.to_string())?
-                {
+                for hold in state.blocks.active_pool_fences(&fence.provider_id)? {
                     if hold.evidence.fence_id.starts_with(&prefix) {
-                        state
-                            .blocks
-                            .dry_run_repair(
-                                DryRunRepair::ClearFence(
-                                    hold.evidence.fence_id,
-                                    "vault_listing_changed".into(),
-                                ),
-                                now,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        state.blocks.dry_run_repair(
+                            DryRunRepair::ClearFence(
+                                hold.evidence.fence_id,
+                                "vault_listing_changed".into(),
+                            ),
+                            now,
+                        )?;
                     }
                 }
             }
@@ -426,7 +420,7 @@ impl BlockReads for Sweep {
     ) -> RouteStateResult<Vec<striatum_store::AccountExclusionRow>> {
         self.published().admission_exclusions(principal, admission)
     }
-    fn writer(&self) -> Option<&AccountTx<'_>> {
+    fn writer(&self) -> Option<&AccountCommand<'_>> {
         None
     }
     fn repair(&self, repair: DryRunRepair, now: i64) -> RouteStateResult<bool> {

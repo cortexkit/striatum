@@ -218,11 +218,15 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 }
                 Some(Err(error)) => error,
             };
-            let text = error.to_string();
-            let fault = StorageFault::at_open(&text).filter(|fault| fault.can_pass());
+            let fault = match &error {
+                ModuleError::Store(failure) => StorageFault::of(failure.kind),
+                _ => None,
+            }
+            .filter(|fault| fault.can_pass());
             if fault.is_none() {
                 return Err(error);
             }
+            let text = error.to_string();
             self.storage_fault = fault;
             if failures.is_new(JOB, &text) {
                 tracing::warn!(error = %text, "routing can't load its saved state yet; trying again until it can");

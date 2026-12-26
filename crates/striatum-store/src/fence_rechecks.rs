@@ -1,6 +1,7 @@
 //! Durable, per-origin retry clocks. Selection reads these clocks without
 //! consuming them; admission claims every applicable clock in one transaction.
 
+use crate::storage_fault::carried;
 use crate::{err, AccountTx, SqliteRouteStateStore};
 use rusqlite::{params, Connection, OptionalExtension};
 use striatum_core::blocks::{Block, Cause, LifetimeClass, Origin, Scope};
@@ -197,7 +198,7 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
     if !enabled(tx.conn)? {
         return Ok(());
     }
-    let state = match tx.working_blocks().map_err(command_error)? {
+    let state = match tx.working_blocks().map_err(carried)? {
         Some(state) => state.into_owned(),
         None => crate::BlockState::read(tx.conn)?,
     };
@@ -251,7 +252,7 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
         .cloned()
         .collect();
     for row in authorizations {
-        tx.delete_authorization(&row).map_err(command_error)?;
+        tx.delete_authorization(&row).map_err(carried)?;
     }
     // Validate the whole captured plan before retirement triggers remove any
     // source. Otherwise retiring a provider makes a later route's dependency
@@ -270,7 +271,7 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
             ],
         )?;
     }
-    let state = match tx.working_blocks().map_err(command_error)? {
+    let state = match tx.working_blocks().map_err(carried)? {
         Some(state) => state.into_owned(),
         None => crate::BlockState::read(tx.conn)?,
     };
@@ -282,7 +283,7 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
         .iter()
         .map(|origin| (origin.kind.as_str(), origin.origin_key.as_str()))
         .collect();
-    let state = match tx.working_blocks().map_err(command_error)? {
+    let state = match tx.working_blocks().map_err(carried)? {
         Some(state) => state.into_owned(),
         None => crate::BlockState::read(tx.conn)?,
     };
@@ -309,7 +310,7 @@ pub(crate) fn register_on(
     if !enabled(tx.conn)? {
         return Ok(());
     }
-    let state = match tx.working_blocks().map_err(command_error)? {
+    let state = match tx.working_blocks().map_err(carried)? {
         Some(state) => state.into_owned(),
         None => crate::BlockState::read(tx.conn)?,
     };
@@ -473,12 +474,6 @@ fn delete_clock_on(
     )
 }
 
-/// A command-level error carried through SQL code: its text, which keeps a
-/// `STATE_DIVERGED` marker, is what the writer looks for.
-pub(crate) fn command_error(error: striatum_core::RouteStateStoreError) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(error.0.into())
-}
-
 /// Whether a route or provider row holds one account's error rather than a
 /// route or provider wall. Such a row is kept for diagnosis but enforces
 /// nothing, so its origin gets no block.
@@ -507,7 +502,7 @@ pub(crate) fn read_effective_at(
     }
     crate::BlockState::read(conn)?
         .fence_rechecks(now)
-        .map_err(command_error)
+        .map_err(carried)
 }
 
 /// Source evidence and clocks loaded without modifying either. Cleared evidence
@@ -554,9 +549,7 @@ fn load_blocks(conn: &Connection, now: i64) -> rusqlite::Result<LoadedBlocks> {
     if !enabled(conn)? {
         return Ok(LoadedBlocks::default());
     }
-    crate::BlockState::read(conn)?
-        .blocks(now)
-        .map_err(command_error)
+    crate::BlockState::read(conn)?.blocks(now).map_err(carried)
 }
 
 /// The `block` columns [`clock_row`] decodes, in its order.

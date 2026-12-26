@@ -2310,13 +2310,11 @@ impl RoutingSubject for KitSubject {
                             code: match kind.as_str() {
                                 "credential_refused" => "credential_refused",
                                 "credit" => "billing_exhausted",
-                                _ => {
-                                    return Err(
-                                        striatum_core::route_state_store::RouteStateStoreError(
-                                            "unknown fixture block".into(),
-                                        ),
-                                    )
-                                }
+                                _ => return Err(
+                                    striatum_core::route_state_store::RouteStateStoreError::other(
+                                        "unknown fixture block",
+                                    ),
+                                ),
                             }
                             .into(),
                         },

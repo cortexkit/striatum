@@ -169,8 +169,8 @@ impl History {
     pub(super) fn open(path: &str, memory: bool, module_id: &str) -> RouteStateResult<Self> {
         let (descriptor, attachment) = Self::descriptor(path, memory, module_id);
         let file = path_for(Path::new(path));
-        let named = |error: &dyn std::fmt::Display| err(format!("{}: {error}", file.display()));
-        let writer = open_sqlite(&descriptor).map_err(|error| named(&error))?;
+        let named = |error: RouteStateStoreError| error.within(file.display());
+        let writer = open_sqlite(&descriptor).map_err(|error| named(err(error)))?;
         writer
             .with_conn(|conn| {
                 // A state acknowledgement must never outlive its archive
@@ -183,12 +183,12 @@ impl History {
                 )?;
                 conn.pragma_update(None, "wal_autocheckpoint", 0)
             })
-            .map_err(|error| named(&error))?;
+            .map_err(|error| named(err(error)))?;
         let migration = writer
             .migrate(NAMESPACE, &CHAIN)
-            .map_err(|error| named(&error))?;
+            .map_err(|error| named(err(error)))?;
         if migration.store_ahead() {
-            return Err(named(&format!("store_ahead: namespace {NAMESPACE} is at version {} but this binary's chain ends at {}", migration.recorded,migration.chain_max)));
+            return Err(named(RouteStateStoreError::new(StoreErrorKind::NewerSchema, format!("store_ahead: namespace {NAMESPACE} is at version {} but this binary's chain ends at {}", migration.recorded,migration.chain_max))));
         }
         Ok(Self {
             writer,
@@ -247,7 +247,7 @@ impl History {
     pub(super) fn checkpoint_after_migrations(&self) -> RouteStateResult<()> {
         self.writer
             .with_conn(checkpoint_after_migrations)
-            .map_err(|error| err(format!("checkpointing migrated routing history: {error}")))
+            .map_err(|error| err(error).within("checkpointing migrated routing history"))
     }
 
     pub(super) fn close_reader_and_checkpoint(&mut self, progress: Option<&StoreCloseProgress>) {

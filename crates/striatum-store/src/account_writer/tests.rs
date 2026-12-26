@@ -284,7 +284,7 @@ fn begin_commit_and_transaction_aborting_statement_fail_every_command() {
             batch.push(command);
             replies.push(reply);
         }
-        let error = store.store.with_conn(|conn| {
+        let error = err(store.store.with_conn(|conn| {
             conn.execute_batch("CREATE TABLE abort_test(id); CREATE TRIGGER abort_write BEFORE INSERT ON abort_test BEGIN SELECT RAISE(ROLLBACK, 'forced abort'); END;
                 CREATE TABLE deferred_parent(id PRIMARY KEY);
                 CREATE TABLE deferred_child(parent REFERENCES deferred_parent(id) DEFERRABLE INITIALLY DEFERRED);")?;
@@ -292,7 +292,7 @@ fn begin_commit_and_transaction_aborting_statement_fail_every_command() {
             let result = write_batch(conn, &mut batch, &mut stateless(), &store.account_write_transactions);
             if fault == "begin" { conn.execute_batch("ROLLBACK")?; }
             result
-        }).unwrap_err().to_string();
+        }).unwrap_err());
         for command in batch {
             command
                 .command

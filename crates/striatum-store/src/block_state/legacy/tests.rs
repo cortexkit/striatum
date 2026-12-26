@@ -2323,9 +2323,9 @@ fn view_branch(kind: &str) -> u8 {
 
 /// The error a claim or probe write returns when SQL did not hold the row
 /// the working state decided on. The writer rolls the batch back, reloads
-/// the state and runs the batch again (`account_writer::STATE_DIVERGED`).
+/// the state and runs the batch again (`StoreErrorKind::Diverged`).
 pub(crate) fn diverged(what: impl std::fmt::Display) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(format!("{}: {what}", crate::STATE_DIVERGED).into())
+    crate::block_state::diverged(what)
 }
 
 /// Fail with [`diverged`] unless a keyed write changed exactly `expected` rows.

@@ -31,6 +31,7 @@ use super::{
 };
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
+use crate::storage_answers::StoreFailure;
 
 /// A store or serialization failure inside `route.account_for`. The contract
 /// has no `store_error` or `internal_error` for this op; a router that cannot
@@ -40,8 +41,18 @@ fn account_unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(RefusalCode::AccountSelectionUnavailable, message.into())
 }
 
-fn store_unavailable(error: impl std::fmt::Display) -> Refusal {
-    account_unavailable(format!("route-state store: {error}"))
+fn store_unavailable(error: impl Into<StoreFailure>) -> Refusal {
+    let failure: StoreFailure = error.into();
+    failure.account_refusal(|failure| format!("route-state store: {failure}"))
+}
+
+/// A refusal of the shared account context, under the code that account
+/// requests have for it.
+fn context_unavailable(refusal: Refusal) -> Refusal {
+    Refusal {
+        code: RefusalCode::AccountSelectionUnavailable,
+        ..refusal
+    }
 }
 
 fn internal_unavailable(error: impl std::fmt::Display) -> Refusal {
@@ -775,8 +786,7 @@ fn account_for_inner(
             .broca_credentials
             .lock()
             .is_ok_and(|credentials| credentials.awaiting_first_catalog());
-        let mut ctx = account_ctx(deps, flags, &policy)
-            .map_err(|refusal| account_unavailable(refusal.message))?;
+        let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
         withhold_credit(&mut ctx, deps, consumer.as_deref());
         if let (Some(bound), Some(classes)) = (&bound_model, &ctx.classes) {
             let provider = account_selection::normalize(&request.provider);
@@ -973,7 +983,7 @@ impl striatum_store::AccountCommandError for AdmissionError {
 impl AdmissionRecord {
     pub(crate) fn finish(
         &self,
-        tx: &striatum_store::AccountTx<'_>,
+        tx: &crate::account_state::AccountCommand<'_>,
         reply: OpReply,
         now: i64,
         classes: Option<&account_selection::ClassContext>,
@@ -1110,7 +1120,7 @@ fn continue_account(
     let flags = config.account_flags();
     let policy = config.allocator_policy("");
     checking("account_context");
-    let mut ctx = account_ctx(deps, flags, &policy).map_err(|r| account_unavailable(r.message))?;
+    let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
     withhold_credit(
         &mut ctx,
         deps,
@@ -1143,8 +1153,9 @@ fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal>
             "this admission_id was already used with a different body",
         ));
     }
-    serde_json::from_str(&first.answer_json)
-        .map_err(|error| store_unavailable(format!("stored admission answer undecodable: {error}")))
+    serde_json::from_str(&first.answer_json).map_err(|error| {
+        store_unavailable(StoreFailure::from(error).within("stored admission answer undecodable"))
+    })
 }
 
 fn replay_admission(

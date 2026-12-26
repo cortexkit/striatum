@@ -7,9 +7,10 @@ use std::time::Instant;
 
 const MAX_BATCH: usize = 32;
 
-/// Error text a module command returns when SQL changed a different number of
-/// rows than its working state expected. The writer then rolls the whole batch
-/// back, reloads the state and runs the batch once more (see `write_batch`).
+/// How the text of an error of kind [`StoreErrorKind::Diverged`] starts. A
+/// module command returns one when SQL changed a different number of rows than
+/// its working state expected. The writer then rolls the whole batch back,
+/// reloads the state and runs the batch once more (see `write_batch`).
 pub const STATE_DIVERGED: &str = "account state diverged from SQL";
 
 /// How a batch ended.
@@ -20,7 +21,7 @@ enum BatchOutcome {
     Barrier,
     /// A command found the working state disagreeing with SQL. Every command
     /// in the batch was rolled back and the working state dropped.
-    Diverged(String),
+    Diverged(RouteStateStoreError),
 }
 
 impl AccountTx<'_> {
@@ -35,8 +36,8 @@ impl AccountTx<'_> {
     pub(crate) fn command_sql<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, cortexkit_store::StoreError> {
-        f(self.conn).map_err(|error| cortexkit_store::StoreError::Backend(error.to_string()))
+    ) -> Result<T, connection_store::ConnectionError> {
+        f(self.conn).map_err(connection_store::ConnectionError::from_sqlite)
     }
 
     pub(crate) fn command_scope<T>(
@@ -109,9 +110,9 @@ fn write_batch(
     // command decides on rows older than the ones it writes over.
     if let Err(error) = writer.reload_if_moved(conn) {
         transaction.rollback()?;
-        return Ok(BatchOutcome::Diverged(format!(
-            "reload account state: {error}"
-        )));
+        return Ok(BatchOutcome::Diverged(
+            err(error).within("reload account state"),
+        ));
     }
     writer.begin_batch();
     let state = &mut writer.working;
@@ -146,10 +147,10 @@ fn write_batch(
             // commands before it in this batch computed from the same state,
             // so their replies may be stale too: undo the whole batch and drop
             // the state. The caller reloads it and runs the batch again.
-            if error.to_string().contains(STATE_DIVERGED) {
+            if error.kind == StoreErrorKind::Diverged {
                 *state = None;
                 transaction.rollback()?;
-                return Ok(BatchOutcome::Diverged(error.to_string()));
+                return Ok(BatchOutcome::Diverged(err(error)));
             }
             // A full rollback requested by a SQLite trigger, disk-full and
             // I/O failures can destroy the
@@ -182,12 +183,12 @@ fn run_batch(
     batch: &mut [Queued],
     state: &mut crate::account_state::WriterAccountState,
     #[cfg(any(test, feature = "test-support"))] transactions: &AtomicU64,
-) -> Result<bool, String> {
+) -> RouteStateResult<bool> {
     let mut attempts = 0;
     loop {
         attempts += 1;
         if let Err(error) = state.refresh(conn) {
-            return Err(format!("load account state: {error}"));
+            return Err(err(error).within("load account state"));
         }
         let rollbacks = connection_store::rollbacks_on_this_thread();
         let outcome = write_batch(
@@ -214,7 +215,7 @@ fn run_batch(
                 let rolled_back = conn.is_autocommit()
                     && connection_store::rollbacks_on_this_thread() != rollbacks;
                 state.batch_failed(rolled_back);
-                return Err(error.to_string());
+                return Err(err(error));
             }
         }
     }
@@ -299,7 +300,7 @@ trait Command: Send {
         tx: &AccountTx<'_>,
         state: Option<&mut (dyn crate::AccountWorkingState + 'static)>,
     ) -> RouteStateResult<()>;
-    fn publish(self: Box<Self>, failure: Option<&str>, timing: ReplyTiming);
+    fn publish(self: Box<Self>, failure: Option<&RouteStateStoreError>, timing: ReplyTiming);
 }
 
 /// A command's error may carry a domain refusal without losing its type.
@@ -342,6 +343,7 @@ where
         let status = result.as_ref().map(|_| ()).map_err(|error| {
             error
                 .store_error()
+                .cloned()
                 .map(err)
                 .unwrap_or_else(|| err("account command refused"))
         });
@@ -349,10 +351,14 @@ where
         status
     }
 
-    fn publish(self: Box<Self>, failure: Option<&str>, timing: ReplyTiming) {
+    fn publish(self: Box<Self>, failure: Option<&RouteStateStoreError>, timing: ReplyTiming) {
         *self.timing.lock().unwrap() = timing;
         let result = match failure {
-            Some(error) => Err(err(format!("store_error: {error}; retry the operation")).into()),
+            Some(error) => Err(RouteStateStoreError::new(
+                error.kind,
+                format!("store_error: {}; retry the operation", error.text),
+            )
+            .into()),
             None => self.result.expect("committed command has a result"),
         };
         // A caller may have disconnected after COMMIT. Its durable idempotency
@@ -390,19 +396,15 @@ pub struct AccountReply<T, E = RouteStateStoreError>(
 );
 
 impl<T> AccountReply<T> {
-    /// [`Self::wait`], giving up after `bound` with
-    /// [`crate::ACCOUNT_STATE_LOAD_PENDING`]; the queued command still runs.
+    /// [`Self::wait`], giving up after `bound` with an error of kind
+    /// [`StoreErrorKind::Loading`]; the queued command still runs.
     pub(crate) fn wait_load(self, bound: std::time::Duration) -> RouteStateResult<T> {
         match self.0.recv_timeout(bound) {
             Ok(result) => {
                 self.1.lock().unwrap().record();
                 result
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(err(format!(
-                "{} {}ms; retry the operation",
-                crate::ACCOUNT_STATE_LOAD_PENDING,
-                bound.as_millis()
-            ))),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(crate::account_state::still_loading(bound)),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
         }
     }
@@ -507,7 +509,7 @@ impl AccountWriter {
                             // only: its callers get the error, the writer keeps
                             // running, and the next batch loads again. Exiting
                             // here would turn one bad read into a restart loop.
-                            let result: Result<bool, String> = store
+                            let result: RouteStateResult<bool> = store
                                 .with_conn(|conn| {
                                     // SQLite recompiles cached statements once after
                                     // attachment. Only the retention steps that check
@@ -536,7 +538,7 @@ impl AccountWriter {
                                         ))
                                     })
                                 })
-                                .unwrap_or_else(|error| Err(error.to_string()));
+                                .unwrap_or_else(|error| Err(err(error)));
                             let after = SqliteRouteStateStore::thread_stage_timing();
                             let timing = StoreStageTiming {
                                 writer_queue_ns: after.writer_queue_ns - before.writer_queue_ns,
@@ -562,10 +564,10 @@ impl AccountWriter {
                             }
                             let failure = result.err();
                             if let Some(failure) = &failure {
-                                store.note_failed_write(StorageFault::in_text(failure), failure);
+                                store.note_failed_write(failure.kind, &failure.text);
                             }
                             for queued in batch {
-                                queued.command.publish(failure.as_deref(), timing);
+                                queued.command.publish(failure.as_ref(), timing);
                             }
                         }
                         Ok(())
@@ -577,7 +579,7 @@ impl AccountWriter {
                 thread_dead.store(true, Ordering::Release);
                 if !matches!(result, Ok(Ok(()))) {
                     if let Some(bridge) = exit_bridge.get() {
-                        bridge.failed("account writer stopped");
+                        bridge.failed(&err("account writer stopped"));
                     }
                     thread_exit();
                 }
@@ -702,11 +704,8 @@ impl SqliteRouteStateStore {
         // publication get the error instead of waiting forever. A load still
         // running is not a failure: it publishes when it ends.
         if let (Err(error), Some(bridge)) = (&result, self.account_state.get()) {
-            if !error
-                .to_string()
-                .contains(crate::ACCOUNT_STATE_LOAD_PENDING)
-            {
-                bridge.failed(&error.to_string());
+            if error.kind != StoreErrorKind::Loading {
+                bridge.failed(&err(error.clone()));
             }
         }
         result

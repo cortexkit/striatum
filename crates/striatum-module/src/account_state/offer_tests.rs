@@ -329,9 +329,9 @@ fn offer_use_rollback_publishes_neither_succession_nor_started_reservation() {
     .unwrap();
     let failed: RouteStateResult<()> = run(&store, T + 2, |tx| {
         tx.use_continuation("decision-b", T + 2)?;
-        Err(RouteStateStoreError("abort after use".into()))
+        Err(RouteStateStoreError::other("abort after use"))
     });
-    assert!(failed.unwrap_err().0.contains("abort after use"));
+    assert!(failed.unwrap_err().text.contains("abort after use"));
     counts(&store, &owner, T + 2, [1, 1, 0]);
     run(&store, T + 3, |tx| tx.use_continuation("decision-b", T + 3)).unwrap();
     counts(&store, &owner, T + 3, [0, 1, 0]);

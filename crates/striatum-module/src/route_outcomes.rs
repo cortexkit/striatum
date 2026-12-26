@@ -2,6 +2,7 @@
 //! These handlers translate caller evidence into durable route and account state.
 
 use super::*;
+use crate::storage_answers::StoreFailure;
 
 pub(super) fn record_cooldown_update(
     store: &striatum_store::SqliteRouteStateStore,
@@ -74,8 +75,9 @@ pub(super) fn record_cooldown_update(
         let provider_key = derive_provider_key(&params.route_key)
             .or_else(|| derive_provider_key(&params.capacity_key))
             .ok_or_else(|| {
-                striatum_core::RouteStateStoreError(
-                    "provider-wide cooldown has no canonical provider key".into(),
+                striatum_core::RouteStateStoreError::new(
+                    striatum_core::StoreErrorKind::RefusedInput,
+                    "provider-wide cooldown has no canonical provider key",
                 )
             })?;
         return crate::account_writer::record_provider_cooldown(
@@ -341,14 +343,15 @@ pub(super) async fn handle_set_decision_outcome(
         quota.as_ref(),
         Some(config),
     ) {
-        return send_route_error(
+        return send_route_error_body(
             writer,
             ver,
             channel,
             epoch,
             corr,
-            "store_error",
-            &format!("set_decision_outcome: provider reset fence: {error}"),
+            error
+                .within("set_decision_outcome: provider reset fence")
+                .body(),
         )
         .await;
     }
@@ -364,14 +367,15 @@ pub(super) async fn handle_set_decision_outcome(
     {
         if let Err(e) = credential_fences::record(store, broca_credentials, refusal, observed_at_ms)
         {
-            return send_route_error(
+            return send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("set_decision_outcome: credential entitlement fence: {e}"),
+                StoreFailure::from(e)
+                    .within("set_decision_outcome: credential entitlement fence")
+                    .body(),
             )
             .await;
         }
@@ -482,14 +486,15 @@ pub(super) async fn handle_set_decision_outcome(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    return send_route_error(
+                    return send_route_error_body(
                         writer,
                         ver,
                         channel,
                         epoch,
                         corr,
-                        "store_error",
-                        &format!("set_decision_outcome: reading decision: {e}"),
+                        StoreFailure::from(e)
+                            .within("set_decision_outcome: reading decision")
+                            .body(),
                     )
                     .await
                 }
@@ -567,14 +572,13 @@ pub(super) async fn handle_set_decision_outcome(
     ) {
         Ok(()) => send_ok(writer, ver, channel, epoch, corr).await,
         Err(e) => {
-            send_route_error(
+            send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("set_decision_outcome: {e}"),
+                StoreFailure::from(e).within("set_decision_outcome").body(),
             )
             .await
         }
@@ -595,7 +599,7 @@ pub(super) fn record_provider_reset_fence(
     now: i64,
     quota: Option<&account_quota::AccountQuotaState>,
     config: Option<&config_overrides::LiveConfig>,
-) -> Result<(), String> {
+) -> Result<(), StoreFailure> {
     if *outcome == RouteOutcome::Completed {
         return Ok(());
     }
@@ -620,10 +624,7 @@ pub(super) fn record_provider_reset_fence(
         // a new typed quota refusal. Never resurrect a wall from that date.
         _ => return Ok(()),
     };
-    let Some(decision) = store
-        .get_decision_by_id(decision_id)
-        .map_err(|e| e.to_string())?
-    else {
+    let Some(decision) = store.get_decision_by_id(decision_id)? else {
         return Ok(());
     };
     let (Some(provider_id), Some(model)) =
@@ -632,15 +633,14 @@ pub(super) fn record_provider_reset_fence(
         return Ok(());
     };
     let frozen = store
-        .decision_provider_identity(decision_id)
-        .map_err(|e| e.to_string())?
+        .decision_provider_identity(decision_id)?
         .and_then(|identity| identity.credential_id);
     let credential = if let Some(frozen) = frozen {
         frozen
     } else if let Some(reported) = provider.credential_id.as_deref() {
         // Without a frozen identity, accept only a listed credential that serves
         // the decision's model. Provider account aliases are not credential ids.
-        let facts = store.get_facts().map_err(|e| e.to_string())?;
+        let facts = store.get_facts()?;
         let catalog = facts.iter().collect();
         let Some(fact) = facts
             .iter()
@@ -648,7 +648,7 @@ pub(super) fn record_provider_reset_fence(
         else {
             return Ok(());
         };
-        let credentials = credentials.lock().map_err(|e| e.to_string())?;
+        let credentials = credentials.lock()?;
         if !credentials.listed_credentials().iter().any(|row| {
             row.id == reported
                 && broca_credentials::credential_serves_fact(row, fact, &catalog, &credentials)
@@ -700,7 +700,7 @@ pub(super) fn record_provider_reset_fence(
     } else {
         crate::account_writer::record_account_route_fence(store, &fence)
     }
-    .map_err(|e| e.to_string())
+    .map_err(StoreFailure::from)
 }
 
 pub(super) async fn handle_record_usage(
@@ -761,7 +761,7 @@ pub(super) async fn handle_record_usage(
             match sample {
                 Some(sample) => store
                     .record_speed_sample_delivery(&sample)
-                    .map_err(|e| e.to_string()),
+                    .map_err(StoreFailure::from),
                 None => Ok(false),
             }
         });
@@ -784,14 +784,13 @@ pub(super) async fn handle_record_usage(
             send(writer, response).await
         }
         Err(error) => {
-            send_route_error(
+            send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("record_usage: {error}"),
+                error.within("record_usage").body(),
             )
             .await
         }
@@ -897,14 +896,13 @@ pub(super) async fn handle_record_cooldown(
     match recorded {
         Ok(()) => send_ok(writer, ver, channel, epoch, corr).await,
         Err(e) => {
-            send_route_error(
+            send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("record_cooldown: {e}"),
+                StoreFailure::from(e).within("record_cooldown").body(),
             )
             .await
         }

@@ -135,6 +135,6 @@ impl RequestDecision {
 #[cfg(test)]
 impl RequestDecision {
     pub(crate) fn failed_for_test(error: &str) -> Self {
-        Self(Err(RouteStateStoreError(error.into())))
+        Self(Err(RouteStateStoreError::other(error)))
     }
 }

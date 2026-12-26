@@ -39,7 +39,7 @@ impl World {
                 .expect("the billing refusal must still hold its probe clock");
             tx.repair_pool_billing_listing(&wall, Some("pool-fixture-listing"), now)?;
             let keys = [PoolKey::new(&credential, Some(&account), "active")];
-            tx.pool_acquire(&PoolAcquire {
+            tx.sql_for_test().pool_acquire(&PoolAcquire {
                 provider: POOL_PROVIDER,
                 session_id: &owned_session,
                 keys: &keys,
@@ -67,7 +67,7 @@ impl World {
         self.witness("pool_lease_claim");
         let serving_credential = lease.credential_id.clone();
         self.command("pool/typed serving success", move |tx| {
-            tx.heal_serving_fences(
+            tx.sql_for_test().heal_serving_fences(
                 POOL_PROVIDER,
                 &serving_account,
                 &serving_credential,
@@ -107,7 +107,7 @@ impl World {
         let owned_session = session.clone();
         let outcome = self.command("pool/acquire after rate-limit expiry", move |tx| {
             let keys = [PoolKey::new(&credential, Some(&account), "active")];
-            tx.pool_acquire(&PoolAcquire {
+            tx.sql_for_test().pool_acquire(&PoolAcquire {
                 provider: POOL_PROVIDER,
                 session_id: &owned_session,
                 keys: &keys,

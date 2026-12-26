@@ -624,7 +624,7 @@ fn inflight_batch_sees_prior_commands_and_publishes_only_after_commit() {
             let _clock = crate::InjectedClock::set(T as u64);
             let mut tx = AccountCommand::new(sql, state);
             insert(&mut tx, &row("rolled-back", T))?;
-            Err(RouteStateStoreError("forced savepoint failure".into()))
+            Err(RouteStateStoreError::other("forced savepoint failure"))
         })
         .unwrap();
     let mut commands = Vec::new();

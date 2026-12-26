@@ -35,7 +35,7 @@ pub struct PoolAcquire<'a> {
 /// reading shows room again): kind, origin key and the evidence it was
 /// recovered from. Acquisition skips only a clock that still holds that
 /// evidence, so a recovery read from an older state cannot lift a block
-/// renewed since, including on a run again after `STATE_DIVERGED`.
+/// renewed since, including on a run again after a divergence.
 pub type RecoveredOrigin = (String, String, String);
 
 /// A granted lease.
@@ -505,7 +505,7 @@ impl crate::AccountTx<'_> {
         crate::fence_rechecks::sync_on(self, now_ms)?;
         let state = self
             .working_blocks()
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.0.into()))?;
+            .map_err(crate::storage_fault::carried)?;
         match state {
             Some(state) => Ok(key_states_from(
                 provider,
@@ -530,11 +530,11 @@ impl crate::AccountTx<'_> {
     /// that no other source row needs a clock; none of its writes names
     /// them. So before deciding, check that SQL holds each provider's block
     /// rows exactly as the state does (`BlockState::check_provider_rows`); a
-    /// difference raises `STATE_DIVERGED`, and the batch runs again on a
+    /// difference raises `StoreErrorKind::Diverged`, and the batch runs again on a
     /// fresh load. Without a state SQL decided.
     fn check_lease_inputs(&self, providers: &[&str]) -> rusqlite::Result<()> {
         self.check_decision_inputs(providers)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.0.into()))
+            .map_err(crate::storage_fault::carried)
     }
 
     /// The stored, uncleared clocks: from the working state, or SQL
@@ -542,7 +542,7 @@ impl crate::AccountTx<'_> {
     fn clock_rechecks_on(&self) -> rusqlite::Result<Vec<crate::FenceRecheck>> {
         match self
             .working_blocks()
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.0.into()))?
+            .map_err(crate::storage_fault::carried)?
         {
             Some(state) => Ok(state.clock_rechecks()),
             None => crate::fence_rechecks::read(self.conn),

@@ -442,8 +442,7 @@ impl SqliteRouteStateStore {
         decision_id: &str,
         identity: &striatum_core::route_state_store::ProviderOutcome,
     ) -> RouteStateResult<()> {
-        let json =
-            serde_json::to_string(identity).map_err(|e| RouteStateStoreError(e.to_string()))?;
+        let json = serde_json::to_string(identity).map_err(err)?;
         self.store
             .with_conn(|c: &Connection| {
                 c.execute(
@@ -471,7 +470,7 @@ impl SqliteRouteStateStore {
             })
             .map_err(err)?
             .flatten();
-        json.map(|raw| serde_json::from_str(&raw).map_err(|e| RouteStateStoreError(e.to_string())))
+        json.map(|raw| serde_json::from_str(&raw).map_err(err))
             .transpose()
     }
 

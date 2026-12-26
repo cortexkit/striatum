@@ -12,6 +12,7 @@ use cortexkit_role_routing::{errors::Refusal, ops};
 use serde_json::Value;
 use subc_protocol::ErrorBody;
 
+use crate::storage_answers::StoreFailure;
 use crate::{account_selection, diagnostics_findings, routing_v1};
 use routing_v1::{Caller, Deps};
 
@@ -222,10 +223,7 @@ fn foreign_decision(
     match selected {
         Ok(true) => None,
         Ok(false) => Some(error_body(Refusal::unknown_decision())),
-        Err(error) => Some(ErrorBody::new(
-            "store_error",
-            format!("{operation}: {error}"),
-        )),
+        Err(error) => Some(StoreFailure::from(error).within(operation).body()),
     }
 }
 

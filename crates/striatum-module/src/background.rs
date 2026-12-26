@@ -1,6 +1,7 @@
 //! Startup and supervision of the long-lived tasks owned by a serving connection.
 
 use crate::clock_watch::ClockWatch;
+use crate::storage_answers::StoreFailure;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -188,7 +189,8 @@ pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError
     })
     .await
     .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
-    .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))
+    .map_err(|error| StoreFailure::from(error).within("restore Fusiform catalog cursor"))
+    .map_err(ModuleError::Store)
 }
 
 pub(super) async fn start(

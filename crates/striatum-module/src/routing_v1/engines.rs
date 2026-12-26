@@ -17,6 +17,7 @@ use striatum_store::{
 };
 
 use super::{store_refusal, Caller, Deps};
+use crate::storage_answers::StoreFailure;
 
 #[path = "media_ranking.rs"]
 mod ranking;
@@ -1041,7 +1042,7 @@ fn measurement_refusal(mut refusal: Refusal) -> Refusal {
     refusal
 }
 
-fn measurement_store_refusal(error: impl std::fmt::Display) -> Refusal {
+fn measurement_store_refusal(error: impl Into<StoreFailure>) -> Refusal {
     let mut refusal = store_refusal(error);
     refusal.message = "Routing couldn't store this engine measurement just now. Nothing was recorded; send it again.".into();
     refusal

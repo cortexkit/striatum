@@ -147,7 +147,7 @@ fn failed_initial_load_never_publishes_or_allows_serving() {
     let (_scratch, store) = fixture("state-startup-failure");
     let owner = Arc::new(StateOwner::default());
     *owner.load_hook.lock().unwrap() = Some(Box::new(|| {
-        Err(RouteStateStoreError("forced load failure".into()))
+        Err(RouteStateStoreError::other("forced load failure"))
     }));
     assert!(store.install_account_state_bridge(owner.clone()).is_err());
     assert!(owner.published.read().unwrap().is_none());
@@ -218,16 +218,13 @@ fn a_stalled_first_load_answers_a_request_within_the_bound() {
     let answer = answer
         .recv_timeout(Duration::from_secs(5))
         .expect("the request is answered while the first load still runs");
-    let error = answer.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = answer.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     resume.send(()).unwrap();
     // The installer waits within the same bound: it may have answered that
     // the load is still running before the load was resumed.
     if let Err(error) = loader.join().unwrap() {
-        assert!(
-            error.to_string().contains(super::FIRST_LOAD_PENDING),
-            "{error}"
-        );
+        assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     }
     request.join().unwrap();
     super::FIRST_LOAD_WAIT_FOR_TEST.store(5_000, Ordering::Relaxed);
@@ -252,7 +249,7 @@ fn a_stalled_load_answers_its_installer_and_its_retry_within_the_bound() {
     let first = std::sync::atomic::AtomicBool::new(true);
     *owner.load_hook.lock().unwrap() = Some(Box::new(move || {
         if first.swap(false, Ordering::Relaxed) {
-            return Err(RouteStateStoreError("first load failed".into()));
+            return Err(RouteStateStoreError::other("first load failed"));
         }
         let _ = paused.lock().unwrap().recv();
         Ok(())
@@ -276,15 +273,15 @@ fn a_stalled_load_answers_its_installer_and_its_retry_within_the_bound() {
         .contains("first load failed"));
     let retrying = store.clone();
     let retried = bounded("the retry", Box::new(move || super::initialize(&retrying)));
-    let error = retried.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = retried.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     let asking = store.clone();
     let asked = bounded(
         "a reader during the retry",
         Box::new(move || super::initialize(&asking)),
     );
-    let error = asked.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = asked.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     resume.send(()).unwrap();
     let ready = store.clone();
     bounded(
@@ -395,7 +392,7 @@ fn command_rollback_restores_the_working_copy_for_its_batch_sibling() {
         .enqueue_account_state_command::<()>(AccountCommandKind::Admit, |tx, state| {
             let mut tx = AccountCommand::new(tx, state);
             tx.salt(1, || "rolled-back".into())?;
-            Err(RouteStateStoreError("forced command failure".into()))
+            Err(RouteStateStoreError::other("forced command failure"))
         })
         .unwrap();
     let sibling = store
@@ -624,7 +621,7 @@ fn generated_salt_sequences_match_sql_replies_and_round_trip() {
                 }
                 let salt = tx.salt(step, || format!("salt-{seed}-{step}"))?;
                 if op == 1 {
-                    return Err(RouteStateStoreError("generated rollback".into()));
+                    return Err(RouteStateStoreError::other("generated rollback"));
                 }
                 Ok(Some(salt))
             };
@@ -695,7 +692,7 @@ fn a_failed_load_is_retried_by_the_next_command_instead_of_stopping_the_writer()
     *owner.load_hook.lock().unwrap() = Some(Box::new(move || {
         if remaining.load(Ordering::Relaxed) > 0 {
             remaining.fetch_sub(1, Ordering::Relaxed);
-            return Err(RouteStateStoreError("transient load failure".into()));
+            return Err(RouteStateStoreError::other("transient load failure"));
         }
         Ok(())
     }));
@@ -740,7 +737,6 @@ fn state_blind_source_offenders(
     path: &std::path::Path,
     text: &str,
     forbidden: &[&str],
-    command_only: &[&str],
 ) -> Vec<String> {
     // Only this exact first-line inner gate excludes the whole file from a
     // production build. Mixed, feature-only and outer gates still get scanned.
@@ -753,20 +749,14 @@ fn state_blind_source_offenders(
             offenders.push(format!("{}: {name}", path.display()));
         }
     }
-    for &name in command_only {
-        if text.contains(name) && !tests && !path.ends_with("src/account_state.rs") {
-            offenders.push(format!("{}: {name}", path.display()));
-        }
-    }
     offenders
 }
 
 #[test]
 fn state_blind_source_scan_honors_only_the_exact_whole_file_test_gate() {
     let path = std::path::Path::new("src/production_plant.rs");
-    let calls = "tx.v1_commit_report(); tx.set_admission_lifecycle(); tx.admission_in_states();";
+    let calls = "store.v1_commit_report();";
     let forbidden = [".v1_commit_report("];
-    let command_only = [".set_admission_lifecycle(", ".admission_in_states("];
     for prefix in [
         "",
         "#![cfg(any(test, feature = \"x\"))]\n",
@@ -775,18 +765,15 @@ fn state_blind_source_scan_honors_only_the_exact_whole_file_test_gate() {
     ] {
         let source = format!("{prefix}{calls}");
         assert_eq!(
-            state_blind_source_offenders(path, &source, &forbidden, &command_only).len(),
-            3,
+            state_blind_source_offenders(path, &source, &forbidden).len(),
+            1,
             "runtime-capable or ungated source is still scanned: {prefix:?}"
         );
     }
-    assert!(state_blind_source_offenders(
-        path,
-        &format!("#![cfg(test)]\n{calls}"),
-        &forbidden,
-        &command_only,
-    )
-    .is_empty());
+    assert!(
+        state_blind_source_offenders(path, &format!("#![cfg(test)]\n{calls}"), &forbidden)
+            .is_empty()
+    );
 }
 
 /// Once the module's state is installed, the store-level writers that change
@@ -817,22 +804,14 @@ fn state_blind_admission_writers_refuse_once_state_is_installed() {
         )
         .is_err());
 
-    // Source check: no module code reaches them by name. The raw SQL writers
-    // that persist the state's own decisions are called only from the module
-    // command type in account_state.rs, which keeps the state in step.
+    // Source check: no module code reaches them by name. The writers on a
+    // command's transaction need no such check, because a command keeps its
+    // transaction private.
     let forbidden = [
         "store.prune_account_admissions(",
         "store.prune_account_affinities(",
         "store.prune_account_continuations(",
         ".v1_commit_report(",
-    ];
-    let command_only = [
-        ".release_admission_probes(",
-        ".set_admission_lifecycle(",
-        ".set_affinity_lease_end(",
-        ".admission_in_states(",
-        ".settle_continuation_offer(",
-        "_returning(",
     ];
     let mut pending = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut offenders = Vec::new();
@@ -843,12 +822,7 @@ fn state_blind_admission_writers_refuse_once_state_is_installed() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                offenders.extend(state_blind_source_offenders(
-                    &path,
-                    &text,
-                    &forbidden,
-                    &command_only,
-                ));
+                offenders.extend(state_blind_source_offenders(&path, &text, &forbidden));
             }
         }
     }
@@ -871,7 +845,7 @@ fn concurrent_retries_after_a_failed_load_share_one_reload() {
         counted.fetch_add(1, Ordering::Relaxed);
         // Long enough for every caller below to arrive while it runs.
         std::thread::sleep(Duration::from_millis(300));
-        Err(RouteStateStoreError("load keeps failing".into()))
+        Err(RouteStateStoreError::other("load keeps failing"))
     }));
     assert!(store.install_account_state_bridge(owner).is_err());
     let initial = loads.load(Ordering::Relaxed);

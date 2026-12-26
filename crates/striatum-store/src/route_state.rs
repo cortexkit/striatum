@@ -727,7 +727,7 @@ impl crate::AccountTx<'_> {
             let Some((provider, model, _variant)) = identity else { return Ok(None); };
             let capacity = striatum_core::make_capacity_key(&provider, &model);
             let base = route_key == capacity;
-            let state=self.current_blocks().map_err(fence_rechecks::command_error)?;
+            let state=self.current_blocks().map_err(storage_fault::carried)?;
             let routes=state.route_cooldowns_for_clear(&route_key,base,&capacity);
             let account_fences=state.route_fences_for_clear(&provider,&model);
             let at=now_ms();
@@ -780,9 +780,7 @@ impl crate::AccountTx<'_> {
         );
         self.command_sql(|c: &Connection| {
             let tx = c;
-            let state = self
-                .current_blocks()
-                .map_err(fence_rechecks::command_error)?;
+            let state = self.current_blocks().map_err(storage_fault::carried)?;
             state.check_source(
                 tx,
                 "credential",
@@ -942,15 +940,17 @@ impl crate::AccountTx<'_> {
             return Ok(());
         }
         let provider_key = derive_provider_key(provider_key)
-            .ok_or_else(|| err("provider cooldown write has no canonical provider key"))?
+            .ok_or_else(|| refused("provider cooldown write has no canonical provider key"))?
             .to_owned();
         let route_provider = derive_provider_key(route_key)
-            .ok_or_else(|| err("provider cooldown route has no canonical provider key"))?
+            .ok_or_else(|| refused("provider cooldown route has no canonical provider key"))?
             .to_owned();
         if route_provider != provider_key
             || derive_provider_key(capacity_key) != Some(provider_key.as_str())
         {
-            return Err(err("provider cooldown route/provider keys do not match"));
+            return Err(refused(
+                "provider cooldown route/provider keys do not match",
+            ));
         }
         self.command_sql(|c: &Connection| {
                 // The store connection mutex serializes this transaction with
@@ -1119,7 +1119,7 @@ impl crate::AccountTx<'_> {
             return Ok(());
         }
         let provider_key = derive_provider_key(route_key)
-            .ok_or_else(|| err("route state update has no canonical provider key"))?
+            .ok_or_else(|| refused("route state update has no canonical provider key"))?
             .to_owned();
         self.command_sql(|c: &Connection| {
                 // Read-modify-write under one transaction so counter increments,
@@ -1362,7 +1362,7 @@ impl crate::AccountTx<'_> {
                         .last_error
                         .clone()
                         .unwrap_or_else(|| update.outcome.as_str().to_string());
-                    let scope=self.current_blocks().map_err(fence_rechecks::command_error)?;
+                    let scope=self.current_blocks().map_err(storage_fault::carried)?;
                     let prior_class=scope.block("route",&serde_json::json!([route_key]).to_string()).filter(|row|row.source_present).and_then(|row|row.wall_class.clone());
                     let changed=tx.execute(
                         "INSERT INTO model_route_state (
@@ -1456,7 +1456,7 @@ impl crate::AccountTx<'_> {
                         tx.execute("UPDATE block SET scope_error=?2,observed_at=CASE WHEN ?3 THEN ?4 ELSE observed_at END
                             WHERE kind='route' AND is_origin=1 AND source_present=1 AND origin_key=json_array(?1)",
                             params![route_key,surfaced_error,existing.as_ref().is_some_and(|state|state.4.is_none()),update.observed_at_ms])?;
-                        let scope=self.current_blocks().map_err(fence_rechecks::command_error)?;
+                        let scope=self.current_blocks().map_err(storage_fault::carried)?;
                         let key=serde_json::json!([route_key]).to_string();
                         let held=scope.block("route",&key).filter(|row|row.source_present).or_else(||scope.block("failure",&key).filter(|row|row.source_present));
                         if let Some(row)=block_storage::failure_source(tx,block_storage::FailureSource {

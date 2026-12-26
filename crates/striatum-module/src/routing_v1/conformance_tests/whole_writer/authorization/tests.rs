@@ -300,21 +300,21 @@ impl World {
             let (d, c) = (decision.to_owned(), credential.clone());
             assert!(
                 self.command("authorization/exact report matches", move |tx| {
-                    tx.probe_report_matches(&d, Some(&c), false)
+                    tx.sql_for_test().probe_report_matches(&d, Some(&c), false)
                 })
             );
             let (d, c) = (decision.to_owned(), format!("not-{credential}"));
             assert!(
                 !self.command(
                     "authorization/another report credential is refused",
-                    move |tx| { tx.probe_report_matches(&d, Some(&c), false) }
+                    move |tx| { tx.sql_for_test().probe_report_matches(&d, Some(&c), false) }
                 ),
                 "a report with another credential matched the selected probe"
             );
             let (d, c) = (decision.to_owned(), credential.clone());
             assert!(
                 !self.command("authorization/preserved report cannot settle", move |tx| {
-                    tx.probe_report_matches(&d, Some(&c), true)
+                    tx.sql_for_test().probe_report_matches(&d, Some(&c), true)
                 }),
                 "a preserved report was allowed to settle a probe"
             );

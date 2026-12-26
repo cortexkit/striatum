@@ -22,9 +22,53 @@ pub(super) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub(super) fn err(e: impl std::fmt::Display) -> RouteStateStoreError {
-    RouteStateStoreError(e.to_string())
+/// `error` as the store's own error, with the kind that its type tells.
+pub(super) fn err(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> RouteStateStoreError {
+    let error = error.into();
+    RouteStateStoreError::new(crate::storage_fault::kind_of(&*error), error.to_string())
 }
+
+/// A value from the caller that the store can't keep.
+pub(super) fn refused(text: &str) -> RouteStateStoreError {
+    RouteStateStoreError::new(StoreErrorKind::RefusedInput, text)
+}
+
+/// An error of the shared store library with its kind. The library turns most
+/// SQLite errors into text on their way through, so the kind is taken before.
+#[derive(Debug)]
+pub(crate) struct ConnectionError {
+    pub(crate) kind: StoreErrorKind,
+    error: cortexkit_store::StoreError,
+}
+
+impl ConnectionError {
+    /// `sqlite` is the kind of the error that the caller's SQL ended with. The
+    /// library can also fail without running it.
+    fn new(sqlite: Option<StoreErrorKind>, error: cortexkit_store::StoreError) -> Self {
+        Self {
+            kind: sqlite.unwrap_or_else(|| crate::storage_fault::kind_of(&error)),
+            error,
+        }
+    }
+
+    /// For SQL on a connection that is already at hand.
+    pub(crate) fn from_sqlite(error: rusqlite::Error) -> Self {
+        Self {
+            kind: crate::storage_fault::kind_of(&error),
+            error: cortexkit_store::StoreError::Backend(error.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectionError {}
 
 #[cfg(any(test, feature = "test-support"))]
 const ACCOUNT_COPY_BLOCK_TABLES: [&str; 10] = [
@@ -39,6 +83,14 @@ const ACCOUNT_COPY_BLOCK_TABLES: [&str; 10] = [
     "model_retired_block",
     "model_retired_event",
 ];
+
+/// The kind of the error that a caller's SQL ended with, if it failed.
+fn sqlite_kind<T>(result: &rusqlite::Result<T>) -> Option<StoreErrorKind> {
+    result
+        .as_ref()
+        .err()
+        .map(|error| crate::storage_fault::kind_of(error))
+}
 
 // Durable stores keep the shared library's lease and pooled reads unchanged.
 // A projection needs neither a lease file nor a migration/seed pass.
@@ -379,10 +431,11 @@ impl ConnectionStore {
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, cortexkit_store::StoreError> {
+    ) -> Result<T, ConnectionError> {
         let caller = std::panic::Location::caller();
         let queued = std::time::Instant::now();
         let held = std::cell::Cell::new(std::time::Duration::ZERO);
+        let failed = std::cell::Cell::new(None);
         let measured = |conn: &Connection| {
             let queue = queued.elapsed().as_nanos() as u64;
             self.metrics.acquisitions.fetch_add(1, Ordering::Relaxed);
@@ -390,6 +443,7 @@ impl ConnectionStore {
             let start = std::time::Instant::now();
             let commit_before = COMMIT_NS.with(|n| n.get());
             let result = f(conn);
+            failed.set(sqlite_kind(&result));
             finish_commit_timing();
             let commit = COMMIT_NS.with(|n| n.get()) - commit_before;
             let elapsed = start.elapsed();
@@ -420,9 +474,10 @@ impl ConnectionStore {
                 measured(&connection.lock().unwrap_or_else(|error| error.into_inner()))
                     .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string()))
             }
-        };
+        }
+        .map_err(|error| ConnectionError::new(failed.get(), error));
         if let Err(error) = &result {
-            self.note_failed_write(StorageFault::behind(error), error);
+            self.note_failed_write(error.kind, error);
         }
         // Release the writer before formatting or printing a slow-holder line.
         crate::job_timing::writer_held(held.get(), caller);
@@ -431,12 +486,8 @@ impl ConnectionStore {
 
     /// Remember why a write failed, if the disk or the database file is the
     /// reason. An error in one statement says nothing about later writes.
-    pub(crate) fn note_failed_write(
-        &self,
-        fault: Option<StorageFault>,
-        error: &dyn std::fmt::Display,
-    ) {
-        let Some(fault) = fault else {
+    pub(crate) fn note_failed_write(&self, kind: StoreErrorKind, error: &dyn std::fmt::Display) {
+        let Some(fault) = StorageFault::of(kind) else {
             return;
         };
         let mut failed = self.failed_write();
@@ -461,19 +512,23 @@ impl ConnectionStore {
     pub fn with_read<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, cortexkit_store::StoreError> {
+    ) -> Result<T, ConnectionError> {
+        let failed = std::cell::Cell::new(None);
         match &self.backend {
-            Backend::Live(store) => store.with_read(|conn| {
-                let start = std::time::Instant::now();
-                let result = f(conn);
-                let sql = start.elapsed().as_nanos() as u64;
-                self.metrics.sql_ns.fetch_add(sql, Ordering::Relaxed);
-                record_stage_timing(StoreStageTiming {
-                    sql_ns: sql,
-                    ..Default::default()
-                });
-                result
-            }),
+            Backend::Live(store) => store
+                .with_read(|conn| {
+                    let start = std::time::Instant::now();
+                    let result = f(conn);
+                    failed.set(sqlite_kind(&result));
+                    let sql = start.elapsed().as_nanos() as u64;
+                    self.metrics.sql_ns.fetch_add(sql, Ordering::Relaxed);
+                    record_stage_timing(StoreStageTiming {
+                        sql_ns: sql,
+                        ..Default::default()
+                    });
+                    result
+                })
+                .map_err(|error| ConnectionError::new(failed.get(), error)),
             #[cfg(any(test, feature = "test-support"))]
             Backend::Projection(_) => self.with_conn(f),
         }
@@ -483,11 +538,18 @@ impl ConnectionStore {
     pub fn with_conn_mut<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, cortexkit_store::StoreError> {
+    ) -> Result<T, ConnectionError> {
+        let failed = std::cell::Cell::new(None);
         match &self.backend {
-            Backend::Live(store) => store.with_conn_mut(f),
+            Backend::Live(store) => store
+                .with_conn_mut(|conn| {
+                    let result = f(conn);
+                    failed.set(sqlite_kind(&result));
+                    result
+                })
+                .map_err(|error| ConnectionError::new(failed.get(), error)),
             Backend::Projection(conn) => f(&mut conn.lock().unwrap_or_else(|p| p.into_inner()))
-                .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string())),
+                .map_err(ConnectionError::from_sqlite),
         }
     }
 

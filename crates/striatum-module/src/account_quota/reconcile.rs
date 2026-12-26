@@ -122,12 +122,12 @@ pub(super) fn apply_listing_before_publish(
 ) -> RouteStateResult<()> {
     let gate = state
         .lock()
-        .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?
+        .map_err(|_| RouteStateStoreError::other("account cache poisoned"))?
         .roster_write_gate
         .clone();
     let _writer = gate
         .lock()
-        .map_err(|_| RouteStateStoreError("vault roster writer poisoned".into()))?;
+        .map_err(|_| RouteStateStoreError::other("vault roster writer poisoned"))?;
     // The previous listing already carries seat keys. Compare it with this
     // listing's seat keys, so a workspace that splits into seats, or merges
     // back, moves each sign-in's state like any other account change.
@@ -135,7 +135,7 @@ pub(super) fn apply_listing_before_publish(
     let (changes, mut staged) = {
         let live = state
             .lock()
-            .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?;
+            .map_err(|_| RouteStateStoreError::other("account cache poisoned"))?;
         let changes = changes(&live, &seated);
         let mut staged = AccountQuotaState {
             roster: live.roster.clone(),
@@ -188,9 +188,9 @@ pub(super) fn apply_listing_before_publish(
         &staged.seat_accounts,
         &staged.identity_aliases,
     )
-    .ok_or_else(|| RouteStateStoreError("vault roster cannot be serialized".into()))?;
+    .ok_or_else(|| RouteStateStoreError::other("vault roster cannot be serialized"))?;
     if counts.is_empty() {
-        persist_roster(store, row, persisted_view).map_err(RouteStateStoreError)?;
+        persist_roster(store, row, persisted_view)?;
     } else {
         let view = row.view.clone();
         let carried = crate::account_writer::execute(
@@ -210,7 +210,7 @@ pub(super) fn apply_listing_before_publish(
     before_publish()?;
     let mut live = state
         .lock()
-        .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?;
+        .map_err(|_| RouteStateStoreError::other("account cache poisoned"))?;
     let previous = if changes.is_empty() {
         None
     } else {

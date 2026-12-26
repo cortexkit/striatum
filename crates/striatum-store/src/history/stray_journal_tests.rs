@@ -201,12 +201,10 @@ fn nothing_is_moved_while_another_process_has_the_lease() {
     let journal = restore_over_unfinished_creation(&folder.state(), "a copy of the file");
     let before = std::fs::read(folder.state()).unwrap();
     let lease = cortexkit_store::acquire_store_lease(&folder.descriptor()).unwrap();
-    let refusal = folder.refusal();
-    assert_eq!(
-        crate::StorageFault::at_open(&refusal),
-        Some(crate::StorageFault::OtherProcess),
-        "{refusal}"
-    );
+    let refusal = SqliteRouteStateStore::open(&folder.descriptor())
+        .err()
+        .expect("the store must be refused");
+    assert_eq!(refusal.kind, StoreErrorKind::OtherProcess, "{refusal}");
     assert_eq!(std::fs::read(folder.state()).unwrap(), before);
     assert_eq!(
         std::fs::read(beside(&folder.state(), "-journal")).unwrap(),

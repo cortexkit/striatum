@@ -90,7 +90,7 @@ impl World {
         assert_eq!(
             self.command("fence/clear only the recovered model", move |tx| {
                 striatum_store::AccountTx::clear_account_route_fence_before(
-                    tx,
+                    tx.sql_for_test(),
                     "account_route",
                     &p,
                     &c,
@@ -110,11 +110,11 @@ impl World {
         };
         let s = size.clone();
         self.command("fence/size quota", move |tx| {
-            tx.record_account_size_refusal(&s)
+            tx.sql_for_test().record_account_size_refusal(&s)
         });
         let s = size.clone();
         self.command("fence/size non-quota", move |tx| {
-            tx.record_non_quota_size_refusal(&s, now)
+            tx.sql_for_test().record_non_quota_size_refusal(&s, now)
         });
         self.adapter("fence/clear size", |store| {
             writer::clear_account_size_refusal(
@@ -135,14 +135,16 @@ impl World {
             observed_at: now,
         };
         self.command("eligibility/record and reconcile", move |tx| {
-            tx.record_account_eligibility(&fact)?;
+            tx.sql_for_test().record_account_eligibility(&fact)?;
             tx.record_eligibility(&fact)?;
             tx.reconcile_account_eligibility(&[])
         });
         let evidence =
             self.quota_fence(format!("whole-writer-fence-{nonce}-{}", self.sequence), now);
         let row = evidence.clone();
-        self.command("fence/account hold", move |tx| tx.insert_fence(&row));
+        self.command("fence/account hold", move |tx| {
+            tx.sql_for_test().insert_fence(&row)
+        });
         let mut pool_evidence = evidence.clone();
         pool_evidence.fence_id.push_str("-pool");
         let pool_id = pool_evidence.fence_id.clone();

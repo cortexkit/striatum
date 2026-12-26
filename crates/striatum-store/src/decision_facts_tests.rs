@@ -164,7 +164,7 @@ fn a_selection_leaves_all_of_its_rows_or_none() {
             .with_writer_for_test(|conn| conn.execute_batch(&trigger))
             .unwrap();
         let error = rig.select("selected", &facts()).unwrap_err();
-        assert!(error.0.contains("insert failed"), "{error}");
+        assert!(error.text.contains("insert failed"), "{error}");
         for table in tables {
             assert_eq!(rig.rows(table), 0, "{table}");
         }

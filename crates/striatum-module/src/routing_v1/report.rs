@@ -22,6 +22,7 @@ use striatum_core::{RouteOutcome, RouteStateStore};
 use striatum_store::V1Recorded;
 
 use super::{now_ms, provider_refusal, store_refusal, Caller, Deps};
+use crate::storage_answers::StoreFailure;
 
 mod attempt;
 #[cfg(test)]
@@ -235,7 +236,9 @@ pub(super) fn report_at(
 fn decode_report_answer(report: &V1Recorded, duplicate: bool) -> Result<(Value, bool), Refusal> {
     serde_json::from_str(&report.answer_json)
         .map(|answer| (answer, duplicate))
-        .map_err(|error| store_refusal(format!("stored report answer undecodable: {error}")))
+        .map_err(|error| {
+            store_refusal(StoreFailure::from(error).within("stored report answer undecodable"))
+        })
 }
 
 fn report_conflict() -> Refusal {

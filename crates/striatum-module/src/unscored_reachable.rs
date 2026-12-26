@@ -11,6 +11,7 @@ use striatum_store::{CatalogFactsSnapshot, ReachableModelSighting, SqliteRouteSt
 use crate::broca_credentials::SharedBrocaCredentials;
 use crate::config_overrides::LiveConfig;
 use crate::routing_v1::runners::Registry;
+use crate::storage_answers::StoreFailure;
 
 pub(crate) struct ReachableModel {
     pub model: String,
@@ -29,14 +30,10 @@ fn current_routes(
         BTreeMap<String, BTreeSet<String>>,
         Arc<CatalogFactsSnapshot>,
     ),
-    String,
+    StoreFailure,
 > {
-    let catalog = store
-        .get_selection_catalog()
-        .map_err(|error| error.to_string())?;
-    let canonical_ids = store
-        .canonical_ids_by_route_key()
-        .map_err(|error| error.to_string())?;
+    let catalog = store.get_selection_catalog()?;
+    let canonical_ids = store.canonical_ids_by_route_key()?;
     let mut facts = catalog.facts.clone();
     let credentials = credentials
         .lock()
@@ -100,10 +97,8 @@ pub(crate) fn findings(
     credentials: &SharedBrocaCredentials,
     fences: &[CredentialEntitlementFence],
     now_ms: i64,
-) -> Result<Vec<ReachableModel>, String> {
-    let mut sightings = store
-        .unscored_reachable_model_sightings()
-        .map_err(|error| error.to_string())?;
+) -> Result<Vec<ReachableModel>, StoreFailure> {
+    let mut sightings = store.unscored_reachable_model_sightings()?;
     if sightings.is_empty() {
         return Ok(Vec::new());
     }
@@ -130,17 +125,13 @@ pub(crate) fn refresh(
     config: &LiveConfig,
     credentials: &SharedBrocaCredentials,
     now_ms: i64,
-) -> Result<Arc<CatalogFactsSnapshot>, String> {
-    let fences = store
-        .credential_entitlement_fences()
-        .map_err(|error| error.to_string())?;
+) -> Result<Arc<CatalogFactsSnapshot>, StoreFailure> {
+    let fences = store.credential_entitlement_fences()?;
     let (reachable, catalog) = current_routes(store, config, credentials, &fences, now_ms as u64)?;
     if reachable.is_empty() {
         return Ok(catalog);
     }
-    let sightings = store
-        .unscored_reachable_model_sightings()
-        .map_err(|error| error.to_string())?;
+    let sightings = store.unscored_reachable_model_sightings()?;
     let due: Vec<_> = reachable
         .keys()
         .filter(|model| {
@@ -153,7 +144,6 @@ pub(crate) fn refresh(
     if due.is_empty() {
         return Ok(catalog);
     }
-    crate::account_writer::observe_unscored_reachable_models(store, &due, now_ms)
-        .map_err(|error| error.to_string())?;
+    crate::account_writer::observe_unscored_reachable_models(store, &due, now_ms)?;
     Ok(catalog)
 }

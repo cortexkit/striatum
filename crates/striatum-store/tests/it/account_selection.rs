@@ -250,8 +250,8 @@ fn a_failed_transaction_writes_nothing_and_release_happens_once() {
     let store = rig.open();
     let failed: Result<(), _> = store.account_transaction(|tx| {
         tx.insert_decision(&decision("dec-1"))?;
-        Err(striatum_core::RouteStateStoreError(
-            "abort after the first write".into(),
+        Err(striatum_core::RouteStateStoreError::other(
+            "abort after the first write",
         ))
     });
     assert!(failed.is_err());
