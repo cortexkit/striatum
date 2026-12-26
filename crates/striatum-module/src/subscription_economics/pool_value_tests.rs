@@ -178,7 +178,7 @@ fn pool_value_claude_selects_the_binding_pool_then_falls_back_conservatively() {
             price(&runtime, "anthropic", "claude-fable-5", NOW).value_multiplier,
             expected
         );
-        let after_expiry = NOW + 16 * 60_000;
+        let after_expiry = NOW + 20 * 60_000;
         let fable = |runtime: &Runtime| price(runtime, "anthropic", "claude-fable-5", after_expiry);
         assert_eq!(fable(&runtime).value_multiplier, SUBSET_VALUE);
         runtime.rebuild(after_expiry);

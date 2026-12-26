@@ -11,12 +11,11 @@ use super::decision::{
     Outcome, OverrideNote, PreviousPin, Refusal, RefusalCode, RequestedAccountIgnored,
     RequestedAccountNote, RosterNote,
 };
-use super::eligibility::{
-    age_band, evaluate_quota, fable_freshly_exhausted, reset_over, QuotaEval,
-};
+use super::eligibility::{evaluate_quota, fable_freshly_exhausted, QuotaEval};
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
 use super::pools::{block_end, PoolKey};
+use super::quota_now::{age_band, reset_over};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
     ConversationAffinity, CredentialRecord, EpochMs, Fence, ModelFamily, OperatorOverride,

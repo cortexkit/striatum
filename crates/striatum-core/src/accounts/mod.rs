@@ -12,6 +12,8 @@
 //!   exhaustion (and so may become a shared [`Fence`], a block keyed by
 //!   account and [`PoolKey`]).
 //! - [`pools::block_end`] decides when a block stops restricting its account.
+//! - [`quota_now`] says what a reading of an account's limits means at a given
+//!   time, for the allocator and for the plan prices.
 //! - [`evidence::hold_until`] and [`evidence::retry_after_with_jitter`] are
 //!   the hold rule's reset check and the reference's jitter.
 
@@ -22,6 +24,7 @@ pub mod evidence;
 pub mod limits;
 pub mod policy;
 pub mod pools;
+pub mod quota_now;
 pub mod recovery;
 pub mod types;
 pub mod unmetered;

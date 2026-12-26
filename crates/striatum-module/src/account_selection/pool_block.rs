@@ -6,7 +6,7 @@ use super::{
 use crate::account_quota::{self, AccountEntry, RosterPoll, VaultRoster};
 use crate::broca_credentials::{credential_serves_fact, AuthCatalog};
 use cortexkit_claustrum_client::ListedCredential;
-use striatum_core::accounts::{decision::AgeBand, eligibility::age_band, PoolKey};
+use striatum_core::accounts::{decision::AgeBand, quota_now::age_band, PoolKey};
 
 /// A next check time only when every serving credential has a binding general
 /// quota wall. An inconclusive read says nothing about whether work can run.

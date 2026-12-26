@@ -35,6 +35,7 @@ use crate::slot_saturation::{
     pick_unsaturated, ConcurrencySlots, SlotSaturation, REASON_PROVIDER_SATURATED,
 };
 use crate::subscription::free_before_reset::{FreeResetKey, ResetProjection};
+use crate::subscription::QUOTA_UNKNOWN;
 use crate::task_profile::{TaskProfile, TokenVector};
 
 mod admitted_keys;
@@ -622,12 +623,15 @@ impl NoRouteError {
         if self.reason != RouteFailureReason::QuotaOrCooldownExhausted {
             let mut message = self.message.clone();
             self.append_recovery(&mut message);
+            self.append_unread_plans(&mut message);
             return message;
         }
         let groups = self
             .blocking_causes()
             .into_iter()
-            .map(|group| {
+            .flat_map(|group| {
+                let (unread, others): (Vec<_>, Vec<_>) =
+                    group.routes.into_iter().partition(plan_is_unread);
                 let label = match group.reason.as_str() {
                     "excluded_by_operator" => "excluded by operator",
                     "subscription_reserve" => "below keep-free margin",
@@ -637,8 +641,15 @@ impl NoRouteError {
                     "backoff_active" => "backoff active",
                     other => other,
                 };
+                [
+                    (label.to_string(), others),
+                    ("keep-free margin can't be checked".to_string(), unread),
+                ]
+            })
+            .filter(|(_, routes)| !routes.is_empty())
+            .map(|(label, routes)| {
                 let mut details = std::collections::BTreeSet::new();
-                for route in &group.routes {
+                for route in &routes {
                     let provider = route
                         .route_key
                         .split('/')
@@ -658,7 +669,7 @@ impl NoRouteError {
                 }
                 format!(
                     "{label}: {} ({})",
-                    group.count,
+                    routes.len(),
                     details.into_iter().collect::<Vec<_>>().join(", ")
                 )
             })
@@ -668,7 +679,33 @@ impl NoRouteError {
         if !groups.is_empty() {
             message.push_str(&format!(" {}.", groups.join("; ")));
         }
+        self.append_unread_plans(&mut message);
         message
+    }
+
+    /// Say which plans are held back only because nobody can read their quota.
+    /// A quality refusal names the cause beside each model that it lists.
+    fn append_unread_plans(&self, message: &mut String) {
+        if matches!(
+            self.reason,
+            RouteFailureReason::NoAdequateRoute | RouteFailureReason::AllRoutesInadequate
+        ) {
+            return;
+        }
+        let plans: std::collections::BTreeSet<_> = self
+            .rejected
+            .iter()
+            .filter(|route| plan_is_unread(route))
+            .filter_map(|route| route.route_key.split('/').next())
+            .collect();
+        if plans.is_empty() {
+            return;
+        }
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        let plans = plans.into_iter().collect::<Vec<_>>().join(", ");
+        message.push_str(&format!(" {plans}: {QUOTA_UNKNOWN}"));
     }
 
     fn append_recovery(&self, message: &mut String) {
@@ -2854,15 +2891,28 @@ fn adequate_blocker_label(route: &RejectedRoute) -> String {
     if route.reason != "subscription_reserve" {
         return format!("{label} ({detail})");
     }
+    match reserve_detail(route) {
+        Some(detail) => format!("{label} ({})", detail.rule),
+        None => label,
+    }
+}
 
-    #[derive(serde::Deserialize)]
-    struct ReserveDetail {
-        rule: String,
-    }
-    match serde_json::from_str::<ReserveDetail>(detail) {
-        Ok(detail) => format!("{label} ({})", detail.rule),
-        Err(_) => label,
-    }
+/// The part of `SubscriptionPool::reserve_diagnostic` that messages use.
+#[derive(serde::Deserialize)]
+struct ReserveDetail {
+    rule: String,
+    quota: Option<String>,
+}
+
+fn reserve_detail(route: &RejectedRoute) -> Option<ReserveDetail> {
+    let detail = (route.reason == "subscription_reserve").then_some(route.detail.as_deref()?)?;
+    serde_json::from_str(detail).ok()
+}
+
+/// Whether a plan is held back because none of its accounts has a usable
+/// reading, and not because too little quota is left.
+fn plan_is_unread(route: &RejectedRoute) -> bool {
+    reserve_detail(route).is_some_and(|detail| detail.quota.as_deref() == Some("unknown"))
 }
 
 fn adequate_blockers(

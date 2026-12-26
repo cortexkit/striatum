@@ -36,13 +36,6 @@ pub(super) fn is_default_record(credential_id: &str) -> bool {
     credential_id.split(':').count() == 2
 }
 
-fn reset_time(text: Option<&str>) -> ResetTime {
-    match text {
-        None => ResetTime::Missing,
-        Some(text) => parse_rfc3339_ms(text).map_or(ResetTime::Unparsable, ResetTime::At),
-    }
-}
-
 pub(super) fn quota_window(window: &RateWindow) -> Option<QuotaWindow> {
     let minutes = match window.window_minutes {
         Some(minutes) => u32::try_from(minutes).ok().filter(|&minutes| minutes > 0)?,
@@ -61,7 +54,7 @@ pub(super) fn quota_window(window: &RateWindow) -> Option<QuotaWindow> {
         // upstream response header carries. Only that header value may
         // confirm exhaustion, so a poll reading carries none.
         raw_utilization: None,
-        resets_at: reset_time(window.resets_at.as_deref()),
+        resets_at: ResetTime::stated(window.resets_at.as_deref()),
         window_minutes: minutes,
         window_kind: window.window_kind.clone(),
         source: ObservationSource::Poll,
@@ -142,7 +135,7 @@ pub(super) fn quota_reading_from_entry(
                         measured_percent: window
                             .raw_used_percent
                             .filter(|raw| *raw != window.used_percent),
-                        resets_at: reset_time(window.resets_at.as_deref()),
+                        resets_at: ResetTime::stated(window.resets_at.as_deref()),
                     })
                 })
                 .collect(),

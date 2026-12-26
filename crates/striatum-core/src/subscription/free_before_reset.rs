@@ -123,6 +123,8 @@ struct WindowPool {
 impl WindowPool {
     fn add(&mut self, reading: Option<&WindowReading>, now: i64) {
         self.count += 1;
+        // A reading from before a reset says nothing about the pace after it.
+        let reading = reading.filter(|reading| reading.resets_at_ms > now);
         if let Some(window) = reading.map(|reading| reading.project(now)) {
             self.free_count += usize::from(window.free_before_reset);
             if !window.free_before_reset
@@ -190,18 +192,20 @@ impl PoolPace {
             let account_readings = readings.and_then(|accounts| accounts.get(i));
             weekly.add(account_readings.and_then(|a| a.weekly.as_ref()), now);
             // The scope overlay appends its active windows after the general
-            // windows. Keep the producer identities in that same order.
-            let mut samples = account_readings.into_iter().flat_map(|a| {
-                a.short.iter().chain(
-                    a.scoped.iter().filter_map(|(scope, window)| {
-                        (Some(*scope) == self.scope).then_some(window)
-                    }),
-                )
-            });
+            // windows. Keep the producer identities in that same order. A
+            // window without a stated reset has no reading here.
+            let mut samples = account_readings
+                .into_iter()
+                .flat_map(|a| {
+                    a.short
+                        .iter()
+                        .chain(a.scoped.iter().filter_map(|(scope, window)| {
+                            (Some(*scope) == self.scope).then_some(window)
+                        }))
+                })
+                .peekable();
             for window in &account.short_windows {
-                let reading = samples
-                    .next()
-                    .filter(|r| r.window_minutes == window.window_minutes);
+                let reading = samples.next_if(|r| r.window_minutes == window.window_minutes);
                 short
                     .entry(window.window_minutes)
                     .or_default()

@@ -9,13 +9,15 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 use striatum_core::{
+    accounts::{
+        quota_now::{reading_now, ReadingOrigin, StatedWindow},
+        AllocatorPolicy, ResetTime,
+    },
     quota::{RateWindow, Usage},
     subscription::{plan_pressure, PlanMeasurements, SubscriptionPool},
 };
 
-use super::{measured, parse_rfc3339_ms, price_matches_login};
-
-pub(super) const FRESH_QUOTA_MS: i64 = 15 * 60_000;
+use super::{measured, price_matches_login};
 
 #[derive(Default)]
 pub(super) struct ReportPlans<'a>(Vec<JoinedPlan<'a>>);
@@ -261,7 +263,7 @@ impl JoinedPlan<'_> {
 }
 
 impl PlanPools {
-    pub(super) fn observe(&mut self, usage: &Usage, fetched_at_ms: i64) {
+    pub(super) fn observe(&mut self, usage: &Usage, observed_at_ms: i64) {
         for pool in &mut self.0 {
             let matches: Vec<_> = [
                 ("primary", usage.primary.as_ref()),
@@ -283,21 +285,26 @@ impl PlanPools {
             })
             .collect();
             if let [window] = matches.as_slice() {
-                if let Some(reading) = PoolReading::new(window, fetched_at_ms) {
+                if let Some(reading) = PoolReading::new(window, observed_at_ms) {
                     pool.readings.push(reading);
                 }
             }
         }
     }
 
-    fn measured_for(&self, model: &str, now: i64) -> Option<&PlanMeasurements> {
+    fn measured_for(
+        &self,
+        model: &str,
+        now: i64,
+        policy: &AllocatorPolicy,
+    ) -> Option<&PlanMeasurements> {
         self.0
             .iter()
             .filter_map(|pool| {
                 let value = pool.measurements.multiplier_at(now)?;
                 pool.coverage
                     .covers(model)
-                    .then(|| (pool, value, pool.pressure(now)))
+                    .then(|| (pool, value, pool.pressure(now, policy)))
             })
             .max_by(
                 |(_, left_value, left_pressure), (_, right_value, right_pressure)| {
@@ -315,41 +322,44 @@ impl PlanPools {
 
 #[derive(Clone)]
 struct PoolReading {
-    fetched_at_ms: i64,
-    resets_at_ms: i64,
-    window_minutes: i64,
-    headroom_share: f64,
+    observed_at_ms: i64,
+    window: StatedWindow,
 }
 
 impl PoolReading {
-    fn new(window: &RateWindow, fetched_at_ms: i64) -> Option<Self> {
+    fn new(window: &RateWindow, observed_at_ms: i64) -> Option<Self> {
         let used = window.raw_used_percent.unwrap_or(window.used_percent);
-        let window_minutes = window.window_minutes.filter(|&minutes| minutes > 0)?;
+        let window_minutes = window
+            .window_minutes
+            .and_then(|minutes| u32::try_from(minutes).ok())
+            .filter(|&minutes| minutes > 0)?;
         Some(Self {
-            fetched_at_ms,
-            resets_at_ms: parse_rfc3339_ms(window.resets_at.as_deref()?)?,
-            window_minutes,
-            headroom_share: 1.0 - used.clamp(0.0, 100.0) / 100.0,
+            observed_at_ms,
+            window: StatedWindow {
+                used_percent: used.clamp(0.0, 100.0),
+                resets_at: ResetTime::stated(window.resets_at.as_deref()),
+                window_minutes,
+            },
         })
         .filter(|_| used.is_finite())
     }
 }
 
 impl PoolValue {
-    fn pressure(&self, now: i64) -> Option<f64> {
+    fn pressure(&self, now: i64, policy: &AllocatorPolicy) -> Option<f64> {
         let (mut headroom, mut time, mut count) = (0.0, 0.0_f64, 0);
         for reading in &self.readings {
-            if !now
-                .checked_sub(reading.fetched_at_ms)
-                .is_some_and(|age| (0..=FRESH_QUOTA_MS).contains(&age))
-                || reading.resets_at_ms <= now
-            {
+            let origin = ReadingOrigin {
+                observed_at_ms: Some(reading.observed_at_ms),
+                ..Default::default()
+            };
+            if !reading_now(Some(origin), now, policy).is_known() {
                 continue;
             }
-            headroom += reading.headroom_share;
-            time = time.max(
-                (reading.resets_at_ms - now) as f64 / (reading.window_minutes as f64 * 60_000.0),
-            );
+            let left = reading.window.now(now);
+            headroom += 1.0 - left.used_percent / 100.0;
+            time = time
+                .max(left.left_ms as f64 / (f64::from(reading.window.window_minutes) * 60_000.0));
             count += 1;
         }
         (count > 0).then(|| plan_pressure(time, headroom / f64::from(count)))
@@ -365,9 +375,10 @@ pub(super) fn project(
     values: &ProviderValues,
     model: &str,
     now: i64,
+    policy: &AllocatorPolicy,
 ) -> Arc<SubscriptionPool> {
     for (&index, values) in values {
-        let measurement = values.measured_for(model, now);
+        let measurement = values.measured_for(model, now, policy);
         if pool.plans[index].measured.as_ref() != measurement {
             Arc::make_mut(&mut pool).plans[index].measured = measurement.cloned();
         }

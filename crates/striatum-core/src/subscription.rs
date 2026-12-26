@@ -12,6 +12,9 @@ pub const DEFAULT_PLAN_FEE_USD: f64 = 200.0;
 /// Below this remaining share, a short window can constrain spending before
 /// the weekly reset; above it, weekly pacing also accounts for expiring quota.
 pub const SHORT_WINDOW_BINDING_SHARE: f64 = 0.25;
+/// Why a plan with a share kept free doesn't take background work while nobody
+/// can tell how much quota it has.
+pub(crate) const QUOTA_UNKNOWN: &str = "Usage Limits has no quota reading for this plan, so the share kept free for chats can't be checked. Set it to 0 for this plan, or check Usage Limits.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeasuredValue {
@@ -55,9 +58,14 @@ pub struct SubscriptionPool {
     pub banked_as_capacity: bool,
     pub now_ms: i64,
     pub free_before_reset: Option<free_before_reset::PoolPace>,
+    /// What each account's reading stated, ordered like `plans` and their
+    /// accounts, for a pool that is used later than it was built.
+    pub limits: std::sync::Arc<Vec<Vec<AccountLimits>>>,
 }
 
 pub mod free_before_reset;
+mod limits;
+pub use limits::AccountLimits;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionPlan {
@@ -69,10 +77,11 @@ pub struct SubscriptionPlan {
     pub accounts: Vec<QuotaAccount>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuotaAccount {
     pub weekly_used: f64,
     pub weekly_remaining_fraction: f64,
+    /// Infinite while no reset ahead is known.
     pub hours_to_reset: f64,
     /// True if any non-weekly live window prevents sending on the account.
     pub short_walled: bool,
@@ -367,14 +376,20 @@ impl SubscriptionPool {
                 "bankedResetsApplied": 0,
             })
         }).collect();
-        serde_json::json!({
+        let mut detail = serde_json::json!({
             "pool": self.provider,
             "unit": "weekly_percentage_points_per_account",
             "aggregation": "sum_within_tier",
             "rule": "workers may spend only live quota above the per-account keep-free margin; subscription_reserve means no account has quota above that margin",
             "plans": plans,
-        })
-        .to_string()
+        });
+        // Callers wait by the reason code, which stays the same. This member
+        // and the rule tell a missing reading from quota that is used up.
+        if self.plans.iter().all(|plan| plan.accounts.is_empty()) {
+            detail["quota"] = "unknown".into();
+            detail["rule"] = QUOTA_UNKNOWN.into();
+        }
+        detail.to_string()
     }
 
     pub fn available(&self, keep_free: f64, head: bool) -> bool {

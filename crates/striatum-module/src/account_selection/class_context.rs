@@ -2086,7 +2086,7 @@ impl ClassContext {
     }
 
     fn leftover_reading(&self, reading: &ReadingRecord, provider: &str) -> bool {
-        use striatum_core::accounts::{decision::AgeBand, eligibility::reading_age_band};
+        use striatum_core::accounts::{decision::AgeBand, quota_now::reading_age_band};
 
         self.quota_module_absent
             && matches!(

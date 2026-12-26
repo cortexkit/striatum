@@ -283,6 +283,26 @@ async fn the_only_sign_in_serves_right_after_its_window_resets() {
     }
 }
 
+/// A share kept free is a share of the new week as soon as the old one ends.
+#[tokio::test]
+async fn a_used_up_week_serves_background_work_from_its_reset_on() {
+    let clock = crate::InjectedClock::set(NOW);
+    let harness = weekly_quota_fixture(PROVIDER);
+    harness.edit_config(|config| {
+        config["providers"][PROVIDER]["pin_only"] = json!(false);
+        config["providers"][PROVIDER]["keep_free_percent"] = json!(20);
+    });
+    publish_uses(&harness, 10.0, 100.0, NOW + 60_000);
+    drop(clock);
+    let _clock = crate::InjectedClock::set(AFTER_RESET);
+    let caller = harness.bind(reserved(OWNER), None).await;
+    for built_at in [NOW, NOW + 60_500] {
+        let _pools = pools_built_at(built_at);
+        let reply = select_any(&caller).await;
+        assert_eq!(reply.0, FrameType::Response, "{built_at}: {}", reply.1);
+    }
+}
+
 #[tokio::test]
 async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
     let clock = crate::InjectedClock::set(NOW);
