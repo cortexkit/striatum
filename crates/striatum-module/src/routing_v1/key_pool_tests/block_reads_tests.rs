@@ -604,25 +604,22 @@ fn oracle_reads_text(
 /// An account request asks only whether a pool key is held back. How many runs
 /// a key has matters to a lease alone, and counting them takes a statement for
 /// every pool.
-#[test]
-fn an_account_request_counts_no_leases() {
+#[tokio::test]
+async fn an_account_request_counts_no_leases() {
     let now = 1_800_000_000_000;
     let _clock = crate::InjectedClock::set(now);
     let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    let owner = harness.bind(reserved("example-consumer"), None).await;
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
     let store = harness.store();
     crate::account_state::initialize(store).unwrap();
     lease_for(&harness, "first-session").expect("the pool's key is free");
-    let load = || {
-        crate::account_selection::ClassContext::load(
-            store,
-            &harness.credentials(),
-            harness.operator_config(),
-            crate::ACCOUNT_QUOTA.get(),
-            now as i64,
-        )
-        .unwrap()
-    };
-    load();
+    let selected = ok(
+        &owner,
+        "route.select",
+        json!({"consumer":"mason","requirements":{"iq":30},"pin":format!("{POOL}/{POOL_MODEL_SHORT}")}),
+    )
+    .await;
     let trace = store.trace_account_reads_for_test().unwrap();
     let lease_reads = || {
         let seen = trace.take();
@@ -632,7 +629,13 @@ fn an_account_request_counts_no_leases() {
             .filter(|sql| reads_tables(sql, &["pool_key_lease"]))
             .count()
     };
-    load();
+    ok(
+        &runner,
+        "route.account_for",
+        json!({"provider":POOL,"model":POOL_MODEL_SHORT,"decision_id":selected["decision_id"],
+            "conversation_key":"lease-counts","admission_id":"lease-counts"}),
+    )
+    .await;
     assert_eq!(lease_reads(), 0);
     // The trace does see the count that a lease makes.
     lease_for(&harness, "second-session").expect("the pool's key takes another run");

@@ -10,6 +10,10 @@ pub(crate) struct LifecycleProbe {
     pub observation_rosters: std::sync::atomic::AtomicUsize,
     pub delay_select: bool,
     pub slow_select_lines: std::sync::Mutex<Vec<String>>,
+    /// The logins whose lock is tried whenever the runners' reach is worked out.
+    pub reach_logins: Option<crate::SharedBrocaCredentials>,
+    /// Whether that lock was free, each time.
+    pub reach_lock_free: std::sync::Mutex<Vec<bool>>,
 }
 
 thread_local! {
