@@ -86,8 +86,17 @@ impl ClassContext {
             .listed_credentials()
             .iter()
             .find(|row| row.id == credential)
-            .and_then(|row| self.bought_credit(row, &fact.provider_id, &fact.model_id))
-            .is_some_and(|credit| {
+            .and_then(|row| self.payable_bought_credit(row, fact))
+            .is_some()
+    }
+
+    pub(in crate::account_selection) fn payable_bought_credit(
+        &self,
+        row: &ListedCredential,
+        fact: &ModelFact,
+    ) -> Option<BoughtCredit> {
+        self.bought_credit(row, &fact.provider_id, &fact.model_id)
+            .filter(|credit| {
                 !credit.unread || self.config.limits_purchased_credit(&fact.provider_id)
             })
     }

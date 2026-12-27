@@ -353,6 +353,7 @@ pub(crate) fn continue_account_with_call(
         .get()
         .map_err(unavailable)?
         .and_then(|decision| Some((decision.binding()?, decision.facts())));
+    let project_nonpayable = decision.project_nonpayable();
     // Model-pinned runs have an account decision, but no selection ledger.
     // Account decisions are authority only within the admission that made them.
     let previous = match selection {
@@ -408,12 +409,13 @@ pub(crate) fn continue_account_with_call(
                 params.continuation_input = input.clone();
                 // A run that moved before names its first selection here, and
                 // the request the copy that the last move made of it.
-                params.decision =
-                    if params.model_decision_id.as_ref() == Some(&request.previous_decision_id) {
-                        decision.clone()
-                    } else {
-                        RequestDecision::read(ctx.store, params.model_decision_id.as_deref())
-                    };
+                params.decision = if project_nonpayable
+                    || params.model_decision_id.as_ref() == Some(&request.previous_decision_id)
+                {
+                    decision.clone()
+                } else {
+                    RequestDecision::read(ctx.store, params.model_decision_id.as_deref())
+                };
                 params.service_tier_chosen = params.service_tier;
                 params.use_catalog_spelling(ctx.classes.as_ref());
                 params
@@ -718,7 +720,14 @@ pub(crate) fn continue_account_with_call(
                 let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
             }
-            if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
+            if !ctx.flags.enabled {
+                if project_nonpayable {
+                    let refusal = Refusal::account_unservable(
+                        cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount, vec![], vec![]);
+                    return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(refusal.code.as_str(), json!(refusal.detail))));
+                }
+                return Ok(refuse("account_selection_disabled", "account selection is disabled"));
+            }
             if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
                 return Ok(answer);
             }
@@ -757,7 +766,7 @@ pub(crate) fn continue_account_with_call(
                 }
                 _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
             };
-            if let Some(budget) = budget.as_ref().filter(|_| matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
+            if let Some(budget) = budget.as_ref().filter(|_| !project_nonpayable && matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
                 budget.note_inherited_hold(tx, principal, &request.admission_id, None);
             }
             // A copy: the writer may run this command again, and each run

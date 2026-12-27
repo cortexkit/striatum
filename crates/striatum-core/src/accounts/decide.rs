@@ -196,6 +196,7 @@ struct ColdEval<'a> {
     hard: Hard,
     quota: Option<QuotaEval>,
     note: AccountNote,
+    payable_credit: bool,
 }
 
 impl ColdEval<'_> {
@@ -208,7 +209,9 @@ impl ColdEval<'_> {
     }
 
     fn eligible(&self) -> bool {
-        self.hard.reasons.is_empty() && self.quota.as_ref().is_some_and(QuotaEval::eligible)
+        !self.payable_credit
+            && self.hard.reasons.is_empty()
+            && self.quota.as_ref().is_some_and(QuotaEval::eligible)
     }
 
     /// The room that its unusable reading still allows for, when nothing says
@@ -216,12 +219,13 @@ impl ColdEval<'_> {
     fn last_resort(&self) -> Option<f64> {
         self.quota
             .as_ref()
-            .filter(|_| self.hard.reasons.is_empty())?
+            .filter(|_| !self.payable_credit && self.hard.reasons.is_empty())?
             .last_resort
     }
 
     fn eligible_below_preference(&self) -> bool {
-        self.hard.reasons.is_empty()
+        !self.payable_credit
+            && self.hard.reasons.is_empty()
             && self
                 .quota
                 .as_ref()
@@ -300,8 +304,10 @@ impl<'a> Allocator<'a> {
             && usable
                 .iter()
                 .all(|view| self.free_exhausted(view) || self.held_by_reserve(view));
-        let credit_needed =
-            self.policy.paid_credits && !self.context.plans_only && (all_exhausted || all_held);
+        let credit_needed = self.policy.paid_credits
+            && !self.context.plans_only
+            && !self.context.project_nonpayable
+            && (all_exhausted || all_held);
         // An account that is only paused gives its free quota back by itself.
         // Waiting for it costs nothing; credit would.
         let paused: Vec<&AccountView> = self
@@ -993,12 +999,18 @@ impl<'a> Allocator<'a> {
                 .get(account)
                 .is_some_and(|credit| credit.spendable);
         let used_up = || {
-            self.views
-                .iter()
-                .any(|view| view.account_id == account && self.free_exhausted(view))
-                || older
-                    .and_then(|left_out| left_out.as_ref())
-                    .is_some_and(|reading| self.reads_exhausted(reading))
+            self.views.iter().any(|view| {
+                view.account_id == account
+                    && if self.context.project_nonpayable {
+                        // An exclusion from new work (for example a full
+                        // account) doesn't stop a live run from drawing credit.
+                        self.quota_exhausted(view)
+                    } else {
+                        self.free_exhausted(view)
+                    }
+            }) || older
+                .and_then(|left_out| left_out.as_ref())
+                .is_some_and(|reading| self.reads_exhausted(reading))
         };
         self.using_credits(account) || (had_credit && used_up())
     }
@@ -1038,6 +1050,10 @@ impl<'a> Allocator<'a> {
         {
             return false;
         }
+        self.quota_exhausted(view)
+    }
+
+    fn quota_exhausted(&self, view: &AccountView) -> bool {
         if !self.fences_for(&view.account_id).is_empty() {
             return true;
         }
@@ -1083,6 +1099,8 @@ impl<'a> Allocator<'a> {
             hard,
             quota,
             note,
+            payable_credit: self.context.project_nonpayable
+                && self.charges_credit(&view.account_id),
         }
     }
 
@@ -1265,6 +1283,14 @@ impl<'a> Allocator<'a> {
             }
         };
 
+        if existing_affinity
+            && self.context.project_nonpayable
+            && self.charges_credit(&affinity.account_id)
+        {
+            // A new admission may move to another covered login even when the
+            // existing pin could otherwise keep the conversation waiting here.
+            return Leave(InvalidationReason::PaidCreditsOff);
+        }
         if view.is_some_and(|view| {
             !self.using_credits(&view.account_id) && self.pool_floor_failed(view)
         }) {
@@ -2222,7 +2248,8 @@ impl<'a> Allocator<'a> {
         }
         let only_quota_unknown = |eval: &&ColdEval| {
             let mut reasons = eval.reasons().peekable();
-            reasons.peek().is_some()
+            !eval.payable_credit
+                && reasons.peek().is_some()
                 && eval
                     .reasons()
                     .all(|reason| reason.tier() == ExclusionTier::QuotaUnknown)
@@ -2296,6 +2323,19 @@ impl<'a> Allocator<'a> {
             }
         }
         let uses_paid_credits = self.charges_credit(account_id);
+        if self.context.project_nonpayable && uses_paid_credits {
+            // Renewal and fork deliberately bypass placement checks. They
+            // still cannot keep their exact login once work on it would pay.
+            let retry = if let Some(view) = self.view_for(account_id) {
+                let eval = self.evaluate_cold(view);
+                let retry = self.pool_retry_after(&[&eval]);
+                self.explanation.accounts = vec![eval.note];
+                Some(retry)
+            } else {
+                None
+            };
+            return refuse(self.explanation, RefusalCode::AccountPoolExhausted, retry);
+        }
         let reason = if self.explanation.credential_fence_probe.is_some() {
             AdmitReason::CredentialFenceProbe
         } else if self.using_credits(account_id) {

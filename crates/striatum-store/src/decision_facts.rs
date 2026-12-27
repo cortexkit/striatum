@@ -42,6 +42,9 @@ pub struct DecisionFacts {
     /// say at each account request. Absent, and so false, in older rows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub respects_keep_free: bool,
+    /// The selection did not authorize a payable account for delegated work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_nonpayable: bool,
     /// The longest wait, in seconds, that the selection allowed for an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_wait_max_s: Option<u64>,
@@ -112,6 +115,8 @@ pub struct UnboundDecision {
     pub consumer: String,
     pub allowed_account_class: AllowedAccountClass,
     pub facts: DecisionFacts,
+    /// The selection writer recorded model provenance together with a binding.
+    pub recorded_with_binding: bool,
 }
 
 /// The part of a ledger row that says what a decision without facts allows.
@@ -119,6 +124,7 @@ struct LedgerFacts {
     target_agent: String,
     allowed_account_class: String,
     facts: DecisionFacts,
+    recorded_with_binding: bool,
 }
 
 impl SqliteRouteStateStore {
@@ -173,6 +179,7 @@ impl SqliteRouteStateStore {
                     )
                     .map_err(err)?,
                     facts: ledger.facts,
+                    recorded_with_binding: ledger.recorded_with_binding,
                 })
             })
             .transpose()
@@ -211,6 +218,7 @@ fn facts_of_older_decision(
                 }),
             login_not_required: false,
             respects_keep_free: false,
+            project_nonpayable: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),
             task: None,
@@ -268,6 +276,10 @@ fn ledger_facts(
             Ok(LedgerFacts {
                 target_agent: row.get(1)?,
                 allowed_account_class: row.get(2)?,
+                recorded_with_binding: !engine
+                    && requirements
+                        .get(crate::decision_ledger::MODEL_CHOSEN_BY)
+                        .is_some(),
                 facts: DecisionFacts {
                     kind: if engine {
                         DecisionKind::Engine {
@@ -289,6 +301,7 @@ fn ledger_facts(
                     service_tier,
                     login_not_required: requirements["login_not_required"] == true,
                     respects_keep_free: false,
+                    project_nonpayable: false,
                     hold_wait_max_s: requirements["hold_wait_max_s"].as_u64(),
                     estimated_task_usd: answer.and_then(estimated_task_usd),
                     task,

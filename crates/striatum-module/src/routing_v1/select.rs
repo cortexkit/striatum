@@ -2360,6 +2360,7 @@ async fn select_at_tier_attempt(
         }),
         login_not_required: keyless,
         respects_keep_free,
+        project_nonpayable: false,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()

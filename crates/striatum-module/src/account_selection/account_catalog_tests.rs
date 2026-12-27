@@ -175,7 +175,7 @@ fn answers(context: &ClassContext, provider: &str, model: &str) -> String {
         })
     });
     let rosters =
-        paid.map(|priced| context.roster_before_login_conditions(provider, model, priced));
+        paid.map(|priced| context.roster_before_login_conditions(provider, model, priced, false));
     let picks = paid.map(|priced| context.probe(provider, model, priced, false, None, "fixed"));
     let limits = context.catalog_limits_for_account(provider, model, "apikey");
     let spelled = context.catalog_spelling(provider, model);

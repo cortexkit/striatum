@@ -12,7 +12,7 @@ const USED_UP: [&str; 3] = ["account-4", "account-5", "account-6"];
 
 /// The first account is used up and has credit, the second has used `other`,
 /// and the rest are used up without credit.
-fn readings(other: f64) {
+pub(super) fn readings(other: f64) {
     readings_from(other, 0, false);
 }
 
