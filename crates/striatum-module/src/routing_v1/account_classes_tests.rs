@@ -1354,7 +1354,12 @@ async fn the_frozen_empty_mapping_joins_only_its_single_catalog_vendor() {
     // the runner does not have.
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "auth_required");
-    assert_eq!(reply.1["detail"], json!({}), "{}", reply.1);
+    assert_eq!(
+        reply.1["detail"],
+        json!({"causes":[{"code":"login_needed","group":"sign_in"}]}),
+        "{}",
+        reply.1
+    );
 }
 
 pub(super) fn oauth_reading(used_percent: f64) {
@@ -1703,10 +1708,15 @@ async fn model_eligibility_applies_to_pins_and_clears_with_the_vault_listing() {
             &account_request("synthetic", "not-found-next"),
         )
         .await;
-    // The eligibility refusal filtered the subscription class, so the caller
-    // may not use it.
+    // The eligibility refusal ruled out the subscription credential for this
+    // model, not the runner's permission to ask for an account.
     assert_eq!(next.1["code"], "account_not_authorized", "{}", next.1);
-    assert_eq!(next.1["detail"], json!({}), "{}", next.1);
+    assert_eq!(
+        next.1["detail"],
+        json!({"causes":[{"code":"account_unavailable","group":"other"}]}),
+        "{}",
+        next.1
+    );
     let mut unaffected = account_request("synthetic", "404-other-model");
     unaffected["model"] = json!("other");
     assert_credential(
@@ -1778,13 +1788,23 @@ async fn report_eligibility_is_model_or_account_scoped_and_never_a_hold() {
         } else {
             let answer = runner.call("route.account_for", &request).await;
             assert_eq!(answer.1["code"], "account_not_authorized", "{}", answer.1);
-            assert_eq!(answer.1["detail"], json!({}), "{}", answer.1);
+            assert_eq!(
+                answer.1["detail"],
+                json!({"causes":[{"code":"account_unavailable","group":"other"}]}),
+                "{}",
+                answer.1
+            );
         }
         request["model"] = json!("other");
         request["admission_id"] = json!(format!("other-{index}"));
         let answer = runner.call("route.account_for", &request).await;
         assert_eq!(answer.1["code"], "account_not_authorized", "{}", answer.1);
-        assert_eq!(answer.1["detail"], json!({}), "{}", answer.1);
+        assert_eq!(
+            answer.1["detail"],
+            json!({"causes":[{"code":"account_unavailable","group":"other"}]}),
+            "{}",
+            answer.1
+        );
     }
 }
 
@@ -1822,7 +1842,12 @@ async fn exercise_size_probe(contradicted: bool) {
     large["initial_input_bytes"] = json!(169_000 * 4);
     let blocked = runner.call("route.account_for", &large).await;
     assert_eq!(blocked.1["code"], "account_not_authorized", "{}", blocked.1);
-    assert_eq!(blocked.1["detail"], json!({}), "{}", blocked.1);
+    assert_eq!(
+        blocked.1["detail"],
+        json!({"causes":[{"code":"account_unavailable","group":"other"}]}),
+        "{}",
+        blocked.1
+    );
     let mut small = account_request("synthetic", "small");
     small["initial_input_bytes"] = json!(4096 * 4);
     assert_credential(
@@ -2788,7 +2813,12 @@ async fn pay_per_token_never_uses_subscription_when_the_api_key_disappears() {
                 let reply = runner.call("route.account_for", &request).await;
                 assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
                 assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
-                assert_eq!(reply.1["detail"], json!({}), "{}", reply.1);
+                assert_eq!(
+                    reply.1["detail"],
+                    json!({"causes":[{"code":"login_needed","group":"sign_in"}]}),
+                    "{}",
+                    reply.1
+                );
             }
         }
     }

@@ -438,6 +438,18 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
         let (ty, refused) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{refused}");
         if is_withheld {
+            assert_eq!(refused["code"], "auth_required", "{refused}");
+            let legacy = crate::causes::common::tests::paired(
+                "gateway-keys-withheld",
+                refused,
+                json!([{"code":"keys_withheld","group":"permission","values":{"category":"llm-gateway"}}]),
+                false,
+            );
+            assert_eq!(
+                legacy["detail"],
+                json!({"cause":"keys_withheld", "categories":withheld}),
+                "{legacy}"
+            );
             for (case, method, params, reply) in [
                 (
                     "head-choices",
@@ -445,19 +457,13 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
                     picker_params(RUNNER, Some("claude-code")),
                     json!({"result":reply}),
                 ),
-                ("account-for", "route.account_for", params, refused.clone()),
+                ("account-for", "route.account_for", params, legacy),
             ] {
                 cases.insert(
                     case.into(),
                     json!({"request":{"method":method, "params":params}, "reply":reply}),
                 );
             }
-            assert_eq!(refused["code"], "auth_required", "{refused}");
-            assert_eq!(
-                refused["detail"],
-                json!({"cause":"keys_withheld", "categories":withheld}),
-                "{refused}"
-            );
         } else {
             assert!(refused["detail"].get("cause").is_none(), "{refused}");
         }
