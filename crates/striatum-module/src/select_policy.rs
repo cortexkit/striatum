@@ -56,14 +56,15 @@ impl SelectionPass<'_> {
         available: &std::collections::HashSet<String>,
         snapshot: striatum_core::ModelRouteStateSnapshot,
     ) -> SelectModelRouteInput<'static> {
-        self.input_with_policy(available, snapshot, false)
+        self.input_with_policy(available, snapshot, false, |_, _| {})
     }
 
     pub fn input_with_policy(
         &self,
         available: &std::collections::HashSet<String>,
-        snapshot: striatum_core::ModelRouteStateSnapshot,
+        mut snapshot: striatum_core::ModelRouteStateSnapshot,
         pinned: bool,
+        mut annotate: impl FnMut(&mut striatum_core::ModelRouteStateSnapshot, &ModelFact),
     ) -> SelectModelRouteInput<'static> {
         let subscription_keys = self.subscription_keys.clone();
         let priced_per_token = self.priced_per_token;
@@ -89,7 +90,14 @@ impl SelectionPass<'_> {
             target_is_head: self.operator_config.is_head_agent(self.target_agent),
             requirements: self.requirements,
             available_models: available.clone(),
-            facts: self.facts.to_vec(),
+            facts: self
+                .facts
+                .iter()
+                .map(|fact| {
+                    annotate(&mut snapshot, fact);
+                    fact.clone()
+                })
+                .collect(),
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: self.exclude.to_vec(),
             operator_exclude_keys,
@@ -353,7 +361,6 @@ pub(crate) fn prepare_candidates(
             for fact in facts {
                 let route = fact_route_keys(fact);
                 let legacy_route = route.id.legacy_route_key();
-                let legacy_capacity = route.id.capacity().legacy_capacity_key();
                 if keyless_routes.is_some_and(|routes| routes.contains(&legacy_route)) {
                     continue;
                 }
@@ -376,9 +383,7 @@ pub(crate) fn prepare_candidates(
                     .collect();
                 if serving.is_empty() {
                     snapshot
-                        .by_route
-                        .entry(legacy_route.clone())
-                        .or_default()
+                        .route_state_or_default(route.id)
                         .statically_routable = Some(false);
                 }
                 // Matches the account class: a borrowing provider's keys are
@@ -431,7 +436,7 @@ pub(crate) fn prepare_candidates(
                 if class.is_empty() || (!refused.is_empty() && !(defer_pool_pin && pool_fact)) {
                     snapshot
                         .by_capacity
-                        .entry(legacy_capacity.clone())
+                        .entry(route.id.capacity().to_owned_id())
                         .or_default()
                         .credential_refusal = Some(CredentialRefusalMark {
                         reason: if class.is_empty() {
@@ -937,6 +942,97 @@ mod candidate_tests {
     }
 
     #[test]
+    fn snapshot_candidate_preparation_edits_unresolved_state_without_shadowing_it() {
+        use striatum_core::model_router::{
+            resolve_legacy_route_states, LegacyRouteState, RouteRuntimeState,
+        };
+        let mut effort = crate::tests::fact("p", "team");
+        effort.variant = Some("small".into());
+        let model = crate::tests::fact("p", "team/small");
+        let mut original = ModelRouteStateSnapshot {
+            now: 1_000.0,
+            legacy_routes: HashMap::from([(
+                "p/team/small".into(),
+                LegacyRouteState {
+                    capacity_key: "p".into(),
+                    provider_id: "p".into(),
+                    model_id: "different".into(),
+                    variant: None,
+                    state: RouteRuntimeState {
+                        cooldown_until: Some(5_000.0),
+                        quota_exhausted_until: Some(6_000.0),
+                        failure_backoff_until: Some(7_000.0),
+                        ..Default::default()
+                    },
+                },
+            )]),
+            ..Default::default()
+        };
+        resolve_legacy_route_states(&mut original, &[effort.clone(), model.clone()]);
+        let credentials = Arc::new(Mutex::new(
+            crate::broca_credentials::BrocaCredentials::default(),
+        ));
+        let mut snapshot = original.clone();
+        prepare_candidates(
+            std::slice::from_ref(&model),
+            &mut snapshot,
+            HashSet::new(),
+            HashMap::new(),
+            CandidateSource::Vault {
+                credentials: &credentials,
+                fences: &[],
+                stale: &[],
+                defer_pool_pin: false,
+                keyless_routes: None,
+            },
+            false,
+            Some(Consumer::Mason),
+            false,
+            None,
+            None,
+            &ModelRoutingPolicyInput::default(),
+            &BTreeMap::new(),
+            None,
+        );
+        assert!(snapshot.by_route.is_empty());
+        let state = snapshot.route_state(model.route_id()).unwrap();
+        assert_eq!(
+            (
+                state.statically_routable,
+                state.cooldown_until,
+                state.quota_exhausted_until,
+                state.failure_backoff_until
+            ),
+            (Some(false), Some(5_000.0), Some(6_000.0), Some(7_000.0))
+        );
+        assert_eq!(snapshot.route_state(effort.route_id()), Some(state));
+        assert_eq!(
+            original
+                .route_state(model.route_id())
+                .unwrap()
+                .statically_routable,
+            None
+        );
+        snapshot
+            .by_route
+            .insert(model.route_id().to_owned_id(), RouteRuntimeState::default());
+        assert_eq!(
+            snapshot
+                .route_state(model.route_id())
+                .unwrap()
+                .cooldown_until,
+            None
+        );
+        assert_eq!(
+            snapshot
+                .route_state(effort.route_id())
+                .unwrap()
+                .cooldown_until,
+            Some(5_000.0)
+        );
+    }
+
+    #[test]
     fn subscription_uses_the_vault_type_per_account_without_an_auth_file() {
         let (candidates, _) = prepare(
             vec![row("opaque-a", "oauth", "oauth")],
@@ -983,7 +1079,8 @@ mod candidate_tests {
             Default::default(),
         );
         assert!(candidates.subscription_keys.contains("example/model"));
-        let mark = snapshot.by_capacity["example/model"]
+        let mark = snapshot.by_capacity
+            [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
             .credential_refusal
             .as_ref()
             .unwrap();
@@ -1016,7 +1113,8 @@ mod candidate_tests {
     fn a_provider_without_an_account_set_is_not_eligible() {
         let (_, snapshot) = prepare(Vec::new(), &[], Default::default());
         assert_eq!(
-            snapshot.by_capacity["example/model"]
+            snapshot.by_capacity
+                [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
                 .credential_refusal
                 .as_ref()
                 .unwrap()
@@ -1034,13 +1132,17 @@ mod candidate_tests {
         assert!(candidates.subscription_keys.contains("example/model"));
         assert!(snapshot
             .by_capacity
-            .get("example/model")
+            .get(&striatum_core::CapacityId::from_parts(
+                "example".to_owned(),
+                "model".to_owned()
+            ))
             .and_then(|state| state.credential_refusal.as_ref())
             .is_none());
         credential.serves.push("other".into());
         let (_, snapshot) = prepare(vec![credential.clone()], &[], Default::default());
         assert_eq!(
-            snapshot.by_capacity["example/model"]
+            snapshot.by_capacity
+                [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
                 .credential_refusal
                 .as_ref()
                 .unwrap()
@@ -1051,7 +1153,8 @@ mod candidate_tests {
         credential.serves = vec!["absent-vendor".into()];
         let (_, snapshot) = prepare(vec![credential], &[], Default::default());
         assert_eq!(
-            snapshot.by_capacity["example/model"]
+            snapshot.by_capacity
+                [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
                 .credential_refusal
                 .as_ref()
                 .unwrap()

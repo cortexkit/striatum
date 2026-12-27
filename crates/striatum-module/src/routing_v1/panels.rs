@@ -1400,15 +1400,16 @@ fn candidates_with_inputs(
         let route = fact_route_keys(fact);
         let legacy_route = route.id.legacy_route_key();
         let legacy_capacity = route.id.capacity().legacy_capacity_key();
-        if super::select::purchased_credit::is_withheld(&snapshot, &legacy_capacity) {
-            let unread = super::select::purchased_credit::is_unread(&snapshot, &legacy_capacity);
+        if super::select::purchased_credit::is_withheld(&snapshot, *route.id.capacity()) {
+            let unread =
+                super::select::purchased_credit::is_unread(&snapshot, *route.id.capacity());
             let sentence = super::withheld_credit_sentence(&fact.provider_id, unread);
             withheld.insert(legacy_route.clone(), sentence.clone());
             withheld.insert(legacy_capacity.clone(), sentence);
         }
         let cooling = [
-            snapshot.by_route.get(&legacy_route),
-            snapshot.by_capacity.get(&legacy_capacity),
+            snapshot.route_state(route.id),
+            snapshot.capacity_state(*route.id.capacity()),
         ]
         .into_iter()
         .flatten()
@@ -1427,13 +1428,9 @@ fn candidates_with_inputs(
         let fit = request
             .package_tokens
             .map(|tokens| package_fit(tokens, fact));
-        let reset = striatum_core::model_router::route_wall_until(
-            &snapshot,
-            &legacy_route,
-            &legacy_capacity,
-        )
-        .filter(|until| until.is_finite() && *until > 0.0)
-        .map(|until| until.ceil() as u64);
+        let reset = striatum_core::model_router::route_wall_until(&snapshot, route.id)
+            .filter(|until| until.is_finite() && *until > 0.0)
+            .map(|until| until.ceil() as u64);
         evidence
             .entry(legacy_capacity)
             .or_insert_with(|| (fit.clone(), reset));

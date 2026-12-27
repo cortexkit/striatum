@@ -39,10 +39,17 @@ fn record_cooldown_keeps_billing_but_does_not_infer_unscoped_quota() {
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     assert_eq!(
-        snapshot.by_route["xai/grok-4.6"].wall_class,
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
+            .wall_class,
         Some(RouteWallClass::Billing)
     );
-    assert_eq!(snapshot.by_route["p/plain-quota"].wall_class, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "plain-quota".to_owned(), None)]
+            .wall_class,
+        None
+    );
     assert!(store
         .fence_rechecks()
         .unwrap()
@@ -929,14 +936,21 @@ fn provider_wide_cooldown_cools_all_capacity_keys_for_provider_and_only_that_pro
     for capacity_key in ["p/a", "p/b"] {
         let state = snap
             .by_capacity
-            .get(capacity_key)
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(capacity_key)
+                    .unwrap()
+                    .to_owned_id(),
+            )
             .expect("provider capacity cooled");
         assert_eq!(state.cooldown_until, Some(7_000.0));
         assert_eq!(state.quota_exhausted_until, Some(9_000.0));
     }
     assert_eq!(
         snap.by_capacity
-            .get("q/c")
+            .get(&striatum_core::CapacityId::from_parts(
+                "q".to_owned(),
+                "c".to_owned()
+            ))
             .and_then(|state| state.cooldown_until),
         None,
         "other providers must stay untouched"

@@ -107,24 +107,23 @@ pub(in crate::routing_v1) fn clear_account_state(
         .iter()
         .map(fact_route_keys)
         .filter(|route| !routes.contains(&route.id.legacy_route_key()))
-        .map(|route| route.id.capacity().legacy_capacity_key())
+        .map(|route| route.id.capacity().to_owned_id())
         .collect();
     for fact in facts {
         let route = fact_route_keys(fact);
         let legacy_route = route.id.legacy_route_key();
-        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         if !routes.contains(&legacy_route) {
             continue;
         }
+        if let Some(state) = snapshot.route_state_mut(route.id) {
+            state.clear_account_state();
+        }
+        if shared.contains(&route.id.capacity().to_owned_id()) {
+            snapshot.keyless_mixed_routes.insert(legacy_route);
+        } else if let Some(state) = snapshot.capacity_state_mut(*route.id.capacity()) {
+            state.clear_account_state();
+        }
         fact.billing_plane = None;
         fact.subscription_multiplier = None;
-        if let Some(state) = snapshot.by_route.get_mut(&legacy_route) {
-            state.clear_account_state();
-        }
-        if shared.contains(&legacy_capacity) {
-            snapshot.keyless_mixed_routes.insert(legacy_route);
-        } else if let Some(state) = snapshot.by_capacity.get_mut(&legacy_capacity) {
-            state.clear_account_state();
-        }
     }
 }

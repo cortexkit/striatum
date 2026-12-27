@@ -301,7 +301,7 @@ fn admission_is_shared_not_reimplemented() {
     let snapshot = ModelRouteStateSnapshot {
         now: 10.0,
         by_route: HashMap::from([(
-            "p/quota".into(),
+            striatum_core::RouteId::from_parts("p".to_owned(), "quota".to_owned(), None),
             RouteRuntimeState {
                 quota_exhausted_until: Some(20.0),
                 ..Default::default()
@@ -433,7 +433,7 @@ fn a_seat_walled_by_quota_reads_as_quota_with_its_reset() {
             input.runtime_snapshot = Some(ModelRouteStateSnapshot {
                 now: 1_000.0,
                 by_route: HashMap::from([(
-                    "p/walled".into(),
+                    striatum_core::RouteId::from_parts("p".to_owned(), "walled".to_owned(), None),
                     RouteRuntimeState {
                         cooldown_until,
                         quota_exhausted_until,
@@ -441,7 +441,7 @@ fn a_seat_walled_by_quota_reads_as_quota_with_its_reset() {
                     },
                 )]),
                 by_capacity: HashMap::from([(
-                    "p/walled".into(),
+                    striatum_core::CapacityId::from_parts("p".to_owned(), "walled".to_owned()),
                     RouteRuntimeState {
                         cooldown_until: cooldown_until.map(|_| 91_000.0),
                         quota_exhausted_until: quota_exhausted_until.map(|_| 91_000.0),
@@ -498,7 +498,7 @@ fn reserved_headroom_panel_cause_publishes_structured_reset_without_prose_timest
         input.runtime_snapshot = Some(ModelRouteStateSnapshot {
             now: 1791682778812.0,
             by_capacity: HashMap::from([(
-                "p/sub".into(),
+                striatum_core::CapacityId::from_parts("p".to_owned(), "sub".to_owned()),
                 RouteRuntimeState {
                     subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                         keep_free_percent: 20.0,
@@ -670,7 +670,7 @@ fn shortfall_precedence_and_empty_success() {
     below_input.runtime_snapshot = Some(ModelRouteStateSnapshot {
         now: 1_000.0,
         by_route: HashMap::from([(
-            "p/top".to_string(),
+            striatum_core::RouteId::from_parts("p".to_owned(), "top".to_owned(), None),
             RouteRuntimeState {
                 quota_exhausted_until: Some(2_000.0),
                 ..Default::default()

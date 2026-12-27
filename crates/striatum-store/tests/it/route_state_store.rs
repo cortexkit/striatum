@@ -22,6 +22,8 @@ use striatum_store::{
 
 #[path = "builtin_grades_tests.rs"]
 mod builtin_grades_tests;
+#[path = "snapshot_identity_tests.rs"]
+mod snapshot_identity_tests;
 
 static N: AtomicU64 = AtomicU64::new(0);
 
@@ -535,14 +537,26 @@ fn update_route_state_preserves_unset_fields_and_increments_counters() {
         .unwrap();
 
     let snap = store.build_snapshot(10_000.0).unwrap();
-    let st = snap.by_route.get("p/m").expect("route state present");
+    let st = snap
+        .by_route
+        .get(&striatum_core::RouteId::from_parts(
+            "p".to_owned(),
+            "m".to_owned(),
+            None,
+        ))
+        .expect("route state present");
     assert_eq!(
         st.cooldown_until,
         Some(5000.0),
         "unset field survives the second update"
     );
     assert_eq!(
-        snap.by_capacity.get("p/m").and_then(|s| s.quota_pressure),
+        snap.by_capacity
+            .get(&striatum_core::CapacityId::from_parts(
+                "p".to_owned(),
+                "m".to_owned()
+            ))
+            .and_then(|s| s.quota_pressure),
         Some(0.7),
         "soft pressure should live on the capacity key so a fresh overlay can replace it"
     );
@@ -635,8 +649,10 @@ fn quota_outcome_retry_after_cools_route_until_the_reported_reset_mutation_proof
     assert_eq!(blocked.rejected[0].reason, "quota_exhausted");
     assert_eq!(
         snapshot
-            .by_route
-            .get(ROUTE)
+            .route_state(striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(ROUTE).unwrap(),
+                None
+            ))
             .and_then(|state| state.quota_exhausted_until),
         Some(expected_reset),
         "retry_after_secs must write the exact route quota horizon"
@@ -813,7 +829,8 @@ fn ten_request_invalid_outcomes_leave_the_route_admissible_and_audited() {
     ).unwrap();
     assert_eq!(counters, (0, 0));
     let snapshot = store.build_snapshot(11.0).unwrap();
-    let state = &snapshot.by_route[ROUTE];
+    let state = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("openai", "request-invalid-test", None).to_owned_id()];
     assert_eq!(state.failure_backoff_until, None);
     assert_eq!(state.failure_backoff_reason, None);
     assert_eq!(state.quota_exhausted_until, None);
@@ -906,7 +923,12 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
     }
 
     let snapshot = store.build_snapshot(2_000.0).unwrap();
-    let state = snapshot.by_route.get(ROUTE).expect("qwen state");
+    let state = snapshot
+        .route_state(striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(ROUTE).unwrap(),
+            None,
+        ))
+        .expect("qwen state");
     assert_eq!(
         state.failure_backoff_until,
         Some((1_003 + FAILURE_BACKOFF_INITIAL_MS) as f64)
@@ -941,13 +963,19 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
 
     let mut backoff_only = snapshot;
     backoff_only
-        .by_route
-        .get_mut(ROUTE)
+        .route_state_mut(striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(ROUTE).unwrap(),
+            None,
+        ))
         .unwrap()
         .quota_exhausted_until = None;
     backoff_only
         .by_capacity
-        .get_mut(ROUTE)
+        .get_mut(
+            &striatum_core::CapacityId::from_legacy_key(ROUTE)
+                .unwrap()
+                .to_owned_id(),
+        )
         .unwrap()
         .quota_exhausted_until = None;
     let backoff_admission = admit_routes(
@@ -995,7 +1023,12 @@ fn success_after_two_terminal_failures_resets_before_the_third_failure() {
     );
 
     let snapshot = store.build_snapshot(5.0).unwrap();
-    let state = snapshot.by_route.get(ROUTE).expect("qwen state");
+    let state = snapshot
+        .route_state(striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(ROUTE).unwrap(),
+            None,
+        ))
+        .expect("qwen state");
     assert_eq!(state.failure_backoff_until, None);
     assert_eq!(state.failure_backoff_reason, None);
 }
@@ -1538,12 +1571,18 @@ fn build_snapshot_propagates_capacity_shared_signals() {
         )
         .unwrap();
     let snap = store.build_snapshot(1000.0).unwrap();
-    let cap = snap.by_capacity.get("p/m").expect("capacity present");
+    let cap = snap
+        .by_capacity
+        .get(&striatum_core::CapacityId::from_parts(
+            "p".to_owned(),
+            "m".to_owned(),
+        ))
+        .expect("capacity present");
     assert_eq!(cap.quota_exhausted_until, Some(9000.0));
     assert_eq!(cap.cooldown_until, Some(7000.0));
     assert_eq!(
         snap.by_route
-            .get("p/m/high")
+            .get(&striatum_core::RouteId::from_parts("p", "m", Some("high")).to_owned_id())
             .and_then(|s| s.quota_exhausted_until),
         Some(9000.0)
     );
@@ -1596,16 +1635,26 @@ fn wall_classes_round_trip_and_a_legacy_row_has_none() {
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     assert_eq!(
-        snapshot.by_route["xai/grok-4.6"].wall_class,
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
+            .wall_class,
         Some(RouteWallClass::Billing)
     );
     assert_eq!(
-        snapshot.by_route["xai/grok-4.6"].last_error.as_deref(),
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
+            .last_error
+            .as_deref(),
         Some(billing_error)
     );
     // Identity-free quota is a capped cooldown, not account quota. Keep the
     // caller's class in original evidence while excluding it from inference.
-    assert_eq!(snapshot.by_route["p/quota"].wall_class, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "quota".to_owned(), None)]
+            .wall_class,
+        None
+    );
     let raw: String = rusqlite::Connection::open(rig.db_path())
         .unwrap()
         .query_row(
@@ -1615,7 +1664,15 @@ fn wall_classes_round_trip_and_a_legacy_row_has_none() {
         )
         .unwrap();
     assert_eq!(raw, "quota");
-    assert_eq!(snapshot.by_route["legacy/pre-migration"].wall_class, None);
+    assert_eq!(
+        snapshot.by_route[&striatum_core::RouteId::from_parts(
+            "legacy".to_owned(),
+            "pre-migration".to_owned(),
+            None
+        )]
+            .wall_class,
+        None
+    );
 }
 
 #[test]
@@ -1639,11 +1696,14 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     assert_eq!(
-        snapshot.by_route[&route_key].quota_exhausted_until,
+        snapshot.by_route[&route.route_id().to_owned_id()].quota_exhausted_until,
         Some(5_000.0)
     );
     assert_eq!(
-        snapshot.by_capacity[&capacity_key].quota_exhausted_until,
+        snapshot.by_capacity[&striatum_core::CapacityId::from_legacy_key(&capacity_key)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until,
         Some(5_000.0)
     );
     let select = |snapshot| {
@@ -1671,12 +1731,10 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
     );
 
     let mut cleared = snapshot;
-    for state in [
-        cleared.by_route.get_mut(&route_key),
-        cleared.by_capacity.get_mut(&capacity_key),
-    ]
-    .into_iter()
-    .flatten()
+    for state in cleared
+        .route_and_capacity_states_mut(route.route_id())
+        .into_iter()
+        .flatten()
     {
         state.quota_exhausted_until = None;
         state.cooldown_until = None;
@@ -2479,11 +2537,22 @@ fn provider_cooldown_is_durable_non_shortening_and_inherited_by_new_routes() {
     assert_eq!(provider.quota_exhausted_until, Some(30_000.0));
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
-    assert_eq!(snapshot.by_route["p/a/high"].cooldown_until, Some(20_000.0));
-    assert_eq!(snapshot.by_route["p/a/high"].quota_exhausted_until, None);
-    assert_eq!(snapshot.by_route["p/b"].cooldown_until, Some(10_000.0));
+    let route_a_high = striatum_core::RouteId::from_parts("p", "a", Some("high")).to_owned_id();
     assert_eq!(
-        snapshot.by_route["p/b"].quota_exhausted_until,
+        snapshot.by_route[&route_a_high].cooldown_until,
+        Some(20_000.0)
+    );
+    assert_eq!(snapshot.by_route[&route_a_high].quota_exhausted_until, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "b".to_owned(), None)]
+            .cooldown_until,
+        Some(10_000.0)
+    );
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "b".to_owned(), None)]
+            .quota_exhausted_until,
         Some(30_000.0)
     );
 
@@ -2509,8 +2578,18 @@ fn provider_cooldown_is_durable_non_shortening_and_inherited_by_new_routes() {
     assert_eq!(provider.cooldown_until, Some(10_000.0));
     assert_eq!(provider.quota_exhausted_until, Some(30_000.0));
     let snapshot = store.build_snapshot(1_000.0).unwrap();
-    assert_eq!(snapshot.by_route["p/a/high"].cooldown_until, Some(20_000.0));
-    assert_eq!(snapshot.by_route["p/a/high"].quota_exhausted_until, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p", "a", Some("high")).to_owned_id()]
+            .cooldown_until,
+        Some(20_000.0)
+    );
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p", "a", Some("high")).to_owned_id()]
+            .quota_exhausted_until,
+        None
+    );
 
     // Minting after the provider write inherits the live provider horizons.
     store
@@ -2521,14 +2600,28 @@ fn provider_cooldown_is_durable_non_shortening_and_inherited_by_new_routes() {
         .update_route_state("p/d/high", "p/d", &RouteStateUpdate::default())
         .unwrap();
     let snapshot = store.build_snapshot(1_000.0).unwrap();
-    assert_eq!(snapshot.by_route["p/c"].cooldown_until, Some(10_000.0));
     assert_eq!(
-        snapshot.by_route["p/c"].quota_exhausted_until,
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "c".to_owned(), None)]
+            .cooldown_until,
+        Some(10_000.0)
+    );
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "c".to_owned(), None)]
+            .quota_exhausted_until,
         Some(30_000.0)
     );
-    assert_eq!(snapshot.by_route["p/d/high"].cooldown_until, Some(10_000.0));
     assert_eq!(
-        snapshot.by_route["p/d/high"].quota_exhausted_until,
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p", "d", Some("high")).to_owned_id()]
+            .cooldown_until,
+        Some(10_000.0)
+    );
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p", "d", Some("high")).to_owned_id()]
+            .quota_exhausted_until,
         Some(30_000.0)
     );
 }
@@ -2580,7 +2673,11 @@ fn provider_record_and_route_insertion_are_serialized_without_a_missed_horizon()
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     let minted = snapshot
         .by_route
-        .get("p/minted")
+        .get(&striatum_core::RouteId::from_parts(
+            "p".to_owned(),
+            "minted".to_owned(),
+            None,
+        ))
         .expect("minted route state");
     assert_eq!(minted.cooldown_until, Some(50_000.0));
     assert_eq!(minted.quota_exhausted_until, Some(60_000.0));
@@ -2623,7 +2720,12 @@ fn provider_fanout_failure_rolls_back_provider_state_and_route_changes() {
         "provider state must roll back with the fanout"
     );
     let snapshot = store.build_snapshot(1_000.0).unwrap();
-    assert_eq!(snapshot.by_route["p/a"].cooldown_until, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "a".to_owned(), None)]
+            .cooldown_until,
+        None
+    );
 }
 
 #[test]
@@ -3934,7 +4036,12 @@ fn new_routes_inherit_the_provider_wall_cause_through_the_insert_trigger() {
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     for route in ["p/upserted", "p/discovered"] {
-        let state = &snapshot.by_route[route];
+        let state = snapshot
+            .route_state(striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None,
+            ))
+            .unwrap();
         assert_eq!(state.quota_exhausted_until, Some(50_000.0), "{route}");
         assert_eq!(state.wall_class, Some(RouteWallClass::Billing), "{route}");
     }

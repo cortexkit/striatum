@@ -50,30 +50,31 @@ struct ReadingWalls<'a> {
 impl ReadingWalls<'_> {
     /// Whether anything closes the route, so that it's worth looking further.
     fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
-        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
-        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
-            state
-                .quota_exhausted_until
-                .is_some_and(|until| until > self.now)
-                || state
-                    .subscription_pool
-                    .as_ref()
-                    .is_some_and(|pool| !pool.available(0.0, true))
-        })
+        snapshot
+            .capacity_state(*fact.route_id().capacity())
+            .is_some_and(|state| {
+                state
+                    .quota_exhausted_until
+                    .is_some_and(|until| until > self.now)
+                    || state
+                        .subscription_pool
+                        .as_ref()
+                        .is_some_and(|pool| !pool.available(0.0, true))
+            })
     }
 
     /// Open a route that quota readings closed, because the allocator has an
     /// account for it. A block that a report stored for the route itself stays.
     /// `subscription`: that account is a plan's.
     fn open(&self, snapshot: &mut ModelRouteStateSnapshot, fact: &ModelFact, subscription: bool) {
-        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
-        let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
+        let capacity = *fact.route_id().capacity();
+        let Some(state) = snapshot.capacity_state_mut(capacity) else {
             return;
         };
         if state
             .quota_exhausted_until
             .is_some_and(|until| until > self.now)
-            && !self.reported(&capacity)
+            && !self.reported(capacity)
         {
             state.quota_exhausted_until = None;
             state.needs_purchased_credit = false;
@@ -90,7 +91,7 @@ impl ReadingWalls<'_> {
         }
     }
 
-    fn reported(&self, capacity: &str) -> bool {
+    fn reported(&self, capacity: striatum_core::CapacityId<&str>) -> bool {
         self.reported
             .get_or_init(|| {
                 crate::account_state::published(self.deps.store, self.now as i64)
@@ -99,7 +100,7 @@ impl ReadingWalls<'_> {
             })
             .as_ref()
             .is_none_or(|reported| {
-                reported.by_capacity.get(capacity).is_some_and(|state| {
+                reported.capacity_state(capacity).is_some_and(|state| {
                     state
                         .quota_exhausted_until
                         .is_some_and(|until| until > self.now)
@@ -137,12 +138,13 @@ impl ReadingWalls<'_> {
             self.config,
             |entry, capacity| self.purchased_credit.decide(entry, capacity),
         );
-        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
-        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
-            state
-                .quota_exhausted_until
-                .is_some_and(|until| until > self.now)
-        })
+        snapshot
+            .capacity_state(*fact.route_id().capacity())
+            .is_some_and(|state| {
+                state
+                    .quota_exhausted_until
+                    .is_some_and(|until| until > self.now)
+            })
     }
 }
 
@@ -592,7 +594,7 @@ pub(super) fn prepare(
             if let Some(block) = account_blocks.get(&route.id.legacy_route_key()) {
                 let state = account_snapshot
                     .by_capacity
-                    .entry(route.id.capacity().legacy_capacity_key())
+                    .entry(route.id.capacity().to_owned_id())
                     .or_default();
                 if block.out_of_quota() {
                     state.quota_exhausted_until = block.reset_at_ms.map(|reset| reset as f64);

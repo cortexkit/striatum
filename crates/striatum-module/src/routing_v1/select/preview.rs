@@ -1112,8 +1112,7 @@ impl<'a> Selection<'a> {
                 Readiness::OutOfQuota {
                     until_ms: striatum_core::model_router::route_wall_until(
                         self.snapshot,
-                        &legacy_route,
-                        &legacy_capacity,
+                        route.id,
                     )
                     .map(|until| until as u64),
                 }

@@ -60,14 +60,10 @@ pub(super) fn lift_quota_walls<'a>(
     };
     for fact in facts {
         let route = fact_route_keys(fact);
-        for state in [
-            snapshot.by_route.get_mut(&route.id.legacy_route_key()),
-            snapshot
-                .by_capacity
-                .get_mut(&route.id.capacity().legacy_capacity_key()),
-        ]
-        .into_iter()
-        .flatten()
+        for state in snapshot
+            .route_and_capacity_states_mut(route.id)
+            .into_iter()
+            .flatten()
         {
             lift(state);
         }
@@ -242,7 +238,7 @@ impl Selection<'_> {
             })
             .cloned()
             .collect();
-        let mut snapshot = self.scoring_snapshot(permitted);
+        let mut snapshot = clone_scoring_snapshot(self.snapshot);
         lift_quota_walls(
             &mut snapshot,
             false,

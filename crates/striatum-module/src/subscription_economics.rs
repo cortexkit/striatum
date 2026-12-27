@@ -32,7 +32,7 @@ use striatum_core::{
         quota_now::{reading_now, StatedWindow},
         AllocatorPolicy, ResetTime,
     },
-    model_facts::{make_capacity_key, RoutePricing},
+    model_facts::RoutePricing,
     model_router::ModelRouteStateSnapshot,
     quota_extract::parse_rfc3339_ms,
     subscription::{
@@ -1052,7 +1052,7 @@ fn overlay_pools_with_values(
     for fact in facts {
         let state = snapshot
             .by_capacity
-            .entry(make_capacity_key(&fact.provider_id, &fact.model_id))
+            .entry(fact.route_id().capacity().to_owned_id())
             .or_default();
         state.subscription_pool = shared.get(&fact.provider_id).map(|pool| {
             let pool = scope_family_for_model(&fact.model_id).map_or_else(
@@ -2145,7 +2145,10 @@ mod tests {
                     NOW + minutes * 60_000,
                     &RoutePricing::default(),
                 );
-                snapshot.by_capacity["anthropic/claude-fable-5"]
+                snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+                    "anthropic".to_owned(),
+                    "claude-fable-5".to_owned(),
+                )]
                     .subscription_pool
                     .as_ref()
                     .unwrap()
@@ -2209,7 +2212,9 @@ mod tests {
                 &pricing,
             );
             ["anthropic/claude-opus-5", "anthropic/claude-fable-5"].map(|key| {
-                let pool = snapshot.by_capacity[key]
+                let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_legacy_key(key)
+                    .unwrap()
+                    .to_owned_id()]
                     .subscription_pool
                     .as_ref()
                     .unwrap();
@@ -2877,7 +2882,10 @@ mod tests {
 
         overlay_pools(pools, &mut snapshot, &facts, NOW, &pricing);
 
-        let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
+        let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "claude-opus-5-5".to_owned(),
+        )]
             .subscription_pool
             .as_ref()
             .unwrap();
@@ -2903,7 +2911,10 @@ mod tests {
         let applied_with = |pricing: &RoutePricing| {
             let mut snapshot = ModelRouteStateSnapshot::default();
             overlay_economics(&economics, &mut snapshot, &[claude_fact()], NOW, pricing);
-            let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
+            let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+                "anthropic".to_owned(),
+                "claude-opus-5-5".to_owned(),
+            )]
                 .subscription_pool
                 .clone()
                 .unwrap();
@@ -3127,10 +3138,9 @@ mod tests {
                     ..Default::default()
                 }
             };
-            snapshot.by_capacity.insert(
-                make_capacity_key(&fact.provider_id, &fact.model_id),
-                runtime,
-            );
+            snapshot
+                .by_capacity
+                .insert(fact.route_id().capacity().to_owned_id(), runtime);
         }
         select_model_route(SelectModelRouteInput {
             target_agent: "mason".into(),
@@ -3138,7 +3148,7 @@ mod tests {
             requirements: striatum_core::model_facts::ModelRequirements { iq: 70.0, eq: 0.0 },
             available_models: facts
                 .iter()
-                .map(|f| make_capacity_key(&f.provider_id, &f.model_id))
+                .map(|f| f.route_id().capacity().legacy_capacity_key())
                 .collect(),
             facts,
             runtime_snapshot: Some(snapshot),

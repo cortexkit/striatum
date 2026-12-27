@@ -56,17 +56,12 @@ impl Selection<'_> {
     fn any_model_of(
         &self,
         plan: &str,
-        holds: impl Fn(&ModelRouteStateSnapshot, &str) -> bool,
+        holds: impl Fn(&ModelRouteStateSnapshot, striatum_core::CapacityId<&str>) -> bool,
     ) -> bool {
         self.facts
             .iter()
             .filter(|fact| fact.provider_id == plan)
-            .any(|fact| {
-                holds(
-                    self.snapshot,
-                    &fact_route_keys(fact).id.capacity().legacy_capacity_key(),
-                )
-            })
+            .any(|fact| holds(self.snapshot, *fact.route_id().capacity()))
     }
 
     /// The pay-per-use plans nobody has decided about that have a model for
@@ -191,9 +186,9 @@ impl Selection<'_> {
         // capability or an exclusion the caller sent. The rule that a paid model
         // must be named is left out, as if this request named one; quota is no
         // reason either way.
-        let mut input = self
-            .pass()
-            .input_with_policy(&waiting, Default::default(), true);
+        let mut input =
+            self.pass()
+                .input_with_policy(&waiting, Default::default(), true, |_, _| {});
         let variants = self.catalog_scoring(&mut input, false, None, None, false);
         let rejections = self.eligible_rejections(&input.facts, &variants);
         let admission = striatum_core::model_router::admit_routes_with_score_policy(

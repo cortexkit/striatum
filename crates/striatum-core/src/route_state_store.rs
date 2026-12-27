@@ -211,8 +211,7 @@ pub struct ProviderCooldownState {
 pub fn route_cooled(
     provider: Option<&ProviderCooldownState>,
     snapshot: &ModelRouteStateSnapshot,
-    route_key: &str,
-    capacity_key: &str,
+    route: crate::RouteId<&str>,
     now: f64,
 ) -> bool {
     let after = |until: Option<f64>| until.is_some_and(|until| until > now);
@@ -220,10 +219,9 @@ pub fn route_cooled(
         .is_some_and(|state| after(state.cooldown_until) || after(state.quota_exhausted_until));
     provider_cooled
         || snapshot
-            .by_route
-            .get(route_key)
+            .route_state(route)
             .into_iter()
-            .chain(snapshot.by_capacity.get(capacity_key))
+            .chain(snapshot.capacity_state(*route.capacity()))
             .any(|state| {
                 after(state.cooldown_until)
                     || after(state.quota_exhausted_until)

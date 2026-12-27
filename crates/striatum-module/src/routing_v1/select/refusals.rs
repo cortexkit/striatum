@@ -82,13 +82,12 @@ pub(super) fn pool_select_refusal(
 pub(super) fn pin_reason(
     code: &str,
     snapshot: &ModelRouteStateSnapshot,
-    route_key: &str,
-    capacity_key: &str,
+    route: striatum_core::RouteId<&str>,
     now: f64,
 ) -> (PinUnavailableReason, Option<u64>) {
     let states = [
-        snapshot.by_route.get(route_key),
-        snapshot.by_capacity.get(capacity_key),
+        snapshot.route_state(route),
+        snapshot.capacity_state(*route.capacity()),
     ];
     let deadline = |pick: fn(&striatum_core::RouteRuntimeState) -> Option<f64>| {
         states

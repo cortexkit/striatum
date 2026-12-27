@@ -101,10 +101,16 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
                 let before = legacy.route_state_snapshot(at as f64, at).unwrap();
                 let after = state.route_state_snapshot(at as f64, at).unwrap();
                 assert_eq!(after.now,before.now);
-                for (before,after) in [(&before.by_route,&after.by_route),(&before.by_capacity,&after.by_capacity)] {
+                fn compare<K: Ord + std::hash::Hash + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
+                    before: &std::collections::HashMap<K, V>, after: &std::collections::HashMap<K, V>, at: impl std::fmt::Display,
+                ) {
                     assert_eq!(after.keys().collect::<std::collections::BTreeSet<_>>(),before.keys().collect::<std::collections::BTreeSet<_>>());
-                    for (key,row) in before { assert_eq!(after.get(key),Some(row),"route/capacity {key} at {at}"); }
+                    for (key,row) in before { assert_eq!(after.get(key),Some(row),"route/capacity {key:?} at {at}"); }
                 }
+                compare(&before.by_route, &after.by_route, at);
+                compare(&before.by_capacity, &after.by_capacity, at);
+                compare(&before.legacy_routes, &after.legacy_routes, at);
+                compare(&before.legacy_capacities, &after.legacy_capacities, at);
             }
             for origin in origins {
                 let provider = origin.provider.as_str();

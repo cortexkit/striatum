@@ -536,13 +536,15 @@ async fn an_unrelated_module_gets_no_account_and_lifts_no_pause() {
         .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     let paused = || {
-        let route = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
         harness
             .store()
             .build_snapshot(crate::now_ms() as f64)
             .unwrap()
-            .by_route
-            .get(&route)
+            .route_state(striatum_core::RouteId::from_parts(
+                fixture::SUBSCRIPTION_PROVIDER,
+                "model-c",
+                None,
+            ))
             .and_then(|state| state.cooldown_until)
             .is_some()
     };

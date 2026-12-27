@@ -95,15 +95,23 @@ fn accountless_siblings_keep_model_available_unless_an_explicit_account_groups_t
     };
     let mut rows = [entry("oauth:one", 6.21), entry("oauth:two", 100.0)];
     let capacity = make_capacity_key("anthropic", "claude-opus-5-5");
-    assert!(overlay(&rows, &facts).by_capacity[&capacity]
-        .quota_exhausted_until
-        .is_none());
+    assert!(
+        overlay(&rows, &facts).by_capacity[&striatum_core::CapacityId::from_legacy_key(&capacity)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until
+            .is_none()
+    );
     for row in &mut rows {
         row.account = Some("the-same-account".into());
     }
-    assert!(overlay(&rows, &facts).by_capacity[&capacity]
-        .quota_exhausted_until
-        .is_some());
+    assert!(
+        overlay(&rows, &facts).by_capacity[&striatum_core::CapacityId::from_legacy_key(&capacity)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until
+            .is_some()
+    );
 }
 
 #[test]
@@ -139,14 +147,18 @@ fn high_utilization_no_window_pressures_mapped_capacity() {
     let openai_cap = make_capacity_key("openai", "gpt-5.5");
     let p = snap
         .by_capacity
-        .get(&openai_cap)
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&openai_cap)
+                .unwrap()
+                .to_owned_id(),
+        )
         .and_then(|s| s.quota_pressure)
         .unwrap();
     assert!(p > 0.0, "90% util should yield soft pressure, got {p}");
     // anthropic had no window → no entry.
-    assert!(!snap
-        .by_capacity
-        .contains_key(&make_capacity_key("anthropic", "claude-opus-4-8")));
+    assert!(!snap.by_capacity.contains_key(
+        &striatum_core::CapacityId::from_parts("anthropic", "claude-opus-4-8").to_owned_id()
+    ));
 }
 
 #[test]
@@ -192,7 +204,7 @@ fn at_or_above_hard_block_sets_exhaustion_until_reset() {
     let snap = overlay(&windows, &facts);
     let state = snap
         .by_capacity
-        .get(&make_capacity_key("openai", "gpt-5.5"))
+        .get(&striatum_core::CapacityId::from_parts("openai", "gpt-5.5").to_owned_id())
         .unwrap();
     assert!(
         state.quota_exhausted_until.is_some_and(|e| e > NOW),
@@ -212,7 +224,10 @@ fn exhausted_no_reset_uses_local_reprobe_horizon_and_low_utilization_recovers() 
 
     let mut first = overlay(&exhausted_windows, &facts);
     assert_eq!(
-        first.by_capacity[&cap].quota_exhausted_until,
+        first.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until,
         Some(NOW + NO_RESET_REPROBE_HORIZON_MS),
         "an exhausted no-reset window gets a local re-probe horizon"
     );
@@ -231,7 +246,10 @@ fn exhausted_no_reset_uses_local_reprobe_horizon_and_low_utilization_recovers() 
         &model_pools(),
     );
     assert_eq!(
-        first.by_capacity[&cap].quota_exhausted_until,
+        first.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until,
         Some(refreshed_now + NO_RESET_REPROBE_HORIZON_MS)
     );
 
@@ -241,7 +259,9 @@ fn exhausted_no_reset_uses_local_reprobe_horizon_and_low_utilization_recovers() 
         "usage": { "primary": { "usedPercent": 40.0 } }
     }))];
     let recovered = overlay(&low_windows, &facts);
-    let state = &recovered.by_capacity[&cap];
+    let state = &recovered.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+        .unwrap()
+        .to_owned_id()];
     assert_eq!(state.quota_exhausted_until, None);
     assert_eq!(
         state.quota_pressure,
@@ -285,11 +305,19 @@ fn unslugged_non_antigravity_entry_neither_joins_nor_borrows_another_slug() {
     ];
     let snapshot = overlay(&windows, &facts);
 
-    assert!(snapshot.by_capacity.contains_key("openai/gpt-5.5"));
+    assert!(snapshot
+        .by_capacity
+        .contains_key(&striatum_core::CapacityId::from_parts(
+            "openai".to_owned(),
+            "gpt-5.5".to_owned()
+        )));
     assert!(
         !snapshot
             .by_capacity
-            .contains_key("anthropic/claude-opus-4-8"),
+            .contains_key(&striatum_core::CapacityId::from_parts(
+                "anthropic".to_owned(),
+                "claude-opus-4-8".to_owned()
+            )),
         "a missing slug must not use another provider's quota"
     );
 }
@@ -316,19 +344,23 @@ fn antigravity_per_model_window_pressures_only_the_matched_capacity() {
     // The Pro capacity is exhausted; Flash (no matching window) is untouched.
     let pro = snap
         .by_capacity
-        .get(&make_capacity_key("google", "antigravity-gemini-3.1-pro"))
+        .get(
+            &striatum_core::CapacityId::from_parts("google", "antigravity-gemini-3.1-pro")
+                .to_owned_id(),
+        )
         .unwrap();
     assert!(pro.quota_exhausted_until.is_some_and(|e| e > NOW));
     assert!(
-        !snap
-            .by_capacity
-            .contains_key(&make_capacity_key("google", "antigravity-gemini-3.5-flash")),
+        !snap.by_capacity.contains_key(
+            &striatum_core::CapacityId::from_parts("google", "antigravity-gemini-3.5-flash")
+                .to_owned_id()
+        ),
         "the misleading aggregate must NOT pressure Flash"
     );
     assert!(
-        !snap
-            .by_capacity
-            .contains_key(&make_capacity_key("google", "gemini-3.1-pro")),
+        !snap.by_capacity.contains_key(
+            &striatum_core::CapacityId::from_parts("google", "gemini-3.1-pro").to_owned_id()
+        ),
         "Antigravity quota must not reach a non-Antigravity Google route"
     );
 }
@@ -344,7 +376,11 @@ fn fresh_soft_pressure_lowers_stale_pressure() {
     let cap = make_capacity_key("openai", "gpt-5.5");
     let expected = overlay(&windows, &facts)
         .by_capacity
-        .get(&cap)
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&cap)
+                .unwrap()
+                .to_owned_id(),
+        )
         .and_then(|s| s.quota_pressure)
         .expect("fresh pressure");
 
@@ -352,7 +388,9 @@ fn fresh_soft_pressure_lowers_stale_pressure() {
         now: NOW,
         by_route: HashMap::new(),
         by_capacity: HashMap::from([(
-            cap.clone(),
+            striatum_core::CapacityId::from_legacy_key(&cap)
+                .unwrap()
+                .to_owned_id(),
             RouteRuntimeState {
                 quota_pressure: Some(1.0),
                 ..Default::default()
@@ -375,7 +413,13 @@ fn fresh_soft_pressure_lowers_stale_pressure() {
         "fresh reading should be lower than the stale stored pressure"
     );
     assert_eq!(
-        snap.by_capacity.get(&cap).and_then(|s| s.quota_pressure),
+        snap.by_capacity
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(&cap)
+                    .unwrap()
+                    .to_owned_id()
+            )
+            .and_then(|s| s.quota_pressure),
         Some(expected),
         "a fresh quota reading should replace stored soft pressure, even when it is lower"
     );
@@ -392,7 +436,11 @@ fn hard_exhaustion_retained_until_future_reset_passes() {
     let cap = make_capacity_key("openai", "gpt-5.5");
     let fresh_until = overlay(&windows, &facts)
         .by_capacity
-        .get(&cap)
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&cap)
+                .unwrap()
+                .to_owned_id(),
+        )
         .and_then(|s| s.quota_exhausted_until)
         .expect("fresh exhaustion");
     let retained_until = fresh_until + 60_000.0;
@@ -401,7 +449,9 @@ fn hard_exhaustion_retained_until_future_reset_passes() {
         now: NOW,
         by_route: HashMap::new(),
         by_capacity: HashMap::from([(
-            cap.clone(),
+            striatum_core::CapacityId::from_legacy_key(&cap)
+                .unwrap()
+                .to_owned_id(),
             RouteRuntimeState {
                 quota_exhausted_until: Some(retained_until),
                 ..Default::default()
@@ -421,7 +471,11 @@ fn hard_exhaustion_retained_until_future_reset_passes() {
 
     assert_eq!(
         snap.by_capacity
-            .get(&cap)
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(&cap)
+                    .unwrap()
+                    .to_owned_id()
+            )
             .and_then(|s| s.quota_exhausted_until),
         Some(retained_until),
         "a confirmed future exhaustion should stay in force until its own reset passes"
@@ -485,7 +539,10 @@ fn published_api_provider_slug_routes_to_its_capacity() {
     let snap = overlay(&[entry], &facts);
     let state = snap
         .by_capacity
-        .get("alibaba-token-plan/qwen3.8-max")
+        .get(&striatum_core::CapacityId::from_parts(
+            "alibaba-token-plan".to_owned(),
+            "qwen3.8-max".to_owned(),
+        ))
         .expect("published slug must key the entry to its provider capacities");
     assert!(
         state.quota_pressure.is_some(),
@@ -512,7 +569,7 @@ fn all_accounts_exhausted_walls_at_the_earliest_reset() {
     let snap = overlay(&windows, &facts);
     let state = snap
         .by_capacity
-        .get(&make_capacity_key("anthropic", "claude-opus-5"))
+        .get(&striatum_core::CapacityId::from_parts("anthropic", "claude-opus-5").to_owned_id())
         .expect("capacity signal present");
     let expected_earliest = wall_ms_for("2030-01-01T00:00:00Z");
     assert_eq!(
@@ -534,7 +591,7 @@ fn wall_ms_for(rfc3339: &str) -> f64 {
     }))];
     let snap = overlay(&windows, &facts);
     snap.by_capacity
-        .get(&make_capacity_key("zzz-probe", "probe-model"))
+        .get(&striatum_core::CapacityId::from_parts("zzz-probe", "probe-model").to_owned_id())
         .and_then(|s| s.quota_exhausted_until)
         .expect("probe wall present")
 }
@@ -643,7 +700,10 @@ fn windowless_usage_with_empty_balance_pool_walls_without_reset() {
     let snap = overlay(&[entry], &facts);
     let state = snap
         .by_capacity
-        .get(&make_capacity_key("balance-provider", "budget-model"))
+        .get(
+            &striatum_core::CapacityId::from_parts("balance-provider", "budget-model")
+                .to_owned_id(),
+        )
         .expect("the spend-pool arm contributes a provider-scoped signal");
     assert_eq!(
         state.quota_exhausted_until,
@@ -680,11 +740,19 @@ fn pool_without_spendable_flag_decodes_and_serves() {
     let snap = overlay(&[entry], &facts);
     let cap = make_capacity_key("absent-provider", "budget-model");
     assert!(
-        snap.by_capacity[&cap].quota_exhausted_until.is_none(),
+        snap.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until
+            .is_none(),
         "an absent spendable flag must not wall the pool: absent is 'does not say', not 'closed'"
     );
     assert!(
-        snap.by_capacity[&cap].quota_pressure.is_some(),
+        snap.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_pressure
+            .is_some(),
         "an absent-flag pool still informs pacing"
     );
 }
@@ -709,11 +777,19 @@ fn balance_only_positive_pool_keeps_provider_servable() {
     let snap = overlay(&[entry], &facts);
     let cap = make_capacity_key("balance-provider", "budget-model");
     assert!(
-        snap.by_capacity[&cap].quota_exhausted_until.is_none(),
+        snap.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until
+            .is_none(),
         "a positive balance must not be walled"
     );
     assert!(
-        snap.by_capacity[&cap].quota_pressure.is_some(),
+        snap.by_capacity[&striatum_core::CapacityId::from_legacy_key(&cap)
+            .unwrap()
+            .to_owned_id()]
+            .quota_pressure
+            .is_some(),
         "the remaining-to-total ratio supplies a best-effort pacing signal"
     );
 
@@ -760,7 +836,8 @@ fn derived_pool_remainder_can_pace_but_never_walls() {
         }]
     }));
     let snap = overlay(&[entry], &facts);
-    let state = &snap.by_capacity[&make_capacity_key("balance-provider", "budget-model")];
+    let state = &snap.by_capacity
+        [&striatum_core::CapacityId::from_parts("balance-provider", "budget-model").to_owned_id()];
 
     assert!(
         state.quota_pressure.is_some_and(|pressure| pressure > 0.0),
@@ -822,9 +899,9 @@ fn spend_pool_without_a_stated_balance_decodes_and_neither_walls_nor_paces() {
         }]
     }));
     let snap = overlay(&[granted_unstated], &facts);
-    let state = snap
-        .by_capacity
-        .get(&make_capacity_key("balance-provider", "budget-model"));
+    let state = snap.by_capacity.get(
+        &striatum_core::CapacityId::from_parts("balance-provider", "budget-model").to_owned_id(),
+    );
     assert!(
         state.is_none_or(
             |state| state.quota_exhausted_until.is_none() && state.quota_pressure.is_none()
@@ -874,7 +951,7 @@ fn a_full_window_does_not_wall_an_account_that_holds_prepaid_credits() {
     let state = |credits| {
         overlay(&[codex(credits)], &facts)
             .by_capacity
-            .get(&make_capacity_key("openai", "gpt-6.1-sol"))
+            .get(&striatum_core::CapacityId::from_parts("openai", "gpt-6.1-sol").to_owned_id())
             .cloned()
             .unwrap_or_default()
     };
@@ -935,7 +1012,10 @@ fn an_idle_account_keeps_its_provider_off_the_all_accounts_wall() {
         let snap = overlay(&windows, &facts);
         let wall = snap
             .by_capacity
-            .get("anthropic/claude-opus-5")
+            .get(&striatum_core::CapacityId::from_parts(
+                "anthropic".to_owned(),
+                "claude-opus-5".to_owned(),
+            ))
             .and_then(|s| s.quota_exhausted_until);
         let available = facts
             .iter()
@@ -1018,7 +1098,10 @@ fn an_exhausted_rolling_window_still_walls_its_route() {
         let snap = overlay(&windows, &facts);
         let wall = snap
             .by_capacity
-            .get("openai/gpt-5.4")
+            .get(&striatum_core::CapacityId::from_parts(
+                "openai".to_owned(),
+                "gpt-5.4".to_owned(),
+            ))
             .and_then(|state| state.quota_exhausted_until);
         let available = facts
             .iter()
@@ -1127,7 +1210,11 @@ fn purchased_credit_lifts_the_empty_grant_wall_where_it_may_be_spent() {
             },
         );
         snap.by_capacity
-            .get(&capacity)
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(&capacity)
+                    .unwrap()
+                    .to_owned_id(),
+            )
             .map_or((false, false), |state| {
                 (
                     state.quota_exhausted_until.is_some(),
@@ -1263,7 +1350,11 @@ fn unmetered_included_pool_prevents_exhausted_sibling_from_walling_selection() {
 
     let gemini_state = snap
         .by_capacity
-        .get(&gemini_cap)
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&gemini_cap)
+                .unwrap()
+                .to_owned_id(),
+        )
         .cloned()
         .unwrap_or_default();
     assert_eq!(
@@ -1277,7 +1368,11 @@ fn unmetered_included_pool_prevents_exhausted_sibling_from_walling_selection() {
 
     let claude_state = snap
         .by_capacity
-        .get(&claude_cap)
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&claude_cap)
+                .unwrap()
+                .to_owned_id(),
+        )
         .cloned()
         .unwrap_or_default();
     assert!(
@@ -1350,13 +1445,27 @@ fn unmetered_pool_preserves_healthy_measured_sibling_pressure_and_walls_unknown_
         &facts,
         &model_pools(),
     );
-    let gemini_state = snap.by_capacity.get(&gemini_cap).unwrap();
+    let gemini_state = snap
+        .by_capacity
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&gemini_cap)
+                .unwrap()
+                .to_owned_id(),
+        )
+        .unwrap();
     assert_eq!(gemini_state.quota_exhausted_until, None);
     assert!(
         gemini_state.quota_pressure.is_some_and(|p| p > 0.0),
         "an unmetered included sibling must not undercut a healthy measured sibling's pressure"
     );
-    let claude_state = snap.by_capacity.get(&claude_cap).unwrap();
+    let claude_state = snap
+        .by_capacity
+        .get(
+            &striatum_core::CapacityId::from_legacy_key(&claude_cap)
+                .unwrap()
+                .to_owned_id(),
+        )
+        .unwrap();
     assert_eq!(
         claude_state.quota_exhausted_until, None,
         "a pay_as_you_go unmetered sibling must not wall a healthy measured sibling"
@@ -1379,7 +1488,11 @@ fn unmetered_pool_preserves_healthy_measured_sibling_pressure_and_walls_unknown_
     assert!(
         unknown_snap
             .by_capacity
-            .get(&gemini_cap)
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(&gemini_cap)
+                    .unwrap()
+                    .to_owned_id()
+            )
             .is_some_and(|s| s.quota_exhausted_until.is_some()),
         "an unknown unmetered charge must wall the pool at selection"
     );

@@ -53,6 +53,8 @@ fn synthetic_state(value: f64) -> BlockState {
             row: RouteTelemetry {
                 route_key: "float-provider/model".into(),
                 capacity_key: "float-provider/model".into(),
+                model_id: "model".into(),
+                variant: None,
                 quota_pressure: Some(real),
                 latency_ema_ms: Some(real),
                 success_ema: Some(real),

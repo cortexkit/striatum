@@ -275,7 +275,7 @@ impl RequestInputs {
             catalog_snapshot,
             now,
             mut facts,
-            snapshot,
+            mut snapshot,
             quota_signal_json,
         } = self.prepare_for_sweep(deps, accounts, purchased_credit_provider)?;
         let sources = SelectionPolicySources {
@@ -286,6 +286,7 @@ impl RequestInputs {
         };
         let priced = crate::select::price_selection_inputs_for_sweep(
             &mut facts,
+            &mut snapshot,
             quota_signal_json,
             &sources,
             &catalog_snapshot,

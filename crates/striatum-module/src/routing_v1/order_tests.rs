@@ -1345,7 +1345,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     assert!(prior.failure_backoff_until.is_some());
     assert!(prior.failure_backoff_reason.unwrap().contains(message));
@@ -1405,7 +1406,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     let blocked = caller
         .call("route.select", &select("prefrontal.mason"))
@@ -1429,7 +1431,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     assert_eq!(after.cooldown_until, None);
     assert_eq!(after.quota_exhausted_until, None);

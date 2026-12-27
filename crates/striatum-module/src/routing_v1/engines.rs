@@ -390,7 +390,9 @@ fn select_request(
         .filter(|candidate| {
             !candidate.selected.caller_local && candidate.engine.kind == request.kind
         })
-        .map(|candidate| format!("{}/{}", candidate.engine.provider, candidate.engine.model))
+        .map(|candidate| {
+            striatum_core::make_capacity_key(&candidate.engine.provider, &candidate.engine.model)
+        })
         .collect();
     let mut excluded = std::collections::BTreeMap::new();
     let speed_twins: std::collections::HashSet<_> = catalog
@@ -444,7 +446,7 @@ fn select_request(
             || speed_twins.contains(&(catalog_provider, model))
         {
             if evaluation.is_some() && candidate.engine.kind == request.kind {
-                let key = format!("{provider}/{model}");
+                let key = striatum_core::make_capacity_key(provider, model);
                 excluded.insert(key, "service tier of another model".to_owned());
             }
             return false;
@@ -452,7 +454,8 @@ fn select_request(
         let allowed = !retirements.contains(provider, model)
             && !retirements.contains(catalog_provider, model)
             && !catalog.as_ref().is_some_and(|catalog| {
-                catalog.is_decommissioned(&format!("{catalog_provider}/{model}"))
+                catalog
+                    .is_decommissioned(&striatum_core::make_capacity_key(catalog_provider, model))
             })
             && !inputs.facts.iter().any(|fact| {
                 fact.decommissioned
@@ -460,10 +463,13 @@ fn select_request(
                     && fact.model_id == model
             });
         if !allowed && evaluation.is_some() && candidate.engine.kind == request.kind {
-            excluded.insert(format!("{provider}/{model}"), "decommissioned".to_owned());
+            excluded.insert(
+                striatum_core::make_capacity_key(provider, model),
+                "decommissioned".to_owned(),
+            );
         }
         if allowed && is_named_only(candidate) {
-            let key = format!("{provider}/{model}");
+            let key = striatum_core::make_capacity_key(provider, model);
             if !named(&key) {
                 if evaluation.is_some() && candidate.engine.kind == request.kind {
                     excluded.insert(
@@ -523,9 +529,9 @@ fn select_request(
                 None
             } else {
                 media_prices
-                    .entry(format!(
-                        "{}/{}",
-                        candidate.engine.provider, candidate.engine.model
+                    .entry(striatum_core::make_capacity_key(
+                        &candidate.engine.provider,
+                        &candidate.engine.model,
                     ))
                     .or_insert_with(|| {
                         catalog.as_ref().and_then(|catalog| {
@@ -550,11 +556,12 @@ fn select_request(
                 })
                 .map(FactNumber)
         };
-        let key = striatum_core::make_route_key(
-            &candidate.engine.provider,
-            &candidate.engine.model,
+        let route_id = striatum_core::RouteId::from_parts(
+            candidate.engine.provider.as_str(),
+            candidate.engine.model.as_str(),
             None,
         );
+        let key = route_id.capacity().legacy_capacity_key();
         let policy_allowed = if media.is_some() {
             config.media_route_allowed(&request.consumer, &key, pin.as_deref() == Some(&key))
         } else {
@@ -570,7 +577,7 @@ fn select_request(
         {
             top_routes.insert(key.clone());
         }
-        if let Some(state) = inputs.snapshot.by_route.get(&key) {
+        if let Some(state) = inputs.snapshot.route_state(route_id) {
             candidate.fenced = [
                 state.cooldown_until,
                 state.quota_exhausted_until,
@@ -735,7 +742,10 @@ fn select_request(
     if let Some(media) = media {
         super::select::route_keys::refuse_variants("exclude", media.exclude.as_deref(), |key| {
             candidates.iter().any(|candidate| {
-                format!("{}/{}", candidate.engine.provider, candidate.engine.model) == key
+                striatum_core::make_capacity_key(
+                    &candidate.engine.provider,
+                    &candidate.engine.model,
+                ) == key
             })
         })?;
         if words {
@@ -752,7 +762,10 @@ fn select_request(
                             })));
                 if !stays && evaluation.is_some() {
                     excluded.insert(
-                        format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                        striatum_core::make_capacity_key(
+                            &candidate.engine.provider,
+                            &candidate.engine.model,
+                        ),
                         WITHOUT_WORDS.to_owned(),
                     );
                 }
@@ -768,7 +781,10 @@ fn select_request(
                 .then(|| {
                     catalog.as_ref().and_then(|catalog| {
                         let provider = catalog_provider(&joined, candidate);
-                        catalog.video_facts(&format!("{provider}/{}", candidate.engine.model))
+                        catalog.video_facts(&striatum_core::make_capacity_key(
+                            provider,
+                            &candidate.engine.model,
+                        ))
                     })
                 })
                 .flatten();
@@ -776,7 +792,10 @@ fn select_request(
                 failed_fact.get_or_insert(fact);
                 if evaluation.is_some() {
                     excluded.insert(
-                        format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                        striatum_core::make_capacity_key(
+                            &candidate.engine.provider,
+                            &candidate.engine.model,
+                        ),
                         format!("catalog fact {fact} does not satisfy the request"),
                     );
                 }
@@ -807,7 +826,10 @@ fn select_request(
             return Err(refusal);
         }
         candidates.retain(|candidate| {
-            let key = format!("{}/{}", candidate.engine.provider, candidate.engine.model);
+            let key = striatum_core::make_capacity_key(
+                &candidate.engine.provider,
+                &candidate.engine.model,
+            );
             // Local engines bypass the compatibility selector's reachability
             // fence, so apply policy as admission instead of a transient fence.
             let allowed =
@@ -844,7 +866,10 @@ fn select_request(
                 let allowed = limit.admits(candidate.accuracy.map(EvalScore::get));
                 if !allowed && evaluation.is_some() {
                     excluded.insert(
-                        format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                        striatum_core::make_capacity_key(
+                            &candidate.engine.provider,
+                            &candidate.engine.model,
+                        ),
                         "metric_limit".into(),
                     );
                 }
@@ -862,7 +887,10 @@ fn select_request(
             .iter()
             .filter(|candidate| candidate.selected.caller_local)
         {
-            let key = format!("{}/{}", candidate.engine.provider, candidate.engine.model);
+            let key = striatum_core::make_capacity_key(
+                &candidate.engine.provider,
+                &candidate.engine.model,
+            );
             if let Some(grade) = catalog
                 .as_ref()
                 .and_then(|catalog| catalog.local_media_grade(request.kind.as_str(), &key))
@@ -902,9 +930,9 @@ fn select_request(
                 if let Err(refusal) = wire::select_engine(&request, std::slice::from_ref(candidate))
                 {
                     excluded
-                        .entry(format!(
-                            "{}/{}",
-                            candidate.engine.provider, candidate.engine.model
+                        .entry(striatum_core::make_capacity_key(
+                            &candidate.engine.provider,
+                            &candidate.engine.model,
                         ))
                         .or_insert_with(|| {
                             format!("{}: {}", refusal.code.as_str(), refusal.message)
@@ -916,14 +944,17 @@ fn select_request(
             for candidate in candidates.iter().filter(|candidate| {
                 wire::select_engine(&request, std::slice::from_ref(*candidate)).is_ok()
             }) {
-                excluded.remove(&format!(
-                    "{}/{}",
-                    candidate.engine.provider, candidate.engine.model
+                excluded.remove(&striatum_core::make_capacity_key(
+                    &candidate.engine.provider,
+                    &candidate.engine.model,
                 ));
             }
             for candidate in &ranked.without_words {
                 excluded.insert(
-                    format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                    striatum_core::make_capacity_key(
+                        &candidate.engine.provider,
+                        &candidate.engine.model,
+                    ),
                     WITHOUT_WORDS.to_owned(),
                 );
             }
@@ -988,9 +1019,9 @@ fn select_request(
     }
     let pricing = (!winner.selected.caller_local)
         .then(|| {
-            media_prices.get(&format!(
-                "{}/{}",
-                winner.engine.provider, winner.engine.model
+            media_prices.get(&striatum_core::make_capacity_key(
+                &winner.engine.provider,
+                &winner.engine.model,
             ))
         })
         .flatten()
@@ -1092,7 +1123,8 @@ fn media_candidate(
     grades: &std::collections::BTreeMap<String, f64>,
     prices: &std::collections::BTreeMap<String, Option<pricing::Estimate>>,
 ) -> Value {
-    let route = format!("{}/{}", candidate.engine.provider, candidate.engine.model);
+    let route =
+        striatum_core::make_capacity_key(&candidate.engine.provider, &candidate.engine.model);
     let cost = prices
         .get(&route)
         .and_then(Option::as_ref)

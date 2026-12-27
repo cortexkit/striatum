@@ -1021,7 +1021,13 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
     let windows: Vec<striatum_core::ProviderUsage> =
         serde_json::from_value(json!([exhausted, healthy])).unwrap();
     striatum_core::merge_quota_overlay(&mut snapshot, &windows, &facts, &shipped_model_pools());
-    assert_eq!(snapshot.by_capacity[route].quota_exhausted_until, None);
+    assert_eq!(
+        snapshot.by_capacity[&striatum_core::CapacityId::from_legacy_key(route)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until,
+        None
+    );
     let seat = |snapshot| {
         let input = striatum_core::SelectPanelInput {
             package_tokens: None,

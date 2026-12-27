@@ -1651,7 +1651,12 @@ mod tests {
         drop(store);
         let store = SqliteRouteStateStore::open(&descriptor).unwrap();
         let snapshot = store.build_snapshot(now as f64).unwrap();
-        let scoped = &snapshot.by_route["anthropic/opus/medium"];
+        let scoped = &snapshot.by_route[&striatum_core::RouteId::from_parts(
+            "anthropic",
+            "opus",
+            Some("medium"),
+        )
+        .to_owned_id()];
         assert_eq!(scoped.cooldown_until, None);
         assert_eq!(scoped.quota_exhausted_until, None);
         assert!(scoped
@@ -1660,7 +1665,12 @@ mod tests {
             .unwrap()
             .contains("00000000-0000-4000-8000-0000000000a1"));
         assert_eq!(
-            snapshot.by_route["anthropic/billing"].quota_exhausted_until,
+            snapshot.by_route[&striatum_core::RouteId::from_parts(
+                "anthropic".to_owned(),
+                "billing".to_owned(),
+                None
+            )]
+                .quota_exhausted_until,
             Some((now + 1_800_000) as f64)
         );
         store.store.with_conn(|conn| {
@@ -1685,7 +1695,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_capacity["anthropic/opus"]
+            store.build_snapshot(now as f64).unwrap().by_capacity
+                [&striatum_core::CapacityId::from_parts("anthropic".to_owned(), "opus".to_owned())]
                 .quota_exhausted_until,
             Some((now + 3_600_000) as f64)
         );
@@ -1704,7 +1715,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_route["anthropic/opus/medium"]
+            store.build_snapshot(now as f64).unwrap().by_route
+                [&striatum_core::RouteId::from_parts("anthropic", "opus", Some("medium"))
+                    .to_owned_id()]
                 .quota_exhausted_until,
             Some((now + 3_600_010) as f64)
         );

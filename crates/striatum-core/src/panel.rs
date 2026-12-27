@@ -1196,7 +1196,7 @@ mod reset_tests {
         };
         snapshot
             .by_route
-            .entry("p/model-0999".into())
+            .entry(crate::RouteId::from_parts("p", "model-0999", None).to_owned_id())
             .or_default()
             .cooldown_until = Some(now + 1_000.0);
         FACT_TO_ROUTE_CALLS.with(|count| count.set(0));

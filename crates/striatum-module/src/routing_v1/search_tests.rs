@@ -436,7 +436,10 @@ async fn search_report_outcomes_are_route_scoped_bounded_and_idempotent() {
         assert_eq!(ty, FrameType::Response, "{status}: {reply}");
         let key = "search-fixture/allowance";
         let snapshot = h.store().build_snapshot(NOW as f64).unwrap();
-        let state = snapshot.by_route.get(key);
+        let state = snapshot.route_state(striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(key).unwrap(),
+            None,
+        ));
         assert_eq!(
             state.and_then(|state| state.cooldown_until),
             cooldown.map(|wait| (NOW + wait) as f64),
@@ -448,7 +451,14 @@ async fn search_report_outcomes_are_route_scoped_bounded_and_idempotent() {
             "{status}"
         );
         assert!(
-            snapshot.by_route.get("search-fixture/paid").is_none(),
+            snapshot
+                .by_route
+                .get(&striatum_core::RouteId::from_parts(
+                    "search-fixture".to_owned(),
+                    "paid".to_owned(),
+                    None
+                ))
+                .is_none(),
             "{status}: sibling route was affected"
         );
         let duplicate = route.call("route.report", &report).await;
@@ -457,8 +467,10 @@ async fn search_report_outcomes_are_route_scoped_bounded_and_idempotent() {
             h.store()
                 .build_snapshot(NOW as f64)
                 .unwrap()
-                .by_route
-                .get(key)
+                .route_state(striatum_core::RouteId::with_capacity(
+                    striatum_core::CapacityId::from_legacy_key(key).unwrap(),
+                    None
+                ))
                 .and_then(|state| state.cooldown_until),
             state.and_then(|state| state.cooldown_until)
         );

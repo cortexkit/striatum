@@ -1752,8 +1752,7 @@ async fn select_at_tier_attempt(
                 key_plan_covered.contains(key),
             )
             && !snapshot
-                .by_route
-                .get(key)
+                .route_state(route.id)
                 .is_some_and(|state| state.statically_routable == Some(false))
     };
     let classifier_routes = classifier.then(|| {
@@ -2787,31 +2786,39 @@ impl<'a> Selection<'a> {
         .map_err(|_| Refusal::pin_unavailable(&pin, PinUnavailableReason::InvalidVariant, None))
     }
 
-    fn scoring_snapshot(&self, pinned: bool) -> ModelRouteStateSnapshot {
-        let mut snapshot = clone_scoring_snapshot(self.snapshot);
+    fn mark_statically_routable(
+        &self,
+        snapshot: &mut ModelRouteStateSnapshot,
+        fact: &ModelFact,
+        pinned: bool,
+    ) {
         // Pay-per-use routes that an attempt leaves out still set the bar, or a
         // plan's model could pass for good enough only because they are gone.
-        let left_out = self
-            .available
-            .iter()
-            .filter(|key| self.without_paid.get() && !self.rejections.contains_key(*key));
-        for key in self.runtime_unavailable.iter().chain(left_out) {
-            // Account availability cannot lower the maximum model scores used to
-            // interpret IQ. Operator exclusions still can, including not_for rules.
-            if self
-                .sources
-                .operator_config
-                .route_allowed(self.consumer, key, pinned)
-            {
-                snapshot
-                    .by_route
-                    .entry(key.clone())
-                    .or_default()
-                    .statically_routable
-                    .get_or_insert(true);
-            }
+        if self.runtime_unavailable.is_empty() && !self.without_paid.get() {
+            return;
         }
-        snapshot
+        let route = fact.route_id();
+        let key = route.legacy_route_key();
+        if !self.runtime_unavailable.contains(&key)
+            && !(self.without_paid.get()
+                && self.available.contains(&key)
+                && !self.rejections.contains_key(&key))
+        {
+            return;
+        }
+        // A temporary account block must not lower the quality ceiling used to
+        // interpret the task's demand. Operator rules may still exclude a route
+        // from that ceiling.
+        if self
+            .sources
+            .operator_config
+            .route_allowed(self.consumer, &key, pinned)
+        {
+            snapshot
+                .route_state_or_default(route)
+                .statically_routable
+                .get_or_insert(true);
+        }
     }
 
     fn score_candidates_evaluated(
@@ -2923,9 +2930,11 @@ impl<'a> Selection<'a> {
             })
             .cloned()
             .collect();
-        let mut snapshot = self.scoring_snapshot(named);
-        let keep_free_exempt =
-            pinned && recovery_key.is_some_and(|key| exempt_pinned_keep_free(&mut snapshot, key));
+        let mut snapshot = clone_scoring_snapshot(self.snapshot);
+        let keep_free_exempt = pinned
+            && recovery_key
+                .and_then(striatum_core::CapacityId::from_legacy_key)
+                .is_some_and(|capacity| exempt_pinned_keep_free(&mut snapshot, capacity));
         let mut input = self.attempt_input(&allowed, snapshot, pinned, recovery_key);
         select_policy::apply_explicit_variant(&mut input, explicit_variant);
         (input, keep_free_exempt)
@@ -2975,8 +2984,7 @@ impl<'a> Selection<'a> {
                     0.0
                 } else {
                     self.snapshot
-                        .by_capacity
-                        .get(&legacy_capacity)
+                        .capacity_state(*route.id.capacity())
                         .and_then(|state| state.subscription_pool.as_ref())
                         .filter(|pool| !pool.available(pool.keep_free_percent, head))
                         .map_or(0.0, |pool| pool.keep_free_percent)
@@ -3064,23 +3072,20 @@ impl<'a> Selection<'a> {
             .cloned()
             .collect();
         recovery_available.extend(account_resets.keys().cloned());
-        let mut recovery_snapshot = self.scoring_snapshot(named);
+        let mut recovery_snapshot = clone_scoring_snapshot(self.snapshot);
         for fact in self.facts {
             let route = fact_route_keys(fact);
             let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             if recoveries.get(&legacy_route).is_some_and(|block| {
                 block
                     .credential_code
                     .as_deref()
                     .is_some_and(crate::credential_fences::is_billing_code)
             }) {
-                for state in [
-                    recovery_snapshot.by_route.get_mut(&legacy_route),
-                    recovery_snapshot.by_capacity.get_mut(&legacy_capacity),
-                ]
-                .into_iter()
-                .flatten()
+                for state in recovery_snapshot
+                    .route_and_capacity_states_mut(route.id)
+                    .into_iter()
+                    .flatten()
                 {
                     // Only the recovery diagnostic may lift the credential
                     // wall whose typed account block supplies this deadline.
@@ -3089,8 +3094,10 @@ impl<'a> Selection<'a> {
             }
         }
         if pinned {
-            if let Some(key) = recovery_key {
-                exempt_pinned_keep_free(&mut recovery_snapshot, key);
+            if let Some(capacity) =
+                recovery_key.and_then(striatum_core::CapacityId::from_legacy_key)
+            {
+                exempt_pinned_keep_free(&mut recovery_snapshot, capacity);
             }
         }
         let mut recovery_input =
@@ -3392,7 +3399,11 @@ impl<'a> Selection<'a> {
         route: Option<&str>,
     ) -> striatum_core::SelectModelRouteInput<'static> {
         let named = self.names_model(pinned, route);
-        let mut input = self.pass().input_with_policy(available, snapshot, named);
+        let mut input =
+            self.pass()
+                .input_with_policy(available, snapshot, named, |snapshot, fact| {
+                    self.mark_statically_routable(snapshot, fact, named);
+                });
         if named {
             input.facts.retain(|fact| {
                 !fact.named_only
@@ -3445,13 +3456,12 @@ impl<'a> Selection<'a> {
         let variant = parsed.variant.as_deref();
         let pin_id = work_model_pin::route_keys(&parsed, self.facts);
         let pin_key = pin_id.legacy_route_key();
-        let pin_capacity = pin_id.capacity().legacy_capacity_key();
         if let Some(refused) = self.unpriceable.get(&pin_key) {
             return Err(refused.refusal());
         }
         let mut snapshot = self.snapshot.clone();
         let keep_free_exempt =
-            keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, &pin_capacity);
+            keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String| {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
@@ -3470,8 +3480,7 @@ impl<'a> Selection<'a> {
             }
             let reserve_limited =
                 code == "subscription_reserve" || cause.as_deref() == Some("subscription_reserve");
-            let (mut reason, mut reset) =
-                pin_reason(code, &snapshot, &pin_key, &pin_capacity, self.now);
+            let (mut reason, mut reset) = pin_reason(code, &snapshot, pin_id, self.now);
             let mut window = self.account_blocks.get(&pin_key).and_then(|block| {
                 (block.reset_at_ms.and_then(|at| u64::try_from(at).ok()) == reset)
                     .then_some(block.limit_window)
@@ -3491,13 +3500,7 @@ impl<'a> Selection<'a> {
                     )
                     || reserve_limited)
             {
-                let recovery = self.pin_account_recovery(
-                    &pin_key,
-                    &pin_capacity,
-                    variant,
-                    available,
-                    &snapshot,
-                );
+                let recovery = self.pin_account_recovery(pin_id, variant, available, &snapshot);
                 if let Some(block) = recovery {
                     reason = account_block_pin_reason(&block);
                     quota_time = block.lifetime == striatum_core::blocks::LifetimeClass::Quota;
@@ -3513,12 +3516,12 @@ impl<'a> Selection<'a> {
                 reset = super::quota_retry_hint(reset, self.now as u64);
             }
             if reason == PinUnavailableReason::QuotaExhausted
-                && purchased_credit::is_withheld(&snapshot, &pin_capacity)
+                && purchased_credit::is_withheld(&snapshot, *pin_id.capacity())
             {
                 return purchased_credit::name_setting(
                     Refusal::pin_unavailable(pin, reason, None),
-                    crate::select::provider_of(&pin_capacity),
-                    purchased_credit::is_unread(&snapshot, &pin_capacity),
+                    pin_id.capacity().provider(),
+                    purchased_credit::is_unread(&snapshot, *pin_id.capacity()),
                 );
             }
             let mut refusal = Refusal::pin_unavailable(pin, reason, reset);
@@ -3636,13 +3639,14 @@ impl<'a> Selection<'a> {
 
     fn pin_account_recovery(
         &self,
-        pin_key: &str,
-        pin_capacity: &str,
+        pin_id: striatum_core::RouteId<&str>,
         variant: Option<&str>,
         available: &HashSet<String>,
         snapshot: &ModelRouteStateSnapshot,
     ) -> Option<AccountBlock> {
-        if ![pin_key, pin_capacity]
+        let pin_key = pin_id.legacy_route_key();
+        let pin_capacity = pin_id.capacity().legacy_capacity_key();
+        if ![pin_key.as_str(), pin_capacity.as_str()]
             .iter()
             .any(|key| available.contains(*key) || self.runtime_unavailable.contains(*key))
         {
@@ -3651,11 +3655,11 @@ impl<'a> Selection<'a> {
         let mut fact = self
             .facts
             .iter()
-            .find(|fact| fact_route_key(fact) == pin_key)
+            .find(|fact| fact.route_id() == pin_id)
             .or_else(|| {
-                self.facts.iter().find(|fact| {
-                    fact_route_keys(fact).id.capacity().legacy_capacity_key() == pin_capacity
-                })
+                self.facts
+                    .iter()
+                    .find(|fact| fact.route_id().capacity() == pin_id.capacity())
             })?
             .clone();
         if let Some(variant) = variant {
@@ -3663,8 +3667,8 @@ impl<'a> Selection<'a> {
         }
         let mut input = self.pass().input(available, snapshot.clone());
         let keep_free = [
-            snapshot.by_route.get(pin_key),
-            snapshot.by_capacity.get(pin_capacity),
+            snapshot.route_state(pin_id),
+            snapshot.capacity_state(*pin_id.capacity()),
         ]
         .into_iter()
         .flatten()
@@ -3687,16 +3691,14 @@ impl<'a> Selection<'a> {
         });
         let mut block = account_recovery
             .clone()
-            .or_else(|| self.account_blocks.get(pin_key).cloned())?;
+            .or_else(|| self.account_blocks.get(&pin_key).cloned())?;
         let reset = block.retry_at_ms()?;
         if account_recovery.is_some() {
             let snapshot = input.runtime_snapshot.as_mut()?;
-            for state in [
-                snapshot.by_route.get_mut(pin_key),
-                snapshot.by_capacity.get_mut(pin_capacity),
-            ]
-            .into_iter()
-            .flatten()
+            for state in snapshot
+                .route_and_capacity_states_mut(pin_id)
+                .into_iter()
+                .flatten()
             {
                 // A dated account recovery can lift a billing refusal for the
                 // recovery probe. Its stored class still controls the public reason.
@@ -3711,7 +3713,7 @@ impl<'a> Selection<'a> {
             }
         }
         input.facts = vec![fact];
-        input.available_models.insert(pin_key.into());
+        input.available_models.insert(pin_key.clone());
         input.operator_exclude_keys.clear();
         // A pin bypasses quality ranking, but its recovery must still pass hard
         // admission. Narrowing to the pinned fact prevents an unrelated route's
@@ -3722,7 +3724,7 @@ impl<'a> Selection<'a> {
             .get_or_insert_with(Default::default)
             .min_context
             .get_or_insert(0.0);
-        let account_resets = HashMap::from([(pin_key.into(), reset as f64)]);
+        let account_resets = HashMap::from([(pin_key, reset as f64)]);
         let (reset, _) = striatum_core::model_router::earliest_admissible_recovery(
             &input,
             &self.attempt_config(true, None),
@@ -3993,10 +3995,12 @@ fn request_pin_is_keep_free_exempt(
     }) || (policy.operator_ladder() && policy.ladder.iter().flatten().any(|step| matches(step)))
 }
 
-fn exempt_pinned_keep_free(snapshot: &mut ModelRouteStateSnapshot, capacity: &str) -> bool {
+fn exempt_pinned_keep_free(
+    snapshot: &mut ModelRouteStateSnapshot,
+    capacity: striatum_core::CapacityId<&str>,
+) -> bool {
     let Some(pool) = snapshot
-        .by_capacity
-        .get_mut(capacity)
+        .capacity_state_mut(capacity)
         .and_then(|state| state.subscription_pool.as_mut())
     else {
         return false;

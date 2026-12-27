@@ -63,7 +63,8 @@ fn snapshot(economics: &EconomicsCache, now: i64, keep_free: f64) -> ModelRouteS
 
 fn pool(economics: &EconomicsCache, now: i64, keep_free: f64) -> Arc<SubscriptionPool> {
     let snapshot = snapshot(economics, now, keep_free);
-    let state = &snapshot.by_capacity[&make_capacity_key("acme", "large")];
+    let state = &snapshot.by_capacity
+        [&striatum_core::CapacityId::from_parts("acme", "large").to_owned_id()];
     Arc::clone(state.subscription_pool.as_ref().unwrap())
 }
 
@@ -76,7 +77,7 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         requirements: striatum_core::model_facts::ModelRequirements { iq: 50.0, eq: 0.0 },
         available_models: facts
             .iter()
-            .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
+            .map(|fact| fact.route_id().capacity().legacy_capacity_key())
             .collect(),
         facts,
         runtime_snapshot: Some(snapshot(economics, now, 20.0)),

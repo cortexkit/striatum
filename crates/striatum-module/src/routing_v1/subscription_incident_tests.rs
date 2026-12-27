@@ -409,7 +409,8 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
             runtime_snapshot: Some(ModelRouteStateSnapshot {
                 now: fixture["now_ms"].as_f64().unwrap(),
                 by_capacity: HashMap::from([(
-                    MODEL.into(),
+                    striatum_core::CapacityId::from_parts("anthropic", "claude-opus-5-5")
+                        .to_owned_id(),
                     RouteRuntimeState {
                         subscription_pool: Some(Arc::new(pool)),
                         ..Default::default()

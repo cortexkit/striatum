@@ -212,7 +212,8 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 let cooldown = ModelRouteStateSnapshot {
                     now: 10.0,
                     by_route: HashMap::from([(
-                        key.into(),
+                        striatum_core::RouteId::from_parts("fixture", "unscored", None)
+                            .to_owned_id(),
                         RouteRuntimeState {
                             cooldown_until: Some(20.0),
                             ..Default::default()
@@ -606,7 +607,7 @@ fn a_subscription_route_with_a_pressure_reading_does_not_claim_the_signal_is_abs
     });
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("opencode-go", "qwen3.7-max"),
+        striatum_core::CapacityId::from_parts("opencode-go", "qwen3.7-max").to_owned_id(),
         RouteRuntimeState {
             quota_pressure: Some(0.4),
             ..Default::default()
@@ -758,9 +759,9 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         (None, Some("credential_billing_exhausted"), false),
     ] {
         let mut snapshot = ModelRouteStateSnapshot::default();
-        for key in ["p/top", "p/pin-only"] {
+        for model in ["top", "pin-only"] {
             snapshot.by_route.insert(
-                key.into(),
+                striatum_core::RouteId::from_parts("p", model, None).to_owned_id(),
                 RouteRuntimeState {
                     statically_routable: Some(true),
                     credential_refusal: refusal.map(|reason| CredentialRefusalMark {
@@ -874,7 +875,7 @@ fn confirmed_cooldown_blocks_a_route() {
     let now = 1_000_000.0;
     let mut by_route = std::collections::HashMap::new();
     by_route.insert(
-        make_route_key("p", "strong", None),
+        striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id(),
         RouteRuntimeState {
             cooldown_until: Some(now + 60_000.0),
             ..Default::default()
@@ -909,7 +910,7 @@ fn confirmed_quota_exhaustion_blocks_a_route() {
     let now = 1_000_000.0;
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "strong"),
+        striatum_core::CapacityId::from_parts("p", "strong").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -935,10 +936,10 @@ fn confirmed_quota_exhaustion_blocks_a_route() {
 #[test]
 fn undefined_route_telemetry_does_not_erase_capacity_quota_blocks() {
     let now = 1_000_000.0;
-    let route_key = make_route_key("p", "strong", None);
+    let route_key = striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id();
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "strong"),
+        striatum_core::CapacityId::from_parts("p", "strong").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -977,8 +978,8 @@ fn undefined_route_telemetry_does_not_erase_capacity_quota_blocks() {
 #[test]
 fn expired_route_deadlines_do_not_mask_live_capacity_blocks() {
     let now = 50.0;
-    let route_key = make_route_key("p", "strong", None);
-    let capacity_key = make_capacity_key("p", "strong");
+    let route_key = striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id();
+    let capacity_key = striatum_core::CapacityId::from_parts("p", "strong").to_owned_id();
     let snapshot = ModelRouteStateSnapshot {
         now,
         by_route: std::collections::HashMap::from([(
@@ -1032,7 +1033,7 @@ fn soft_quota_pressure_shifts_selection_to_unpressured_peer() {
     let now = 1_000_000.0;
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "aa"),
+        striatum_core::CapacityId::from_parts("p", "aa").to_owned_id(),
         RouteRuntimeState {
             quota_pressure: Some(1.0),
             ..Default::default()
@@ -1146,7 +1147,7 @@ fn mixed_rejections_classify_as_quota_cooldown() {
     });
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "blocked"),
+        striatum_core::CapacityId::from_parts("p", "blocked").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -1864,7 +1865,11 @@ fn speed_multiplier_explanation_surfaces_multiplier() {
 fn snapshot_with_quota_exhausted(route_key: &str, until: f64) -> ModelRouteStateSnapshot {
     let mut by_route = HashMap::new();
     by_route.insert(
-        route_key.to_string(),
+        striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(route_key).unwrap(),
+            None,
+        )
+        .to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(until),
             cooldown_until: None,
@@ -2307,7 +2312,7 @@ fn all_routes_inadequate_reset_is_scoped_to_the_requests_own_rejections() {
     });
     let mut snapshot = snapshot_with_quota_exhausted("p/blocked", 5000.0);
     snapshot.by_route.insert(
-        "q/outsider".to_string(),
+        striatum_core::RouteId::from_parts("q", "outsider", None).to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(2000.0),
             cooldown_until: None,
@@ -3145,7 +3150,7 @@ fn subscription_scenario(
             }));
         }
         snapshot.by_capacity.insert(
-            make_capacity_key(&f.provider_id, &f.model_id),
+            f.route_id().capacity().to_owned_id(),
             RouteRuntimeState {
                 subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                     provider: f.provider_id.clone(),
@@ -3380,7 +3385,10 @@ fn subscription_stale_or_absent_measurement_uses_operator_then_one() {
             let snapshot = input.runtime_snapshot.as_mut().unwrap();
             let runtime = snapshot
                 .by_capacity
-                .get_mut("anthropic/claude-opus")
+                .get_mut(&striatum_core::CapacityId::from_parts(
+                    "anthropic".to_owned(),
+                    "claude-opus".to_owned(),
+                ))
                 .unwrap();
             let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
             if stale {
@@ -3451,7 +3459,7 @@ fn subscription_task_cost_examples_and_api_list_cost() {
             let snapshot = input.runtime_snapshot.as_mut().unwrap();
             snapshot.by_capacity.clear();
             snapshot.by_capacity.insert(
-                make_capacity_key(provider, model),
+                striatum_core::CapacityId::from_parts(provider, model).to_owned_id(),
                 RouteRuntimeState {
                     subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                         provider: provider.into(),
@@ -3536,7 +3544,10 @@ fn subscription_close_economic_prices_preserve_quality_tiebreak() {
         .as_mut()
         .unwrap()
         .by_capacity
-        .get_mut("openai/gpt-6.1-sol")
+        .get_mut(&striatum_core::CapacityId::from_parts(
+            "openai".to_owned(),
+            "gpt-6.1-sol".to_owned(),
+        ))
         .unwrap();
     let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
     let mut measured = pool.plans[0].measured.clone().unwrap();
@@ -3558,7 +3569,10 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
     snapshot.now = now;
     let runtime = snapshot
         .by_capacity
-        .get_mut("anthropic/claude-opus")
+        .get_mut(&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "claude-opus".to_owned(),
+        ))
         .unwrap();
     let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
     for plan in &mut pool.plans {
@@ -3567,7 +3581,7 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
         }
     }
     snapshot.by_route.insert(
-        "xai/grok-4.7".into(),
+        striatum_core::RouteId::from_parts("xai", "grok-4.7", None).to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(until),
             ..Default::default()

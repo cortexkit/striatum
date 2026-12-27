@@ -38,11 +38,12 @@ impl RequestInputs {
             catalog_snapshot,
             now,
             mut facts,
+            mut snapshot,
             quota_signal_json,
-            ..
         } = self.prepare_for_sweep(deps, Some(accounts), None)?;
         let priced = crate::select::price_selection_inputs_for_sweep(
             &mut facts,
+            &mut snapshot,
             quota_signal_json,
             &SelectionPolicySources {
                 live_config: &self.live_config,

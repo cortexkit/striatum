@@ -40,6 +40,8 @@ use crate::task_profile::{TaskProfile, TokenVector};
 
 mod admitted_keys;
 use admitted_keys::AdmittedKeys;
+mod runtime_state;
+pub use runtime_state::{resolve_legacy_route_states, LegacyRouteState, ModelRouteStateSnapshot};
 
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection
@@ -129,20 +131,6 @@ pub struct RouteRuntimeState {
     /// Window identity that produced `quota_abundance`.
     pub quota_abundance_window: Option<String>,
     pub latency_ema_ms: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ModelRouteStateSnapshot {
-    pub now: f64,
-    /// Keyed by routeKey for route-specific state.
-    pub by_route: HashMap<String, RouteRuntimeState>,
-    /// Keyed by capacityKey for shared provider/model state.
-    pub by_capacity: HashMap<String, RouteRuntimeState>,
-    /// Keyless routes sharing a capacity with a login-requiring sibling.
-    /// The shared account state remains available for those siblings only.
-    pub keyless_mixed_routes: HashSet<String>,
-    /// Every route that a runner serves without a login.
-    pub keyless_routes: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -811,11 +799,8 @@ pub(crate) fn merged_runtime_state(
     let Some(snapshot) = snapshot else {
         return RouteRuntimeState::default();
     };
-    let route_key = route.legacy_route_key();
-    let by_route = snapshot.by_route.get(&route_key);
-    let by_capacity = snapshot
-        .by_capacity
-        .get(&route.capacity().legacy_capacity_key());
+    let by_route = snapshot.route_state(route);
+    let by_capacity = snapshot.capacity_state(*route.capacity());
     let mut merged = by_capacity.cloned().unwrap_or_default();
     if let Some(route_state) = by_route {
         merged.statically_routable =
@@ -853,7 +838,11 @@ pub(crate) fn merged_runtime_state(
             merged.latency_ema_ms = route_state.latency_ema_ms;
         }
     }
-    if snapshot.keyless_mixed_routes.contains(&route_key) {
+    if !snapshot.keyless_mixed_routes.is_empty()
+        && snapshot
+            .keyless_mixed_routes
+            .contains(&route.legacy_route_key())
+    {
         merged.clear_account_state();
     }
     merged
@@ -880,12 +869,14 @@ impl RouteRuntimeState {
 /// so nothing names a time the route recovers.
 pub fn route_wall_until(
     snapshot: &ModelRouteStateSnapshot,
-    route_key: &str,
-    capacity_key: &str,
+    route: crate::RouteId<&str>,
 ) -> Option<f64> {
-    let by_route = snapshot.by_route.get(route_key);
-    let by_capacity = snapshot.by_capacity.get(capacity_key);
-    let keyless = snapshot.keyless_mixed_routes.contains(route_key);
+    let by_route = snapshot.route_state(route);
+    let by_capacity = snapshot.capacity_state(*route.capacity());
+    let keyless = !snapshot.keyless_mixed_routes.is_empty()
+        && snapshot
+            .keyless_mixed_routes
+            .contains(&route.legacy_route_key());
     if !keyless && by_capacity.is_some_and(|capacity| capacity.needs_purchased_credit) {
         return None;
     }
@@ -2998,13 +2989,10 @@ fn adequate_blockers(
                 "quota_exhausted" | "cooldown_active" | "backoff_active"
             )
             .then(|| {
-                input.runtime_snapshot.as_ref().and_then(|snapshot| {
-                    route_wall_until(
-                        snapshot,
-                        &route_key,
-                        &route.capacity().legacy_capacity_key(),
-                    )
-                })
+                input
+                    .runtime_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| route_wall_until(snapshot, route))
             })
             .flatten();
             Some((route_key, reset))
@@ -3076,41 +3064,38 @@ pub fn recovery_candidates(
 ) -> Option<RecoveryCandidates> {
     let snapshot = input.runtime_snapshot.as_ref()?;
     let mut recovered = snapshot.clone();
-    for state in recovered
-        .by_route
-        .values_mut()
-        .chain(recovered.by_capacity.values_mut())
-    {
+    let lift_timed_walls = |state: &mut RouteRuntimeState| {
         state.cooldown_until = None;
         state.quota_exhausted_until = None;
         state.provider_reset_until = None;
         state.failure_backoff_until = None;
+    };
+    for state in recovered.by_capacity.values_mut() {
+        lift_timed_walls(state);
     }
     let mut deadlines = HashMap::new();
     for fact in &input.facts {
         let route = fact.route_id();
-        let route_key = route.legacy_route_key();
-        let account_reset = account_resets
-            .get(&route_key)
-            .copied()
-            .filter(|reset| reset.is_finite() && *reset > snapshot.now);
-        let wall = route_wall_until(
-            snapshot,
-            &route_key,
-            &route.capacity().legacy_capacity_key(),
-        );
+        let account_reset = (!account_resets.is_empty())
+            .then(|| {
+                account_resets
+                    .get(&route.legacy_route_key())
+                    .copied()
+                    .filter(|reset| reset.is_finite() && *reset > snapshot.now)
+            })
+            .flatten();
+        let wall = route_wall_until(snapshot, route);
         if let Some(reset) = latest_deadline(wall, account_reset) {
-            deadlines.insert(route_key.clone(), reset);
+            deadlines.insert(route, reset);
+        }
+        if let Some(state) = recovered.route_state_mut(route) {
+            lift_timed_walls(state);
         }
         if account_reset.is_some() {
-            for state in [
-                recovered.by_route.get_mut(&route_key),
-                recovered
-                    .by_capacity
-                    .get_mut(&route.capacity().legacy_capacity_key()),
-            ]
-            .into_iter()
-            .flatten()
+            for state in recovered
+                .route_and_capacity_states_mut(route)
+                .into_iter()
+                .flatten()
             {
                 if state
                     .credential_refusal
@@ -3148,9 +3133,8 @@ pub fn recovery_candidates(
         })
         .filter(|(route, _)| paid_rejection(route, input, config).is_none())
         .filter_map(|(route, _)| {
-            deadlines
-                .get(&route.id().legacy_route_key())
-                .map(|reset| (*reset, route))
+            let reset = *deadlines.get(&route.id().as_view())?;
+            Some((reset, route))
         })
         .collect();
     Some(RecoveryCandidates {
@@ -4068,7 +4052,9 @@ mod abundance_tests {
             .iter()
             .map(|(capacity, abundance, window)| {
                 (
-                    (*capacity).to_string(),
+                    crate::CapacityId::from_legacy_key(capacity)
+                        .unwrap()
+                        .to_owned_id(),
                     RouteRuntimeState {
                         quota_abundance: *abundance,
                         quota_abundance_window: window.map(|value| value.to_string()),
@@ -4574,7 +4560,7 @@ mod availability_credential_tests {
                 now: 1_000.0,
                 by_route: HashMap::new(),
                 by_capacity: HashMap::from([(
-                    "vendor/accountless".into(),
+                    crate::CapacityId::from_parts("vendor".to_owned(), "accountless".to_owned()),
                     RouteRuntimeState {
                         credential_refusal: Some(CredentialRefusalMark {
                             reason: "no_eligible_account".into(),

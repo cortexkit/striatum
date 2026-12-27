@@ -269,8 +269,8 @@ pub(crate) fn select_with_availability(
             })
             .and_then(|snapshot| {
                 [
-                    snapshot.by_route.get(&route.legacy_route_key()),
-                    snapshot.by_capacity.get(&identity),
+                    snapshot.route_state(route),
+                    snapshot.capacity_state(*route.capacity()),
                 ]
                 .into_iter()
                 .flatten()

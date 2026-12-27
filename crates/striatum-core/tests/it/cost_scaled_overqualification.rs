@@ -148,7 +148,7 @@ fn replay(config: &RoutingConfig) -> Vec<serde_json::Value> {
                     account.banked_resets = 0;
                 }
                 snapshot.by_capacity.insert(
-                    make_capacity_key(provider, model),
+                    striatum_core::CapacityId::from_parts(provider, model).to_owned_id(),
                     RouteRuntimeState {
                         subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                             provider: provider.into(),

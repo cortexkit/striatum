@@ -3437,11 +3437,11 @@ impl ClassContext {
         defer_pool_pin: bool,
     ) {
         for fact in facts {
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = *route.capacity();
             if !priced {
                 if let Some(pool) = snapshot
-                    .by_capacity
-                    .get_mut(&capacity)
+                    .capacity_state_mut(capacity)
                     .and_then(|state| state.subscription_pool.as_mut())
                     .filter(|pool| {
                         pool.free_before_reset
@@ -3467,7 +3467,7 @@ impl ClassContext {
             if let Some(mark) = mark {
                 snapshot
                     .by_capacity
-                    .entry(capacity)
+                    .entry(capacity.to_owned_id())
                     .or_default()
                     .credential_refusal = Some(mark);
             }
@@ -3494,19 +3494,23 @@ impl ClassContext {
             if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
                 continue;
             }
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = route.capacity();
             let block = self.blocked_account(&fact.provider_id, &fact.model_id, priced);
             if block
                 .as_ref()
                 .is_some_and(|block| self.pauses_briefly(fact, block, priced))
             {
-                pausing.insert(capacity.clone());
+                pausing.insert(capacity.legacy_capacity_key());
             }
             if let Some(reset) = block
                 .and_then(|block| block.reset_at_ms)
                 .or_else(|| self.route_fence_reset(&fact.provider_id, &fact.model_id, priced))
             {
-                let state = snapshot.by_capacity.entry(capacity).or_default();
+                let state = snapshot
+                    .by_capacity
+                    .entry(capacity.to_owned_id())
+                    .or_default();
                 state.quota_exhausted_until =
                     Some(state.quota_exhausted_until.unwrap_or(0.0).max(reset as f64));
                 state.quota_pressure = Some(1.0);

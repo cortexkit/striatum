@@ -13,8 +13,12 @@
 use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, Row};
-use striatum_core::model_router::{ModelRouteStateSnapshot, RouteRuntimeState};
-use striatum_core::{derive_provider_key, ProviderCooldownState, RouteStateResult, RouteWallClass};
+use striatum_core::model_identity::legacy_variant_after_capacity;
+use striatum_core::model_router::{LegacyRouteState, ModelRouteStateSnapshot, RouteRuntimeState};
+use striatum_core::{
+    derive_provider_key, CapacityId, ProviderCooldownState, RouteId, RouteStateResult,
+    RouteWallClass,
+};
 
 use crate::fence_rechecks::{self, FenceRecheck};
 
@@ -24,7 +28,7 @@ use crate::fence_rechecks::{self, FenceRecheck};
 #[cfg(any(test, feature = "test-support"))]
 macro_rules! route_state_columns {
     () => {
-        "route_key,capacity_key,cooldown_until,quota_exhausted_until,quota_pressure,latency_ema_ms,success_ema,failure_backoff_until,failure_backoff_reason,last_error,wall_class"
+        "route_key,capacity_key,cooldown_until,quota_exhausted_until,quota_pressure,latency_ema_ms,success_ema,failure_backoff_until,failure_backoff_reason,last_error,wall_class,provider_id,model_id,variant"
     };
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -49,6 +53,9 @@ pub(crate) use provider_cooldown_columns;
 pub(crate) struct RouteStateRow {
     pub(crate) route_key: String,
     pub(crate) capacity_key: String,
+    pub(crate) provider_id: String,
+    pub(crate) model_id: String,
+    pub(crate) variant: Option<String>,
     pub(crate) cooldown_until: Option<f64>,
     pub(crate) quota_exhausted_until: Option<f64>,
     pub(crate) quota_pressure: Option<f64>,
@@ -75,7 +82,10 @@ pub(crate) fn route_row_at(r: &Row<'_>, at: usize) -> rusqlite::Result<RouteStat
         failure_backoff_reason: r.get(at + 8)?,
         last_error: r.get(at + 9)?,
         wall_class: r.get(at + 10)?,
-        wall_unscoped: r.get(at + 11)?,
+        provider_id: r.get(at + 11)?,
+        model_id: r.get(at + 12)?,
+        variant: r.get(at + 13)?,
+        wall_unscoped: r.get(at + 14)?,
     })
 }
 
@@ -206,8 +216,10 @@ pub(crate) fn overlay(
     clock_schema: bool,
     now: f64,
 ) -> RouteStateResult<ModelRouteStateSnapshot> {
-    let mut by_route: HashMap<String, RouteRuntimeState> = HashMap::new();
-    let mut by_capacity: HashMap<String, RouteRuntimeState> = HashMap::new();
+    let mut snapshot = ModelRouteStateSnapshot {
+        now,
+        ..Default::default()
+    };
     for row in rows {
         let row = row.borrow();
         let scope_error = row.last_error.as_deref();
@@ -296,7 +308,17 @@ pub(crate) fn overlay(
         // provider/model. Soft pressure lives ONLY on the capacity key so a
         // fresh quota reading can replace a stale stored value for every
         // sibling route at once.
-        let cap = by_capacity.entry(row.capacity_key.clone()).or_default();
+        let capacity = CapacityId::from_legacy_key(&row.capacity_key);
+        let cap = match capacity {
+            Some(capacity) => snapshot
+                .by_capacity
+                .entry(capacity.to_owned_id())
+                .or_default(),
+            None => snapshot
+                .legacy_capacities
+                .entry(row.capacity_key.clone())
+                .or_default(),
+        };
         cap.cooldown_until =
             crate::route_state::max_defined(cap.cooldown_until, state.cooldown_until);
         cap.quota_exhausted_until =
@@ -315,14 +337,26 @@ pub(crate) fn overlay(
                 None => pressure,
             });
         }
-        by_route.insert(row.route_key.clone(), state);
+        let route = capacity.and_then(|capacity| {
+            let effort = legacy_variant_after_capacity(&row.route_key, &row.capacity_key)?;
+            Some(RouteId::with_capacity(capacity, effort))
+        });
+        if let Some(route) = route {
+            snapshot.by_route.insert(route.to_owned_id(), state);
+        } else {
+            snapshot.legacy_routes.insert(
+                row.route_key.clone(),
+                LegacyRouteState {
+                    capacity_key: row.capacity_key.clone(),
+                    provider_id: row.provider_id.clone(),
+                    model_id: row.model_id.clone(),
+                    variant: row.variant.clone(),
+                    state,
+                },
+            );
+        }
     }
-    Ok(ModelRouteStateSnapshot {
-        now,
-        by_route,
-        by_capacity,
-        ..Default::default()
-    })
+    Ok(snapshot)
 }
 
 /// Read raw provider deadlines, not the provider's independently renewed probe
@@ -361,13 +395,14 @@ pub(crate) fn read_snapshot(
         let mut statement = conn.prepare_cached("SELECT 0 AS record_kind,m.rowid,m.route_key,m.capacity_key,b.cooldown_until,b.quota_exhausted_until,
             m.quota_pressure,m.latency_ema_ms,m.success_ema,f.deadline,f.reason,m.last_error,
             CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,
+             m.provider_id,m.model_id,m.variant,
             CASE WHEN b.kind IS NOT NULL THEN b.wall_unscoped ELSE COALESCE(f.wall_unscoped,0) END,
             b.kind IS NOT NULL,NULL
             FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1
             LEFT JOIN block f ON f.kind='failure' AND f.origin_key=json_array(m.route_key) AND f.is_origin=1 AND f.source_present=1
             UNION ALL
             SELECT 1,p.rowid,p.origin_key,NULL,p.cooldown_until,p.quota_exhausted_until,
-            NULL,NULL,NULL,NULL,NULL,NULL,p.wall_class,p.wall_unscoped,0,p.cleared_models
+             NULL,NULL,NULL,NULL,NULL,NULL,p.wall_class,NULL,NULL,NULL,p.wall_unscoped,0,p.cleared_models
             FROM block p WHERE p.kind='provider' AND p.is_origin=1 AND p.source_present=1
             ORDER BY record_kind,2")?;
         let mut cursor = statement.query([])?;
@@ -375,15 +410,15 @@ pub(crate) fn read_snapshot(
         let mut providers = HashMap::<String, ProviderFields>::new();
         while let Some(row) = cursor.next()? {
             if row.get::<_, i64>(0)? == 0 {
-                rows.push((route_row_at(row, 2)?, row.get::<_, bool>(14)?));
+                rows.push((route_row_at(row, 2)?, row.get::<_, bool>(17)?));
             } else {
-                let cleared: String = row.get(15)?;
+                let cleared: String = row.get(18)?;
                 let cleared_models = serde_json::from_str(&cleared).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(error))
+                    rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(error))
                 })?;
                 providers.insert(row.get(2)?, ProviderFields {
                     cooldown: row.get(4)?, quota: row.get(5)?, class: row.get(12)?,
-                    unscoped: row.get(13)?, cleared_models,
+                    unscoped: row.get(16)?, cleared_models,
                 });
             }
         }

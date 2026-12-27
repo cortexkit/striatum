@@ -365,7 +365,11 @@ fn walled_strong_family_leaves_a_top_seat_empty_instead_of_seating_a_weak_model(
                 input.runtime_snapshot = Some(ModelRouteStateSnapshot {
                     now: 1000.0,
                     by_route: HashMap::from([(
-                        "p/strong".into(),
+                        striatum_core::RouteId::from_parts(
+                            "p".to_owned(),
+                            "strong".to_owned(),
+                            None,
+                        ),
                         RouteRuntimeState {
                             quota_exhausted_until: Some(2000.0),
                             ..Default::default()

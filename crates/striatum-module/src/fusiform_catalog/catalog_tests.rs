@@ -1168,7 +1168,13 @@ fn antigravity_task_objective(
             available_models: [key.into()].into(),
             facts: vec![fact],
             runtime_snapshot: Some(ModelRouteStateSnapshot {
-                by_capacity: [(key.into(), runtime)].into(),
+                by_capacity: [(
+                    striatum_core::CapacityId::from_legacy_key(key)
+                        .unwrap()
+                        .to_owned_id(),
+                    runtime,
+                )]
+                .into(),
                 ..Default::default()
             }),
             exclude_route_keys: vec![],

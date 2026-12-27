@@ -194,8 +194,13 @@ fn a_refusal_judges_blocked_routes_on_the_fixed_scale_and_records_it() {
         };
         input.runtime_snapshot = Some(ModelRouteStateSnapshot {
             now: 1_000.0,
-            by_route: ["p/strongest", "p/middle"]
-                .map(|route| (route.to_owned(), wall.clone()))
+            by_route: ["strongest", "middle"]
+                .map(|model| {
+                    (
+                        striatum_core::RouteId::from_parts("p", model, None).to_owned_id(),
+                        wall.clone(),
+                    )
+                })
                 .into(),
             ..Default::default()
         });

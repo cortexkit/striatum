@@ -98,12 +98,13 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
         if choices.contains_key(&(provider, model)) {
             continue;
         }
-        let key = format!("{provider}/{model}");
+        let route_id = striatum_core::RouteId::from_parts(provider, model, None);
+        let key = route_id.capacity().legacy_capacity_key();
         if !is_route_key(&key) || !config.media_route_allowed(&request.consumer, &key, true) {
             continue;
         }
         let catalog_provider = joined.catalog_provider(provider);
-        let catalog_key = format!("{catalog_provider}/{model}");
+        let catalog_key = striatum_core::make_capacity_key(catalog_provider, model);
         if retirements.contains(provider, model)
             || retirements.contains(catalog_provider, model)
             || catalog.as_ref().is_some_and(|snapshot| {
@@ -125,7 +126,7 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
         let billing = if engine.local {
             MediaBilling::Free
         } else {
-            if inputs.snapshot.by_route.get(&key).is_some_and(|state| {
+            if inputs.snapshot.route_state(route_id).is_some_and(|state| {
                 [
                     state.cooldown_until,
                     state.quota_exhausted_until,

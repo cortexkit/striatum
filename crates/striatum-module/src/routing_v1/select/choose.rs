@@ -768,11 +768,11 @@ impl Selection<'_> {
                     .facts
                     .iter()
                     .find(|fact| fact_route_key(fact) == row.route_key)?;
-                let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
-                purchased_credit::is_withheld(self.snapshot, &capacity).then(|| {
+                let capacity = *fact.route_id().capacity();
+                purchased_credit::is_withheld(self.snapshot, capacity).then(|| {
                     (
                         &fact.provider_id,
-                        purchased_credit::is_unread(self.snapshot, &capacity),
+                        purchased_credit::is_unread(self.snapshot, capacity),
                     )
                 })
             });

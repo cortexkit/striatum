@@ -108,13 +108,29 @@ impl DecisionProvenance {
 }
 
 fn quota_signals(snapshot: &ModelRouteStateSnapshot) -> Vec<serde_json::Value> {
-    let mut signals: Vec<serde_json::Value> = snapshot
+    let significant = |state: &striatum_core::RouteRuntimeState| {
+        state.quota_pressure.is_some() || state.quota_exhausted_until.is_some()
+    };
+    let mut signals: Vec<_> = snapshot
         .by_capacity
         .iter()
-        .filter(|(_, state)| {
-            state.quota_pressure.is_some() || state.quota_exhausted_until.is_some()
-        })
-        .map(|(capacity_key, state)| {
+        .filter(|(_, state)| significant(state))
+        .map(|(capacity, state)| (capacity.legacy_capacity_key(), Some(capacity), state))
+        .chain(
+            snapshot
+                .legacy_capacities
+                .iter()
+                .filter(|(_, state)| significant(state))
+                .map(|(key, state)| (key.clone(), None, state)),
+        )
+        .collect();
+    signals.sort_by(|(left, a, _), (right, b, _)| match (a, b) {
+        (Some(a), Some(b)) => striatum_core::model_identity::compare_legacy_capacity_keys(a, b),
+        _ => left.cmp(right),
+    });
+    signals
+        .into_iter()
+        .map(|(capacity_key, _, state)| {
             json!({
                 "capacityKey": capacity_key,
                 "pressure": state.quota_pressure,
@@ -122,13 +138,7 @@ fn quota_signals(snapshot: &ModelRouteStateSnapshot) -> Vec<serde_json::Value> {
                 "exhaustedUntil": state.quota_exhausted_until,
             })
         })
-        .collect();
-    signals.sort_by(|left, right| {
-        left["capacityKey"]
-            .as_str()
-            .cmp(&right["capacityKey"].as_str())
-    });
-    signals
+        .collect()
 }
 
 /// The cache facts a decision's quota signal summary is built from.
@@ -317,6 +327,9 @@ pub(super) fn prepare_selection_inputs_for_sweep(
         });
     }
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
+    // Engine selection and discovery do not use chat pricing. Bind legacy
+    // restrictions before either path narrows the facts to one kind or pin.
+    striatum_core::model_router::resolve_legacy_route_states(&mut snapshot, &facts);
     let quota_signal_json = quota_signal_json(
         &snapshot,
         &QuotaSignalView {
@@ -398,6 +411,7 @@ pub(super) fn price_selection_inputs(
         .map_err(|error| ModuleError::Store(error.into()))?;
     price_selection_inputs_for_sweep(
         facts,
+        &mut ModelRouteStateSnapshot::default(),
         quota_signal_json,
         sources,
         &catalog_snapshot,
@@ -425,6 +439,7 @@ pub(super) fn price_selection_inputs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn price_selection_inputs_for_sweep(
     facts: &mut Vec<ModelFact>,
+    snapshot: &mut ModelRouteStateSnapshot,
     quota_signal_json: String,
     sources: &SelectionPolicySources<'_>,
     catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
@@ -469,6 +484,7 @@ pub(super) fn price_selection_inputs_for_sweep(
     // Borrowed rows are added after the live overlays so they carry the target's
     // current quality data, and before pricing so they get their own plane.
     striatum_core::score_alias::append_alias_rows(facts, sources.catalog_targets);
+    striatum_core::model_router::resolve_legacy_route_states(snapshot, facts);
     // Apply each report to the exact route, after aliases borrow catalog facts.
     if let Some(sweep) = sweep {
         sweep.initial.blocks.overlay_model_retirements(facts);
