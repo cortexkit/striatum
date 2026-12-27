@@ -2172,6 +2172,7 @@ pub(super) fn serve_with_details(
     inputs.hold_ok = params.hold_ok;
     inputs.renewal = renewal;
     inputs.renewal_without_run = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
+    inputs.reassigning = params.mode == RequestMode::Reassign;
     inputs.continuation_pin_view = continuation_pin_view;
     inputs.last_percent.clone_from(&params.opened.last_percent);
     inputs.at_limit.clone_from(&params.opened.at_limit);
@@ -2444,11 +2445,9 @@ pub(super) fn serve_with_details(
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
             // runs needs a place again, and it never tries another account.
-            if let Outcome::Admit(admission) = &decision.outcome {
-                gate.check(
-                    tx, ctx, params, principal, &hash, provider, admission, &mut state,
-                );
-            }
+            gate.check(
+                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+            );
             break decision;
         }
         let Outcome::Admit(admission) = &decision.outcome else {
@@ -2505,7 +2504,7 @@ pub(super) fn serve_with_details(
             .collect();
         if applicable.is_empty() {
             match gate.check(
-                tx, ctx, params, principal, &hash, provider, admission, &mut state,
+                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
             ) {
                 concurrency_gate::Check::Next => continue,
                 concurrency_gate::Check::Room | concurrency_gate::Check::Full => break decision,
@@ -2563,7 +2562,7 @@ pub(super) fn serve_with_details(
         // Before the probe claim: a full account consumes no probe. After the
         // short hold above, which is the allocator's own answer and comes first.
         match gate.check(
-            tx, ctx, params, principal, &hash, provider, admission, &mut state,
+            tx, ctx, params, principal, &hash, provider, &decision, &mut state,
         ) {
             concurrency_gate::Check::Room => {}
             concurrency_gate::Check::Next => continue,

@@ -294,6 +294,13 @@ pub(super) fn allocator_roster_for_model(
             })
         })
         .collect();
+    let shared_copies: BTreeSet<_> = state
+        .binding_listing
+        .iter()
+        .flat_map(|listing| &listing.credentials)
+        .filter(|row| row.shared_copy == Some(true))
+        .map(|row| row.id.as_str())
+        .collect();
     let roster = state.roster.as_ref().map(|vault| Roster {
         view_digest: vault.view.clone(),
         fetched_at_ms: vault.fetched_at_ms,
@@ -331,6 +338,7 @@ pub(super) fn allocator_roster_for_model(
                     .map(|credential_id| CredentialRecord {
                         credential_id: credential_id.clone(),
                         default_record: is_default_record(credential_id),
+                        shared_copy: shared_copies.contains(credential_id.as_str()),
                         needs_reauth: !identity.active_credential_ids.contains(credential_id),
                     })
                     .collect();

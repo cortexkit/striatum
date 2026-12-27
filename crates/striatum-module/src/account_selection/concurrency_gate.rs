@@ -88,12 +88,15 @@ impl Gate {
         principal: &str,
         hash: &str,
         provider: &str,
-        admission: &striatum_core::accounts::Admission,
+        decision: &Decision,
         state: &mut AllocatorState,
     ) -> Check {
         if !self.enforce || self.ignore {
             return Check::Room;
         }
+        let Some(admission) = decision.admission() else {
+            return Check::Room;
+        };
         let caps = &ctx.concurrency_caps;
         let account = &admission.account_id;
         let Some(cap) = caps.cap(provider, account, &params.model).limit else {
@@ -123,8 +126,7 @@ impl Gate {
         {
             return Check::Room;
         }
-        let kept = params.fork_of.is_some()
-            || matches!(admission.affinity, AffinityOutcome::Retained { .. });
+        let kept = params.fork_of.is_some() || decision.retains_account();
         // A head call is never refused, and it stays on its affinity account.
         if kept && self.head_call {
             return Check::Room;

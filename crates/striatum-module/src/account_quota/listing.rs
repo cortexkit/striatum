@@ -61,7 +61,9 @@ fn encode_row(
         plan_tier_since_ms,
         token_ends_at_ms,
         signed_in_at_ms,
+        shared_copy,
         id,
+        same_key,
         categories,
         credential_type,
         serves,
@@ -82,6 +84,7 @@ fn encode_row(
         plan_tier_source,
         charge_basis,
         charge_basis_source,
+        charge_allowance,
         condition,
         github_app,
     } = row;
@@ -123,6 +126,14 @@ fn encode_row(
         ("plan_tier_since_ms", plan_tier_since_ms.map(|at| json!(at))),
         ("token_ends_at_ms", token_ends_at_ms.map(|at| json!(at))),
         ("signed_in_at_ms", signed_in_at_ms.map(|at| json!(at))),
+        ("shared_copy", shared_copy.map(|it| json!(it))),
+        ("same_key", same_key.as_ref().map(|it| json!(it))),
+        (
+            "charge_allowance",
+            charge_allowance
+                .as_ref()
+                .map(|allowance| json!({"amount": allowance.amount, "unit": allowance.unit})),
+        ),
         ("github_app", github_app.as_ref().map(github_app_json)),
     ] {
         if let Some(known) = known {
@@ -184,7 +195,7 @@ pub(super) fn persisted_view(row: striatum_store::PersistedVaultRoster) -> Optio
 /// The set of row fields a saved listing holds. Raise it whenever
 /// [`encode_row`] saves another one, or listings saved before would keep
 /// passing for complete.
-const LISTING_FORMAT: u64 = 3;
+const LISTING_FORMAT: u64 = 4;
 
 /// What versions before [`LISTING_FORMAT`] look for instead of it.
 const OLDER_MARKS: [&str; 3] = [
@@ -340,7 +351,9 @@ mod tests {
             "plan_tier_since_ms": 1_800_000_000_001_i64,
             "token_ends_at_ms": 1_800_000_000_002_i64,
             "signed_in_at_ms": 1_800_000_000_003_i64,
+            "shared_copy": true, "same_key": "00000000000000000000000000000002",
             "charge_basis": "subscription_included", "charge_basis_source": "override",
+            "charge_allowance": {"amount": "100.50", "unit": "request"},
             "condition": {"reason": "needs_reauth", "since_ms": 1_800_000_000_003_i64},
             "incarnation": "00000000000000000000000000000001",
             "provider": "example", "fusiform_provider_id": "example-plan",
@@ -382,9 +395,54 @@ mod tests {
             .collect();
         assert_eq!(
             (LISTING_FORMAT, fields.len()),
-            (3, 31),
+            (4, 34),
             "raise LISTING_FORMAT together with the saved fields: {fields:?}"
         );
+    }
+
+    #[test]
+    fn shared_copy_is_restored_and_a_version_three_cache_forces_a_full_listing() {
+        let scratch = cortexkit_test_support::ScratchDir::new("listing-shared-copy");
+        let store = striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+            "striatum",
+            scratch.join("store.db").to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        let live = listing_of(full_row());
+        let mut old =
+            super::super::apply_roster_listing(&mut Default::default(), &live, 1).unwrap();
+        let mut wire: Value = serde_json::from_str(&old.roster_json).unwrap();
+        wire["listing_format"] = json!(3);
+        let row = wire["listing"]["credentials"][0].as_object_mut().unwrap();
+        for field in ["shared_copy", "same_key", "charge_allowance"] {
+            row.remove(field);
+        }
+        old.roster_json = wire.to_string();
+        crate::account_writer::put_account_vault_roster(&store, &old).unwrap();
+
+        let restart = || {
+            let mut credentials = crate::BrocaCredentials::default();
+            restore_credential_listing(&store, &mut credentials);
+            credentials
+        };
+        let mut credentials = restart();
+        assert_eq!(credentials.listed_credentials()[0].shared_copy, None);
+        let mut tag = persisted_view(old);
+        assert_eq!(tag, None);
+        assert!(credentials.apply_listing(&live, 2));
+        assert_eq!(credentials.listed_credentials()[0].shared_copy, Some(true));
+
+        super::super::reconcile::apply_listing(
+            &store,
+            &SharedAccountQuota::default(),
+            &live,
+            2,
+            &mut tag,
+        )
+        .unwrap();
+        let saved = store.account_vault_roster().unwrap().unwrap();
+        assert_eq!(persisted_view(saved).as_deref(), Some(live.view.as_str()));
+        assert_eq!(restart().listed_credentials(), live.credentials.as_slice());
     }
 
     /// The digest covers the vault's list, not what an older version saved of it.
