@@ -52,33 +52,6 @@ pub(super) fn single_is_delegated(consumer: &str) -> bool {
         .is_some_and(|child| !child.is_empty())
 }
 
-pub(super) fn parse_invalid_pin_fallback(
-    mut params: Value,
-    caller: &Caller,
-    result: Result<SelectRequest, Refusal>,
-    parse: impl FnOnce(&Value) -> Result<SelectRequest, Refusal>,
-) -> Result<SelectRequest, Refusal> {
-    let Err(refusal) = &result else { return result };
-    if refusal.code != RefusalCode::PinUnavailable
-        || refusal.detail.get("reason").and_then(Value::as_str)
-            != Some(PinUnavailableReason::Invalid.as_str())
-        || params["pin_fallback"] != "route"
-        || caller.stamped_project().is_none()
-        || !params["consumer"].as_str().is_some_and(single_is_delegated)
-    {
-        return result;
-    }
-    let Some(pin) = params["pin"].as_str().map(str::to_owned) else {
-        return result;
-    };
-    // Let the wire parser check the rest of the request. The selection path
-    // needs the original spelling so it can report why the pin fell back.
-    params["pin"] = json!("example/model");
-    let mut request = parse(&params)?;
-    request.pin = Some(pin);
-    Ok(request)
-}
-
 pub(in crate::routing_v1) async fn lookup(
     settings: Option<&SelectSettings>,
     stamped: &str,

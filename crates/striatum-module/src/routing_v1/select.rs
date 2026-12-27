@@ -894,34 +894,26 @@ fn parse_admitted_request(
 ) -> Result<SelectRequest, Refusal> {
     let capabilities = super::describe::capabilities();
     let params = crate::tier_settings::without_context(params);
-    let parse = |params: &Value| {
-        if capabilities
-            .iter()
-            .any(|cap| *cap == "consumer_declarations")
-        {
-            if let Some(consumer) = params.get("consumer").and_then(Value::as_str) {
-                let mut defaults = consumers.defaults_for(consumer);
-                if defaults.iq.is_some() {
-                    // Only callers admitted for the task can use its declared
-                    // difficulty default. Requests without one keep the normal
-                    // parser and its validation.
-                    if !evaluation {
-                        consumers.admit(consumer, caller)?;
-                    }
-                    // Keep explicit workload distinguishable from a declaration.
-                    defaults.workload = None;
-                    return parse_select_request_with_defaults(params, &capabilities, &defaults);
+    if capabilities
+        .iter()
+        .any(|cap| *cap == "consumer_declarations")
+    {
+        if let Some(consumer) = params.get("consumer").and_then(Value::as_str) {
+            let mut defaults = consumers.defaults_for(consumer);
+            if defaults.iq.is_some() {
+                // Only callers admitted for the task can use its declared
+                // difficulty default. Requests without one keep the normal
+                // parser and its validation.
+                if !evaluation {
+                    consumers.admit(consumer, caller)?;
                 }
+                // Keep explicit workload distinguishable from a declaration.
+                defaults.workload = None;
+                return parse_select_request_with_defaults(&params, &capabilities, &defaults);
             }
         }
-        parse_select_request_serving(params, &capabilities)
-    };
-    let result = parse(&params);
-    if evaluation {
-        result
-    } else {
-        project::parse_invalid_pin_fallback(params, caller, result, parse)
     }
+    parse_select_request_serving(&params, &capabilities)
 }
 
 struct AdmittedDemand {

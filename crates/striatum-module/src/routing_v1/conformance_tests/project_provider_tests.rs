@@ -221,7 +221,39 @@ async fn project_pins_slots_and_fallback_keep_their_contract_reasons() {
 }
 
 #[tokio::test]
-async fn invalid_pins_and_personal_exclusions_precede_a_bad_project_view() {
+async fn invalid_pin_syntax_keeps_the_wire_refusal_even_with_fallback() {
+    let harness = setup();
+    let daemon = harness.project_daemon().await;
+    daemon.set(ID, json!({"delegated_providers":true}));
+    let unscoped = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let mut malformed = request(MASON);
+    malformed["pin"] = json!("not-a-pin");
+    let baseline = unscoped.call("route.select", &malformed).await;
+    assert_eq!(baseline.0, FrameType::Error, "{baseline:?}");
+    assert_eq!(baseline.1["code"], "pin_unavailable", "{baseline:?}");
+    assert_eq!(baseline.1["detail"]["reason"], "invalid", "{baseline:?}");
+
+    for project in ["missing-project", ID] {
+        let stamped = harness
+            .bind(reserved(fixture::CONSUMER), Some(project))
+            .await;
+        for route in [&unscoped, &stamped] {
+            let mut params = malformed.clone();
+            params["settings"] = json!({"project_id":project});
+            assert_eq!(route.call("route.select", &params).await, baseline);
+            params["pin_fallback"] = json!("route");
+            assert_eq!(route.call("route.select", &params).await, baseline);
+        }
+        assert_eq!(
+            daemon.gets(project),
+            0,
+            "pin syntax is checked before a project lookup"
+        );
+    }
+}
+
+#[tokio::test]
+async fn personal_exclusions_and_unknown_slots_precede_an_unusable_project_rule() {
     let harness = setup();
     harness.edit_config(|config| config["models"][MODEL_A]["not_for"] = json!([MASON]));
     let daemon = harness.project_daemon().await;
@@ -231,23 +263,6 @@ async fn invalid_pins_and_personal_exclusions_precede_a_bad_project_view() {
     params["pin"] = json!(MODEL_A);
     let excluded = route.call("route.select", &params).await;
     assert_eq!(excluded.1["detail"]["reason"], "excluded", "{excluded:?}");
-    for (project, unavailable) in [(ID, false), ("waiting-project", true)] {
-        let route = harness
-            .bind(reserved(fixture::CONSUMER), Some(project))
-            .await;
-        let mut params = request(MASON);
-        params["pin"] = json!("not-a-pin");
-        let invalid = route.call("route.select", &params).await;
-        assert_eq!(invalid.1["code"], "pin_unavailable", "{invalid:?}");
-        assert_eq!(invalid.1["detail"]["reason"], "invalid", "{invalid:?}");
-        params["pin_fallback"] = json!("route");
-        let automatic = route.call("route.select", &params).await;
-        if unavailable {
-            assert_waiting(&automatic);
-        } else {
-            assert_project_refusal(&automatic, "no_route", "project_provider_rule_unusable");
-        }
-    }
     let mut slot = request(MASON);
     slot["pin_slot"] = json!("unknown-slot");
     let refused = route.call("route.select", &slot).await;
