@@ -663,7 +663,10 @@ pub(crate) fn continue_account_with_call(
                 let saved = |row: &striatum_store::AccountAdmissionRow| {
                     crate::routing_v1::budget::saved_hold(&row.request_mode, &row.reply_json)
                 };
-                budget.note_saved_hold(|| saved(&admitted).or_else(|| saved(&current)), None);
+                budget.note_saved_hold(|| match saved(&admitted) {
+                    Ok(None) => saved(&current),
+                    other => other,
+                }, None);
                 if let Some(refusal) = budget.owner_refusal() {
                     return Err(crate::routing_v1::accounts::AdmissionError::Refusal(refusal));
                 }

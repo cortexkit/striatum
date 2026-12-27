@@ -329,6 +329,84 @@ fn copied_store(subject: &KitSubject, label: &str) -> cortexkit_test_support::Sc
 }
 
 #[tokio::test]
+async fn malformed_saved_issuer_cannot_move_a_hold_to_the_legacy_owner() {
+    check_invalid_issuers(&[json!(false), json!(42)]).await;
+}
+
+#[tokio::test]
+async fn only_an_absent_issuer_can_default_to_the_legacy_owner() {
+    check_invalid_issuers(&[json!(null), json!(""), json!("bad/id"), json!("..")]).await;
+}
+
+async fn check_invalid_issuers(owners: &[Value]) {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let (original, _) = tracker_as(&subject, REPLACEMENT, vec![Reply::Now(allow())]).await;
+        let (_, params) = start(&runner, form).await;
+        assert_eq!(calls(&original).len(), 1);
+        let copy = copied_store(&subject, "invalid-budget-issuer");
+        let store = copy.join("store.db");
+        for owner in owners {
+            let db = rusqlite::Connection::open(&store).unwrap();
+            assert_eq!(db.execute(
+                "UPDATE account_admission SET reply_json=json_set(reply_json, '$.budget_hold.owner', json(?3)) WHERE principal=?1 AND admission_id=?2",
+                [&principal(), RUN, &owner.to_string()],
+            ).unwrap(), 1);
+            drop(db);
+            let reopened = Harness::from_template("invalid-budget-issuer", &store);
+            let (fresh, _) = setup_with_harness(reopened, true, false).await;
+            let reader = opted_in(&fresh, true).await;
+            let (other, _) = tracker_as(
+                &fresh,
+                "astrocyte",
+                vec![Reply::Now(allow()), Reply::Now(allow())],
+            )
+            .await;
+            let answer = reader.call("route.account_for", &params).await;
+            assert!(
+                calls(&other).is_empty(),
+                "{form:?}, issuer {owner}: {answer:?}"
+            );
+            assert_wait(answer);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_saved_hold_cannot_be_replayed_or_released() {
+    let (subject, runner) = setup(true, true).await;
+    let (issuer, _) = tracker_as(&subject, REPLACEMENT, vec![Reply::Now(allow())]).await;
+    let params = request(RUN);
+    let first = granted(&runner, Reassign, &params).await;
+    assert_eq!(first["budget_hold"]["owner"], REPLACEMENT);
+    assert_eq!(calls(&issuer).len(), 1);
+    let copy = copied_store(&subject, "broken-saved-issuer");
+    let store = copy.join("store.db");
+    let db = rusqlite::Connection::open(&store).unwrap();
+    for (table, column) in [
+        ("account_admission", "reply_json"),
+        ("routing_v1_admission", "answer_json"),
+    ] {
+        let update = format!("UPDATE {table} SET {column}=json_set({column}, '$.budget_hold.owner', null) WHERE json_extract({column}, '$.budget_hold.owner')=?1");
+        assert_eq!(db.execute(&update, [REPLACEMENT]).unwrap(), 1);
+    }
+    drop(db);
+    let reopened = Harness::from_template("broken-saved-issuer", &store);
+    let (fresh, _) = setup_with_harness(reopened, true, true).await;
+    let reader = opted_in(&fresh, true).await;
+    let (other, _) = tracker_as(&fresh, "astrocyte", vec![Reply::Now(has_released())]).await;
+    let (ty, reply) = reader.call("route.account_for", &params).await;
+    release(&reader, RUN).await;
+    assert!(
+        calls(&other).is_empty(),
+        "wrong release: {:?}",
+        calls(&other)
+    );
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+}
+
+#[tokio::test]
 async fn expired_legacy_hold_still_identifies_astrocyte_after_store_reload() {
     let (subject, runner) = setup(true, false).await;
     let (old, _) = tracker_as(&subject, "astrocyte", vec![Reply::Now(allow())]).await;

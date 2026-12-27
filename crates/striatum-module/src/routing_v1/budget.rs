@@ -771,8 +771,8 @@ impl End {
 }
 
 /// The hold that an admission's stored answer names.
-pub(crate) fn stored_hold(reply_json: &str) -> Option<BudgetHold> {
-    hold_in(stored_reply(reply_json)?)
+pub(crate) fn stored_hold(reply_json: &str) -> serde_json::Result<Option<BudgetHold>> {
+    hold_in(&stored_reply(reply_json)?)
 }
 
 pub(crate) fn same_hold(left: &BudgetHold, right: &BudgetHold) -> bool {
@@ -787,30 +787,38 @@ pub(crate) const PLACED_HOLD: &str = "budget_hold_placed";
 /// a renewal or reassignment that shares the hold of its run: its end must not
 /// release money that the run may still need.
 pub(crate) fn placed_hold(request_mode: &str, reply_json: &str) -> Option<BudgetHold> {
-    let reply = stored_reply(reply_json)?;
+    // An unreadable hold can only expire at its owner. Never guess where to
+    // send a release based on a partial record.
+    let reply = stored_reply(reply_json).ok()?;
     // A new admission has no run that it could share a hold with.
     (request_mode == "admit" || reply[PLACED_HOLD] == true)
-        .then(|| hold_in(reply))
+        .then(|| hold_in(&reply).ok().flatten())
         .flatten()
 }
 
 /// A renewal or reassignment can name a hold placed under another admission.
-pub(crate) fn saved_hold(request_mode: &str, reply_json: &str) -> Option<(BudgetHold, bool)> {
+pub(crate) fn saved_hold(
+    request_mode: &str,
+    reply_json: &str,
+) -> serde_json::Result<Option<(BudgetHold, bool)>> {
     let reply = stored_reply(reply_json)?;
     let shared = matches!(request_mode, "renew" | "reassign") && reply[PLACED_HOLD] != true;
-    Some((hold_in(reply)?, shared))
+    Ok(hold_in(&reply)?.map(|hold| (hold, shared)))
 }
 
-fn stored_reply(reply_json: &str) -> Option<Value> {
+fn stored_reply(reply_json: &str) -> serde_json::Result<Value> {
     // Most answers name no hold, and parsing them all would cost more.
     if !reply_json.contains("budget_hold") {
-        return None;
+        return Ok(Value::Null);
     }
-    serde_json::from_str(reply_json).ok()
+    serde_json::from_str(reply_json)
 }
 
-fn hold_in(mut reply: Value) -> Option<BudgetHold> {
-    serde_json::from_value(reply["budget_hold"].take()).ok()
+pub(super) fn hold_in(reply: &Value) -> serde_json::Result<Option<BudgetHold>> {
+    reply
+        .get("budget_hold")
+        .map(BudgetHold::deserialize)
+        .transpose()
 }
 
 impl Pass {
@@ -884,7 +892,7 @@ impl Pass {
     /// expired hold identifies the module that answered for this live run.
     pub(crate) fn note_saved_hold(
         &self,
-        saved: impl FnOnce() -> Option<(BudgetHold, bool)>,
+        saved: impl FnOnce() -> serde_json::Result<Option<(BudgetHold, bool)>>,
         spending_id: Option<&str>,
     ) {
         let Phase::Propose {
@@ -918,7 +926,16 @@ impl Pass {
             }
             state.holds.contains_key(&run)
         };
-        if let Some((hold, shared)) = (!known).then(saved).flatten() {
+        if known {
+            return;
+        }
+        // Only a missing hold allows a lookup. A malformed one may belong to
+        // another tracker, even if the current tracker knows the same ID.
+        let Ok(saved) = saved() else {
+            *probe.found.lock().unwrap() = Err(spending_owner_changed(probe.spend_check_wait));
+            return;
+        };
+        if let Some((hold, shared)) = saved {
             if differs(hold.owner()) {
                 *probe.found.lock().unwrap() = Err(spending_owner_changed(probe.spend_check_wait));
                 return;
