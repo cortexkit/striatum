@@ -1281,9 +1281,11 @@ fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal>
             local_cause(&accounts::ADMISSION_CONFLICT, []),
         ));
     }
-    serde_json::from_str(&first.answer_json).map_err(|error| {
+    let answer = serde_json::from_str(&first.answer_json).map_err(|error| {
         store_unavailable(StoreFailure::from(error).within("stored admission answer undecodable"))
-    })
+    })?;
+    super::budget::hold_in(&answer).map_err(store_unavailable)?;
+    Ok(answer)
 }
 
 fn replay_admission(
@@ -1498,9 +1500,8 @@ fn account_for_answer(
     {
         answer = answer.with_service_tier_chosen(tier);
     }
-    if let Some(hold) = result.get("budget_hold") {
-        answer = answer
-            .with_budget_hold(serde_json::from_value(hold.clone()).map_err(internal_unavailable)?);
+    if let Some(hold) = super::budget::hold_in(result).map_err(internal_unavailable)? {
+        answer = answer.with_budget_hold(hold);
     }
     if let Some(limits) = limits {
         answer = answer.with_limits(limits);

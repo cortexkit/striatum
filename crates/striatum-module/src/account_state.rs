@@ -726,8 +726,10 @@ impl AccountCommand<'_> {
             row.conversation_hash == conversation
                 && row.principal.as_str() == ended.principal
                 && row.admission_id != ended.admission_id
-                && crate::routing_v1::budget::stored_hold(&row.reply_json)
-                    .is_some_and(|hold| crate::routing_v1::budget::same_hold(&hold, ended_hold))
+                && crate::routing_v1::budget::stored_hold(&row.reply_json).map_or(true, |saved| {
+                    saved
+                        .is_some_and(|hold| crate::routing_v1::budget::same_hold(&hold, ended_hold))
+                })
         })
     }
 
@@ -924,13 +926,18 @@ impl AccountCommand<'_> {
         &self,
         principal: &str,
         id: &str,
-    ) -> Option<(cortexkit_role_routing::account::BudgetHold, bool)> {
-        let row = &self.admission_state()?.open_admission(principal, id)?.row;
-        (row.state.as_str() != "expired")
-            .then(|| {
-                crate::routing_v1::budget::saved_hold(row.request_mode.as_str(), &row.reply_json)
-            })
-            .flatten()
+    ) -> serde_json::Result<Option<(cortexkit_role_routing::account::BudgetHold, bool)>> {
+        let Some(open) = self
+            .admission_state()
+            .and_then(|state| state.open_admission(principal, id))
+        else {
+            return Ok(None);
+        };
+        let row = &open.row;
+        if row.state.as_str() == "expired" {
+            return Ok(None);
+        }
+        crate::routing_v1::budget::saved_hold(row.request_mode.as_str(), &row.reply_json)
     }
 
     /// Success needs both the admission and its probe metadata. Open runs use
