@@ -6,6 +6,7 @@ async fn catalogue_prune_ends_a_route_wall_before_sibling_select_and_rediscovery
     let world = World::new("catalogue-prune-block-lifetime").await;
     let store = world.harness.store();
     let route = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
+    let key = json!([fixture::SUBSCRIPTION_PROVIDER, "model-c", null]).to_string();
     let original = store.get_fact_by_route_key(&route).unwrap().unwrap();
     let mut sibling = original.clone();
     sibling.variant = Some("still-listed".into());
@@ -28,8 +29,7 @@ async fn catalogue_prune_ends_a_route_wall_before_sibling_select_and_rediscovery
         .fence_rechecks()
         .unwrap()
         .iter()
-        .any(|origin| origin.kind == "route"
-            && origin.origin_key == serde_json::json!([route]).to_string()));
+        .any(|origin| origin.kind == "route" && origin.origin_key == key));
     // Only catalogue eligibility is seeded directly. The actual production
     // prune must remove its route source and clock in the same command.
     store
@@ -44,7 +44,6 @@ async fn catalogue_prune_ends_a_route_wall_before_sibling_select_and_rediscovery
         .prune_unserved_unpicked_facts()
         .unwrap()
         .contains(&route));
-    let key = serde_json::json!([route]).to_string();
     assert!(
         store
             .fence_rechecks()
