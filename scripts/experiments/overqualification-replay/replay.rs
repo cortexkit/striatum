@@ -22,20 +22,22 @@
 //!
 //! Build in Striatum: copy to crates/striatum-store/examples/overq_replay.rs and
 //! `cargo run --release -p striatum-store --example overq_replay --
-//! <store copy> <decisions.jsonl> <world.json> <out.jsonl>`. Opening the store
-//! applies the routing store's migrations, so always point it at a copy.
+//! <clean snapshot> <decisions.jsonl> <world.json> <out.jsonl>`. The replay
+//! migrates only its own disposable clone of the snapshot.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use striatum_core::model_facts::{ModelFact, ModelRequirements, ModelRoute, RoutePricing};
-use striatum_core::model_router::price_selection_shortlist;
+use striatum_core::model_identity::compare_legacy_route_keys;
+use striatum_core::model_router::{price_selection_shortlist, PricedShortlist};
 use striatum_core::provider_model_spec::ExclusionPolicy;
 use striatum_core::route_state_store::RouteStateStore;
 use striatum_core::{
-    admit_routes, select_model_route_with_config, CapacityId, ModelRouteStateSnapshot, RouteRuntimeState,
-    RouteSet, SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
-    OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
+    admit_routes, select_model_route_with_config, CapacityId, ModelRouteStateSnapshot, RouteId,
+    RouteRuntimeState, RouteSet, SelectModelRouteInput, COST_REFERENCE_PER_MTOK,
+    DEFAULT_ROUTING_CONFIG, OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
 };
 use striatum_store::SqliteRouteStateStore;
 
@@ -137,6 +139,7 @@ fn model_iq(elo: f64, top: f64, exponent: f64) -> f64 {
     100.0 * (elo / top).clamp(0.0, 1.0).powf(1.0 / exponent)
 }
 
+#[derive(Default)]
 struct Config {
     exclude: Vec<String>,
     subscription_providers: HashSet<String>,
@@ -148,7 +151,11 @@ struct Config {
 
 fn strs(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -157,7 +164,8 @@ fn is_covered(cfg: &Config, harness: Option<&str>, route: &ModelRoute) -> bool {
     if harness == Some("pi") && cfg.metered_on_pi.contains(provider) {
         return false;
     }
-    cfg.subscription_routes.contains(&route.id().legacy_route_key())
+    cfg.subscription_routes
+        .contains(&route.id().legacy_route_key())
         || cfg.subscription_providers.contains(provider)
 }
 
@@ -180,7 +188,7 @@ fn canon(x: f64) -> f64 {
 }
 
 struct Cand {
-    key: String,
+    id: RouteId,
     iq: f64,
     provider: String,
     covered: bool,
@@ -195,16 +203,18 @@ struct Cand {
 
 /// Re-implementation of `route_order_keys` + `compare_route_order_keys`
 /// (model_router.rs) with the penalty placed before or after the pool collapse.
-fn reimpl_winner(cands: &[Cand], best_effort: bool, post: bool) -> Option<String> {
+fn reimpl_winner(cands: &[Cand], best_effort: bool, post: bool) -> Option<&RouteId> {
     let own = |c: &Cand| if post { c.cost } else { c.cost + c.pen };
     let mut pools: HashMap<&str, (f64, usize)> = HashMap::new();
     for c in cands.iter().filter(|c| c.covered) {
-        let e = pools.entry(c.provider.as_str()).or_insert((f64::INFINITY, 0));
+        let e = pools
+            .entry(c.provider.as_str())
+            .or_insert((f64::INFINITY, 0));
         e.0 = e.0.min(own(c));
         e.1 += 1;
     }
     struct K<'a> {
-        key: &'a str,
+        id: &'a RouteId,
         cost_key: f64,
         in_bucket: bool,
         adequacy: f64,
@@ -226,7 +236,7 @@ fn reimpl_winner(cands: &[Cand], best_effort: bool, post: bool) -> Option<String
             let free = priced <= EFFECTIVELY_FREE;
             let ab = c.abundance.filter(|v| v.is_finite()).unwrap_or(1.0);
             K {
-                key: &c.key,
+                id: &c.id,
                 cost_key: if free { 0.0 } else { priced },
                 in_bucket: free || shared,
                 adequacy: c.adequacy,
@@ -255,21 +265,40 @@ fn reimpl_winner(cands: &[Cand], best_effort: bool, post: bool) -> Option<String
             .then(canon(a.metered).total_cmp(&canon(b.metered)))
             .then(canon(b.adequacy).total_cmp(&canon(a.adequacy)))
             .then(canon(b.raw).total_cmp(&canon(a.raw)))
-            .then(a.key.cmp(b.key))
+            .then_with(|| compare_legacy_route_keys(a.id, b.id))
     };
-    keys.iter().min_by(|a, b| cmp(a, b)).map(|k| k.key.to_string())
+    keys.iter().min_by(|a, b| cmp(a, b)).map(|k| k.id)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (store_path, decisions_path, config_path, out_path) =
-        (&args[1], &args[2], &args[3], &args[4]);
-    // A rehearsal may claim an unowned duplicate, never its source snapshot.
+    replay_file(
+        Path::new(&args[1]),
+        Path::new(&args[2]),
+        Path::new(&args[3]),
+        Path::new(&args[4]),
+        std::env::var_os("OVERQ_BASELINE_ONLY").is_some(),
+        std::env::var_os("OVERQ_TODAY_FENCE").is_some(),
+    );
+}
+
+fn open_replay_store(source: &Path, scratch: &Path) -> SqliteRouteStateStore {
+    let copy = support::clone_clean_pair(source, scratch).expect("clone clean store snapshot");
+    let descriptor =
+        support::descriptor(&copy, "overqualification-replay").expect("read copy owner");
+    SqliteRouteStateStore::open(&descriptor).expect("open disposable store copy")
+}
+
+fn replay_file(
+    store_path: &Path,
+    decisions_path: &Path,
+    config_path: &Path,
+    out_path: &Path,
+    baseline_only: bool,
+    today_fence: bool,
+) {
     let scratch = cortexkit_test_support::ScratchDir::new("overqualification-replay");
-    let copy = support::clone_clean_pair(std::path::Path::new(store_path), scratch.path())
-        .expect("clone clean store snapshot");
-    let descriptor = support::descriptor(&copy, "overqualification-replay").expect("read copy owner");
-    let store = SqliteRouteStateStore::open(&descriptor).expect("open disposable store copy");
+    let store = open_replay_store(store_path, scratch.path());
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
     let to_map = |v: &Value| -> HashMap<String, f64> {
@@ -288,7 +317,9 @@ fn main() {
     };
     let cfg = Config {
         exclude: strs(&config["exclude"]),
-        subscription_providers: strs(&config["subscription_providers"]).into_iter().collect(),
+        subscription_providers: strs(&config["subscription_providers"])
+            .into_iter()
+            .collect(),
         subscription_routes: strs(&config["subscription_routes"]).into_iter().collect(),
         metered_on_pi: strs(&config["metered_on_pi"]).into_iter().collect(),
         epoch_winners: config["epoch_winners"]
@@ -302,7 +333,6 @@ fn main() {
     };
     // OVERQ_BASELINE_ONLY skips the grid; calibrate.py uses it to fit the
     // per-revision fence quickly.
-    let baseline_only = std::env::var_os("OVERQ_BASELINE_ONLY").is_some();
     let mut grid = Vec::new();
     for x in [20.0, 30.0, 40.0] {
         for h in [5.0, 10.0, 20.0] {
@@ -311,9 +341,6 @@ fn main() {
             }
         }
     }
-    let routing_config = DEFAULT_ROUTING_CONFIG;
-    let exponent = routing_config.demand_exponent;
-
     let mut facts_cache: Option<(i64, Vec<ModelFact>)> = None;
     let mut out = std::io::BufWriter::new(std::fs::File::create(out_path).unwrap());
     let reader = std::io::BufReader::new(std::fs::File::open(decisions_path).unwrap());
@@ -325,10 +352,46 @@ fn main() {
         let ts = d["ts"].as_f64().unwrap();
         let bucket = (ts / 60_000.0).floor() as i64;
         if facts_cache.as_ref().map(|(b, _)| *b) != Some(bucket) {
-            facts_cache = Some((bucket, store.get_facts_with_observed_speed(ts, &pricing).unwrap()));
+            facts_cache = Some((
+                bucket,
+                store.get_facts_with_observed_speed(ts, &pricing).unwrap(),
+            ));
         }
-        let facts = facts_cache.as_ref().unwrap().1.clone();
-        let harness = d["harness"].as_str();
+        // Stored cooldowns and quota blocks may postdate the replayed decision.
+        // Historical replay takes availability from the recording alone.
+        let runtime = ModelRouteStateSnapshot {
+            now: ts,
+            ..Default::default()
+        };
+        let decision = ReplayDecision::new(
+            &d,
+            &facts_cache.as_ref().unwrap().1,
+            &cfg,
+            today_fence,
+            runtime,
+        );
+        writeln!(out, "{}", decision.score(baseline_only, &grid)).unwrap();
+    }
+}
+
+struct ReplayDecision<'a> {
+    d: &'a Value,
+    facts: &'a [ModelFact],
+    cfg: &'a Config,
+    requirements: ModelRequirements,
+    available: RouteSet,
+    operator: Vec<String>,
+    snapshot: ModelRouteStateSnapshot,
+}
+
+impl<'a> ReplayDecision<'a> {
+    fn new(
+        d: &'a Value,
+        facts: &'a [ModelFact],
+        cfg: &'a Config,
+        today_fence: bool,
+        mut snapshot: ModelRouteStateSnapshot,
+    ) -> Self {
         let requirements = ModelRequirements {
             iq: d["iq"].as_f64().unwrap_or(0.0),
             eq: d["eq"].as_f64().unwrap_or(0.0),
@@ -338,7 +401,9 @@ fn main() {
         // catalog route minus what the decision recorded as not available.
         // Old host lists matched both spellings: p/team/small could mean the
         // model team/small or the model team at reasoning effort small.
-        let recorded = d["available"].as_array().is_some_and(|list| !list.is_empty());
+        let recorded = d["available"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty());
         let host: HashSet<_> = strs(&d["available"]).into_iter().collect();
         let unavailable: HashSet<_> = strs(&d["not_available"]).into_iter().collect();
         let available: RouteSet = facts
@@ -362,12 +427,18 @@ fn main() {
             for w in cfg.epoch_winners.get(policy).into_iter().flatten() {
                 operator.push(format!("-{w}"));
             }
-            operator.extend(cfg.epoch_excludes.get(policy).into_iter().flatten().cloned());
+            operator.extend(
+                cfg.epoch_excludes
+                    .get(policy)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
         }
         // OVERQ_TODAY_FENCE replays every decision under today's fence alone
         // (world.json carries no per-revision entries in that mode): the
         // forward-looking view of what the term would do from now on.
-        if std::env::var_os("OVERQ_TODAY_FENCE").is_none() {
+        if !today_fence {
             operator.extend(strs(&d["listed_operator_excluded"]));
         }
         // The decision's rejections for a used-up quota, a pause or the caller's
@@ -378,10 +449,6 @@ fn main() {
 
         // Runtime: recorded pressure per capacity, abundance from the nearest
         // recorded winner of the same provider window.
-        let mut snapshot = ModelRouteStateSnapshot {
-            now: ts,
-            ..Default::default()
-        };
         if let Some(p) = d["pressure"].as_object() {
             for (cap, v) in p {
                 if let Some(v) = v.as_f64() {
@@ -401,7 +468,7 @@ fn main() {
                     .collect()
             })
             .unwrap_or_default();
-        for f in &facts {
+        for f in facts {
             if let Some(a) = abundance.get(&f.provider_id) {
                 let cap = f.route_id().capacity().to_owned_id();
                 let s = snapshot.by_capacity.entry(cap).or_default();
@@ -410,34 +477,64 @@ fn main() {
             }
         }
 
-        let make_input = |snap: ModelRouteStateSnapshot| -> SelectModelRouteInput<'_> {
-            let h = harness.map(String::from);
-            let cfg_ref = &cfg;
-            SelectModelRouteInput {
-                target_agent: d["agent"].as_str().unwrap_or("").to_string(),
-                // The study replays worker decisions; a head (the operator's
-                // `head_agents`) may spend a subscription's kept-free reserve,
-                // which the decision row does not record.
-                target_is_head: false,
-                requirements,
-                available_models: available.clone(),
-                facts: facts.clone(),
-                runtime_snapshot: Some(snap),
-                exclude_route_keys: Vec::new(),
-                operator_exclude_keys: operator.clone(),
-                computed_operator_exclusions: Vec::new(),
-                required_capabilities: None,
-                is_subscription_route: Some(Box::new(move |r: &ModelRoute| {
-                    is_covered(cfg_ref, h.as_deref(), r)
-                })),
-                min_best_effort_adequacy: None,
-                prefer_prompt_cache: false,
-                providers_without_prompt_cache: HashSet::new(),
-                providers_without_cache_write_reports: HashSet::new(),
-            }
-        };
+        Self {
+            d,
+            facts,
+            cfg,
+            requirements,
+            available,
+            operator,
+            snapshot,
+        }
+    }
 
-        let baseline = select_model_route_with_config(make_input(snapshot.clone()), &routing_config);
+    fn input(&self, snap: ModelRouteStateSnapshot) -> SelectModelRouteInput<'_> {
+        let h = self.d["harness"].as_str();
+        let cfg = self.cfg;
+        SelectModelRouteInput {
+            target_agent: self.d["agent"].as_str().unwrap_or("").to_string(),
+            // The study replays worker decisions; a head (the operator's
+            // `head_agents`) may spend a subscription's kept-free reserve,
+            // which the decision row does not record.
+            target_is_head: false,
+            requirements: self.requirements,
+            available_models: self.available.clone(),
+            facts: self.facts.to_vec(),
+            runtime_snapshot: Some(snap),
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: self.operator.clone(),
+            computed_operator_exclusions: Vec::new(),
+            required_capabilities: None,
+            is_subscription_route: Some(Box::new(move |r: &ModelRoute| is_covered(cfg, h, r))),
+            min_best_effort_adequacy: None,
+            prefer_prompt_cache: false,
+            providers_without_prompt_cache: HashSet::new(),
+            providers_without_cache_write_reports: HashSet::new(),
+        }
+    }
+
+    fn baseline(&self) -> Result<striatum_core::SelectedModelRoute, striatum_core::NoRouteError> {
+        select_model_route_with_config(self.input(self.snapshot.clone()), &DEFAULT_ROUTING_CONFIG)
+    }
+
+    fn priced(&self) -> Result<PricedShortlist, striatum_core::NoRouteError> {
+        price_selection_shortlist(self.input(self.snapshot.clone()), &DEFAULT_ROUTING_CONFIG)
+    }
+
+    fn score(&self, baseline_only: bool, grid: &[Grid]) -> Value {
+        let Self {
+            d,
+            facts,
+            cfg,
+            requirements,
+            available,
+            operator,
+            snapshot,
+        } = self;
+        let routing_config = DEFAULT_ROUTING_CONFIG;
+        let exponent = routing_config.demand_exponent;
+        let harness = d["harness"].as_str();
+        let baseline = self.baseline();
         let mut rec = json!({
             "id": d["id"],
             "recorded": d["winner"],
@@ -445,39 +542,32 @@ fn main() {
         let Ok(baseline) = baseline else {
             rec["baseline"] = Value::Null;
             rec["baseline_error"] = json!(baseline.err().unwrap().reason.as_str());
-            writeln!(out, "{rec}").unwrap();
-            continue;
+            return rec;
         };
-        let baseline_key = baseline.route_id.legacy_route_key();
-        rec["baseline"] = json!(baseline_key);
+        rec["baseline"] = json!(baseline.route_id.legacy_route_key());
         rec["baseline_cost"] = json!(baseline.score.selection_cost);
         if baseline_only {
-            writeln!(out, "{rec}").unwrap();
-            continue;
+            return rec;
         }
 
         // Candidate facts for the term and the re-implemented ordering.
         let admission = admit_routes(
-            &facts,
-            Some(&snapshot),
+            facts,
+            Some(snapshot),
             ExclusionPolicy {
-                operator: &operator,
+                operator,
                 computed_operator: &[],
                 caller: &[],
             },
             None,
-            &available,
-            &requirements,
+            available,
+            requirements,
             &routing_config,
         );
         let top = admission.top_routable.elo;
         rec["top_elo"] = json!(top);
         rec["top_eq"] = json!(admission.top_routable.eq);
-        let priced = price_selection_shortlist(
-            make_input(snapshot.clone()),
-            &routing_config,
-        )
-            .ok();
+        let priced = self.priced().ok();
         let max_adequacy = admission
             .admitted
             .iter()
@@ -500,16 +590,17 @@ fn main() {
                 }
             })
             .collect();
-        let cost_by_key: HashMap<String, f64> = priced
+        let cost_by_id: HashMap<_, _> = priced
             .as_ref()
             .map(|p| {
                 p.routes
                     .iter()
-                    .map(|r| (r.route_key.clone(), r.selection_cost))
+                    .map(|r| (r.route_id.clone(), r.selection_cost))
                     .collect()
             })
             .unwrap_or_default();
-        let iq_of = |a: &striatum_core::AdmittedRoute| model_iq(a.route.fact.scores.elo, top, exponent);
+        let iq_of =
+            |a: &striatum_core::AdmittedRoute| model_iq(a.route.fact.scores.elo, top, exponent);
         rec["shortlist"] = json!(shortlist
             .iter()
             .map(|a| json!({
@@ -517,19 +608,19 @@ fn main() {
                 "iq": iq_of(a),
                 "eqd": model_iq(a.route.fact.scores.eq, admission.top_routable.eq, exponent),
                 "a": a.adequacy.adequacy,
-                "c": cost_by_key.get(&a.route.id().legacy_route_key()),
-                "cov": is_covered(&cfg, harness, &a.route),
+                "c": cost_by_id.get(a.route.id()),
+                "cov": is_covered(cfg, harness, &a.route),
                 "sp": ((a.route.fact.scores.speed - 50.0) / 150.0).clamp(0.0, 1.0),
             }))
             .collect::<Vec<_>>());
         let mut cands: Vec<Cand> = shortlist
             .iter()
             .map(|a| Cand {
-                key: a.route.id().legacy_route_key(),
+                id: a.route.id().clone(),
                 iq: iq_of(a),
                 provider: a.route.id().capacity().provider().to_owned(),
-                covered: is_covered(&cfg, harness, &a.route),
-                cost: cost_by_key.get(&a.route.id().legacy_route_key()).copied().unwrap_or(f64::NAN),
+                covered: is_covered(cfg, harness, &a.route),
+                cost: cost_by_id.get(a.route.id()).copied().unwrap_or(f64::NAN),
                 pen: 0.0,
                 adequacy: a.adequacy.adequacy,
                 raw_adequacy: a.adequacy.raw_adequacy,
@@ -539,11 +630,11 @@ fn main() {
             })
             .collect();
         let reimpl_base = reimpl_winner(&cands, best_effort, false);
-        rec["reimpl_baseline_ok"] = json!(reimpl_base.as_deref() == Some(baseline_key.as_str()));
+        rec["reimpl_baseline_ok"] = json!(reimpl_base == Some(&baseline.route_id));
 
         let mut variants = serde_json::Map::new();
         let mut mismatches = 0;
-        for g in &grid {
+        for g in grid {
             for c in cands.iter_mut() {
                 c.pen = penalty(c.iq, requirements.iq, *g);
             }
@@ -569,11 +660,11 @@ fn main() {
                     );
                 }
             }
-            let pre = select_model_route_with_config(make_input(snap), &routing_config)
-                .map(|s| s.route_id.legacy_route_key())
+            let pre = select_model_route_with_config(self.input(snap), &routing_config)
+                .map(|s| s.route_id)
                 .ok();
             let pre_reimpl = reimpl_winner(&cands, best_effort, false);
-            if pre != pre_reimpl {
+            if pre.as_ref() != pre_reimpl {
                 mismatches += 1;
             }
             let post = reimpl_winner(&cands, best_effort, true);
@@ -581,22 +672,261 @@ fn main() {
             // that fits the demand at least as well (adequacy >= the baseline
             // winner's); otherwise the baseline winner stands. A route's term
             // can then never trade a demanded axis (in practice eq) for cost.
-            let adequacy_of = |k: &str| {
-                cands.iter().find(|c| c.key == k).map(|c| c.adequacy).unwrap_or(0.0)
+            let adequacy_of = |id: &RouteId| {
+                cands
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .map(|c| c.adequacy)
+                    .unwrap_or(0.0)
             };
-            let guard = match &pre_reimpl {
-                Some(w) if adequacy_of(w) >= adequacy_of(&baseline_key) - 1e-12 => {
-                    pre_reimpl.clone()
-                }
-                _ => Some(baseline_key.clone()),
+            let guard = match pre_reimpl {
+                Some(w) if adequacy_of(w) >= adequacy_of(&baseline.route_id) - 1e-12 => pre_reimpl,
+                _ => Some(&baseline.route_id),
             };
+            let render = |id: Option<&RouteId>| id.map(RouteId::legacy_route_key);
             variants.insert(
                 format!("{}|{}|{}", g.x, g.h, g.base),
-                json!({"pre": pre, "post": post, "guard": guard}),
+                json!({"pre": render(pre.as_ref()), "post": render(post), "guard": render(guard)}),
             );
         }
         rec["variants"] = Value::Object(variants);
         rec["reimpl_mismatch"] = json!(mismatches);
-        writeln!(out, "{rec}").unwrap();
+        rec
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use cortexkit_test_support::ScratchDir;
+    use rusqlite::{Connection, OpenFlags};
+    use striatum_core::{FactSource, RouteStateUpdate};
+
+    const NOW: i64 = 1_800_000_000_000;
+    const KEY: &str = "fixture-provider/team/small";
+    const CONTROL: &str = "fixture-provider/control";
+
+    fn fact(model: &str, variant: Option<&str>, elo: f64, output: f64) -> ModelFact {
+        serde_json::from_value(json!({
+            "providerID":"fixture-provider", "modelID":model, "variant":variant,
+            "scores":{"elo":elo,"eq":elo,"speed":100.0},
+            "costPerMTokOut":output,"confidence":"curated"
+        }))
+        .unwrap()
+    }
+
+    fn schema_version(path: &Path) -> i64 {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT max(version) FROM cortexkit_schema_version",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn fixture(path: &Path, version: u32) -> ModelFact {
+        let desc = striatum_store::dev_descriptor("replay-fixture", path.to_string_lossy());
+        let store = SqliteRouteStateStore::open_at_version_for_test(&desc, version).unwrap();
+        let effort = fact("team", Some("small"), 1650.0, 6.0);
+        let literal = fact("team/small", None, 1700.0, 12.0);
+        store.upsert_fact(&effort, FactSource::Override).unwrap();
+        if version == 117 {
+            store
+                .update_route_state(
+                    KEY,
+                    "fixture-provider/team",
+                    &RouteStateUpdate {
+                        quota_exhausted_until: Some((NOW + 200) as f64),
+                        observed_at_ms: Some(NOW),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        store.upsert_fact(&literal, FactSource::Override).unwrap();
+        store
+            .upsert_fact(&fact("control", None, 1680.0, 24.0), FactSource::Override)
+            .unwrap();
+        if version == 117 {
+            for (capacity, deadline) in [(KEY, NOW + 400), ("fixture-provider/other", NOW + 300)] {
+                store
+                    .update_route_state(
+                        KEY,
+                        capacity,
+                        &RouteStateUpdate {
+                            cooldown_until: Some(deadline as f64),
+                            observed_at_ms: Some(NOW),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        effort
+    }
+
+    fn decision(id: &str, ts: i64) -> Value {
+        // All three candidates clear this demand without a surplus surcharge.
+        json!({"id":id,"kind":"single","ts":ts,"iq":90,"available":[KEY,CONTROL],"winner":KEY})
+    }
+
+    #[test]
+    fn recorded_only_replay_preserves_old_and_new_sources_and_does_not_apply_later_walls() {
+        let args = ScratchDir::new("replay-recording");
+        let decisions = args.join("decisions.jsonl");
+        let config = args.join("world.json");
+        let mut walled = decision("recorded-wall", NOW - 1);
+        walled["walls"] = json!([KEY]);
+        let recorded = format!("{}\n{walled}\n", decision("historical", NOW - 1));
+        std::fs::write(&decisions, &recorded).unwrap();
+        std::fs::write(&config, "{}\n").unwrap();
+
+        let run = |version| {
+            let original = ScratchDir::new("replay-original");
+            let state = original.join("store.db");
+            let history = original.join("history.db");
+            fixture(&state, version);
+            let state_bytes = std::fs::read(&state).unwrap();
+            let history_bytes = std::fs::read(&history).unwrap();
+            let output = args.join(format!("replay-{version}.jsonl"));
+            replay_file(&state, &decisions, &config, &output, true, false);
+            assert_eq!(std::fs::read(&state).unwrap(), state_bytes);
+            assert_eq!(std::fs::read(&history).unwrap(), history_bytes);
+            assert_eq!(schema_version(&state), i64::from(version));
+            assert_eq!(schema_version(&history), 1);
+            std::fs::read_to_string(output).unwrap()
+        };
+        let old = run(116);
+        let new = run(117);
+        assert_eq!(old, new);
+        let rows: Vec<Value> = old
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!({"id":"historical","recorded":KEY,"baseline":KEY,"baseline_cost":0.4}),
+                json!({"id":"recorded-wall","recorded":KEY,"baseline":CONTROL,"baseline_cost":0.8}),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(decisions).unwrap(), recorded);
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn snapshot_replay_keeps_colliding_walls_and_shortlist_prices_separate() {
+        let original = ScratchDir::new("replay-117-original");
+        let copy = ScratchDir::new("replay-117-copy");
+        let state = original.join("store.db");
+        let effort = fixture(&state, 117);
+        let store = open_replay_store(&state, copy.path());
+        let mut facts = store
+            .get_facts_with_observed_speed(NOW as f64, &Default::default())
+            .unwrap();
+        let literal = RouteId::from_parts("fixture-provider", "team/small", None).to_owned_id();
+        let effort_id = effort.route_id().to_owned_id();
+        assert!(facts.iter().any(|f| f.route_id() == literal.as_view()));
+        assert!(!facts.iter().any(|f| f.route_id() == effort_id.as_view()));
+        // The catalog has one fact per spelling; the decision can still score
+        // the displaced fact against its own persisted runtime state.
+        facts.push(effort);
+        let cfg = Config::default();
+        let check_at = |now, facts, expected: &[(&RouteId, i64)], winner, cost| {
+            let row = decision("snapshot", now);
+            let snapshot = store.build_snapshot_at_for_test(now as f64, now).unwrap();
+            let replay = ReplayDecision::new(&row, facts, &cfg, false, snapshot);
+            let baseline = replay.baseline().unwrap();
+            assert_eq!(baseline.route_id, winner);
+            assert_eq!(baseline.score.selection_cost, cost);
+            for id in [&effort_id, &literal] {
+                let rejection = baseline.rejected.iter().find(|r| &r.route_id == id);
+                match expected.iter().find(|(r, _)| *r == id) {
+                    Some((_, until)) => {
+                        let rejection = rejection.unwrap_or_else(|| panic!("{id:?} open at {now}"));
+                        assert_eq!(rejection.reason, "cooldown_active");
+                        assert!(rejection
+                            .detail
+                            .as_deref()
+                            .unwrap()
+                            .contains(&format!("until_ms={until},")));
+                    }
+                    None => assert!(rejection.is_none(), "{id:?} at {now}: {rejection:?}"),
+                }
+            }
+        };
+        let control = RouteId::from_parts("fixture-provider", "control", None).to_owned_id();
+        let typed = store
+            .build_snapshot_at_for_test((NOW + 150) as f64, NOW + 150)
+            .unwrap();
+        assert_eq!(
+            typed.by_capacity[effort_id.capacity()].quota_exhausted_until,
+            Some((NOW + 200) as f64)
+        );
+        assert_eq!(
+            typed.by_route[&literal].cooldown_until,
+            Some((NOW + 400) as f64)
+        );
+        assert_eq!(
+            typed.unresolved_routes[KEY].state.cooldown_until,
+            Some((NOW + 300) as f64)
+        );
+        check_at(
+            NOW + 250,
+            &facts,
+            &[(&effort_id, NOW + 300), (&literal, NOW + 400)],
+            control,
+            0.8,
+        );
+        check_at(
+            NOW + 350,
+            &facts,
+            &[(&literal, NOW + 400)],
+            effort_id.clone(),
+            0.2,
+        );
+
+        let at = NOW + 450;
+        let row = decision("both-open", at);
+        let snapshot = store.build_snapshot_at_for_test(at as f64, at).unwrap();
+        for _ in 0..2 {
+            let replay = ReplayDecision::new(&row, &facts, &cfg, false, snapshot.clone());
+            let priced = replay.priced().unwrap();
+            assert!(
+                !priced.use_basket,
+                "historical replay uses a single output-price shortlist"
+            );
+            assert_eq!(priced.routes.len(), 3);
+            for (route, cost) in [(&effort_id, 0.2), (&literal, 0.4)] {
+                let entry = priced.routes.iter().find(|p| &p.route_id == route).unwrap();
+                assert_eq!(entry.route_key, KEY);
+                assert_eq!(entry.selection_cost, cost);
+            }
+            let record = replay.score(false, &[]);
+            assert_eq!(record["baseline_cost"], 0.2);
+            let mut colliding: Vec<_> = record["shortlist"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["k"] == KEY)
+                .collect();
+            colliding.sort_by(|a, b| {
+                a["iq"]
+                    .as_f64()
+                    .unwrap()
+                    .total_cmp(&b["iq"].as_f64().unwrap())
+            });
+            assert_eq!(
+                colliding
+                    .iter()
+                    .map(|r| r["c"].as_f64().unwrap())
+                    .collect::<Vec<_>>(),
+                [0.2, 0.4]
+            );
+            assert_eq!(record["reimpl_baseline_ok"], true);
+            facts.reverse();
+        }
     }
 }
