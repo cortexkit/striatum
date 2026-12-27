@@ -5,7 +5,7 @@
     {
       "code": "spending_approval_pending",
       "group": "wait",
-      "about": "A spending limit stopped this request and a decision is pending. Review the existing approval request."
+      "about": "This request needed permission to spend more. Check its status in Approvals."
     },
     {
       "code": "spending_check_refused",
@@ -15,7 +15,7 @@
     {
       "code": "spending_limit",
       "group": "limit",
-      "about": "A spending limit prevents this request. The next period begins at the stated time, but money on hold may become available sooner.",
+      "about": "A spending limit stopped this request. Money on hold may become available before the next period.",
       "values": [
         {
           "name": "until",

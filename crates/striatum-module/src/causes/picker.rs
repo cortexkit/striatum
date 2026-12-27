@@ -15,13 +15,13 @@ const MODEL_LIST_PENDING: Definition = Definition::new(
 const PROGRAM_MISSING: Definition = Definition::new(
     "program_missing",
     "not_found",
-    "The selected chat program is not installed. Install it or choose another one.",
+    "A chat program is not installed. Install it or choose another one.",
 )
 .with_values(&[MODULE]);
 const PROGRAM_DISABLED: Definition = Definition::new(
     "program_disabled",
     "settings",
-    "The chat program is turned off. Enable it or choose another program.",
+    "A chat program is turned off. Enable it or choose another program.",
 )
 .with_values(&[MODULE]);
 const MODEL_CHOICE_DISABLED: Definition = Definition::new(
