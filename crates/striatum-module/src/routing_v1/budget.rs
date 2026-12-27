@@ -401,8 +401,8 @@ impl Proposal {
         request.agent_id = agent_id.map(str::to_owned);
         request.project_id = project_id.map(str::to_owned);
         // The contract's terms don't say what pays. An approval of a plan's extra
-        // is none for a key or for the plan itself, and the other way round, also
-        // where the amount is the same or lower.
+        // covers neither the plan's included use nor a key, and theirs doesn't
+        // cover the extra, even if the amount is the same or lower.
         Ok(self.paid_extra == card.proposal.paid_extra
             && transport::as_sent(&request, nanos.is_none() && !named_minimum)
                 .strict_placement_is_covered_by(Some(&transport::as_sent(

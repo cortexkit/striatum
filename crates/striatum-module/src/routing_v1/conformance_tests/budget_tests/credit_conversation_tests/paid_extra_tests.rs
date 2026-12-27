@@ -416,7 +416,10 @@ async fn a_strict_card_about_an_extra_ends_when_the_plan_is_reset() {
     for caller_bearing in [false, true] {
         let (subject, _) = setup(false, false).await;
         let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
-        // The stand-in has no second answer, so a second call would fail.
+        // The plan costs less than the card allows, so the price alone would let
+        // the card's question be asked again. The stand-in has no second answer.
+        let free = [("rate.input", 0.0), ("rate.output", 0.0)];
+        super::super::pricing_tests::set_rates(&subject, [Some(0.0), Some(0.0)], &free);
         let (runner, owner) = strict_pair(&subject, vec![card]).await;
         plans(100.0, 100.0);
         let id = "fixture-strict-card";
