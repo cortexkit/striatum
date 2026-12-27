@@ -519,14 +519,29 @@ impl Samples {
         let request = frame.body.clone();
         let reply = harness.handle(frame).await;
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
+        let added_cause = match (method, name) {
+            ("route.select", "missing-capability") => Some((
+                json!([{"code":"required_feature_missing","group":"input"}]),
+                false,
+            )),
+            ("route.account_for", "decision-caller-mismatch") => Some((
+                json!([{"code":"caller_not_allowed","group":"permission"}]),
+                true,
+            )),
+            _ => None,
+        };
         let stripped;
-        let (value, reply_body) = if method == "route.select" && name == "missing-capability" {
-            let expected = json!([{"code":"required_feature_missing","group":"input"}]);
+        let (value, reply_body) = if let Some((expected, was_empty_detail)) = added_cause {
             let value = crate::causes::common::tests::paired(name, value, expected.clone(), false);
+            // Preserve the wire order and escaping of every archived member.
             let raw = std::str::from_utf8(&reply.body).unwrap();
-            let added = format!("\"causes\":{expected},");
-            assert_eq!(raw.matches(&added).count(), 1, "{raw}");
-            stripped = raw.replacen(&added, "", 1).into_bytes();
+            let (field, replacement) = if was_empty_detail {
+                (format!("{{\"causes\":{expected}}}"), "{}")
+            } else {
+                (format!("\"causes\":{expected},"), "")
+            };
+            assert_eq!(raw.matches(&field).count(), 1, "{name}: {raw}");
+            stripped = raw.replacen(&field, replacement, 1).into_bytes();
             (value, stripped.as_slice())
         } else {
             (value, reply.body.as_slice())
