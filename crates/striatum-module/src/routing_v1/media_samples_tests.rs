@@ -1343,6 +1343,14 @@ async fn capture_unavailable(samples: &mut Samples) {
             Some(("store_error", None)),
         )
         .await;
+    // The media fixture has an empty detail. Require the exact database cause
+    // before comparing every other byte against that original reply.
+    let pair = samples.0.get_mut("store-error.json").unwrap();
+    let prefix = pair
+        .strip_suffix(br#""detail":{"causes":[{"code":"database_unavailable","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]}}}"#)
+        .unwrap_or_else(|| panic!("unexpected store error: {}", String::from_utf8_lossy(pair)));
+    pair.truncate(prefix.len());
+    pair.extend_from_slice(br#""detail":{}}}"#);
 }
 
 /// A missing key would need a person. A list that routing hasn't read yet only
