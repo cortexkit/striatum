@@ -526,7 +526,8 @@ async fn serving_bytes_match_empty_picker_vectors() {
         };
         assert_eq!(
             reply["result"].as_object_mut().unwrap().remove("causes"),
-            expected, "{case}",
+            expected,
+            "{case}",
         );
         cases.insert(case.into(), json!({"request":request,"reply":reply}));
     }

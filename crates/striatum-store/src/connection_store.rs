@@ -146,7 +146,7 @@ struct WriterMetrics {
     commit_ns: AtomicU64,
     pending_commits: AtomicU64,
     /// The storage fault that made the last write fail, until a write succeeds.
-    failed_write: Mutex<Option<StorageFault>>,
+    failed_write: Mutex<Option<FailedWrite>>,
     /// Set when a block table changed outside an account command: the
     /// in-memory block state then misses that change, so the writer reloads
     /// it before its next batch.
@@ -164,6 +164,11 @@ struct WriterMetrics {
     block_outside_tables: Mutex<BTreeSet<(String, String)>>,
     #[cfg(any(test, feature = "test-support"))]
     outside_account_writer: AtomicU64,
+}
+
+struct FailedWrite {
+    fault: StorageFault,
+    cause: Option<Box<Cause>>,
 }
 
 pub const ACCOUNT_TABLES: &[&str] = &[
@@ -510,7 +515,7 @@ impl ConnectionStore {
         }
         .map_err(|error| ConnectionError::new(failed.take(), error));
         if let Err(error) = &result {
-            self.note_failed_write(error.kind, error);
+            self.note_failed_write(error.kind, error, error.cause.as_deref());
         }
         // Release the writer before formatting or printing a slow-holder line.
         crate::job_timing::writer_held(held.get(), caller);
@@ -519,12 +524,21 @@ impl ConnectionStore {
 
     /// Remember why a write failed, if the disk or the database file is the
     /// reason. An error in one statement says nothing about later writes.
-    pub(crate) fn note_failed_write(&self, kind: StoreErrorKind, error: &dyn std::fmt::Display) {
+    pub(crate) fn note_failed_write(
+        &self,
+        kind: StoreErrorKind,
+        error: &dyn std::fmt::Display,
+        cause: Option<&Cause>,
+    ) {
         let Some(fault) = StorageFault::of(kind) else {
             return;
         };
         let mut failed = self.failed_write();
-        if failed.replace(fault) != Some(fault) {
+        let last = failed.replace(FailedWrite {
+            fault,
+            cause: cause.cloned().map(Box::new),
+        });
+        if last.is_none_or(|last| last.fault != fault) {
             tracing::warn!(%error, "routing's store can't be written");
         }
     }
@@ -535,7 +549,7 @@ impl ConnectionStore {
         }
     }
 
-    fn failed_write(&self) -> std::sync::MutexGuard<'_, Option<StorageFault>> {
+    fn failed_write(&self) -> std::sync::MutexGuard<'_, Option<FailedWrite>> {
         self.metrics
             .failed_write
             .lock()
@@ -604,7 +618,14 @@ impl SqliteRouteStateStore {
     /// The storage fault that made the last write to the store fail. `None` once
     /// a write has succeeded.
     pub fn failed_write(&self) -> Option<StorageFault> {
-        *self.store.failed_write()
+        self.store.failed_write().as_ref().map(|last| last.fault)
+    }
+
+    /// Read the fault and any typed cause kept from that write's error.
+    pub fn failed_write_evidence(&self) -> Option<(StorageFault, Option<Cause>)> {
+        let last = self.store.failed_write();
+        let last = last.as_ref()?;
+        Some((last.fault, last.cause.as_deref().cloned()))
     }
 
     /// Write again after a storage fault that can pass. Without requests hardly

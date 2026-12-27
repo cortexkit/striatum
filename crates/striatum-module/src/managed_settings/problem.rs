@@ -106,6 +106,7 @@ impl Problem {
             area: Area::Settings,
             note,
             summary,
+            cause: self.typed_cause(false),
         }
     }
 
@@ -129,6 +130,7 @@ impl Problem {
             area: Area::Settings,
             note,
             summary,
+            cause: self.typed_cause(true),
         }
     }
 

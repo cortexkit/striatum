@@ -103,13 +103,17 @@ enum Refused {
 
 impl Refused {
     fn typed_causes(self) -> Option<cortexkit_causes::Causes> {
-        common::single(match self {
+        common::single(self.definition())
+    }
+
+    fn definition(self) -> &'static cortexkit_causes::StaticCauseDefinition {
+        match self {
             Self::Withdrawn => &common::CATALOG_WITHDRAWN,
             Self::Unknown => &common::CATALOG_UNREADABLE,
             Self::Changed => &common::CATALOG_RELOADING,
             Self::Pending => &common::CATALOG_NOT_CONFIRMED,
             Self::Unchecked => &common::CATALOG_UNREACHABLE,
-        })
+        }
     }
 
     fn concern(self) -> Concern {
@@ -139,6 +143,7 @@ impl Refused {
             area: Area::ModelList,
             note: note.into(),
             summary,
+            cause: crate::causes::local_cause(self.definition(), []),
         }
     }
 }

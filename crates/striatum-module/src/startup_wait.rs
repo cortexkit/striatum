@@ -71,7 +71,9 @@ impl Trouble<'_> {
 
     fn concern(&self) -> Concern {
         match self {
-            Self::Storage(failure) => storage_answers::while_starting(failure.fault),
+            Self::Storage(failure) => {
+                storage_answers::while_starting(failure.fault, failure.cause.as_deref().cloned())
+            }
             Self::Settings(problem) => problem.while_starting(),
         }
     }
@@ -113,21 +115,24 @@ impl WaitingFor {
     }
 
     fn concern(&self) -> Concern {
-        let (note, summary) = match (self, self.trouble()) {
+        let (note, summary, definition) = match (self, self.trouble()) {
             (_, Some(trouble)) => return trouble.concern(),
             (Self::State(_), None) => (
                 "loading routing's saved state",
                 "AI Model Routing is still starting and loads its saved data; new requests have to wait a moment, and this ends by itself.",
+                &common::LOADING_DATA,
             ),
             (Self::Settings(_), None) => (
                 WAITING,
                 "AI Model Routing is still starting and waits for its settings from the CortexKit service; it goes on by itself as soon as they arrive.",
+                &common::LOADING_SETTINGS,
             ),
         };
         Concern {
             area: Area::Start,
             note: note.into(),
             summary,
+            cause: causes::local_cause(definition, []),
         }
     }
 }

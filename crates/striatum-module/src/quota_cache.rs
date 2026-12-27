@@ -158,6 +158,7 @@ pub(super) fn quota_health(
             area: Area::Usage,
             note,
             summary: "AI Model Routing has had no new readings from Usage Limits for over 15 minutes; it still chooses models but may not know how much of your limits is left, and keeps trying by itself.",
+            cause: causes::local_cause(&causes::health::USAGE_STALE, []),
         }
     }).or_else(|| {
         let error = cache.last_error.as_ref()?;
@@ -165,6 +166,7 @@ pub(super) fn quota_health(
             area: Area::Usage,
             note: format!("quota refresh failed: {error}"),
             summary: "The last try to get readings from Usage Limits failed; AI Model Routing still chooses models but may not know how much of your limits is left, and tries again by itself.",
+            cause: causes::local_cause(&causes::health::USAGE_UNREACHABLE, []),
         })
     });
     (concern, metrics)
@@ -176,6 +178,7 @@ pub(super) fn lost_quota() -> Concern {
         area: Area::Usage,
         note: "quota cache lock poisoned".into(),
         summary: "After an internal error, AI Model Routing still chooses models but may not know how much of your limits is left; to repair this, run `ck module restart striatum`.",
+        cause: causes::local_cause(&causes::health::USAGE_CHECK_FAILED, []),
     }
 }
 
