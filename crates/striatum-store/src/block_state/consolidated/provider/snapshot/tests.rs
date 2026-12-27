@@ -422,10 +422,67 @@ fn real_older_model_success_can_leave_a_newer_provider_without_a_route_source() 
             )
         })
         .unwrap();
+    // That call names the provider and model but not the route, so it cannot
+    // clear evidence held by one exact route.
+    let route_source = || {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT source_present FROM block WHERE kind='route' AND origin_key=json_array('reach','before',NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert!(route_source());
+    // The run's completed report names the route its decision selected.
+    store
+        .seed_preupgrade_decision_for_test(
+            &crate::V1Decision {
+                decision_id: "older-run".into(),
+                principal: "principal".into(),
+                consumer: "consumer".into(),
+                allowed_account_class: striatum_core::accounts::AllowedAccountClass::NotPayPerToken,
+                project_id: None,
+                provider: "reach".into(),
+                model: "before".into(),
+                variant: None,
+                runner_module: "runner".into(),
+                affinity: None,
+                created_at_ms: now - 150,
+                expires_at_ms: now + 600_000,
+            },
+            true,
+        )
+        .unwrap();
+    store
+        .v1_commit_report(
+            "older-run",
+            "outcome",
+            "report:older-run",
+            &crate::V1Recorded {
+                body_json: "{}".into(),
+                answer_json: "{}".into(),
+            },
+            striatum_core::RouteOutcome::Completed,
+            None,
+            false,
+            &crate::V1ReportEffects {
+                lift_credential: Some(("reach".into(), "credential".into())),
+                ..Default::default()
+            },
+            None,
+            |_| Ok(()),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!route_source());
     store.with_reader_for_test(|conn| {
         let state: (bool,bool,Option<i64>,String) = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM block WHERE kind='provider' AND provider='reach' AND source_present=1),
-             EXISTS(SELECT 1 FROM block WHERE kind='route' AND origin_key=json_array('reach/before') AND source_present=1),
+             EXISTS(SELECT 1 FROM block WHERE kind='route' AND origin_key=json_array('reach','before',NULL) AND source_present=1),
              (SELECT wall_observed_at FROM model_route_state WHERE route_key='reach/before'),
              (SELECT cleared_models FROM block WHERE kind='provider' AND provider='reach')", [],
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
