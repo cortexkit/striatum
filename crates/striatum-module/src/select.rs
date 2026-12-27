@@ -632,11 +632,7 @@ pub(super) async fn handle_legacy_request(
                     channel,
                     epoch,
                     corr,
-                    ErrorBody {
-                        code: refusal.code.as_str().to_owned(),
-                        message: refusal.message,
-                        detail: Some(serde_json::Value::Object(refusal.detail)),
-                    },
+                    routing_v1::refusal_body(refusal),
                 )
                 .await;
             }

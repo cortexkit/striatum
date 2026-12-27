@@ -190,6 +190,7 @@ impl Budget {
         run: &Key,
         hold: &BudgetHold,
         owner: &str,
+        recovered_from: Option<super::transport::Endpoint>,
         watch: Option<&EndWatch>,
     ) -> Result<RunHold, RunEnded> {
         let mut state = self.0.lock().unwrap();
@@ -213,6 +214,7 @@ impl Budget {
             })
             .or_insert_with(|| RunHold {
                 hold: hold.clone(),
+                recovered_from,
                 placed_by: Some(owner.to_owned()),
                 unannounced: true,
             });

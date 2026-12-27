@@ -287,10 +287,6 @@ impl ModelSpend {
         self.facts.lock().unwrap().generation
     }
 
-    #[allow(
-        dead_code,
-        reason = "the request path applies this policy when it opts in"
-    )]
     pub(super) fn may_go_on(&self) -> bool {
         self.facts.lock().unwrap().proceed
     }

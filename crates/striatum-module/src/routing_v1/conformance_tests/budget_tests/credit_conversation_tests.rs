@@ -185,3 +185,62 @@ async fn a_refused_credit_moves_the_run_to_a_plan_before_it_stops() {
     assert_eq!(stopped["code"], "spend_limit_reached", "{stopped}");
     no_admission(&subject, "over-the-limit");
 }
+
+#[tokio::test]
+async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
+    use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
+
+    for (expires, plan_room) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (subject, _) = setup(false, false).await;
+        let runner = opted_in(&subject, false).await;
+        let modules = capable();
+        let owner = Provider::script_with_binding_trace(
+            &subject.harness(),
+            modules.clone(),
+            vec![Reply::Now(allow()), Reply::Never],
+            Some(BindingTrace::default()),
+        )
+        .await;
+        readings(100.0);
+        let first = placed(&runner, "first-run").await;
+        assert_eq!(first["account"]["account_id"], CREDIT_ACCOUNT, "{first}");
+        observe(&runner, "admission_started", "first-run").await;
+        readings(if plan_room { 10.0 } else { 100.0 });
+
+        let params = step("after-credit-wait");
+        let answer = if expires {
+            // Consume the notification for the first, already answered call.
+            owner.received.notified().await;
+            let (answer, ()) = tokio::join!(
+                runner.call("route.account_for", &params),
+                owner.expire_verdict()
+            );
+            answer
+        } else {
+            let mut stopped = modules;
+            stopped[0]["state"] = json!("stopped");
+            tracked(&subject).observe_catalog(&stopped, Some(true), &owner.consumer);
+            runner.call("route.account_for", &params).await
+        };
+        if plan_room {
+            assert_eq!(answer.0, FrameType::Response, "{}", answer.1);
+            assert_eq!(
+                answer.1["result"]["account"]["account_id"], FREE_ACCOUNT,
+                "{}",
+                answer.1
+            );
+            assert!(
+                answer.1["result"].get("budget_hold").is_none(),
+                "{}",
+                answer.1
+            );
+        } else {
+            assert_wait(answer);
+            no_admission(&subject, "after-credit-wait");
+        }
+        assert_eq!(
+            owner.calls.lock().unwrap().len(),
+            if expires { 2 } else { 1 }
+        );
+    }
+}

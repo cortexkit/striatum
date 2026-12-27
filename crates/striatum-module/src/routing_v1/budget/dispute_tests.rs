@@ -17,6 +17,7 @@ fn overfill(state: &mut State, now: u64) {
 
 fn hold(id: &str) -> RunHold {
     RunHold {
+        recovered_from: None,
         hold: BudgetHold::new(id, NOW + 1_000),
         placed_by: Some("fixture-owner".into()),
         unannounced: true,

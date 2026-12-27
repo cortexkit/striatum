@@ -27,6 +27,7 @@ mod time_window_tests;
 mod transport_tests;
 mod unpriced_tests;
 mod unused_grant_tests;
+mod wait_answer_tests;
 mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
@@ -99,7 +100,11 @@ impl Provider {
         binding_trace: Option<BindingTrace>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let path = harness.dir.join("budget-connection.json");
+        let module = modules[0]["module_id"]
+            .as_str()
+            .unwrap_or(BUDGET_MODULE)
+            .to_owned();
+        let path = harness.dir.join(format!("{module}-connection.json"));
         let key = [7_u8; 32];
         let daemon = [0_u8; 16];
         std::fs::write(&path, serde_json::to_vec(&json!({
@@ -135,6 +140,7 @@ impl Provider {
                         let warm_captured = warm_captured.clone();
                         let warm_notify = warm_notify.clone();
                         let binding_trace = binding_trace.clone();
+                        let module = module.clone();
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
@@ -155,7 +161,7 @@ impl Provider {
                                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                                 match body["op"].as_str() {
                                     Some("route.open") => {
-                                        assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
+                                        assert_eq!(body["target"]["module_id"], module, "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
                                         if binding_trace.is_none() {

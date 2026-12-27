@@ -214,3 +214,44 @@ async fn plan_covered_api_key_continuation_skips_the_spending_check() {
     assert!(matches!(credential, "credential-1" | "credential-2"));
     assert!(calls.is_empty(), "{calls:?}");
 }
+
+#[tokio::test]
+async fn spending_outage_checks_a_renewal_only_when_the_same_key_is_not_covered() {
+    use super::account_change_tests::{started, under_pin};
+    use super::wait_answer_tests::{assert_wait, capable, opted_in};
+
+    let (subject, _) = setup_key_with_plan(true, true).await;
+    let runner = opted_in(&subject, false).await;
+    let mut stopped = capable();
+    stopped[0]["state"] = json!("stopped");
+    let owner = Provider::script(&subject.harness(), stopped, vec![]).await;
+    let first = started(&runner).await;
+    assert_eq!(first["account"]["credential_id"], "credential-1", "{first}");
+    assert!(first.get("budget_hold").is_none(), "{first}");
+
+    let harness = subject.harness();
+    harness.edit_config(|config| {
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(false);
+    });
+    let renewed = under_pin("fixture-key-renewed", "renew", &first);
+    assert_wait(runner.call("route.account_for", &renewed).await);
+    no_admission(&subject, "fixture-key-renewed");
+    let picker = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (ty, selected) = picker.call("route.select", &json!({
+        "consumer": fixture::SUMMARY, "requirements": {"iq": 50}, "pin": fixture::HOLD_FIRST,
+        "task_ref": "fixture-picker-during-spending-outage",
+    })).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    assert_eq!(
+        selected["result"]["route"]["provider"],
+        fixture::SUBSCRIPTION_PROVIDER
+    );
+
+    harness.edit_config(|config| {
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(true);
+    });
+    let (ty, answer) = runner.call("route.account_for", &renewed).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"], first["account"], "{answer}");
+    assert!(owner.calls.lock().unwrap().is_empty());
+}

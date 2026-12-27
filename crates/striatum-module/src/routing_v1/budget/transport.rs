@@ -44,6 +44,8 @@ struct State {
     warming: bool,
     warm_pending: bool,
     model_spend: ModelSpend,
+    #[cfg(test)]
+    before_final_send: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// The Spending Tracker as the service's module list describes it. An update
@@ -86,12 +88,19 @@ pub(super) struct Endpoint {
     owner: Owner,
 }
 
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetEndpoint").finish_non_exhaustive()
+    }
+}
+
 /// Kept separately from the request verdict: learning a limits value doesn't grant a hold.
 #[derive(Default)]
 pub(super) struct Observation {
     pub(super) question: Option<SentQuestion>,
     pub(super) learning: Learning,
     pub(super) superseded_before_send: bool,
+    pub(super) unavailable: Option<Cow<'static, str>>,
     expected_generation: Option<u64>,
 }
 
@@ -414,6 +423,19 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
 }
 
 impl Transport {
+    #[cfg(test)]
+    pub(super) fn set_before_final_send(&self, action: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().before_final_send = Some(Box::new(action));
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_final_send(&self) {
+        let action = self.0.lock().unwrap().before_final_send.take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+
     pub(super) fn with_model_spend(model_spend: ModelSpend) -> Self {
         Self(Arc::new(Mutex::new(State {
             model_spend,
@@ -599,7 +621,11 @@ impl Transport {
         let mut state = self.0.lock().unwrap();
         match answered {
             Ok(verdict) => {
-                if std::mem::take(&mut state.outage) {
+                if !(expected_generation.is_some()
+                    && observation.learning.superseded
+                    && matches!(verdict.verdict, Verdict::Allow { .. }))
+                    && std::mem::take(&mut state.outage)
+                {
                     crate::info_operator(
                         "[striatum] INFO: budget/v1 owner is answering again".into(),
                     );
@@ -607,9 +633,6 @@ impl Transport {
                 (endpoint.ok(), Some(verdict), observation)
             }
             Err(reason) => {
-                if !std::mem::replace(&mut state.outage, true) {
-                    crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; first questions go on without a spending verdict, refused runs keep waiting (reason={reason:?})"));
-                }
                 if endpoint
                     .as_ref()
                     .is_ok_and(|endpoint| state.still_routes_to(endpoint))
@@ -622,12 +645,19 @@ impl Transport {
                     }
                     self.queue_warm_up(&mut state);
                 }
+                observation.unavailable = Some(reason);
                 (
                     endpoint.ok().filter(|_| unexpected_card.is_some()),
                     unexpected_card,
                     observation,
                 )
             }
+        }
+    }
+
+    pub(super) fn proceeded_unchecked(&self, reason: &str) {
+        if !std::mem::replace(&mut self.0.lock().unwrap().outage, true) {
+            crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; routing proceeded without a spending verdict (reason={reason:?})"));
         }
     }
 
