@@ -53,9 +53,36 @@ pub(super) async fn opted_in(subject: &KitSubject, strict: bool) -> Route {
 }
 
 #[tokio::test]
+async fn a_limits_owner_without_strict_placement_cannot_take_a_paid_question() {
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject, true).await;
+    let modules = unpriced_tests::owner_with(&[cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY]);
+    let owner =
+        Provider::script_tracking_bindings(&subject.harness(), modules, vec![Reply::Now(allow())])
+            .await;
+    let id = "fixture-inconsistent-owner";
+    let params = request(id);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert!(
+        owner.calls.lock().unwrap().is_empty(),
+        "unprotected placement: {answer}"
+    );
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["detail"]["cause"], "spending_tracker_update_needed");
+    no_admission(&subject, id);
+    tracked(&subject).observe_catalog(&capable(), Some(true), &owner.consumer);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        owner.calls.lock().unwrap()[0]["params"]["strict_placement"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn outage_error_leaves_admissions_unanswered_on_both_surfaces() {
     let (subject, legacy) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let modules = capable();
     let owner = Provider::script_with_binding_trace(
         &subject.harness(),
@@ -112,7 +139,7 @@ async fn outage_error_leaves_admissions_unanswered_on_both_surfaces() {
 #[tokio::test]
 async fn outage_error_leaves_the_same_continuation_selection_retryable() {
     let (subject, _) = setup(true, false).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let owner = Provider::script_with_binding_trace(
         &subject.harness(),
         capable(),
@@ -141,7 +168,7 @@ async fn outage_error_leaves_the_same_continuation_selection_retryable() {
 #[tokio::test]
 async fn superseded_placement_allow_cannot_become_an_unchecked_grant() {
     let (subject, _) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let (answer_verdict, pending_verdict) = tokio::sync::oneshot::channel();
     let (answer_release, pending_release) = tokio::sync::oneshot::channel();
     let owner = Provider::script_with_binding_trace(

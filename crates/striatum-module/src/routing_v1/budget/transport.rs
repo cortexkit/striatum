@@ -184,6 +184,10 @@ impl Endpoint {
         self.owner.strict_placement
     }
 
+    pub(super) fn inconsistent_limits(&self) -> bool {
+        self.owner.limits_known && !self.accepts_strict_placement()
+    }
+
     /// Whether this Spending Tracker can read an earlier question exactly as it
     /// was sent. `unpriced` says that it went out without its estimate.
     pub(super) fn accepts_unchanged(&self, request: &VerdictRequest, unpriced: bool) -> bool {

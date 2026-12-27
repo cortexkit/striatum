@@ -561,14 +561,20 @@ async fn a_mismatch_ends_an_admission_and_leaves_the_earlier_placement_alone() {
 }
 
 #[tokio::test]
-async fn an_open_dispute_requires_final_refusal_support_on_an_opted_in_binding() {
+async fn a_wait_word_alone_behaves_like_an_older_binding_on_an_open_dispute() {
     use super::super::wait_answer_tests::{capable, opted_in, tracked};
 
-    for form in FORMS {
+    for (form, wait_only) in FORMS
+        .into_iter()
+        .flat_map(|form| [(form, false), (form, true)])
+    {
         let (subject, _) = setup(true, false).await;
         let strict = opted_in(&subject, true).await;
-        let wait_only = opted_in(&subject, false).await;
-        let legacy = bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await;
+        let legacy = if wait_only {
+            opted_in(&subject, false).await
+        } else {
+            bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await
+        };
         let modules = capable();
         let mut replies = Vec::new();
         if form == Continue {
@@ -589,15 +595,6 @@ async fn an_open_dispute_requires_final_refusal_support_on_an_opted_in_binding()
         let recorded = strict.call("route.account_for", &params).await;
         stops_for_good(form, &recorded);
         let asked = calls(&owner).len();
-        let answer = wait_only
-            .call("route.account_for", &again(form, &params, 1))
-            .await;
-        waits_for(OLD_RUNNER, form, &answer);
-        assert_eq!(
-            calls(&owner).len(),
-            asked,
-            "{form:?}: cannot settle a dispute on this binding"
-        );
 
         stops_for_good(
             form,
@@ -630,15 +627,9 @@ async fn an_open_dispute_requires_final_refusal_support_on_an_opted_in_binding()
             let budget = tracked(&subject);
             budget.observe_catalog(&catalog, Some(true), &owner.consumer);
             assert!(budget.may_go_on_without_verdict());
-            let retry = again(form, &params, 5 + i * 3);
-            waits_for(
-                OLD_RUNNER,
-                form,
-                &wait_only.call("route.account_for", &retry).await,
-            );
-            let retry = again(form, &params, 6 + i * 3);
+            let retry = again(form, &params, 5 + i * 2);
             stops_for_good(form, &legacy.call("route.account_for", &retry).await);
-            let retry = again(form, &params, 7 + i * 3);
+            let retry = again(form, &params, 6 + i * 2);
             stops_for_good(form, &strict.call("route.account_for", &retry).await);
         }
         if form == Continue {
