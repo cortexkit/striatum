@@ -136,7 +136,7 @@ impl Selection<'_> {
             || (request.pin.is_none() && request.pin_slot.is_some())
             || request.pin_origin == Some(PinOrigin::User)
             || request_pin_is_keep_free_exempt(
-                request.pin.as_deref(),
+                request.pin.as_deref().and_then(|pin| self.pin_parts(pin)),
                 consumer_policy,
                 facts,
                 self.ladder,
@@ -361,7 +361,11 @@ impl Selection<'_> {
                         Err(select_policy::OrderFailure::Pin(refusal)) => {
                             concurrency_rejected_routes(
                                 refusal,
-                                choice.request_pin.as_deref().or(self.project_pin),
+                                choice
+                                    .request_pin
+                                    .as_deref()
+                                    .or(self.project_pin)
+                                    .and_then(|pin| self.pin_parts(pin)),
                                 self.facts,
                             )
                         }
@@ -433,8 +437,8 @@ impl Selection<'_> {
                 let explicit = match order {
                     select_policy::OrderBasis::RequestPin => request_pin
                         .as_deref()
-                        .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
-                        .and_then(|pin| pin.variant),
+                        .and_then(|pin| self.pin_parts(pin))
+                        .and_then(|pin| pin.variant().map(str::to_owned)),
                     select_policy::OrderBasis::ProjectPin => self
                         .project_pin
                         .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
@@ -464,7 +468,10 @@ impl Selection<'_> {
                     if let Some(provenance) = provenance {
                         let routes = concurrency_rejected_routes(
                             &refusal,
-                            request_pin.as_deref().or(self.project_pin),
+                            request_pin
+                                .as_deref()
+                                .or(self.project_pin)
+                                .and_then(|pin| self.pin_parts(pin)),
                             self.facts,
                         );
                         let error = self.concurrency.refusal(&routes);

@@ -1871,6 +1871,57 @@ mod in_memory_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_vanished_ranked_model_is_not_reported_as_its_unserved_colon_sibling() {
+        let fixture = Fixture::new();
+        let mut catalog = fixture::catalog();
+        let runner = catalog.runners.remove(0);
+        fixture.harness.publish_runner_serves(
+            &runner.module,
+            &json!({"generation":"other-model","entries":[
+                {"provider":"p","models":["other"],"login":"none"}
+            ]}),
+        );
+        let deps = fixture.deps();
+        let facts = [panels_tests::in_memory_fact("p", "team:small", None)];
+        let shared = inputs(&deps, &facts);
+        let route = fixture
+            .harness
+            .bind(
+                super::super::conformance_tests::reserved("prefrontal"),
+                None,
+            )
+            .await;
+        let caller = route.caller_for_test();
+        let mut params = serde_json::to_value(request().seat_request(&[])).unwrap();
+        params["pin"] = json!("p/team:small");
+        let missing = select::panel_seat(
+            &params,
+            RouteId::from_parts("p", "team", Some("small")),
+            &caller,
+            &deps,
+            &shared,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            missing.detail.get("catalog"),
+            Some(&json!({"pin":"p/team:small", "reason":"no_eligible_catalog_row"})),
+            "{missing:?}"
+        );
+        let unserved = select::panel_seat(
+            &params,
+            RouteId::from_parts("p", "team:small", None),
+            &caller,
+            &deps,
+            &shared,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unserved.code, RefusalCode::PinUnavailable, "{unserved:?}");
+        assert!(!unserved.detail.contains_key("catalog"));
+    }
+
     #[test]
     fn served_history_excludes_both_catalog_rows_that_spell_the_same_pin() {
         let fixture = Fixture::new();

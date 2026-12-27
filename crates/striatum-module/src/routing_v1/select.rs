@@ -1841,7 +1841,13 @@ async fn select_at_tier_attempt(
         .as_deref()
         .or(inputs.slot_pin.as_deref())
         .filter(|_| request.pin_fallback != Some(PinFallback::Route))
-        .map(|pin| crate::select_concurrency::pin_capacity(pin, facts));
+        .map(|pin| {
+            inputs
+                .panel_pin
+                .as_ref()
+                .map(|ranked| ranked.capacity().clone())
+                .or_else(|| crate::select_concurrency::pin_capacity(pin, facts))
+        });
     let concurrency = crate::select_concurrency::capture_with_snapshot(
         deps.store,
         priced.classes.as_ref(),
@@ -2495,7 +2501,7 @@ fn tier_consumer<'a>(params: &'a Value, request: &'a SelectRequest) -> &'a str {
 
 fn concurrency_rejected_routes(
     refusal: &Refusal,
-    pin: Option<&str>,
+    pin: Option<RouteId<&str>>,
     facts: &[ModelFact],
 ) -> Vec<RouteId> {
     let has_scored_refusal = refusal
@@ -2506,8 +2512,7 @@ fn concurrency_rejected_routes(
         .flatten()
         .any(|route| route["reason"] == "concurrency_full");
     pin.filter(|_| has_scored_refusal)
-        .and_then(|pin| work_model_pin::parse_pin(pin, facts))
-        .map(|pin| work_model_pin::route_keys(&pin, facts).to_owned_id())
+        .map(|pin| work_model_pin::resolve_route_keys(pin, facts).to_owned_id())
         .into_iter()
         .collect()
 }
@@ -3992,12 +3997,12 @@ fn name_account_blocks(rows: &mut [RejectedRoute], recoveries: &HashMap<RouteId,
 const PINNED_KEEP_FREE_EXPLANATION: &str = "pinned: keep-free margin not applied";
 
 fn request_pin_is_keep_free_exempt(
-    pin: Option<&str>,
+    pin: Option<RouteId<&str>>,
     policy: &crate::config_policy::ConsumerPolicy,
     facts: &[ModelFact],
     ladder: &[Option<select_policy::LadderEntry>],
 ) -> bool {
-    let Some(requested) = pin.and_then(|pin| work_model_pin::parse_pin(pin, facts)) else {
+    let Some(requested) = pin else {
         return false;
     };
     // Repeating the consumer's inherited settings choice is still an operator
@@ -4012,12 +4017,12 @@ fn request_pin_is_keep_free_exempt(
         } else {
             std::borrow::Cow::Borrowed(pin.model.as_str())
         };
-        work_model_pin::parse_pin(&configured, facts)
+        work_model_pin::parse_pin_parts(&configured, facts)
             .is_some_and(|configured| requested == configured)
     }) || ladder
         .iter()
         .flatten()
-        .any(|entry| entry.pin.as_ref() == Some(&requested))
+        .any(|entry| entry.pin.as_ref().map(work_model_pin::pin_parts) == Some(requested))
 }
 
 fn exempt_pinned_keep_free(

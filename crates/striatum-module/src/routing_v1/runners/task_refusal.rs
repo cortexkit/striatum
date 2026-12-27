@@ -17,7 +17,7 @@ const PROJECT_SETTINGS: &str = "project_settings";
 
 pub(crate) fn empty_reachable(
     request: &SelectRequest,
-    pin: Option<&str>,
+    pin: Option<(&str, striatum_core::RouteId<&str>)>,
     registry: &Registry,
     policies: &[RunnerPolicy],
     facts: &[&striatum_core::ModelFact],
@@ -26,22 +26,21 @@ pub(crate) fn empty_reachable(
 ) -> Refusal {
     use super::super::ListStatus;
     use cortexkit_role_routing::errors::{NoRouteReason, PinUnavailableReason};
-    use cortexkit_role_routing::select::PinFallback;
 
-    let pin = pin.filter(|_| request.pin_fallback != Some(PinFallback::Route));
-    let parsed_pin =
-        pin.and_then(|pin| crate::work_model_pin::parse_pin(pin, facts.iter().copied()));
+    // `p/team:small` can mean model `team:small` or model `team` with effort
+    // `small`. Report that text but check runners against the model the panel ranked.
+    let (pin, parsed_pin) = pin.unzip();
     let relevant: Vec<_> = facts
         .iter()
         .filter(|fact| {
             striatum_core::model_facts::llm_classification_rejection(fact, false).is_none()
                 && parsed_pin.as_ref().is_none_or(|pin| {
-                    pin.provider == fact.provider_id
-                        && pin.model == fact.model_id
-                        && pin.variant.as_ref().is_none_or(|variant| {
+                    pin.capacity().provider() == fact.provider_id
+                        && pin.capacity().model() == fact.model_id
+                        && pin.variant().is_none_or(|variant| {
                             fact.variant
                                 .as_ref()
-                                .is_none_or(|fact_variant| variant == fact_variant)
+                                .is_none_or(|fact_variant| variant == fact_variant.as_str())
                         })
                 })
         })
@@ -140,19 +139,22 @@ pub(crate) fn empty_reachable(
             && credentials.listed_credentials().iter().any(|row| {
                 row.state == "active"
                     && row.auth_method.as_deref() == Some("gateway")
-                    && row.provider_ids.contains(&pin.provider)
+                    && row
+                        .provider_ids
+                        .iter()
+                        .any(|id| id == pin.capacity().provider())
                     && row.serves.len() != 1
             })
     });
     let account_cannot_serve =
         credentials.listing_is_fresh(now) && (confirmed_no_login || unresolved_gateway);
-    let mut refusal = if let Some(pin) = pin.filter(|_| {
-        parsed_pin.is_some() && ((!any_served && !rows.is_empty()) || account_cannot_serve)
-    }) {
+    let mut refusal = if let Some(pin) =
+        pin.filter(|_| (!any_served && !rows.is_empty()) || account_cannot_serve)
+    {
         Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, reset)
     } else {
         let mut refusal = Refusal::no_route(NoRouteReason::MissingCapability, reset);
-        if let Some(pin) = pin.filter(|_| parsed_pin.is_some() && relevant.is_empty()) {
+        if let Some(pin) = pin.filter(|_| relevant.is_empty()) {
             refusal.message = format!(
                 "The Model Catalog lists no usable model `{pin}`. Check the name, or choose a model that it lists."
             );

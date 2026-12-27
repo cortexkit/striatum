@@ -426,15 +426,28 @@ pub(super) fn prepare(
                 .lock()
                 .map_err(store_refusal)?
                 .snapshot();
+            let listed: Vec<_> = facts.iter().filter(|fact| available_fact(fact)).collect();
+            let pin = request
+                .pin
+                .as_deref()
+                .or(inputs.slot_pin.as_deref())
+                .filter(|_| request.pin_fallback != Some(PinFallback::Route))
+                .and_then(|text| {
+                    let parts = inputs
+                        .panel_pin
+                        .as_ref()
+                        .map(RouteId::as_view)
+                        .or_else(|| {
+                            work_model_pin::parse_pin_parts(text, listed.iter().copied())
+                        })?;
+                    Some((text, parts))
+                });
             return Err(crate::routing_v1::runners::empty_reachable(
                 request,
-                request.pin.as_deref().or(inputs.slot_pin.as_deref()),
+                pin,
                 registry,
                 runners,
-                &facts
-                    .iter()
-                    .filter(|fact| available_fact(fact))
-                    .collect::<Vec<_>>(),
+                &listed,
                 &credentials,
                 now as u64,
             ));
