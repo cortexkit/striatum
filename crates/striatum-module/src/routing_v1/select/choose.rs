@@ -5,6 +5,7 @@
 //! preview cannot rank or refuse by rules of its own.
 
 use super::*;
+use crate::causes::{local_cause, selection as facts};
 
 const MARKS_LIFTED_EXPLANATION: &str =
     "the catalog keeps this model from this kind of work, but no other model could do it";
@@ -49,7 +50,7 @@ pub(super) enum Undecided {
 pub(super) enum ScoreRefusal {
     HarnessUnavailable,
     LoginConditions(account_selection::class_context::LoginConditions),
-    AccountsBlocked,
+    AccountsBlocked(Option<String>),
     NoRoute,
 }
 
@@ -70,7 +71,7 @@ impl Undecided {
             Self::Score(ScoreRefusal::LoginConditions(_), _) => {
                 (RefusalCode::AuthRequired.as_str().to_owned(), None)
             }
-            Self::Score(ScoreRefusal::AccountsBlocked, _) => no_route(accounts_blocked()),
+            Self::Score(ScoreRefusal::AccountsBlocked(_), _) => no_route(accounts_blocked()),
             Self::Score(ScoreRefusal::NoRoute, error) => no_route(no_route_reason(error)),
             Self::Instead(_) => no_route(NoRouteReason::ConcurrencyFull),
         }
@@ -92,6 +93,52 @@ fn accounts_blocked() -> NoRouteReason {
     NoRouteReason::parse("accounts_blocked")
 }
 
+pub(super) fn with_live_cause(
+    live: bool,
+    refusal: Refusal,
+    definition: &cortexkit_causes::StaticCauseDefinition,
+) -> Refusal {
+    if live {
+        facts::attach(refusal, local_cause(definition, []))
+    } else {
+        refusal
+    }
+}
+
+pub(super) fn verification_cause(
+    conditions: &account_selection::class_context::LoginConditions,
+    provider: Option<&str>,
+) -> Option<cortexkit_causes::Cause> {
+    if !conditions.requires_provider_verification() {
+        return None;
+    }
+    facts::for_provider(&facts::PROVIDER_VERIFICATION, provider)
+}
+
+fn reserve_cause(
+    snapshot: &ModelRouteStateSnapshot,
+    capacity: &str,
+    provider: &str,
+) -> Option<cortexkit_causes::Cause> {
+    let pool = snapshot
+        .by_capacity
+        .get(capacity)?
+        .subscription_pool
+        .as_ref()?;
+    // The scorer uses the same rejection code for a fully used or unread pool.
+    // With no positive live quota to keep free, that code doesn't prove a reserve.
+    if pool.keep_free_percent <= 0.0
+        || !pool
+            .plans
+            .iter()
+            .flat_map(|plan| &plan.accounts)
+            .any(|account| !account.short_walled && account.weekly_used < 100.0)
+    {
+        return None;
+    }
+    facts::for_provider(&facts::QUOTA_RESERVED, Some(provider))
+}
+
 /// One entry of a consumer's ladder, resolved against the catalog.
 pub(super) struct LadderStep {
     pub route_key: String,
@@ -101,6 +148,119 @@ pub(super) struct LadderStep {
 }
 
 impl Selection<'_> {
+    pub(super) fn causes_enabled(&self) -> bool {
+        // A panel or preview has its own reply shape and reader contract.
+        self.live_reply
+    }
+
+    pub(super) fn with_cause(
+        &self,
+        refusal: Refusal,
+        cause: impl FnOnce() -> Option<cortexkit_causes::Cause>,
+    ) -> Refusal {
+        self.with_pin_cause(true, refusal, cause)
+    }
+
+    pub(super) fn with_pin_cause(
+        &self,
+        answer: bool,
+        refusal: Refusal,
+        cause: impl FnOnce() -> Option<cortexkit_causes::Cause>,
+    ) -> Refusal {
+        if answer && self.causes_enabled() {
+            facts::attach(refusal, cause())
+        } else {
+            refusal
+        }
+    }
+
+    pub(super) fn pin_account_refusal(
+        &self,
+        pin: &str,
+        refusal: Refusal,
+        block: Option<&AccountBlock>,
+        provider: &str,
+        answer: bool,
+    ) -> Refusal {
+        let mut pin_refusal = Refusal::pin_unavailable(
+            pin,
+            block
+                .map(account_block_pin_reason)
+                .unwrap_or(PinUnavailableReason::NotAvailable),
+            refusal.wait_until_ms(),
+        );
+        pin_refusal.message = "No account can serve the pinned route right now. \
+             The detail gives the reason and, when known, the time to retry."
+            .into();
+        let pin_refusal =
+            account_selection::limit_window::attach(pin_refusal, refusal.limit_window());
+        self.with_pin_cause(answer, pin_refusal, || {
+            self.account_block_cause(block?, provider)
+        })
+    }
+
+    pub(super) fn account_block_cause(
+        &self,
+        block: &AccountBlock,
+        provider: &str,
+    ) -> Option<cortexkit_causes::Cause> {
+        if !block.out_of_quota() {
+            return None;
+        }
+        facts::quota_exhausted(Some(provider), block.quota_reset_at_ms, self.now as u64)
+    }
+
+    pub(super) fn pin_cause(
+        &self,
+        reason: PinUnavailableReason,
+        provider: &str,
+        key: &str,
+        recovery: Option<&AccountBlock>,
+        reserve: Option<(&ModelRouteStateSnapshot, &str)>,
+        quota_wall: bool,
+        pause_until: Option<u64>,
+    ) -> Option<cortexkit_causes::Cause> {
+        let known_provider = self
+            .facts
+            .iter()
+            .any(|fact| fact.provider_id == provider)
+            .then_some(provider);
+        match reason {
+            PinUnavailableReason::UnknownModel | PinUnavailableReason::UnknownProvider => {
+                facts::for_provider(&facts::MODEL_MISSING, known_provider)
+            }
+            PinUnavailableReason::DeprecatedUpstream => {
+                facts::for_provider(&facts::MODEL_RETIRED, known_provider)
+            }
+            PinUnavailableReason::InvalidVariant => {
+                facts::for_provider(&facts::EFFORT_UNAVAILABLE, known_provider)
+            }
+            PinUnavailableReason::QuotaExhausted => {
+                if let Some(block) = recovery.or_else(|| self.account_blocks.get(key)) {
+                    self.account_block_cause(block, provider)
+                } else if let Some((snapshot, capacity)) = reserve {
+                    reserve_cause(snapshot, capacity, provider)
+                } else if quota_wall {
+                    // The local quota restriction can expire at a recheck, not at a provider reset.
+                    facts::quota_exhausted(known_provider, None, self.now as u64)
+                } else {
+                    None
+                }
+            }
+            PinUnavailableReason::Cooldown | PinUnavailableReason::Backoff
+                if recovery.is_none() =>
+            {
+                facts::timed(
+                    &facts::MODEL_PAUSED,
+                    known_provider,
+                    pause_until,
+                    self.now as u64,
+                )
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn laddered(&self) -> bool {
         self.consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
     }
@@ -148,17 +308,23 @@ impl Selection<'_> {
             if request.pin_fallback == Some(PinFallback::Route) {
                 pin_reason = Some("unknown_slot".into());
             } else {
-                return Err(Refusal::pin_unavailable(
+                let refusal = Refusal::pin_unavailable(
                     request.pin_slot.as_deref().unwrap(),
                     PinUnavailableReason::parse("unknown_slot"),
                     None,
-                ));
+                );
+                return Err(self.with_cause(refusal, || {
+                    local_cause(
+                        &facts::MODEL_CHOICE_INVALID,
+                        [("field", cortexkit_causes::Value::choice("pin_slot"))],
+                    )
+                }));
             }
         }
         if request.pin_fallback == Some(PinFallback::Route) {
             if let Some(Err(refusal)) = request_pin
                 .as_deref()
-                .map(|pin| self.pin(pin, available, request_pin_exempt))
+                .map(|pin| self.pin(pin, available, request_pin_exempt, false))
             {
                 // Explicit fallback authorizes another route, including when
                 // the pin's eligible accounts have no concurrency capacity.
@@ -246,7 +412,14 @@ impl Selection<'_> {
                 request_pin.as_deref(),
                 project_pin,
                 continuing.map(|model| select_policy::routes_matching(usable, facts, model)),
-                |pin| self.pin(pin, available, request_pin.is_none() || request_pin_exempt),
+                |pin| {
+                    self.pin(
+                        pin,
+                        available,
+                        request_pin.is_none() || request_pin_exempt,
+                        true,
+                    )
+                },
                 |only| self.score(only),
                 || {
                     if classifier {
@@ -581,8 +754,9 @@ impl Selection<'_> {
         if let Some(conditions) = self.login_conditions(no_route) {
             return ScoreRefusal::LoginConditions(conditions);
         }
-        if self.account_block_refused(no_route) {
-            return ScoreRefusal::AccountsBlocked;
+        let mut witness = None;
+        if self.account_block_refused(no_route, &mut witness) {
+            return ScoreRefusal::AccountsBlocked(witness);
         }
         ScoreRefusal::NoRoute
     }
@@ -637,7 +811,7 @@ impl Selection<'_> {
     /// selected without that block. One such route is enough, and each check
     /// scores the catalog again, so stop at the first: checking every walled
     /// route cost seconds per refusal.
-    fn account_block_refused(&self, no_route: &NoRouteError) -> bool {
+    fn account_block_refused(&self, no_route: &NoRouteError, witness: &mut Option<String>) -> bool {
         // The route whose recovery the refusal names, when what blocks it is not
         // quota, is named without checking that it would be selected.
         let named_non_quota = !matches!(
@@ -651,36 +825,39 @@ impl Selection<'_> {
         if named_non_quota {
             #[cfg(test)]
             self.count_account_block_check();
+            witness.clone_from(&no_route.earliest_reset_route);
             return true;
         }
         if let Some(preview) = self.prepared().filter(|_| !self.laddered()) {
             return preview.any_blocked_serves(self);
         }
-        self.account_blocks.keys().any(|key| {
+        let blocked = self.account_blocks.keys().find(|key| {
             #[cfg(test)]
             self.count_account_block_check();
-            self.ladder_names(key) && self.available.contains(key) && {
+            self.ladder_names(key) && self.available.contains(*key) && {
                 let consumer_policy = self.consumer_policy;
                 let variant = consumer_policy
                     .operator_ladder()
                     .then(|| {
                         consumer_policy.ladder.iter().flatten().find_map(|entry| {
                             let route = work_model_pin::parse_pin(entry, self.facts)?;
-                            (format!("{}/{}", route.provider, route.model) == *key)
+                            (format!("{}/{}", route.provider, route.model) == **key)
                                 .then_some(route.variant)
                                 .flatten()
                         })
                     })
                     .flatten();
                 self.score_ladder(
-                    &HashSet::from([key.clone()]),
+                    &HashSet::from([(*key).clone()]),
                     consumer_policy,
                     variant.as_deref(),
                     Some(key),
                 )
                 .is_ok()
             }
-        })
+        });
+        *witness = blocked.cloned();
+        blocked.is_some()
     }
 
     /// Whether a ladder consumer lists this route. Every other consumer may use
@@ -709,19 +886,30 @@ impl Selection<'_> {
             Undecided::Instead(instead) => return instead.refusal(),
             Undecided::Score(cause, no_route) => (cause, no_route),
         };
-        let refusal = match cause {
-            ScoreRefusal::LoginConditions(conditions) => return Refusal::with(
+        let refusal = match &cause {
+            ScoreRefusal::LoginConditions(conditions) => {
+                let refusal = Refusal::with(
                 RefusalCode::AuthRequired,
                 "The vault lists provider conditions that require action on the available logins.",
                 &conditions.detail(),
-            ),
+                );
+                return self.with_cause(refusal, || {
+                    let mut providers = self
+                        .available
+                        .iter()
+                        .map(|key| crate::select::provider_of(key));
+                    let first = providers.next();
+                    let provider = first.filter(|first| providers.all(|other| other == *first));
+                    verification_cause(conditions, provider)
+                });
+            }
             ScoreRefusal::HarnessUnavailable => self.runner_diagnostics.attach(
                 Refusal::no_route(NoRouteReason::HarnessUnavailable, None),
                 self.request,
                 self.registry,
                 "harness_routes",
             ),
-            ScoreRefusal::AccountsBlocked => {
+            ScoreRefusal::AccountsBlocked(_) => {
                 let reset = no_route.earliest_reset.map(|reset| reset as u64);
                 let quota = no_route
                     .earliest_reset_route
@@ -750,7 +938,99 @@ impl Selection<'_> {
             ),
         };
         let refusal = self.with_withheld_credit(refusal, &no_route);
-        self.with_paid_choice(refusal)
+        let (refusal, paid) = self.with_paid_choice(refusal);
+        if !self.causes_enabled() {
+            return refusal;
+        }
+        if matches!(&cause, ScoreRefusal::HarnessUnavailable) {
+            return facts::attach(refusal, local_cause(&facts::RUNNER_UNAVAILABLE, []));
+        }
+        let primary = match &cause {
+            ScoreRefusal::LoginConditions(_) | ScoreRefusal::HarnessUnavailable => {
+                unreachable!("runner and login refusals return above")
+            }
+            ScoreRefusal::AccountsBlocked(key) => key.as_ref().and_then(|key| {
+                let block = self.account_blocks.get(key)?;
+                self.account_block_cause(block, crate::select::provider_of(key))
+            }),
+            ScoreRefusal::NoRoute if no_route.reason == RouteFailureReason::ConcurrencyFull => {
+                facts::timed(
+                    &facts::CONCURRENT_LIMIT,
+                    None,
+                    refusal.wait_until_ms(),
+                    self.now as u64,
+                )
+            }
+            ScoreRefusal::NoRoute => None,
+        };
+        if matches!(&cause, ScoreRefusal::AccountsBlocked(_)) && primary.is_none() {
+            return refusal;
+        }
+        let mut entries: Vec<_> = primary.into_iter().collect();
+        // The rejected rows retain the scorer's order. Ignore unsuitable rows
+        // and don't give multiple choices for the same remedy.
+        for row in &no_route.rejected {
+            let Some(deadline) = no_route.adequate_blockers.get(&row.route_key) else {
+                continue;
+            };
+            let provider = crate::select::provider_of(&row.route_key);
+            let entry = match row.reason.as_str() {
+                "subscription_reserve" => self
+                    .facts
+                    .iter()
+                    .find(|fact| fact_route_key(fact) == row.route_key)
+                    .and_then(|fact| {
+                        reserve_cause(self.snapshot, &fact_route_keys(fact).capacity_key, provider)
+                    }),
+                "quota_exhausted" => self
+                    .account_blocks
+                    .get(&row.route_key)
+                    .and_then(|block| self.account_block_cause(block, provider)),
+                "cooldown_active" | "backoff_active" => facts::timed(
+                    &facts::MODEL_PAUSED,
+                    Some(provider),
+                    deadline.map(|at| at as u64),
+                    self.now as u64,
+                ),
+                _ => None,
+            };
+            if let Some(entry) =
+                entry.filter(|entry| !entries.iter().any(|prior| prior.code == entry.code))
+            {
+                entries.push(entry);
+            }
+        }
+        entries.extend(paid);
+        if entries.is_empty() && matches!(cause, ScoreRefusal::NoRoute) {
+            if no_route.reason == RouteFailureReason::NoAvailableModel && self.available.is_empty()
+            {
+                if let Some(classes) = self.classes {
+                    entries.extend(
+                        classes
+                            .credentials
+                            .withheld_chat_groups()
+                            .into_iter()
+                            .filter_map(crate::causes::common::keys_withheld),
+                    );
+                }
+            }
+            if entries.is_empty() {
+                let definition = match no_route.reason {
+                    RouteFailureReason::NoAdequateRoute
+                    | RouteFailureReason::AllRoutesInadequate => Some(&facts::QUALITY_UNAVAILABLE),
+                    RouteFailureReason::MissingRequiredCapability => Some(&facts::REQUIRED_FEATURE),
+                    RouteFailureReason::ContextTooSmall => Some(&facts::PROMPT_TOO_LARGE),
+                    RouteFailureReason::NoAvailableModel
+                        if no_route_reason(&no_route) == NoRouteReason::NoAvailableModel =>
+                    {
+                        Some(&facts::NO_SUITABLE_MODEL)
+                    }
+                    _ => None,
+                };
+                entries.extend(definition.and_then(|definition| local_cause(definition, [])));
+            }
+        }
+        facts::attach(refusal, entries)
     }
 
     /// Name the setting when it is what closes a route this request could use.

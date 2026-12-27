@@ -29,7 +29,13 @@ impl Instead {
             "waiting_for".into(),
             json!(crate::saved_resets::WAITING_FOR),
         );
-        refusal
+        match self {
+            Self::Wait { .. } => crate::causes::selection::attach(
+                refusal,
+                crate::causes::local_cause(&crate::causes::selection::RESET_IN_PROGRESS, []),
+            ),
+            Self::Open(_) => refusal,
+        }
     }
 }
 

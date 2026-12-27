@@ -178,6 +178,14 @@ async fn a_used_up_week_is_named_before_the_settings() {
         .call("route.select", &super::paid_choice_tests::job(MASON))
         .await;
     assert_eq!(frame, FrameType::Error, "{reply}");
+    assert!(
+        reply["detail"]["causes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|cause| cause["code"] != "quota_reserved"),
+        "{reply}"
+    );
 
     // The same for a task that follows an order.
     settings(&harness, |config| {

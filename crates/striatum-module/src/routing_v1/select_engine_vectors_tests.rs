@@ -227,6 +227,43 @@ impl Samples {
         let mut sums = String::new();
         for (name, bytes) in &self.0 {
             let path = directory.join(name);
+            let actual: Value = serde_json::from_slice(bytes).unwrap();
+            let old_bytes;
+            let added = if actual["reply"]["code"] == "no_engine" {
+                Some((
+                    json!([{"code":"engine_unavailable","group":"other"}]),
+                    false,
+                ))
+            } else if name == "store-error.json" {
+                Some((
+                    json!([{"code":"database_unavailable","group":"disk","module":"cortexkit-store",
+                    "values":{"module":{"id":"striatum"}}}]),
+                    true,
+                ))
+            } else {
+                None
+            };
+            let bytes = if let Some((expected, only_field)) = added {
+                crate::causes::common::tests::paired(
+                    name,
+                    actual["reply"].clone(),
+                    expected.clone(),
+                    false,
+                );
+                // Removing the field in place keeps reply ordering and escaping
+                // under the archived byte check, rather than re-encoding JSON.
+                let body = std::str::from_utf8(bytes).unwrap();
+                let (field, replace) = if only_field {
+                    (format!("{{\"causes\":{expected}}}"), "{}")
+                } else {
+                    (format!("\"causes\":{expected},"), "")
+                };
+                assert_eq!(body.matches(&field).count(), 1, "{name}: {body}");
+                old_bytes = body.replacen(&field, replace, 1).into_bytes();
+                &old_bytes
+            } else {
+                bytes
+            };
             if matches!(version, Version::V1) {
                 assert!(!update, "archived V1 samples must not be rewritten");
                 let archived = std::fs::read(&path).unwrap();

@@ -8,6 +8,7 @@ use cortexkit_role_routing_conformance::{
     },
 };
 use serde_json::{json, Value};
+use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
 use super::{
@@ -92,7 +93,37 @@ async fn pinned_account_limit(kind: &str, cause: &str, reset: Option<u64>) {
         .await;
     let reply = route.call("route.select", &request).await;
     assert_eq!(reply.0, FrameType::Error, "{kind}/{cause}: {reply:?}");
-    let refusal: Refusal = serde_json::from_value(reply.1).unwrap();
+    let scenario = format!("pin_{kind}_{cause}_{}", reset.is_some());
+    let mut entry = json!({"code":"quota_exhausted","group":"limit",
+        "values":{"provider":{"id":"example-subscription"}}});
+    if let Some(reset) = reset.filter(|_| cause == "quota") {
+        entry["values"]["when"] = json!(reset);
+    }
+    let body = crate::causes::common::tests::paired(&scenario, reply.1, json!([entry]), false);
+    if kind == "explicit" {
+        let rows = harness
+            .store()
+            .list_decisions(&striatum_store::DecisionListFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let recorded = rows
+            .iter()
+            .filter_map(|row| {
+                let row = harness.store().get_decision_by_id(&row.id).unwrap()?;
+                let explanation: Value =
+                    serde_json::from_str(row.explanation_json.as_deref()?).unwrap();
+                explanation.get("refusal").cloned()
+            })
+            .next()
+            .expect("the pinned refusal is recorded");
+        assert_eq!(
+            recorded, body,
+            "recorded answers stay readable after rollback"
+        );
+    }
+    let refusal: Refusal = serde_json::from_value(body).unwrap();
     assert_eq!(
         refusal.code.as_str(),
         "pin_unavailable",
@@ -108,6 +139,7 @@ async fn pinned_account_limit(kind: &str, cause: &str, reset: Option<u64>) {
         "{kind}/{cause}"
     );
     assert_eq!(refusal.wait_until_ms(), reset);
+    assert_eq!(refusal.message, "No account can serve the pinned route right now. The detail gives the reason and, when known, the time to retry.");
 }
 
 #[tokio::test]
@@ -160,7 +192,15 @@ async fn every_ladder_entry_fenced_reports_the_earliest_reset() {
             )
             .await;
         assert_eq!(reply.0, FrameType::Error, "{reply:?}");
-        let refusal: Refusal = serde_json::from_value(reply.1).unwrap();
+        let body = crate::causes::common::tests::paired(
+            "ladder_fence",
+            reply.1,
+            json!([
+                {"code":"quota_exhausted","group":"limit","values":{"provider":{"id":"example-subscription"}}}
+            ]),
+            false,
+        );
+        let refusal: Refusal = serde_json::from_value(body).unwrap();
         assert_eq!(refusal.code.as_str(), "no_route");
         assert_eq!(
             Value::Object(refusal.detail.clone()),
@@ -169,6 +209,45 @@ async fn every_ladder_entry_fenced_reports_the_earliest_reset() {
         );
         assert_eq!(refusal.wait_until_ms(), Some(RESET));
     }
+}
+
+#[tokio::test]
+async fn selection_reports_a_proved_account_limit_before_an_alternative_pause() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, route) = configured().await;
+    let paused = "example-provider/model-a";
+    harness
+        .store()
+        .update_route_state(
+            paused,
+            paused,
+            &striatum_core::RouteStateUpdate {
+                cooldown_until: Some((NOW + 60_000) as f64),
+                observed_at_ms: Some(NOW as i64),
+                unscoped_wall: true,
+                wall_class: Some(striatum_core::RouteWallClass::Transient),
+                provider_retry: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    harness.store().reload_account_state_for_test().unwrap();
+    exhaust_accounts(Some(RESET));
+    let request = json!({"consumer":fixture::SUMMARY,"requirements":{"iq":0},
+        "available_routes":[paused, MODEL], "hold_wait_max_s":0});
+    let (frame, reply) = route.call("route.select", &request).await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    let old = crate::causes::common::tests::paired(
+        "quota_then_pause",
+        reply,
+        json!([
+            {"code":"quota_exhausted","group":"limit","values":{"provider":{"id":"example-subscription"},"when":RESET}},
+            {"code":"model_paused","group":"wait","values":{"provider":{"id":"example-provider"},"delay":60000}},
+        ]),
+        false,
+    );
+    assert_eq!(old["detail"]["reason"], "accounts_blocked", "{old}");
+    assert_eq!(old["detail"]["reset_at_ms"], NOW + 60_000, "{old}");
 }
 
 #[tokio::test]

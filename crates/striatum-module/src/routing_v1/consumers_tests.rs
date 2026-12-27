@@ -1188,6 +1188,15 @@ async fn settings_ladder_unpublished_variant_refuses_like_an_explicit_pin() {
     pinned["pin"] = json!(format!("{}:unsupported", SETTINGS_LADDER[0]));
     let pin_reply = route.call("route.select", &pinned).await;
     assert_eq!(pin_reply.1["code"], "pin_unavailable", "{}", pin_reply.1);
+    let provider = SETTINGS_LADDER[0].split_once('/').unwrap().0;
+    crate::causes::common::tests::paired(
+        "invalid_effort",
+        pin_reply.1.clone(),
+        json!([
+            {"code":"effort_unavailable","group":"input","values":{"provider":{"id":provider}}}
+        ]),
+        false,
+    );
     assert_eq!(
         pin_reply.1["detail"]["reason"], "invalid_variant",
         "{}",

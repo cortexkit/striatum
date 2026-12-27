@@ -323,6 +323,14 @@ async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
         "{}",
         reply.1
     );
+    crate::causes::common::tests::paired(
+        "quota_reserved",
+        reply.1,
+        json!([
+            {"code":"quota_reserved","group":"settings","values":{"provider":{"id":PROVIDER}}}
+        ]),
+        false,
+    );
 }
 
 /// The caller was told to come back at the reset. It is served then, although

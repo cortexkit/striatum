@@ -379,6 +379,14 @@ async fn media_entry_uses_closed_media_requirements_and_missing_video_facts() {
         ] {
             params["requirements"] = json!({field: value});
             let refusal = refuse(&route, &params, "no_route", None).await;
+            let refusal = crate::causes::common::tests::paired(
+                field,
+                refusal,
+                json!([
+                    {"code":"required_feature_missing","group":"input"}
+                ]),
+                false,
+            );
             assert_eq!(refusal["detail"], json!({"reason":"missing_capability"}));
             assert!(refusal["message"].as_str().unwrap().contains(field));
         }

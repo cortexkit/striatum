@@ -204,6 +204,7 @@ async fn project_runner_refusal_names_claude_code_when_no_sidekick_model_runs_on
         .await;
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
+    let reply = paired_runner("project_runner_routes", reply);
     assert_eq!(
         reply["detail"],
         json!({"reason":"harness_unavailable", "runners":[{
@@ -216,6 +217,17 @@ async fn project_runner_refusal_names_claude_code_when_no_sidekick_model_runs_on
         reply["message"],
         "No model this request may use runs on thalamus-harness/claude-code"
     );
+}
+
+fn paired_runner(label: &str, reply: Value) -> Value {
+    crate::causes::common::tests::paired(
+        label,
+        reply,
+        json!([
+            {"code":"runner_unavailable","group":"settings"}
+        ]),
+        false,
+    )
 }
 
 #[tokio::test]
@@ -337,6 +349,7 @@ async fn declared_mason_placement_keeps_partial_overlap_and_honors_caller_filter
     let (frame, reply) = caller.call("route.select", &params).await;
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
+    let reply = paired_runner("project_runner_placement", reply);
     assert_eq!(
         reply["detail"],
         json!({
@@ -380,6 +393,7 @@ async fn declared_mason_placement_never_widens_global_enrollment() {
     let (frame, reply) = caller.call("route.select", &mason_request()).await;
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
+    let reply = paired_runner("project_runner_enrollment", reply);
     assert_eq!(
         reply["detail"],
         json!({
