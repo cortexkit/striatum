@@ -524,8 +524,8 @@ enum Outdated {
 
 fn update_needed(outdated: Outdated) -> Refusal {
     let (module, cause) = match outdated {
-        Outdated::SpendingTracker => ("Spending Tracker", "spending_tracker_update_needed"),
-        Outdated::Runner => ("runner", "runner_update_needed"),
+        Outdated::SpendingTracker => ("Spending Tracker", causes::spending::TRACKER_UPDATE.code),
+        Outdated::Runner => ("runner", causes::spending::RUNNER_UPDATE.code),
     };
     Refusal::with(
         RefusalCode::AccountSelectionUnavailable,
@@ -2236,7 +2236,10 @@ impl Budget {
                 ))),
             })
         } else {
-            R::refused(refusal)
+            R::refused(causes::accounts::attach(
+                refusal,
+                causes::accounts::unservable(&AccountUnservableReason::SpendingPlacementChanged),
+            ))
         })
     }
 
@@ -2250,7 +2253,12 @@ impl Budget {
     ) -> Attempt<R> {
         let refusal = update_needed(outdated);
         if !continuation {
-            return Attempt::Answered(R::refused(refusal));
+            let cause = refusal
+                .detail
+                .get("cause")
+                .and_then(Value::as_str)
+                .and_then(causes::spending::update_cause);
+            return Attempt::Answered(R::refused(causes::accounts::attach(refusal, cause)));
         }
         let mut detail = refusal.detail;
         detail.insert("message".into(), json!(refusal.message));

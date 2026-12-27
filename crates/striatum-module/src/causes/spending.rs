@@ -30,6 +30,33 @@ const TOTALS_UNAVAILABLE: StaticCauseDefinition = StaticCauseDefinition::new(
 pub(super) const DEFINITIONS: &[StaticCauseDefinition] =
     &[APPROVAL_PENDING, CHECK_REFUSED, LIMIT, TOTALS_UNAVAILABLE];
 
+// Account readers accept extra fields when the spending terms change or a
+// program needs an update. Only spend_limit_reached requires an opt-in.
+pub(crate) const PLACEMENT_CHANGED: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_placement_changed",
+    "input",
+    "An earlier spending check does not cover this account or price. A new request needs its own check.",
+);
+pub(crate) const TRACKER_UPDATE: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_tracker_update_needed",
+    "update",
+    "The Spending Tracker needs an update before it can check this request.",
+);
+pub(crate) const RUNNER_UPDATE: StaticCauseDefinition = StaticCauseDefinition::new(
+    "runner_update_needed",
+    "update",
+    "The program running the model needs an update before the spending check can continue.",
+);
+pub(super) const PLACEMENT_DEFINITIONS: &[StaticCauseDefinition] =
+    &[PLACEMENT_CHANGED, TRACKER_UPDATE, RUNNER_UPDATE];
+
+pub(crate) fn update_cause(code: &str) -> Option<Cause> {
+    let update = [TRACKER_UPDATE, RUNNER_UPDATE]
+        .into_iter()
+        .find(|def| def.code == code)?;
+    local_cause(&update, [])
+}
+
 pub(crate) fn for_limit(detail: &SpendLimitReached) -> Option<Cause> {
     if detail.card_id.is_some() {
         return local_cause(&APPROVAL_PENDING, []);
