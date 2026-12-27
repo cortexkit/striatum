@@ -95,6 +95,7 @@ fn accounts_blocked() -> NoRouteReason {
 /// One entry of a consumer's ladder, resolved against the catalog.
 pub(super) struct LadderStep<'a> {
     pub entry: &'a select_policy::LadderEntry,
+    pub target: &'a select_policy::RouteTarget,
     /// The entry's routes that a runner can reach and an account can serve.
     pub routes: RouteSet,
 }
@@ -104,11 +105,16 @@ impl Selection<'_> {
         self.consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
     }
 
-    pub(super) fn ladder_step<'a>(&self, entry: &'a select_policy::LadderEntry) -> LadderStep<'a> {
-        LadderStep {
-            routes: select_policy::routes_matching(self.available, self.facts, &entry.target),
+    pub(super) fn ladder_step<'a>(
+        &self,
+        entry: &'a select_policy::LadderEntry,
+    ) -> Option<LadderStep<'a>> {
+        let target = entry.prepass()?;
+        Some(LadderStep {
+            routes: select_policy::routes_matching(self.available, self.facts, target),
             entry,
-        }
+            target,
+        })
     }
 
     /// Request (or consumer settings) pin, then project pin, then the continuing
@@ -177,10 +183,12 @@ impl Selection<'_> {
             let mut fallback_hold = None;
             let mut ledger_rejected = Vec::new();
             for entry in self.ladder.iter().flatten() {
-                let step = self.ladder_step(entry);
+                let Some(step) = self.ladder_step(entry) else {
+                    continue;
+                };
                 let variant = entry.variant();
                 let scored =
-                    self.score_ladder(&step.routes, consumer_policy, variant, Some(&entry.target));
+                    self.score_ladder(&step.routes, consumer_policy, variant, Some(step.target));
                 if let Err(error) = &scored {
                     ledger_rejected.extend(
                         error
@@ -188,7 +196,7 @@ impl Selection<'_> {
                             .iter()
                             .filter(|r| {
                                 r.reason == "concurrency_full"
-                                    && entry.owns_refusal(r.route_id.as_view())
+                                    && entry.owns_refusal(step.target, r.route_id.as_view())
                             })
                             .cloned(),
                     );

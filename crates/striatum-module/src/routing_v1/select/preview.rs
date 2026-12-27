@@ -835,7 +835,7 @@ impl<'a> Selection<'a> {
         self.ladder
             .iter()
             .flatten()
-            .map(|entry| self.ladder_step(entry))
+            .filter_map(|entry| self.ladder_step(entry))
             .skip_while(|step| {
                 !(step.routes.contains_exact(selected.route_id.as_view())
                     && step.entry.variant() == explicit)
@@ -844,7 +844,7 @@ impl<'a> Selection<'a> {
             .filter_map(|step| {
                 let variant = step.entry.variant();
                 let next = self
-                    .score_ladder(&step.routes, policy, variant, Some(&step.entry.target))
+                    .score_ladder(&step.routes, policy, variant, Some(step.target))
                     .ok()?;
                 self.check_ladder_variant(&next, variant).ok()?;
                 self.account_check(&next).ok()?;
@@ -958,13 +958,11 @@ impl<'a> Selection<'a> {
         routes: &RoutePreview<'_>,
     ) -> Readiness {
         let policy = self.consumer_policy;
-        let Some(entry) = entry else {
+        let Some(step) = entry.and_then(|entry| self.ladder_step(entry)) else {
             return Readiness::Unavailable("unknown_model".into());
         };
-        let step = self.ladder_step(entry);
-        let variant = entry.variant();
-        if let Ok(selected) = self.score_ladder(&step.routes, policy, variant, Some(&entry.target))
-        {
+        let variant = step.entry.variant();
+        if let Ok(selected) = self.score_ladder(&step.routes, policy, variant, Some(step.target)) {
             if self.check_ladder_variant(&selected, variant).is_err() {
                 return Readiness::Unavailable("invalid_variant".into());
             }
@@ -978,7 +976,7 @@ impl<'a> Selection<'a> {
         let mut states = self
             .facts
             .iter()
-            .filter(|fact| entry.target.names_route(fact.route_id()))
+            .filter(|fact| step.target.names_route(fact.route_id()))
             .map(|fact| {
                 let route = fact_route_key(fact);
                 // Only a ladder from the settings names its models. One that a
@@ -1022,24 +1020,23 @@ impl<'a> Selection<'a> {
         Option<(Reach, Option<Fit>)>,
         Option<(FixedEqReach, RouteBilling)>,
     ) {
-        let Some(entry) = entry else {
+        let Some(step) = entry.and_then(|entry| self.ladder_step(entry)) else {
             return (None, None, None);
         };
-        let step = self.ladder_step(entry);
         // The same choice as in [`Selection::score_ladder`].
         let scoring = if self.consumer_policy.operator_ladder() {
             prepared.scoring(
                 self,
                 &step.routes,
                 true,
-                entry.variant(),
-                Some(&entry.target),
+                step.entry.variant(),
+                Some(step.target),
             )
         } else {
             prepared.scoring(self, &step.routes, false, None, None)
         };
         let routes = &scoring.routes;
-        let named = |fact: &&ModelFact| entry.target.names_route(fact.route_id());
+        let named = |fact: &&ModelFact| step.target.names_route(fact.route_id());
         let quality = routes
             .facts()
             .iter()
@@ -1052,7 +1049,7 @@ impl<'a> Selection<'a> {
         let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
             routes
                 .fixed_eq_reaches(eq, iq, |id| {
-                    entry.permits_recovery(id.as_view()) || id.as_view() == fact.route_id()
+                    step.entry.permits_recovery(id.as_view()) || id.as_view() == fact.route_id()
                 })
                 .map(|(_, reach)| (reach, self.billing(fact, routes)))
                 .max_by_key(|(reach, _)| reach.iq)

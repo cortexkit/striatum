@@ -224,7 +224,7 @@ pub(crate) fn select_in_order(
                     error
                         .rejected
                         .iter()
-                        .filter(|row| entry.owns_refusal(row.route_id.as_view()))
+                        .filter(|row| entry.owns_refusal(&entry.target, row.route_id.as_view()))
                         .cloned(),
                 );
                 last = Some(error);
@@ -693,13 +693,35 @@ enum SettingsName<'a> {
     Raw {
         value: &'a str,
         operator_capacity: Option<CapacityId<&'a str>>,
+        parsed_base: Option<CapacityId<&'a str>>,
     },
 }
 
 #[derive(Default)]
-struct NameMatches {
+struct MatchedRows {
     exact: HashSet<RouteId>,
     capacity_only: HashSet<RouteId>,
+}
+
+impl MatchedRows {
+    fn add(&mut self, route: RouteId<&str>, name: &str, exact: &str, capacity: Option<&str>) {
+        if exact == name {
+            self.exact.insert(route.to_owned_id());
+        } else if capacity == Some(name) {
+            self.capacity_only.insert(route.to_owned_id());
+        }
+    }
+
+    fn into_target(mut self) -> RouteTarget {
+        self.exact.extend(self.capacity_only);
+        RouteTarget::Rows(Arc::new(self.exact))
+    }
+}
+
+#[derive(Default)]
+struct NameMatches {
+    literal: MatchedRows,
+    parsed_base: Option<MatchedRows>,
     has_operator_capacity: bool,
 }
 
@@ -708,17 +730,26 @@ struct NameMatches {
 /// order suppresses only those, not all the efforts a raw capacity can name.
 fn routes_named(facts: &[ModelFact], name: SettingsName<'_>) -> NameMatches {
     let operator_name;
-    let (value, operator_capacity, prefer_capacity) = match name {
+    let (value, operator_capacity, prefer_capacity, parsed_name) = match name {
         SettingsName::OperatorCapacity(capacity) => {
             operator_name = capacity.legacy_capacity_key();
-            (operator_name.as_str(), Some(capacity), true)
+            (operator_name.as_str(), Some(capacity), true, None)
         }
         SettingsName::Raw {
             value,
             operator_capacity,
-        } => (value, operator_capacity, false),
+            parsed_base,
+        } => (
+            value,
+            operator_capacity,
+            false,
+            parsed_base.map(|capacity| capacity.legacy_capacity_key()),
+        ),
     };
-    let mut matches = NameMatches::default();
+    let mut matches = NameMatches {
+        parsed_base: parsed_name.as_ref().map(|_| MatchedRows::default()),
+        ..Default::default()
+    };
     for route in facts.iter().map(ModelFact::route_id) {
         if operator_capacity == Some(*route.capacity()) {
             matches.has_operator_capacity = true;
@@ -726,10 +757,15 @@ fn routes_named(facts: &[ModelFact], name: SettingsName<'_>) -> NameMatches {
                 break;
             }
         }
-        if route.legacy_route_key() == value {
-            matches.exact.insert(route.to_owned_id());
-        } else if !prefer_capacity && route.capacity().legacy_capacity_key() == value {
-            matches.capacity_only.insert(route.to_owned_id());
+        let exact = route.legacy_route_key();
+        let capacity = (!prefer_capacity && (exact != value || parsed_name.is_some()))
+            .then(|| route.capacity().legacy_capacity_key());
+        matches
+            .literal
+            .add(route, value, &exact, capacity.as_deref());
+        if let Some((rows, parsed_name)) = matches.parsed_base.as_mut().zip(parsed_name.as_deref())
+        {
+            rows.add(route, parsed_name, &exact, capacity.as_deref());
         }
     }
     matches
@@ -740,6 +776,7 @@ fn routes_named(facts: &[ModelFact], name: SettingsName<'_>) -> NameMatches {
 pub(crate) struct LadderEntry {
     pub(crate) target: RouteTarget,
     pub(crate) pin: Option<cortexkit_role_routing::select::RouteRef>,
+    prepass: Option<RouteTarget>,
     recovery: RouteTarget,
 }
 
@@ -762,31 +799,32 @@ impl LadderEntry {
                     RouteTarget::Exact(base),
                 )
             } else {
-                let rows = RouteTarget::Rows(Arc::new(matches.exact));
+                let rows = RouteTarget::Rows(Arc::new(matches.literal.exact));
                 (rows.clone(), rows)
             };
             Some(Self {
+                prepass: Some(target.clone()),
                 target,
                 pin: Some(pin),
                 recovery,
             })
         } else {
-            let operator_capacity = if operator {
-                parsed
-                    .as_ref()
-                    .map(|pin| CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str()))
-            } else {
-                None
-            };
+            let capacity = parsed
+                .as_ref()
+                .map(|pin| CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str()));
+            let operator_capacity = operator.then_some(capacity).flatten();
+            let parsed_base = capacity
+                .filter(|_| !operator && parsed.as_ref().is_some_and(|pin| pin.variant.is_some()));
             let NameMatches {
-                mut exact,
-                capacity_only,
+                literal,
+                parsed_base,
                 has_operator_capacity,
             } = routes_named(
                 facts,
                 SettingsName::Raw {
                     value: entry,
                     operator_capacity,
+                    parsed_base,
                 },
             );
             // The account-recovery gate used only the parsed pin's base spelling,
@@ -796,31 +834,34 @@ impl LadderEntry {
                     Some(capacity) if has_operator_capacity => {
                         RouteTarget::Exact(RouteId::with_capacity(capacity, None).to_owned_id())
                     }
-                    Some(_) => RouteTarget::Rows(Arc::new(exact.clone())),
+                    Some(_) => RouteTarget::Rows(Arc::new(literal.exact.clone())),
                     None => RouteTarget::Rows(Arc::default()),
                 }
             } else {
-                RouteTarget::Rows(Arc::new(
-                    if parsed.as_ref().is_some_and(|pin| pin.variant.is_none()) {
-                        exact.clone()
-                    } else {
-                        HashSet::new()
-                    },
-                ))
+                RouteTarget::Rows(Arc::new(if parsed.is_some() {
+                    parsed_base.as_ref().unwrap_or(&literal).exact.clone()
+                } else {
+                    HashSet::new()
+                }))
             };
             let target = if classifier {
                 RouteTarget::ClassifierOrder {
-                    exact: Arc::new(exact),
-                    capacity_only: Arc::new(capacity_only),
+                    exact: Arc::new(literal.exact),
+                    capacity_only: Arc::new(literal.capacity_only),
                     operator,
                 }
             } else {
-                exact.extend(capacity_only);
-                RouteTarget::Rows(Arc::new(exact))
+                literal.into_target()
             };
+            // The account-aware pass uses the parsed model but does not force
+            // a declared effort. The fallback order still tries the literal name.
+            let prepass = parsed
+                .as_ref()
+                .map(|_| parsed_base.map_or_else(|| target.clone(), MatchedRows::into_target));
             Some(Self {
                 target,
                 pin: operator.then_some(parsed).flatten(),
+                prepass,
                 recovery,
             })
         }
@@ -830,8 +871,12 @@ impl LadderEntry {
         self.pin.as_ref().and_then(|pin| pin.variant.as_deref())
     }
 
-    pub(crate) fn owns_refusal(&self, route: RouteId<&str>) -> bool {
-        self.target.names_route(route)
+    pub(crate) fn prepass(&self) -> Option<&RouteTarget> {
+        self.prepass.as_ref()
+    }
+
+    pub(crate) fn owns_refusal(&self, target: &RouteTarget, route: RouteId<&str>) -> bool {
+        target.names_route(route)
             || self.pin.as_ref().is_some_and(|pin| {
                 pin.variant.as_deref().is_some_and(|effort| {
                     route

@@ -174,7 +174,7 @@ impl Selection<'_> {
                     .iter()
                     .flatten()
                     .filter_map(|entry| {
-                        let step = self.ladder_step(entry);
+                        let step = self.ladder_step(entry)?;
                         if let Some(pin) = &entry.pin {
                             self.valid_variant(&pin.provider, &pin.model, entry.variant())?;
                         }
@@ -183,7 +183,7 @@ impl Selection<'_> {
                             named,
                             pin: false,
                             variant: entry.variant().map(str::to_owned),
-                            key: named.then(|| entry.target.clone()),
+                            key: named.then(|| step.target.clone()),
                         })
                     })
                     .collect(),

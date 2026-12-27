@@ -146,7 +146,7 @@ impl Selection<'_> {
                 .iter()
                 .flatten()
                 .filter(|_| !self.consumer_policy.operator_ladder())
-                .map(|entry| self.ladder_step(entry))
+                .filter_map(|entry| self.ladder_step(entry))
                 .flat_map(|step| step.routes.into_exact())
                 .collect::<HashSet<RouteId>>()
         });

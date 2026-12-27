@@ -167,3 +167,37 @@ fn operator_effort_only_model_stays_out_of_the_base_row_recovery_gate() {
         RouteId::from_parts("p", "team", Some("large"))
     );
 }
+
+#[test]
+fn declared_ladder_recovery_uses_the_parsed_base_spelling_exactly() {
+    let facts = [
+        fact("p", "team/small", None),
+        fact("p", "team", Some("small")),
+        fact("p", "team/small", Some("low")),
+    ];
+    for classifier in [false, true] {
+        let entry = LadderEntry::resolve("p/team/small:high", &facts, false, classifier).unwrap();
+        assert_eq!(
+            facts
+                .each_ref()
+                .map(|fact| entry.permits_recovery(fact.route_id())),
+            [true, true, false],
+            "only exact renderings of the parsed base spelling enter recovery"
+        );
+        assert!(facts
+            .iter()
+            .all(|fact| !entry.target.names_route(fact.route_id())));
+        assert_eq!(entry.variant(), None);
+    }
+}
+
+#[test]
+fn declared_ladder_keeps_a_literal_colon_model_whole() {
+    let facts = [fact("p", "team", None), fact("p", "team:high", None)];
+    let entry = LadderEntry::resolve("p/team:high", &facts, false, false).unwrap();
+    assert!(!entry.permits_recovery(facts[0].route_id()));
+    assert!(entry.permits_recovery(facts[1].route_id()));
+    assert!(!entry.target.names_route(facts[0].route_id()));
+    assert!(entry.target.names_route(facts[1].route_id()));
+    assert_eq!(entry.variant(), None);
+}
