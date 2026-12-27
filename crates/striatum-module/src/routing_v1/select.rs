@@ -4734,6 +4734,7 @@ mod tests {
         let refusal = |reason, reset| NoRouteError {
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
             candidates: Vec::new(),
             reason,
             message: "m".into(),
@@ -4787,6 +4788,7 @@ mod tests {
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
         };
         error
             .rejected
