@@ -15,8 +15,8 @@ pub(super) async fn select_with_tier_fallback(
     panel_seat: bool,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
-    evaluation: Option<&Evaluation<'_>>,
-) -> Result<Value, Refusal> {
+    run: Run<'_, '_>,
+) -> Result<Answer, Refusal> {
     use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let mut trace = TierTrace {
         project_settings,
@@ -33,7 +33,7 @@ pub(super) async fn select_with_tier_fallback(
             &mut trace,
             settings_layers,
             panel_seat,
-            evaluation,
+            run,
             shared,
             inputs,
         )
@@ -49,6 +49,7 @@ pub(super) async fn select_with_tier_fallback(
         .transpose()
         .map_err(store_refusal)?
         .flatten()
+        .filter(|previous| run.providers.permits(&previous.provider))
     {
         if let Some(bound) = deps
             .store
@@ -64,9 +65,12 @@ pub(super) async fn select_with_tier_fallback(
                     .decision_provider_identity(&previous.decision_id)
                     .map_err(store_refusal)?
                     .and_then(|identity| identity.credential_id);
-                let running = crate::account_state::published(deps.store, inputs.now as i64)
-                    .map_err(store_refusal)?
-                    .login_of_live_decision(&previous.decision_id);
+                let state = match run.comparison_state(inputs.now as i64) {
+                    Some(state) => state,
+                    None => crate::account_state::published(deps.store, inputs.now as i64)
+                        .map_err(store_refusal)?,
+                };
+                let running = state.login_of_live_decision(&previous.decision_id);
                 let own_login = match (&running, &credential) {
                     (Some(login), _) => OwnLogin::Only(login),
                     (None, Some(login)) => OwnLogin::LastRun(login),
@@ -83,7 +87,7 @@ pub(super) async fn select_with_tier_fallback(
                     &mut trace,
                     settings_layers,
                     panel_seat,
-                    evaluation,
+                    run,
                     shared,
                     inputs,
                 )
@@ -97,6 +101,7 @@ pub(super) async fn select_with_tier_fallback(
         }
     }
     let mut last = None;
+    let mut allowed_wait = None;
     trace.search_for_plan_room = !requested.is_exact_only() && fallback(requested).nth(1).is_some();
     for tier in fallback(requested) {
         match select_at_tier(
@@ -109,7 +114,7 @@ pub(super) async fn select_with_tier_fallback(
             &mut trace,
             settings_layers,
             panel_seat,
-            evaluation,
+            run,
             shared,
             inputs,
         )
@@ -126,6 +131,11 @@ pub(super) async fn select_with_tier_fallback(
                 ) =>
             {
                 if let Some(error) = trace.remember_plan_wait(tier, error) {
+                    // A lower level with no remaining route cannot erase a wait
+                    // on a permitted provider at a higher level.
+                    if !run.providers.unrestricted() && project::is_ordinary_wait(&error) {
+                        allowed_wait = Some(error.clone());
+                    }
                     last = Some(error);
                 }
             }
@@ -151,7 +161,7 @@ pub(super) async fn select_with_tier_fallback(
                     &mut trace,
                     settings_layers,
                     panel_seat,
-                    evaluation,
+                    run,
                     shared,
                     inputs,
                 )
@@ -159,7 +169,7 @@ pub(super) async fn select_with_tier_fallback(
             }
         };
     }
-    if evaluation.is_none()
+    if run.is_live()
         && !panel_seat
         && inputs
             .priced
@@ -178,7 +188,7 @@ pub(super) async fn select_with_tier_fallback(
             &mut trace,
             settings_layers,
             panel_seat,
-            evaluation,
+            run,
             shared,
             inputs,
         )
@@ -188,7 +198,9 @@ pub(super) async fn select_with_tier_fallback(
             judged => return judged,
         }
     }
-    Err(last.unwrap_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None)))
+    Err(allowed_wait
+        .or(last)
+        .unwrap_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None)))
 }
 
 #[derive(Default)]

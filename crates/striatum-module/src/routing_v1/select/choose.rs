@@ -716,6 +716,20 @@ impl Selection<'_> {
                 (selected, basis, explicit)
             }
             Err(select_policy::OrderFailure::Pin(refusal)) => {
+                if pin_reason.as_deref() == Some(project::REASON)
+                    && project::is_project_refusal(&refusal)
+                {
+                    let denied_provider = request_pin
+                        .as_deref()
+                        .or(self.project_pin)
+                        .and_then(|pin| self.pin_parts(pin))
+                        .map(|route| route.capacity().provider().to_owned())
+                        .filter(|provider| !self.providers.permits(provider));
+                    return Err(Undecided::Refused(project::denied(
+                        None,
+                        denied_provider.as_deref(),
+                    )));
+                }
                 if refusal.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
                 {
                     if let Some(provenance) = provenance {

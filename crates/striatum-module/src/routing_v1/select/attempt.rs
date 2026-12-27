@@ -17,6 +17,7 @@ pub(super) struct Attempt {
     pub available: RouteSet,
     /// The available routes that an account can serve right now.
     pub usable: RouteSet,
+    pub scale_only: RouteSet,
     pub rejections: AvailabilityRejections,
     pub runtime_unavailable: RouteSet,
     pub account_blocks: HashMap<RouteId, AccountBlock>,
@@ -213,7 +214,7 @@ pub(super) fn prepare(
     own_login: OwnLogin<'_>,
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
-    evaluation: Option<&Evaluation<'_>>,
+    run: Run<'_, '_>,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
     unpriceable: &price_answer::Unpriceable,
@@ -240,7 +241,13 @@ pub(super) fn prepare(
         subscription_plan_providers: inputs.priced.subscription_plan_providers.clone(),
         // A single-attempt selection can use the original context, including
         // its already-built indexes. Only tier retries need a pristine clone.
-        classes: if service_tier.is_none() {
+        classes: if run.is_comparison() {
+            inputs
+                .priced
+                .classes
+                .as_ref()
+                .map(account_selection::ClassContext::clone_with_indexes)
+        } else if service_tier.is_none() {
             inputs.priced.classes.take()
         } else {
             inputs.priced.classes.clone()
@@ -457,7 +464,7 @@ pub(super) fn prepare(
 
     // A route served on a different harness can explain why the requested
     // harness has no candidates, but cannot be selected there.
-    let other_harness_routes: HashSet<RouteId> = capable
+    let mut other_harness_routes: HashSet<RouteId> = capable
         .iter()
         .filter_map(|fact| {
             let route = fact.route_id();
@@ -465,7 +472,7 @@ pub(super) fn prepare(
                 .then(|| route.to_owned_id())
         })
         .collect();
-    let statically_available: HashSet<RouteId> = capable
+    let mut statically_available: HashSet<RouteId> = capable
         .iter()
         .map(|fact| fact.route_id())
         .filter(|route| !other_harness_routes.contains(route as &dyn RouteLookup))
@@ -591,7 +598,7 @@ pub(super) fn prepare(
     }
 
     // An evaluation records nothing.
-    if evaluation.is_none() {
+    if run.is_live() {
         // V1 keeps account walls out of scoring so pinned and ladder requests can
         // still inspect holds. Its ledger must nevertheless record the same timed
         // account exclusions that removed routes from automatic selection.
@@ -622,6 +629,24 @@ pub(super) fn prepare(
                     && candidates.key_plan_covered.contains_exact(route)),
         )
     });
+    // Keep the original routes as quality anchors only. The scorer sees
+    // neither their account recovery times nor their runner eligibility.
+    let mut scale_only = RouteSet::default();
+    if !run.providers.unrestricted() {
+        let permits = |route: RouteId<&str>| run.providers.permits(route.capacity().provider());
+        scale_only = usable
+            .exact()
+            .chain(runtime_unavailable.exact())
+            .map(RouteId::as_view)
+            .filter(|&route| !permits(route))
+            .collect();
+        available.retain(permits);
+        usable.retain(permits);
+        runtime_unavailable.retain(permits);
+        other_harness_routes.retain(|route| permits(route.as_view()));
+        statically_available.retain(|route| permits(route.as_view()));
+        account_blocks.retain(|route, _| permits(route.as_view()));
+    }
     Ok(Attempt {
         free_routes,
         facts,
@@ -633,6 +658,7 @@ pub(super) fn prepare(
         statically_available,
         available,
         usable,
+        scale_only,
         rejections,
         runtime_unavailable,
         account_blocks,

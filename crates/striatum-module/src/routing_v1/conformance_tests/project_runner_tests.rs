@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use subc_protocol::FrameType;
 
 const MASON: &str = "prefrontal.mason";
+const NONDELEGATED: &str = "example.ordinary";
 const AGENT: &str = "thalamus-harness";
 const MODEL: &str = "anthropic/model-a";
 const HARNESSES: [&str; 3] = ["opencode2", "claude-code", "pi"];
@@ -35,7 +36,12 @@ fn fixture_with_runners(hosted: &[&str]) -> Arc<Harness> {
     super::install_verified_catalog(&harness, &catalog);
     install_panel_families(&harness, &catalog);
     harness.edit_config(|config| {
-        for consumer in [MASON, "prefrontal.sidekick", "prefrontal.sidekick.review"] {
+        for consumer in [
+            MASON,
+            "prefrontal.sidekick",
+            "prefrontal.sidekick.review",
+            NONDELEGATED,
+        ] {
             config["consumers"][consumer]["owner"] =
                 json!(fixture::CONSUMER.trim_start_matches("reserved:"));
         }
@@ -999,7 +1005,7 @@ async fn busy_project_gets_retry_before_warning() {
 }
 
 #[tokio::test]
-async fn slow_or_refused_project_get_uses_user_settings_and_retries_after_change() {
+async fn slow_or_refused_project_get_waits_for_mason_but_ordinary_routes_use_user_settings() {
     let harness = fixture_with_runners(&HARNESSES);
     let daemon = harness.project_daemon().await;
     daemon.delay("slow");
@@ -1012,10 +1018,17 @@ async fn slow_or_refused_project_get_uses_user_settings_and_retries_after_change
             .await;
         let mut params = request(MASON);
         params["settings"] = json!({"project_id":project});
+        let mut ordinary = params.clone();
+        ordinary["consumer"] = json!(NONDELEGATED);
         for _ in 0..2 {
+            super::project_provider_tests::assert_waiting(
+                &harness
+                    .finish_dispatched(caller.request_frame("route.select", &params))
+                    .await,
+            );
             let answer = result(
                 harness
-                    .finish_dispatched(caller.request_frame("route.select", &params))
+                    .finish_dispatched(caller.request_frame("route.select", &ordinary))
                     .await,
             );
             assert_eq!(answer["runner"]["module"], "broca", "{answer}");
@@ -1037,18 +1050,25 @@ async fn slow_or_refused_project_get_uses_user_settings_and_retries_after_change
 }
 
 #[tokio::test]
-async fn unknown_project_is_a_no_layer_result_and_can_be_retried() {
+async fn unknown_project_waits_for_mason_but_returns_no_layer_for_ordinary_routes() {
     let harness = fixture_with_runners(&HARNESSES);
     let daemon = harness.project_daemon().await;
     let caller = harness.bind(reserved(fixture::CONSUMER), Some(ID)).await;
     let mut params = request(MASON);
     params["settings"] = json!({"project_id":ID});
+    let mut ordinary = params.clone();
+    ordinary["consumer"] = json!(NONDELEGATED);
     let warnings = WarningLog::default();
     let _subscriber = tracing::subscriber::set_default(warnings.clone());
     for _ in 0..2 {
+        super::project_provider_tests::assert_waiting(
+            &harness
+                .finish_dispatched(caller.request_frame("route.select", &params))
+                .await,
+        );
         let answer = result(
             harness
-                .finish_dispatched(caller.request_frame("route.select", &params))
+                .finish_dispatched(caller.request_frame("route.select", &ordinary))
                 .await,
         );
         assert_eq!(answer["runner"]["module"], "broca", "{answer}");
