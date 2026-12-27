@@ -62,13 +62,20 @@ async fn panel(caller: &Route, estimate: bool) -> (FrameType, Value) {
     caller.call("route.select_panel", &request).await
 }
 
-fn assert_asks_again(case: &str, reply: &(FrameType, Value), retry_after_ms: u64) {
+fn assert_asks_again(case: &str, reply: &(FrameType, Value), expected_detail: &Value) {
     assert_eq!(reply.0, FrameType::Error, "{case}: {}", reply.1);
     assert_eq!(reply.1["code"], "routing_not_ready", "{case}: {}", reply.1);
-    assert_eq!(
-        reply.1["detail"],
-        json!({"retryable":true, "retry_after_ms":retry_after_ms}),
-        "{case}"
+    assert_eq!(&reply.1["detail"], expected_detail, "{case}");
+}
+
+fn assert_stale_logins(reply: &(FrameType, Value)) {
+    assert_asks_again(
+        "old list",
+        reply,
+        &json!({
+            "retryable":true, "retry_after_ms":MINUTE,
+            "causes":[{"code":"logins_stale", "group":"connection"}]
+        }),
     );
 }
 
@@ -77,16 +84,27 @@ async fn a_choice_before_logins_or_runners_are_read_asks_to_come_back() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, ready) = fixture();
     let caller = harness.bind(reserved(OWNER), None).await;
-    for (case, credentials) in [
-        ("logins", never_listed(&ready)),
-        ("runners", before_the_runners_answered(ready.clone())),
+    for (case, credentials, detail) in [
+        (
+            "logins",
+            never_listed(&ready),
+            json!({
+                "retryable":true, "retry_after_ms":1000,
+                "causes":[{"code":"logins_loading", "group":"wait"}]
+            }),
+        ),
+        (
+            "runners",
+            before_the_runners_answered(ready.clone()),
+            json!({"retryable":true, "retry_after_ms":1000}),
+        ),
     ] {
         harness.set_credentials(credentials);
         for pin in [false, true] {
-            assert_asks_again(case, &select(&caller, pin).await, 1_000);
+            assert_asks_again(case, &select(&caller, pin).await, &detail);
         }
         for estimate in [false, true] {
-            assert_asks_again(case, &panel(&caller, estimate).await, 1_000);
+            assert_asks_again(case, &panel(&caller, estimate).await, &detail);
         }
     }
     harness.set_credentials(ready);
@@ -141,7 +159,7 @@ async fn the_last_list_of_logins_serves_choices_for_a_day() {
             if served {
                 assert_eq!(reply.0, FrameType::Response, "{age}: {}", reply.1);
             } else {
-                assert_asks_again("old list", &reply, MINUTE);
+                assert_stale_logins(&reply);
             }
         }
     }
@@ -186,5 +204,5 @@ async fn a_restart_chooses_from_the_saved_list_however_old_its_last_change_is() 
     credentials.apply_listing(&listing, NOW - 30 * DAY);
     credentials.note_failure("vault unreachable");
     harness.set_credentials(credentials);
-    assert_asks_again("old list", &select(&caller, true).await, MINUTE);
+    assert_stale_logins(&select(&caller, true).await);
 }
