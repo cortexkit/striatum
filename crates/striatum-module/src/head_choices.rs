@@ -457,19 +457,16 @@ fn picker_models(
         let (subscription, class_rows) = if keyless {
             (false, Vec::new())
         } else {
-            // Check non-gateway aliases against their own subscription policy:
-            // borrowing model facts must not make a plan-covered key look metered.
-            let class = accounts.class(&reachable_credentials, fact, gateway_alias, false);
+            let class = accounts.class(&reachable_credentials, fact, alias, false);
             if class.rows.iter().all(|row| row.condition.is_some()) && !class.rows.is_empty() {
                 continue;
             }
             if alias
                 && !gateway_alias
-                && (class.subscription
-                    || !class
-                        .rows
-                        .iter()
-                        .any(|row| row.auth_method.as_deref() == Some("apikey")))
+                && !class
+                    .rows
+                    .iter()
+                    .any(|row| row.auth_method.as_deref() == Some("apikey"))
             {
                 continue;
             }

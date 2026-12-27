@@ -24,7 +24,7 @@ pub(crate) struct SelectionPass<'a> {
     pub exclude: &'a [RequestEntry],
     pub operator_exclude: &'a [String],
     pub subscription_keys: &'a RouteSet,
-    /// Routes an API key serves whose vault cost setting makes it plan-covered.
+    /// Routes a key or gateway serves whose vault cost setting makes it plan-covered.
     pub key_plan_covered: &'a RouteSet,
     /// Routes that cost nothing.
     pub free_routes: &'a std::collections::HashSet<RouteId>,
@@ -362,15 +362,7 @@ pub(crate) fn prepare_candidates(
                         .route_state_or_default(route.id)
                         .statically_routable = Some(false);
                 }
-                // Matches the account class: a borrowing provider's keys are
-                // never plan-covered.
-                if !catalog_targets.contains_key(&fact.provider_id)
-                    && serving
-                        .iter()
-                        .any(|row| crate::plan_coverage::key_plan_covered(row))
-                {
-                    key_plan_covered.insert_row(route.id);
-                }
+                let borrowed = catalog_targets.contains_key(&fact.provider_id);
                 let resolved = classes.map_or_else(
                     || {
                         crate::account_selection::class_context::resolve_class(
@@ -379,7 +371,7 @@ pub(crate) fn prepare_candidates(
                             &catalog_providers,
                             credential_data,
                             specs,
-                            catalog_targets.contains_key(&fact.provider_id),
+                            borrowed,
                             priced_per_token,
                             false,
                             |_| true,
@@ -387,6 +379,15 @@ pub(crate) fn prepare_candidates(
                     },
                     |classes| classes.class(fact, priced_per_token),
                 );
+                // A covered login on a borrowed route must not clear the
+                // built-in pin-only rule when selection would use a metered login.
+                if (!borrowed || resolved.subscription)
+                    && serving
+                        .iter()
+                        .any(|row| crate::plan_coverage::key_plan_covered(row))
+                {
+                    key_plan_covered.insert_row(route.id);
+                }
                 if priced_per_token && !resolved.rows.is_empty() && !resolved.subscription {
                     metered_accounts.insert(route.id.to_owned_id());
                 }
@@ -402,7 +403,7 @@ pub(crate) fn prepare_candidates(
                     .iter()
                     .map(|row| (row.id.clone(), row.account_id.clone()))
                     .collect();
-                let pool_fact = catalog_targets.contains_key(&fact.provider_id);
+                let pool_fact = borrowed;
                 // Pool facts are judged against every live fence: the pool
                 // leases no probed key, so exempting a stale fence here would
                 // only record a selection the launch then refuses.

@@ -195,6 +195,9 @@ def release_manifest(revision):
     manifest = {
         "binaries": {BINARY: {"reports": revision}},
         "stores": store_formats(),
+        # Upgrades protect both databases. A replacement computer keeps its
+        # own account choices and temporary blocks instead of importing stale ones.
+        "restore": {"how": "nothing"},
         "requires_core": core_floor(),
     }
     return json.dumps(manifest, indent=2) + "\n"

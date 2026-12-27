@@ -221,6 +221,7 @@ class ReleaseManifestTests(unittest.TestCase):
             "binaries": {"ck-striatum": {"reports": REVISION}},
             "requires_core": "0.25.19",
             "stores": newest,
+            "restore": {"how": "nothing"},
         })
 
     def check_release(self):

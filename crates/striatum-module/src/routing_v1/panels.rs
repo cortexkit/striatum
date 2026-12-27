@@ -904,7 +904,8 @@ pub(super) struct Field {
     pausing: HashSet<CapacityId>,
     stored_ids: HashMap<RouteId, String>,
     /// Routes that cost nothing.
-    free: HashSet<striatum_core::RouteId>,
+    free: HashSet<RouteId>,
+    alias_subscriptions: striatum_core::RouteSet,
 }
 
 fn canonical_id<'a>(
@@ -1163,6 +1164,19 @@ fn field(
                 .is_some_and(|classes| classes.class(fact, metered).subscription),
         )
     });
+    let alias_subscriptions = facts
+        .iter()
+        .filter(|fact| aliases.contains_key(&fact.provider_id))
+        .filter_map(|fact| {
+            let route = fact.route_id();
+            (!keyless.contains(&route as &dyn RouteLookup)
+                && priced
+                    .classes
+                    .as_ref()
+                    .is_some_and(|classes| classes.class(fact, metered).subscription))
+            .then_some(route)
+        })
+        .collect();
     Ok(Field {
         facts,
         snapshot,
@@ -1170,6 +1184,7 @@ fn field(
         pausing,
         stored_ids,
         free,
+        alias_subscriptions,
     })
 }
 
@@ -1291,6 +1306,7 @@ fn candidates_with_inputs(
         pausing,
         stored_ids,
         free,
+        alias_subscriptions,
     } = Arc::unwrap_or_clone(field);
     let class = class(request)?;
     let panel_policy = crate::panel_policy::class_policy(config.panels(), class);
@@ -1308,7 +1324,7 @@ fn candidates_with_inputs(
     let group = config.consumer_exclusions(group_consumer);
     let key_plan_covered = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, aliases)
+        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, aliases, None)
     };
     let operator_policy = config.routing_policy_for(&request.consumer);
     let mut operator_exclude =
@@ -1318,7 +1334,9 @@ fn candidates_with_inputs(
             .iter()
             .filter(|f| {
                 let route = f.route_id();
-                let key_covered = key_plan_covered.contains_exact(route);
+                let key_covered = key_plan_covered.contains_exact(route)
+                    && (!aliases.contains_key(&f.provider_id)
+                        || alias_subscriptions.contains_exact(route));
                 !config.route_allowed_on_plane(
                     &request.consumer,
                     &route.legacy_route_key(),
@@ -1347,6 +1365,12 @@ fn candidates_with_inputs(
         &operator_policy.subscription,
         &key_plan_covered,
     );
+    // On borrowed routes, use the account class that priced the candidate,
+    // not the upstream provider's policy or a key outside that class.
+    subscription.retain(|route| !aliases.contains_key(route.capacity().provider()));
+    for route in alias_subscriptions.exact() {
+        subscription.insert_row(route.as_view());
+    }
     let context = scoring::PanelSelectionContext {
         seed: request.seed.clone().unwrap_or_default(),
         pins: scoring::PanelPins {

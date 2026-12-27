@@ -11,6 +11,7 @@ use subc_protocol::{
 };
 
 use crate::account_selection::principal_label;
+use crate::request_order::{Arrival, ArrivalOrder};
 
 /// One bound route channel. Every field comes from the bind's control frame,
 /// never from a request, and none changes until the channel is bound again.
@@ -24,6 +25,9 @@ pub(crate) struct BoundRoute {
     /// The caller is the module itself. Helpers and relays can have the same
     /// reserved principal as their owner.
     pub(crate) own: bool,
+    /// The caller can stop a resumed turn on a permanent account refusal.
+    /// Declaring this does not grant permission to use an operation.
+    pub(crate) account_final_on_resume: bool,
     /// The app id the daemon stamped; it doesn't replace the principal.
     pub(crate) operator_app: Option<String>,
     /// The person at this computer or on one of their paired devices.
@@ -48,6 +52,7 @@ impl BoundRoute {
             epoch,
             principal: principal_label(principal),
             own,
+            account_final_on_resume: false,
             operator_app,
             is_person: is_person(principal, scope.is_some(), harness),
             scope: scope.map(DecisionScope::from_stamp),
@@ -61,6 +66,7 @@ impl BoundRoute {
             epoch: 0,
             principal,
             own: false,
+            account_final_on_resume: false,
             operator_app: None,
             is_person: false,
             scope: None,
@@ -156,8 +162,11 @@ impl ScopeAuthority {
 
 /// The routes bound on one connection, by channel. Clones share the map: a
 /// request keeps one to find out later whether its route is still bound.
+///
+/// The order of the requests is kept here too, because it holds across all
+/// routes of the connection.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BoundRoutes(Arc<Mutex<HashMap<u16, Arc<BoundRoute>>>>);
+pub(crate) struct BoundRoutes(Arc<Mutex<HashMap<u16, Arc<BoundRoute>>>>, ArrivalOrder);
 
 impl BoundRoutes {
     /// Replaces whatever the channel was bound to.
@@ -192,6 +201,17 @@ impl BoundRoutes {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
+    }
+
+    /// Note that a request of `principal` arrived. Call this in the order of the
+    /// frames, before the request can run.
+    pub(crate) fn arrive(&self, principal: &str) -> Arrival {
+        self.1.arrive(principal)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arrivals(&self) -> &ArrivalOrder {
+        &self.1
     }
 
     /// The bound channels with their epochs, in order.

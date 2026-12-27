@@ -52,27 +52,36 @@ impl Rule<'_> {
         let Some(credentials) = view else {
             return true;
         };
-        if credentials.catalog_target(provider).is_some() {
-            return false;
-        }
+        let borrowed = credentials.catalog_target(provider).is_some();
         let specs = &self.config.compiled_routing_policy().subscription;
-        let covered = |row| crate::plan_coverage::row_plan_covered(specs, capacity, row);
+        let covered = |row| crate::plan_coverage::row_plan_covered(specs, capacity, row, borrowed);
+        let belongs = |row| {
+            credentials
+                .listed_providers(row)
+                .iter()
+                .any(|id| id == provider)
+        };
         let rows = credentials.listed_credentials();
+        if borrowed {
+            // A reading for a specific key must not take coverage from another
+            // key on the same account, or from the catalog provider's key.
+            if let Some(row) = rows
+                .iter()
+                .find(|row| entry.credential_ref.as_deref() == Some(&row.id))
+            {
+                return belongs(row) && covered(row);
+            }
+        }
         let named: Vec<_> = rows
             .iter()
+            .filter(|row| !borrowed || belongs(row))
             .filter(|row| {
                 entry.credential_ref.as_deref() == Some(&row.id)
                     || (entry.account.is_some() && entry.account == row.account_id)
             })
             .collect();
         if named.is_empty() {
-            return rows.iter().any(|row| {
-                credentials
-                    .listed_providers(row)
-                    .iter()
-                    .any(|listed| listed == provider)
-                    && covered(row)
-            });
+            return rows.iter().any(|row| belongs(row) && covered(row));
         }
         named.into_iter().any(covered)
     }

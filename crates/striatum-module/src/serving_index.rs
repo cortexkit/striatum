@@ -264,6 +264,7 @@ impl ServingIndex {
         targets: &BTreeMap<String, String>,
     ) -> FactServing {
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let borrowed = targets.contains_key(&fact.provider_id);
         let build = |catalog| {
             credentials
                 .listed_credentials()
@@ -281,12 +282,12 @@ impl ServingIndex {
                     let method = row.auth_method.as_deref().unwrap_or("");
                     ServingRow {
                         index,
-                        covered: !targets.contains_key(&fact.provider_id)
-                            && crate::plan_coverage::row_plan_covered(
-                                &config.compiled_routing_policy().subscription,
-                                &key,
-                                row,
-                            ),
+                        covered: crate::plan_coverage::row_plan_covered(
+                            &config.compiled_routing_policy().subscription,
+                            &key,
+                            row,
+                            borrowed,
+                        ),
                         metered: striatum_core::billing::is_api_metered_auth_method(method),
                     }
                 })

@@ -737,7 +737,7 @@ pub(crate) fn resolve_class<'a>(
         })
         .collect();
     let covered = |row: &&cortexkit_claustrum_client::ListedCredential| {
-        !borrowed && crate::plan_coverage::row_plan_covered(specs, &key, row)
+        crate::plan_coverage::row_plan_covered(specs, &key, row, borrowed)
     };
     let has_subscription = serving.iter().any(covered);
     let can_fallback = metered_fallback
@@ -2747,9 +2747,9 @@ impl ClassContext {
         }
         let specs = &self.config.compiled_routing_policy().subscription;
         let key = fact.route_id().capacity().legacy_capacity_key();
+        let borrowed = self.catalog.targets.contains_key(&fact.provider_id);
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
-            !self.catalog.targets.contains_key(&fact.provider_id)
-                && crate::plan_coverage::row_plan_covered(specs, &key, row)
+            crate::plan_coverage::row_plan_covered(specs, &key, row, borrowed)
         };
         let rows = self
             .credentials

@@ -509,6 +509,10 @@ impl Harness {
 
     /// Also used for Goodbye and stale frames, which must not send a reply.
     pub(super) async fn dispatch(&self, frame: Frame) -> mpsc::Receiver<Frame> {
+        self.dispatch_on(frame, &self.routes).await
+    }
+
+    async fn dispatch_on(&self, frame: Frame, routes: &BoundRoutes) -> mpsc::Receiver<Frame> {
         let (writer, replies) = mpsc::channel(4);
         let config_path = self.config_path.lock().unwrap().clone();
         let broca_credentials = Arc::clone(&self.broca_credentials.lock().unwrap());
@@ -517,7 +521,7 @@ impl Harness {
             &writer,
             &self.quota_cache,
             &self.store,
-            &self.routes,
+            routes,
             &Arc::new(Mutex::new(None)),
             &config_path,
             &broca_credentials,

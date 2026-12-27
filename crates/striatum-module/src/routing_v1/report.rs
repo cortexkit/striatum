@@ -540,15 +540,14 @@ fn prepare_usage(
             .clone();
         fact.provider_id.clone_from(&decision.provider);
         credentials.price_for_method(&mut fact, row.auth_method.as_deref()?, &Default::default());
-        // Plan coverage is read as account selection reads it: a key the
-        // settings or its vault cost setting mark as plan-covered is priced
-        // by its plan, and a borrowing provider's logins bill metered rates.
         let config = super::operator_config(deps);
-        let covered = target.is_none()
+        let borrowed = target.is_some();
+        let covered = (!borrowed || row.provider_ids.contains(&decision.provider))
             && crate::plan_coverage::row_plan_covered(
                 &config.compiled_routing_policy().subscription,
                 &format!("{}/{}", decision.provider, decision.model),
                 row,
+                borrowed,
             );
         let credits = accounts
             .and_then(|state| state.lock().ok())

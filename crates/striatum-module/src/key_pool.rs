@@ -121,12 +121,26 @@ fn exhausted(provider: &str, blocked: &[PoolBlockedKey]) -> PoolRefusal {
 
 /// Lease a key of `provider` for the next run of `session` and build the launch
 /// target that pins it.
+#[cfg(test)]
 pub fn acquire(
     ctx: &PoolCtx<'_>,
     provider: &str,
     model: &str,
     variant: Option<&str>,
     session: &str,
+) -> Result<PoolGrant, PoolRefusal> {
+    acquire_with_class(ctx, provider, model, variant, session, None)
+}
+
+/// Lease only among the keys in the class that priced this selection, if it
+/// picked a class.
+pub(crate) fn acquire_with_class(
+    ctx: &PoolCtx<'_>,
+    provider: &str,
+    model: &str,
+    variant: Option<&str>,
+    session: &str,
+    allowed_credentials: Option<&std::collections::HashSet<String>>,
 ) -> Result<PoolGrant, PoolRefusal> {
     let keys = ctx
         .credentials
@@ -155,7 +169,7 @@ pub fn acquire(
             ),
         ));
     };
-    let keys = keys?;
+    let mut keys = keys?;
     // A key that serves another provider than the one the provider borrows
     // rows from would price and route on one provider and send on another.
     if let Some(stray) = keys.iter().find(|key| {
@@ -169,6 +183,10 @@ pub fn acquire(
                 stray.credential_id
             ),
         ));
+    }
+    if let Some(allowed) = allowed_credentials {
+        // The store reuses leases and affinity only among the keys it is given.
+        keys.retain(|key| allowed.contains(&key.credential_id));
     }
     // A key the provider refused permanently (no entitlement, or no balance) is
     // fenced until its vault listing changes: only the pool's other keys are leased.

@@ -863,20 +863,19 @@ async fn a_v1_pin_on_a_key_pool_route_is_served() {
     assert_eq!(reply.1["result"]["pin_outcome"], "pinned");
 }
 
-static WALL_ON_ACQUIRE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+static WALL_ON_ACQUIRE: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 pub(super) fn before_select_lease(
     store: &striatum_store::SqliteRouteStateStore,
     provider: &str,
     now: i64,
 ) {
-    let wall = {
-        let mut pending = WALL_ON_ACQUIRE.lock().unwrap();
-        (provider == POOL && *pending == Some(std::ptr::from_ref(store) as usize))
-            .then(|| pending.take())
-            .flatten()
-            .is_some()
-    };
+    let wall = provider == POOL
+        && WALL_ON_ACQUIRE
+            .lock()
+            .unwrap()
+            .remove(&(std::ptr::from_ref(store) as usize));
     if wall {
         striatum_store::SqliteRouteStateStore::pool_wall_with_listing(
             store,
@@ -902,10 +901,11 @@ async fn exhausted_key_pool_does_not_record_a_selected_decision() {
     request["pin"] = json!(format!("{POOL}/{POOL_MODEL_SHORT}"));
     // Preflight sees an open key. The lease attempt sees the rate limit
     // published after scoring finished.
-    *WALL_ON_ACQUIRE.lock().unwrap() = Some(Arc::as_ptr(harness.store()) as usize);
+    let store = Arc::as_ptr(harness.store()) as usize;
+    WALL_ON_ACQUIRE.lock().unwrap().insert(store);
     let (ty, reply) = caller.call("route.select", &request).await;
     assert!(
-        WALL_ON_ACQUIRE.lock().unwrap().take().is_none(),
+        !WALL_ON_ACQUIRE.lock().unwrap().remove(&store),
         "select never reached the pool lease attempt: {reply}"
     );
     assert_eq!(ty, FrameType::Error, "{reply}");
@@ -920,6 +920,77 @@ async fn exhausted_key_pool_does_not_record_a_selected_decision() {
     assert!(
         rows.iter().all(|row| row.selected_route_key.is_none()),
         "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_covered_legacy_pick_does_not_reuse_an_affinity_lease_on_a_metered_sibling() {
+    use cortexkit_claustrum_client::ChargeBasis;
+    use striatum_core::key_pool::PoolKey;
+    use striatum_store::{PoolAcquire, PoolAcquireOutcome};
+
+    const NOW: u64 = 1_800_000_000_000;
+    const METERED: &str = "apikey:pool-vendor:metered-sibling";
+    const COVERED: &str = "apikey:pool-vendor:main";
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = harness_with_pool_keys(
+        None,
+        &[ListedCredential {
+            charge_basis: ChargeBasis::MeteredApi,
+            ..key(METERED, &[POOL], &[POOL_VENDOR])
+        }],
+    );
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let mut rows = credentials.listed_credentials().to_vec();
+        rows.iter_mut()
+            .find(|row| row.id == COVERED)
+            .unwrap()
+            .charge_basis = ChargeBasis::SubscriptionIncluded;
+        assert!(credentials.apply_listing(
+            &ScopedCredentialListing {
+                view: "mixed-legacy-pool".into(),
+                credentials: rows,
+                ..Default::default()
+            },
+            NOW
+        ));
+    }
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let principal = caller.caller_for_test().principal.clone();
+    let session = format!("v1:{}:{principal}:fixture-affinity", principal.len());
+    let lease = harness
+        .store()
+        .pool_acquire(&PoolAcquire {
+            provider: POOL,
+            session_id: &session,
+            keys: &[PoolKey::new(METERED, None, "active")],
+            now_ms: NOW as i64 - 100,
+            lease_ms: 1_000,
+            affinity_idle_ms: 60_000,
+        })
+        .unwrap();
+    assert!(matches!(lease, PoolAcquireOutcome::Leased(lease) if lease.credential_id == METERED));
+    let mut request = select("mason");
+    request["pin"] = json!(format!("{POOL}/{POOL_MODEL_SHORT}"));
+    request["affinity"] = json!("fixture-affinity");
+
+    // The covered key was open during selection. At lease time it is blocked,
+    // leaving only the metered key that the session previously used.
+    let store = Arc::as_ptr(harness.store()) as usize;
+    WALL_ON_ACQUIRE.lock().unwrap().insert(store);
+    let (frame, refused) = caller.call("route.select", &request).await;
+    assert!(!WALL_ON_ACQUIRE.lock().unwrap().remove(&store), "{refused}");
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "pin_unavailable", "{refused}");
+    let states = harness
+        .store()
+        .pool_key_states(POOL, NOW as i64 + 1_000)
+        .unwrap();
+    assert!(
+        states.get(METERED).is_none_or(|key| key.in_flight == 0),
+        "{states:?}"
     );
 }
 

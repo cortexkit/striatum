@@ -572,8 +572,8 @@ pub(crate) fn continue_account_with_call(
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
             }
             if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
-            if let Some(hold) = budget.as_ref().and_then(|pass| pass.continuation_hold()) {
-                return Ok(ContinueAnswer::Hold(hold));
+            if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
+                return Ok(answer);
             }
             if original.get("requested_account").is_some_and(|value| !value.is_null()) {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("pin_unavailable", json!({"reason":"caller_pinned"}))));
@@ -607,6 +607,9 @@ pub(crate) fn continue_account_with_call(
                 }
                 _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
             };
+            if let Some(budget) = budget.as_ref().filter(|_| matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
+                budget.note_inherited_hold(tx, principal, &request.admission_id, None);
+            }
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();

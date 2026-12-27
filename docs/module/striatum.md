@@ -142,9 +142,11 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 **Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
 
 - Subscription quota is used automatically.
-- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. If an account that still has quota is only paused for a short time, the run waits for it. A conversation that runs on credits goes back to an account with quota at its next run. Each of its requests is checked against your spending limit, also when the last reading of the balance is old. Turn credits off with `/accounts/paid_credits`.
+- Routing can use bought credit on a subscription when every usable account for that provider has used up its quota or reached your reserve. If an account with quota is only paused briefly, the run waits for it. At the next run, routing prefers an account with quota again. Do not rely on spending limits to stop these extras: the provider may charge for them without reporting the switch. To stop routing from choosing bought credit for new work, set `/accounts/paid_credits` to `false`.
 - Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines are an exception; see the known limits below. Set per-sign-in spending limits on the Spending page.
 - A model that costs nothing is used only when a caller names it, or when you allow it with `pin_only: false` or `automatic_for`, because some free models train on the texts they get. That means a model that needs no login, or one whose published input and output prices are both zero. If a plan covers the login, a zero counts only when the same provider states a price for another model: some plans list every model at zero because the fee includes the usage.
+
+**When a spending check no longer matches.** With a compatible runner and Spending Tracker, a retry stops if the earlier approval does not cover the current key, project or cost. Routing leaves the earlier reservation alone because the original work may still need it. Start a new request to check the current cost.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -502,7 +504,7 @@ Multiplies the speed used to compare this model with others. A number greater th
 
 ### `/models/subscription`
 
-`true` treats this model as covered by a flat-rate subscription, so routing may choose it automatically. `false` treats it as pay-per-use. Either value overrides the cost setting each API key has in the vault. Omit it to follow the provider's setting, and without that each key's own cost setting: a key marked as included in a subscription is plan-covered, and a metered or unknown key is pay-per-use.
+`true` treats this model as covered by a flat-rate subscription, so routing may choose it automatically. `false` treats it as pay-per-use. Omit it to follow the provider's setting. If neither setting is present, routing uses the cost setting of each API key or company gateway key in the vault.
 
 ### `/models/subscription_multiplier`
 
@@ -818,7 +820,11 @@ Service speed to request for this provider: `standard`, `fast` or `ultrafast`. O
 
 ### `/providers/subscription`
 
-`true` treats this provider as a flat-rate subscription, so routing may choose its models automatically; it doesn't override an explicit `pin_only: true`. `false` treats it as pay-per-use. Either value overrides the cost setting each API key has in the vault (set in Desktop's Sign-ins & keys or with `ck auth set-charge-basis`). Omit it to use each key's own cost setting: a key marked as included in a subscription is plan-covered, so it is chosen automatically and skips the Spending Tracker check, and a metered or unknown key is pay-per-use. Sign-ins are plan-covered and gateways pay-per-use unless this says otherwise.
+`true` treats this provider as a flat-rate subscription. Routing may choose its models automatically unless you set `pin_only: true`. `false` treats it as pay-per-use. A model's own setting takes precedence.
+
+If neither setting is present, account sign-ins default to subscription coverage. For API keys and company gateway keys, routing uses the cost setting of each key in **Sign-ins & keys** or `ck auth set-charge-basis`. This applies even when the key uses a different provider name, such as `anthropic-platform` for Anthropic models.
+
+Mark a key as included only if the plan covers its use. Routing may then choose it automatically. Usage included in the plan does not count against your spending limits. A metered key or one with an unknown cost stays pay-per-use, even if another key for the same provider is covered. A company gateway does not inherit the upstream provider's subscription.
 
 ### `/providers/subscription_multiplier`
 
@@ -938,6 +944,10 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 `ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck config status` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [If `store.db` is damaged](#if-storedb-is-damaged) says what to do then. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
 The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
+
+### Restoring a lost computer
+
+An automatic restore brings back your approved routing settings. It leaves the databases on the replacement computer in place. Account choices and temporary blocks from the lost computer do not replace the ones here.
 
 ### If `store.db` is damaged
 

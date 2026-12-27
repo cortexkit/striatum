@@ -1,8 +1,12 @@
 //! Spending checks sit between two allocator commands, never inside one.
 
+#[cfg(test)]
+mod dispute_tests;
+mod disputes;
 mod estimate;
 #[cfg(test)]
 mod key_tests;
+mod moves;
 mod pending_cards;
 mod transport;
 
@@ -14,13 +18,18 @@ use cortexkit_role_budget::{
     CardPolicy, EstCovers, Kind, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
 };
 use cortexkit_role_routing::account::BudgetHold;
-use cortexkit_role_routing::account_continue::ContinueHold;
-use cortexkit_role_routing::errors::{Refusal, RefusalCode};
+use cortexkit_role_routing::account_continue::{ContinueAnswer, ContinueHold, ContinueRefusal};
+use cortexkit_role_routing::errors::{AccountUnservableReason, Refusal, RefusalCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
+use self::disputes::Disputes;
+use self::moves::{
+    extension_id, normalized_tier, only_looks_for_hold, recovery_question, EndWatch, EndWatches,
+    Move, RunEnded,
+};
 use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
@@ -91,9 +100,12 @@ struct State {
     standing: HashMap<Key, Standing>,
     standing_by_run: HashMap<Key, HashSet<Key>>,
     holds: HashMap<Key, RunHold>,
+    /// Runs whose hold a reassignment is looking for right now.
+    moving: EndWatches,
     continuation_pending: HashMap<Key, Standing>,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: PendingCards,
+    disputes: Disputes,
     unpriced: HashSet<(String, String)>,
 }
 
@@ -118,11 +130,13 @@ struct LastRefusal {
 #[derive(Clone, Debug)]
 struct RunHold {
     hold: BudgetHold,
-    paid_moves: u64,
     /// The module that placed the hold under this admission's own id. `None`
     /// for a hold that this admission shares with the run it belongs to: its
     /// end must not release money that the run still needs.
     placed_by: Option<String>,
+    /// Routing found or placed the hold for a move, and no move has gone on
+    /// with it since. A runner that never heard of it can't give it back.
+    unannounced: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +147,10 @@ struct Standing {
     /// The question went out without the estimate that `request` holds.
     unpriced: bool,
     estimate: Estimate,
+    /// An approval only finds the hold of a run that moves. It says nothing
+    /// about the key that the run moves to, because the question named none or
+    /// the card was already open for another one.
+    recovery: bool,
 }
 
 impl State {
@@ -179,7 +197,14 @@ enum Phase {
         standing: Option<Proposal>,
         paid_credits: Arc<AtomicBool>,
         run: Arc<Mutex<Option<ServedRun>>>,
+        inheritance: Option<InheritanceProbe>,
         plans_only: bool,
+        /// Only find out what would be placed now, to compare it with an open
+        /// question. Nothing is admitted, not even work that needs no money.
+        probe: bool,
+        /// The card of `standing` holds only for the terms it was opened for,
+        /// so the allocator has to say what they are now.
+        needs_live_terms: bool,
     },
     Commit {
         proposal: Proposal,
@@ -188,11 +213,13 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
+        extension_check: Option<ExtensionCheck>,
         /// The run that the pin serves now, to compare with the proposal's.
         run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
-    Hold(SpendLimitReached),
+    /// What a continuation answers without offering a login.
+    Continue(ContinueAnswer),
 }
 
 #[derive(Clone, Debug)]
@@ -211,8 +238,31 @@ struct Proposal {
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
     run: Option<ServedRun>,
+    inherited: Option<InheritedHold>,
     /// A subscription pays this request from bought credit.
     on_credit: bool,
+    uses_paid_credits: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExtensionCheck {
+    now: u64,
+    nanos: Option<u64>,
+    paid_credits: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+struct InheritanceProbe {
+    original: Key,
+    state: Arc<Mutex<State>>,
+    found: Arc<Mutex<Option<InheritedHold>>>,
+}
+
+#[derive(Clone, Debug)]
+struct InheritedHold {
+    run: Key,
+    hold: BudgetHold,
+    watch: EndWatch,
 }
 
 /// The live run whose shared pin a renewal or reassignment asks about. The
@@ -240,6 +290,10 @@ pub(crate) struct Estimate {
 pub(crate) struct Question<'a> {
     pub(crate) surface: Surface,
     pub(crate) original: Key,
+    /// The id of this move of the run, for [`Surface::Continuation`].
+    pub(crate) selection: Option<&'a str>,
+    /// Only a reassignment or continuation can move a running job to another key.
+    pub(crate) reassign: bool,
     pub(crate) caller: &'a Caller,
     /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
     /// Spending Tracker to refuse at the limit instead of opening an approval
@@ -289,6 +343,53 @@ impl Proposal {
     /// The run that its question is about.
     fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.admission_id.as_str())
+    }
+}
+
+impl Proposal {
+    /// Whether the question of an open card also covers this proposal, by the
+    /// contract's own comparison. An amount is compared in the form that the
+    /// card has: for a step or a whole run, or none when no price was known.
+    fn is_covered_by(
+        &self,
+        card: &Standing,
+        agent_id: Option<&str>,
+        project_id: Option<&str>,
+        now: u64,
+    ) -> Result<bool, &str> {
+        let whole_run = card
+            .request
+            .est_covers
+            .as_ref()
+            .and_then(|_| self.whole_run_estimate(now));
+        let covers_run = whole_run.is_some();
+        let nanos = match whole_run {
+            Some(estimate) => estimate,
+            None => self.step_estimate(now, || {})?,
+        }
+        .nanos;
+        // A tracker that needs an amount was sent the minimum in place of an
+        // unknown price. A price that is still unknown is compared the same way.
+        let named_minimum = card.estimate.rule == estimate::UNPRICED_MINIMUM_RULE;
+        let mut request = VerdictRequest::new(
+            &card.request.request_id,
+            card.request.kind,
+            nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS),
+        )
+        .with_strict_placement();
+        if covers_run {
+            request = request.with_est_covers(EstCovers::Run);
+        }
+        request.credential_id = Some(self.credential_id.clone());
+        request.agent_id = agent_id.map(str::to_owned);
+        request.project_id = project_id.map(str::to_owned);
+        Ok(
+            transport::as_sent(&request, nanos.is_none() && !named_minimum)
+                .strict_placement_is_covered_by(Some(&transport::as_sent(
+                    &card.request,
+                    card.unpriced,
+                ))),
+        )
     }
 }
 
@@ -355,11 +456,70 @@ fn price_moved() -> Refusal {
     )
 }
 
+fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
+    let agent = caller.attributed_agent().map(|agent| match agent {
+        AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.as_str(),
+    });
+    let project = caller
+        .scope
+        .as_ref()
+        .and_then(|scope| scope.project_id.as_deref());
+    (agent, project)
+}
+
 fn run_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
     )
+}
+
+/// How long work waits before it asks whether the update was installed.
+const UPDATE_RETRY_S: u64 = 60;
+
+/// The module that has to be updated before a paid placement is safe.
+#[derive(Clone, Copy)]
+enum Outdated {
+    /// The Spending Tracker is too old to look for a run's hold or to compare a
+    /// placement with an earlier one. It could take the search for a changed
+    /// question and close the card that the run has open, and its answer could
+    /// be about another key.
+    SpendingTracker,
+    /// The runner couldn't stop a resumed run on the final refusal that a
+    /// strict placement can get.
+    Runner,
+}
+
+fn update_needed(outdated: Outdated) -> Refusal {
+    let (module, cause) = match outdated {
+        Outdated::SpendingTracker => ("Spending Tracker", "spending_tracker_update_needed"),
+        Outdated::Runner => ("runner", "runner_update_needed"),
+    };
+    Refusal::with(
+        RefusalCode::AccountSelectionUnavailable,
+        format!("The {module} needs an update before routing can check the spending limit of the key that this run would use. Update it on the Modules page; the run then goes on by itself."),
+        &json!({
+            "code": "account_selection_unavailable",
+            "cause": cause,
+            "retry_after_s": UPDATE_RETRY_S,
+            "retry_after_ms": UPDATE_RETRY_S * 1000,
+            "decision_id": null,
+            "exclusions": [],
+        }),
+    )
+}
+
+/// The Spending Tracker's earlier answer under this request id was for another
+/// login or cost. A repeat gets the same answer, so this must not look like a
+/// limit or a pause: only a new request is checked afresh.
+fn placement_changed() -> Refusal {
+    let mut refusal = Refusal::account_unservable(
+        AccountUnservableReason::SpendingPlacementChanged,
+        vec![],
+        vec![],
+    );
+    refusal.message = "The spending check made earlier for this request was for another login or cost, so nothing was sent. Start a new request to have it checked again.".into();
+    refusal
 }
 
 fn missing_quote(tier: &str) -> Refusal {
@@ -387,15 +547,6 @@ pub(crate) fn continuation_id(principal: &str, selection: &str) -> String {
     format!("continue-{:x}", hash.finalize())
 }
 
-fn continuation_budget_key(run: &str, paid_moves: u64) -> String {
-    let key = format!("{run}:continue-{}", paid_moves.saturating_add(1));
-    if key.len() <= 128 {
-        key
-    } else {
-        format!("continue-{:x}", Sha256::digest(key))
-    }
-}
-
 /// Whether `route.account_for` checks spending before it answers `params`: for
 /// every mode that can offer a sign-in, except `continue`, which has its own
 /// question about the paused run.
@@ -410,11 +561,16 @@ pub(crate) fn asks_before_answering(params: &Value) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum End {
-    /// A run used it, and the run's runner looks after the hold.
-    Used,
-    /// No run ever used it. It carries the hold that its stored answer names,
-    /// for a routing that was started since and remembers none.
-    Unused(Option<BudgetHold>),
+    /// A run used it, and the run's runner looks after the hold that the stored
+    /// answer names. The runner doesn't know any other hold from routing.
+    Used { named: Option<BudgetHold> },
+    /// No run ever used it. `placed` is the hold that it placed itself and
+    /// nobody else needs, for a routing that was started since and remembers
+    /// none. `named` is the hold in its stored answer, whoever placed it.
+    Unused {
+        placed: Option<BudgetHold>,
+        named: Option<BudgetHold>,
+    },
     /// There is no such admission. Its request may still wait for a verdict.
     Unknown,
 }
@@ -422,6 +578,13 @@ pub(crate) enum End {
 const END: &str = "spending_end";
 
 impl End {
+    fn named(&self) -> Option<&BudgetHold> {
+        match self {
+            Self::Used { named } | Self::Unused { named, .. } => named.as_ref(),
+            Self::Unknown => None,
+        }
+    }
+
     /// The writer's answer is the only way out of its command. The mark is taken
     /// off again before anybody else reads the answer.
     pub(crate) fn mark(self, result: &mut Value) {
@@ -454,6 +617,17 @@ pub(crate) fn placed_hold(request_mode: &str, reply_json: &str) -> Option<Budget
         .flatten()
 }
 
+/// A renewal or reassignment can name a hold placed under another admission.
+pub(crate) fn inherited_hold(request_mode: &str, reply_json: &str) -> Option<BudgetHold> {
+    if !matches!(request_mode, "renew" | "reassign") {
+        return None;
+    }
+    let reply = stored_reply(reply_json)?;
+    (reply[PLACED_HOLD] != true)
+        .then(|| hold_in(reply))
+        .flatten()
+}
+
 fn stored_reply(reply_json: &str) -> Option<Value> {
     // Most answers name no hold, and parsing them all would cost more.
     if !reply_json.contains("budget_hold") {
@@ -468,9 +642,15 @@ fn hold_in(mut reply: Value) -> Option<BudgetHold> {
 
 impl Pass {
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
-        if let Phase::Propose { paid_credits, .. } = &self.phase {
-            paid_credits.store(uses_paid_credits, Ordering::Relaxed);
-        }
+        let paid_credits = match &self.phase {
+            Phase::Propose { paid_credits, .. } => paid_credits,
+            Phase::Commit {
+                extension_check: Some(check),
+                ..
+            } => &check.paid_credits,
+            _ => return,
+        };
+        paid_credits.store(uses_paid_credits, Ordering::Relaxed);
     }
 
     /// The Spending Tracker refused to pay credit for this request.
@@ -498,11 +678,53 @@ impl Pass {
         }
     }
 
+    /// Called by the writer after it has validated the predecessor. The stored
+    /// key can include a session reference that is not part of the spending id.
+    pub(crate) fn note_inherited_hold(
+        &self,
+        tx: &crate::account_state::AccountCommand<'_>,
+        principal: &str,
+        admission_key: &str,
+        spending_id: Option<&str>,
+    ) {
+        let Phase::Propose {
+            inheritance: Some(probe),
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let run = spending_id.map_or_else(
+            || probe.original.clone(),
+            |id| (probe.original.0.clone(), id.to_owned()),
+        );
+        let now = crate::now_ms();
+        if probe
+            .state
+            .lock()
+            .unwrap()
+            .holds
+            .get(&run)
+            .is_some_and(|known| known.hold.expires_at_ms > now)
+        {
+            return;
+        }
+        if let Some(hold) = tx
+            .inherited_budget_hold(principal, admission_key)
+            .filter(|hold| hold.expires_at_ms > now)
+        {
+            // Watch while the writer still has the open record, so an end
+            // committed before the proposal is used cannot revive the hold.
+            let watch = probe.state.lock().unwrap().watch_end(&run);
+            *probe.found.lock().unwrap() = Some(InheritedHold { run, hold, watch });
+        }
+    }
+
     pub(crate) fn rolled_back(&self) -> bool {
         match &self.phase {
             Phase::Propose { output, .. } => output.lock().unwrap().is_some(),
             Phase::Commit { changed, .. } => changed.lock().unwrap().is_some(),
-            Phase::Hold(_) => false,
+            Phase::Continue(_) => false,
         }
     }
 
@@ -511,6 +733,7 @@ impl Pass {
             output,
             admission_body,
             standing,
+            needs_live_terms,
             ..
         } = &self.phase
         else {
@@ -520,11 +743,13 @@ impl Pass {
             if prior.admission_body.as_deref() != Some(body) {
                 return Some(admission_conflict());
             }
-            // A paused admission asks the card's original question even when
-            // the roster no longer has a suitable login. An allow still has
-            // to pass the allocator again before any spend can start.
-            *output.lock().unwrap() = Some(prior.clone());
-            return Some(moved());
+            if !needs_live_terms {
+                // A paused admission asks the card's original question even when
+                // the roster no longer has a suitable login. An allow still has
+                // to pass the allocator again before any spend can start.
+                *output.lock().unwrap() = Some(prior.clone());
+                return Some(moved());
+            }
         }
         let _ = admission_body.set(body.to_owned());
         None
@@ -559,13 +784,11 @@ impl Pass {
         )
     }
 
-    pub(crate) fn continuation_hold(&self) -> Option<ContinueHold> {
-        let Phase::Hold(detail) = &self.phase else {
-            return None;
-        };
-        let mut hold = ContinueHold::new(CODE, json!(detail));
-        hold.until_ms = Some(detail.limit.resets_at_ms);
-        Some(hold)
+    pub(crate) fn continuation_answer(&self) -> Option<ContinueAnswer> {
+        match &self.phase {
+            Phase::Continue(answer) => Some(answer.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn check<'a>(
@@ -591,26 +814,32 @@ impl Pass {
         let credential_id = account["credential_id"].as_str().unwrap_or_default();
         let account_id = account["account_id"].as_str().unwrap_or_default();
         let chosen_tier = result["service_tier_chosen"].as_str();
+        let method = account["method"].as_str();
+        let metered = may_pay_by_use(method);
+        // API keys and gateways can draw included quota instead of paying per token.
+        let pays_for_use = |uses_paid_credits| {
+            uses_paid_credits
+                || metered
+                    && (!method.is_some_and(striatum_core::billing::is_api_metered_auth_method)
+                        || !subscription_covers(credential_id))
+        };
         match &self.phase {
             Phase::Propose {
                 output,
                 admission_body,
                 paid_credits,
                 run,
+                inheritance,
+                probe,
                 ..
             } => {
-                let method = account["method"].as_str();
-                let metered = may_pay_by_use(method);
-                // An API key can draw included quota instead of paying per token.
-                // Once the allocator draws paid credits, the sign-in is no exemption.
-                if !paid_credits.load(Ordering::Relaxed)
-                    && (!metered
-                        || (method == Some("apikey") && subscription_covers(credential_id)))
-                {
+                let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
+                if !probe && !pays_for_use(uses_paid_credits) {
                     return Ok(());
                 }
                 let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
-                if matches!(chosen_tier, None | Some("standard"))
+                if !probe
+                    && normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free)
                 {
                     return Ok(());
@@ -631,7 +860,11 @@ impl Pass {
                     input_tokens,
                     time_windows,
                     run: run.lock().unwrap().clone(),
+                    inherited: inheritance
+                        .as_ref()
+                        .and_then(|probe| probe.found.lock().unwrap().take()),
                     on_credit: !metered,
+                    uses_paid_credits,
                 });
                 Err(AdmissionError::Budget)
             }
@@ -639,20 +872,55 @@ impl Pass {
                 proposal,
                 run,
                 changed,
+                extension_check,
                 ..
             } => {
                 let live = run.lock().unwrap().clone();
+                let old_tier = proposal.chosen_tier.as_deref();
+                let tier_changed = if extension_check.is_some() {
+                    normalized_tier(chosen_tier) != normalized_tier(old_tier)
+                } else {
+                    chosen_tier != old_tier
+                };
                 let refusal = if credential_id != proposal.credential_id
                     || account_id != proposal.account_id
                     || fingerprint != proposal.fingerprint
                 {
                     Some(moved())
-                } else if chosen_tier != proposal.chosen_tier.as_deref() {
+                } else if tier_changed {
                     Some(tier_moved())
                 } else if live.as_ref().map(|run| run.admission_id.as_str()) != proposal.run_id() {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
                     Some(run_moved())
+                } else if let Some(check) = extension_check {
+                    let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
+                    if uses_paid_credits != proposal.uses_paid_credits
+                        || !pays_for_use(uses_paid_credits)
+                    {
+                        Some(price_moved())
+                    } else {
+                        let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
+                        if let (Some(tier), Some(fact), Some(catalog)) =
+                            (chosen_tier, &mut fact, catalog)
+                        {
+                            estimate::attach_mode_rates(fact, catalog, tier);
+                        }
+                        let free = normalized_tier(chosen_tier) == "standard"
+                            && fact.as_ref().is_some_and(estimate::is_explicitly_free);
+                        let live = Proposal {
+                            fact,
+                            input_tokens,
+                            time_windows,
+                            chosen_tier: chosen_tier.map(str::to_owned),
+                            ..proposal.clone()
+                        };
+                        (free
+                            || !live
+                                .step_estimate(check.now, || {})
+                                .is_ok_and(|estimate| estimate.nanos == check.nanos))
+                        .then(price_moved)
+                    }
                 } else {
                     None
                 };
@@ -664,7 +932,7 @@ impl Pass {
                     Ok(())
                 }
             }
-            Phase::Hold(_) => Err(AdmissionError::Budget),
+            Phase::Continue(_) => Err(AdmissionError::Budget),
         }
     }
 }
@@ -691,6 +959,30 @@ impl Budget {
     #[cfg(test)]
     pub(super) fn forget_holds_for_test(&self) {
         self.0.lock().unwrap().holds.clear();
+    }
+
+    /// Fill the disputes with others until the newest is one too many, and
+    /// return how many are left.
+    #[cfg(test)]
+    pub(super) fn overfill_disputes_for_test(&self) -> usize {
+        let mut state = self.0.lock().unwrap();
+        for other in 0..disputes::MAX_DISPUTES {
+            let placement = ("fixture-other".to_owned(), format!("fixture-other-{other}"));
+            state.dispute(placement, None, false, crate::now_ms());
+        }
+        state.disputes.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_waiter_for_test(&self, key: &Key) -> bool {
+        // The admission holds one reference. Its end takes a second one
+        // before waiting for the verdict, even when no grant exists yet.
+        self.0
+            .lock()
+            .unwrap()
+            .flights
+            .get(key)
+            .is_some_and(|flight| flight.strong_count() > 1)
     }
 
     #[cfg(test)]
@@ -727,12 +1019,13 @@ impl Budget {
         let _attempt = flight.lock().await;
         let (cards, hold) = {
             let mut state = self.0.lock().unwrap();
+            state.note_end(&original, end.named());
             // A pending extension identifies the owner of the run's hold even
             // after its card is no longer useful for withdrawal.
             let pending_extension = state
                 .holds
                 .get(&original)
-                .filter(|_| matches!(end, End::Used))
+                .filter(|_| matches!(end, End::Used { .. }))
                 .and_then(|run| {
                     state
                         .continuation_pending
@@ -761,13 +1054,16 @@ impl Budget {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
             state.pending_cards.forget_expired(crate::now_ms());
+            state.disputes.run_ended(&original);
+            // Somebody else may use what is under a disputed id.
+            let disputed = state.disputes.contains(&original);
             let asked_for_run = state.pending_cards.admissions_asking_for(&original);
             let mut cards = state.pending_cards.take(&original);
             for admission in asked_for_run {
                 state.forget_standing(&admission);
                 cards.extend(state.pending_cards.take(&admission));
             }
-            let hold = if !matches!(end, End::Used) {
+            let hold = if !matches!(end, End::Used { .. }) {
                 let ended = state.holds.remove(&original);
                 match (ended, end) {
                     (Some(ended), _) => {
@@ -789,12 +1085,16 @@ impl Budget {
                     }
                     // Routing was restarted since the grant. The stored answer
                     // doesn't say which module placed the hold.
-                    (None, End::Unused(Some(hold)))
-                        if hold.expires_at_ms > crate::now_ms()
-                            && !state
-                                .holds
-                                .values()
-                                .any(|run| run.hold.hold_id == hold.hold_id) =>
+                    (
+                        None,
+                        End::Unused {
+                            placed: Some(hold), ..
+                        },
+                    ) if hold.expires_at_ms > crate::now_ms()
+                        && !state
+                            .holds
+                            .values()
+                            .any(|run| run.hold.hold_id == hold.hold_id) =>
                     {
                         Some((None, hold.hold_id))
                     }
@@ -814,24 +1114,38 @@ impl Budget {
                 if hold.is_some() {
                     state.holds.remove(&original);
                 }
-                hold
+                hold.or_else(|| {
+                    let ended = state.take_unannounced(&original, end.named())?;
+                    Some((ended.placed_by, ended.hold.hold_id))
+                })
             };
-            (cards, hold)
+            (cards, hold.filter(|_| !disputed))
         };
         let mut returned = false;
         if let Some((owner, hold_id)) = hold {
             if let Some(endpoint) = self.1.endpoint_for(owner.as_deref()) {
-                returned = self.1.release(endpoint, &hold_id).await;
+                returned = self.give_back(endpoint, &hold_id).await;
             }
         }
-        self.withdraw_cards(cards).await || returned
+        self.withdraw_cards(&original.0, cards).await || returned
+    }
+
+    /// Give a hold back, unless the Spending Tracker said that it was placed for
+    /// other terms than routing asked for.
+    async fn give_back(&self, endpoint: transport::Endpoint, hold_id: &str) -> bool {
+        let disputed = self.0.lock().unwrap().disputes.covers_hold(hold_id);
+        !disputed && self.1.release(endpoint, hold_id).await
     }
 
     /// Whether the Spending Tracker took any of the cards back. One that was
     /// answered already stays as it is.
-    async fn withdraw_cards(&self, cards: HashMap<String, PendingCard>) -> bool {
+    async fn withdraw_cards(&self, principal: &str, cards: HashMap<String, PendingCard>) -> bool {
         let mut any = false;
         for (request_id, card) in cards {
+            let placement = (principal.to_owned(), request_id.clone());
+            if self.0.lock().unwrap().disputes.contains(&placement) {
+                continue;
+            }
             if self
                 .1
                 .withdraw(&card.owner, request_id.clone(), card.expires_at_ms)
@@ -859,7 +1173,7 @@ impl Budget {
             state.pending_cards.forget_expired(crate::now_ms());
             state.pending_cards.take(original)
         };
-        self.withdraw_cards(cards).await;
+        self.withdraw_cards(&original.0, cards).await;
     }
 
     fn remember_refusal(
@@ -937,8 +1251,7 @@ impl Budget {
 
     async fn release_unused(&self, allowed: Option<Box<Allowed>>) {
         if let Some(allowed) = allowed.filter(|allowed| allowed.releasable) {
-            self.1
-                .release(allowed.endpoint, &allowed.hold.hold_id)
+            self.give_back(allowed.endpoint, &allowed.hold.hold_id)
                 .await;
         }
     }
@@ -966,6 +1279,8 @@ impl Budget {
         let Question {
             surface,
             original,
+            selection,
+            reassign,
             caller,
             card,
             settings,
@@ -980,7 +1295,7 @@ impl Budget {
             None => (self.flight(&original).lock_owned().await, None),
         };
         let now = crate::now_ms();
-        let (previous, existing_hold) = {
+        let (previous, mut existing_hold) = {
             let mut state = self.0.lock().unwrap();
             state.pending_cards.forget_expired(now);
             state.holds.retain(|_, run| run.hold.expires_at_ms > now);
@@ -997,10 +1312,22 @@ impl Budget {
                 state.holds.get(&original).cloned(),
             )
         };
+        let replay = previous.as_ref().filter(|prior| !prior.recovery);
+        let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
+        // An approval covers what its card said. So a strict placement is asked
+        // about again only while the work would still get those terms.
+        let strict_card = previous
+            .as_ref()
+            .filter(|prior| prior.request.strict_placement.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
+            // A continuation or strict card checks the live roster before
+            // asking again. A missing login can leave a refusal in the ledger,
+            // so that check must not consume the card's original decision id.
+            // Other pending admissions replay the proposal without a lookup.
             decision_id: previous
                 .as_ref()
+                .filter(|_| !continuation && strict_card.is_none())
                 .map(|prior| &prior.proposal)
                 .or(allowed.as_ref().map(|allowed| &allowed.proposal))
                 .map_or_else(
@@ -1016,7 +1343,16 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
+                inheritance: (continuation || reassign && strict_card.is_none()).then(|| {
+                    InheritanceProbe {
+                        original: original.clone(),
+                        state: self.0.clone(),
+                        found: Arc::default(),
+                    }
+                }),
                 plans_only: false,
+                probe: extension_replay.is_some() || strict_card.is_some(),
+                needs_live_terms: strict_card.is_some(),
             },
         };
         let reply = allocate(pass);
@@ -1025,6 +1361,8 @@ impl Budget {
             self.release_unused(allowed).await;
             return Attempt::Answered(reply);
         };
+        let inherited = proposal.inherited.take();
+        let live = strict_card.map(|_| proposal.clone());
         if let Some(prior) = &previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 self.release_unused(allowed).await;
@@ -1032,121 +1370,362 @@ impl Budget {
             }
             // Ask the card's original question, even if a different login has
             // become the best placement since the card was opened.
+            let recovery = prior.recovery;
             let prior = prior.proposal.clone();
-            if continuation {
+            proposal.decision_id.clone_from(&prior.decision_id);
+            if !continuation || extension_replay.is_some() {
+                proposal = prior;
+            } else if !recovery {
                 proposal.credential_id = prior.credential_id;
                 proposal.account_id = prior.account_id;
                 proposal.chosen_tier = prior.chosen_tier;
-            } else {
-                proposal = prior;
             }
         }
         let run_key = proposal
             .run
             .as_ref()
             .map(|run| (original.0.clone(), run.admission_id.clone()));
-        let run_hold = run_key
+        let mut run_hold = run_key
             .as_ref()
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
-        let endpoint = self.1.endpoint();
-        let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
-            (prior.request, prior.unpriced, prior.estimate)
+        // The run that the paid login takes over, and this move of it.
+        let moving = if continuation {
+            selection.map(|selection| (original.clone(), Move::Continuation { selection }))
         } else {
-            // Budget matches priced spend to the original run id. Under
-            // budget/v1's repeat rule, a no-hold allow is checked again, but
-            // an allow that placed a hold (even if we timed out) replays it.
-            // So a renewal that keeps its sign-in repeats the run's own
-            // question and adds nothing, and a move asks its own question
-            // only when it can name the hold to extend. Without that hold (it
-            // was never placed, or routing restarted) the run's own id finds
-            // it or places it where the run's spend is matched.
-            let request_id = if let Some(run) = existing_hold.as_ref().filter(|_| continuation) {
-                continuation_budget_key(&original.1, run.paid_moves)
-            } else if let Some(run) = proposal
-                .run
-                .as_ref()
-                .filter(|run| run.stays || run_hold.is_none())
-            {
-                run.admission_id.clone()
-            } else {
-                original.1.clone()
-            };
-            if request_id.is_empty()
-                || request_id.len() > 128
-                || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-            {
-                self.release_unused(allowed).await;
-                return Attempt::Answered(R::refused(Refusal::invalid_request(
-                    "admission_id",
-                    "a spending admission id must be 1–128 printable ASCII bytes",
-                )));
-            }
-            let hold_id = if continuation {
-                existing_hold.as_ref()
-            } else {
-                run_hold
-                    .as_ref()
-                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
-            }
-            .map(|run| run.hold.hold_id.clone());
-            // Only the tracker knows whether this id still has a hold. It
-            // returns that hold unchanged or checks the current proposal.
-            // Asking with zero first could itself reserve the wrong amount.
-            let quote_run = allowed.as_ref().map_or_else(
-                || {
-                    !continuation
-                        && proposal.run.is_none()
-                        && hold_id.is_none()
-                        && endpoint
-                            .as_ref()
-                            .is_ok_and(|owner| owner.accepts_run_estimate())
-                },
-                // Recheck the same scope when settings changed during the call.
-                |prior| prior.asked.est_covers.is_some(),
-            );
-            let quote = quote_run
-                .then(|| proposal.whole_run_estimate(now))
-                .flatten();
-            let (estimate, whole_run) = match quote {
-                Some(estimate) => (estimate, true),
-                None => match self.step_estimate(&proposal, now) {
-                    Ok(estimate) => (estimate, false),
-                    Err(tier) => {
-                        let refusal = missing_quote(tier);
-                        self.release_unused(allowed).await;
-                        return Attempt::Answered(R::refused(refusal));
-                    }
-                },
-            };
-            let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
-            let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
-            if whole_run {
-                request = request.with_est_covers(EstCovers::Run);
-            }
-            request.decision_id = Some(
-                if surface == Surface::RoutingV1 {
-                    proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
+            let moves = proposal.run.as_ref().is_some_and(|run| !run.stays);
+            run_key.clone().filter(|_| moves).map(|run| {
+                let admission = original.1.as_str();
+                (run, Move::Reassignment { admission })
+            })
+        };
+        if let Some(run) = moving.as_ref().map(|(run, _)| run).or(run_key.as_ref()) {
+            self.0.lock().unwrap().disputes.run_is_live(run, now);
+        }
+        let inherited_watch = if let Some(saved) =
+            inherited.filter(|saved| moving.as_ref().is_some_and(|(run, _)| *run == saved.run))
+        {
+            let kept = {
+                let mut state = self.0.lock().unwrap();
+                if saved.watch.get().is_some() {
+                    Err(run_moved())
                 } else {
-                    &proposal.decision_id
+                    let now = crate::now_ms();
+                    let live = state
+                        .holds
+                        .get(&saved.run)
+                        .filter(|held| held.hold.expires_at_ms > now);
+                    Ok(live.cloned().or_else(|| {
+                        if saved.hold.expires_at_ms <= now {
+                            return None;
+                        }
+                        // The saved answer already named this hold. It gives the
+                        // extension something to check, not permission to move.
+                        let shared = RunHold {
+                            hold: saved.hold,
+                            placed_by: None,
+                            unannounced: false,
+                        };
+                        state.holds.insert(saved.run, shared.clone());
+                        Some(shared)
+                    }))
                 }
-                .clone(),
-            );
-            request.credential_id = Some(proposal.credential_id.clone());
-            request.agent_id = caller.attributed_agent().map(|agent| match agent {
-                AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.clone(),
-            });
-            request.project_id = caller
-                .scope
+            };
+            match kept {
+                Ok(kept) if continuation => existing_hold = kept,
+                Ok(kept) => run_hold = kept,
+                Err(refusal) => {
+                    self.release_unused(allowed).await;
+                    return Attempt::Answered(R::refused(refusal));
+                }
+            }
+            Some(saved.watch)
+        } else {
+            None
+        };
+        let watch = inherited_watch.or_else(|| {
+            run_key
                 .as_ref()
-                .and_then(|scope| scope.project_id.clone());
-            request.hold_id = hold_id;
-            request.card = card;
-            (request, estimate.nanos.is_none(), estimate)
+                .filter(|_| moving.is_some() && run_hold.is_none())
+                .map(|run| self.0.lock().unwrap().watch_end(run))
+        });
+        let endpoint = self.1.endpoint();
+        let deadline = transport::verdict_deadline();
+        // A known hold is extended, unless the answer that is already here asked
+        // under the run's own id.
+        let extended = if continuation {
+            existing_hold.as_ref()
+        } else {
+            run_hold.as_ref()
+        }
+        .filter(|_| moving.is_some())
+        .filter(|_| {
+            allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.asked.hold_id.is_some())
+        })
+        .map(|run| run.hold.hold_id.clone());
+        let (agent_id, project_id) = spending_scope(caller);
+        let replay_terms_changed = extension_replay.is_some_and(|prior| {
+            prior.request.agent_id.as_deref() != agent_id
+                || prior.request.project_id.as_deref() != project_id
+                || extended
+                    .as_ref()
+                    .is_some_and(|hold| Some(hold) != prior.request.hold_id.as_ref())
+        });
+        let mut recovering = match &previous {
+            Some(prior) => prior.recovery,
+            None => moving.is_some() && extended.is_none() && allowed.is_none(),
+        };
+        // A renewal on the login of its run only gets the run's hold back. It
+        // names the price of the current step, not the terms of the first
+        // question, so comparing them would stop a healthy run.
+        let renews = moving.is_none() && proposal.run.is_some();
+        // Both sides have to know the strict form: the tracker to compare, and
+        // the runner on this very route to stop for good on a mismatch.
+        let outdated = endpoint.as_ref().ok().and_then(|owner| {
+            if !owner.accepts_strict_placement() {
+                Some(Outdated::SpendingTracker)
+            } else {
+                (!caller.account_final_on_resume).then_some(Outdated::Runner)
+            }
+        });
+        let strict = endpoint.is_ok() && outdated.is_none();
+        if let Ok(owner) = &endpoint {
+            let wait = if allowed.is_some() {
+                None
+            } else if recovering && !owner.accepts_run_estimate() {
+                Some(Outdated::SpendingTracker)
+            } else {
+                match previous
+                    .as_ref()
+                    .map(|prior| (&prior.request, prior.unpriced))
+                {
+                    Some((asked, _)) if asked.hold_id.is_some() || only_looks_for_hold(asked) => {
+                        None
+                    }
+                    Some((asked, unpriced)) if asked.strict_placement.is_some() => outdated
+                        .or_else(|| {
+                            (!owner.accepts_unchanged(asked, unpriced))
+                                .then_some(Outdated::SpendingTracker)
+                        }),
+                    Some(_) => outdated.filter(|_| moving.is_some()),
+                    // The checks of a move follow once its hold is looked for.
+                    None => outdated.filter(|_| {
+                        moving.is_none()
+                            && !renews
+                            && self.0.lock().unwrap().disputes.contains(&original)
+                    }),
+                }
+            };
+            if let Some(outdated) = wait {
+                return self.wait_for_update(outdated, continuation, proposal, allocate);
+            }
+        }
+        if let (true, Some(card), Some(live)) = (strict, strict_card, live) {
+            match live.is_covered_by(card, agent_id, project_id, now) {
+                Ok(true) => {
+                    // The hold stays under the id of the run that was asked about.
+                    proposal = Proposal {
+                        decision_id: proposal.decision_id,
+                        run: proposal.run,
+                        ..live
+                    };
+                }
+                Ok(false) => {
+                    return self.refuse_placement(
+                        &original,
+                        &card.request,
+                        moving.is_some(),
+                        proposal.decision_id,
+                        continuation,
+                        allocate,
+                    );
+                }
+                Err(tier) => return Attempt::Answered(R::refused(missing_quote(tier))),
+            }
+        }
+        let (mut request, mut unpriced, mut estimate) = match replay {
+            Some(prior) => (prior.request.clone(), prior.unpriced, prior.estimate),
+            _ => {
+                // Budget matches priced spend to the original run id. Under
+                // budget/v1's repeat rule, a no-hold allow is checked again, but
+                // an allow that placed a hold (even if we timed out) replays it.
+                // So a renewal that keeps its sign-in repeats the run's own
+                // question and adds nothing. A move whose run has no hold asks
+                // under the run's id too, where the run's spend is matched.
+                let request_id = match &moving {
+                    Some((run, _)) => run.1.clone(),
+                    None => proposal
+                        .run_id()
+                        .map_or_else(|| original.1.clone(), str::to_owned),
+                };
+                // A known hold gets a framed move id instead of this run id.
+                if extended.is_none()
+                    && (request_id.is_empty()
+                        || request_id.len() > 128
+                        || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte)))
+                {
+                    self.release_unused(allowed).await;
+                    return Attempt::Answered(R::refused(Refusal::invalid_request(
+                        "admission_id",
+                        "a spending admission id must be 1–128 printable ASCII bytes",
+                    )));
+                }
+                let quote_run = extended.is_none()
+                    && allowed.as_ref().map_or_else(
+                        || {
+                            !continuation
+                                && proposal.run.is_none()
+                                && endpoint
+                                    .as_ref()
+                                    .is_ok_and(|owner| owner.accepts_run_estimate())
+                        },
+                        // Recheck the same scope when settings changed during the call.
+                        |prior| prior.asked.est_covers.is_some(),
+                    );
+                let quote = quote_run
+                    .then(|| proposal.whole_run_estimate(now))
+                    .flatten();
+                let (estimate, whole_run) = match quote {
+                    Some(estimate) => (estimate, true),
+                    None => match self.step_estimate(&proposal, now) {
+                        Ok(estimate) => (estimate, false),
+                        Err(tier) => {
+                            let refusal = missing_quote(tier);
+                            self.release_unused(allowed).await;
+                            return Attempt::Answered(R::refused(refusal));
+                        }
+                    },
+                };
+                let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
+                let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
+                if whole_run {
+                    request = request.with_est_covers(EstCovers::Run);
+                }
+                request.decision_id = Some(
+                    if surface == Surface::RoutingV1 {
+                        proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
+                    } else {
+                        &proposal.decision_id
+                    }
+                    .clone(),
+                );
+                request.credential_id = Some(proposal.credential_id.clone());
+                request.agent_id = agent_id.map(str::to_owned);
+                request.project_id = project_id.map(str::to_owned);
+                request.hold_id = extended;
+                request.card = card;
+                (request, estimate.nanos.is_none(), estimate)
+            }
         };
 
+        // An answer under the run's own id can be about an older key, so look
+        // for the hold first and let a question of its own check the new key.
+        let mut recovered = None;
+        if let Some((run, _)) = moving.as_ref().filter(|_| recovering) {
+            let (question, mut unpriced_question) = match &previous {
+                Some(prior) => (prior.request.clone(), prior.unpriced),
+                None => (recovery_question(&run.1, &request), false),
+            };
+            let (owner, reply) = self
+                .1
+                .verdict(
+                    endpoint.clone(),
+                    &question,
+                    &mut unpriced_question,
+                    deadline,
+                    question.strict_placement.is_some(),
+                )
+                .await;
+            let found = match reply.as_ref().map(|reply| &reply.verdict) {
+                Some(Verdict::Allow {
+                    hold_id,
+                    hold_expires_at_ms,
+                }) => Ok(hold_id
+                    .as_ref()
+                    .zip(*hold_expires_at_ms)
+                    .map(|(id, expires)| BudgetHold::new(id, expires))),
+                _ => Err((owner, reply)),
+            };
+            match found {
+                Ok(hold) => {
+                    recovering = false;
+                    self.note_allowed(
+                        &original.0,
+                        &question,
+                        hold.as_ref().map(|hold| hold.hold_id.as_str()),
+                    );
+                    self.forget_recovery(&original, &question.request_id);
+                    match (hold, &endpoint) {
+                        (Some(hold), Ok(endpoint)) => {
+                            let owner = endpoint.module();
+                            match self.keep_for_run(run, &hold, owner, watch.as_ref()) {
+                                Ok(kept) => {
+                                    request.hold_id = Some(kept.hold.hold_id.clone());
+                                    if continuation {
+                                        existing_hold = Some(kept);
+                                    } else {
+                                        run_hold = Some(kept);
+                                    }
+                                }
+                                Err(ended) => {
+                                    return self
+                                        .refuse_ended_run(&original, endpoint, &hold, ended)
+                                        .await;
+                                }
+                            }
+                        }
+                        // Nothing is held for the run. `request` stays the first
+                        // placement under the run's own id, for the new key.
+                        // Another decision may have placed a hold meanwhile, so
+                        // only a strict placement is safe.
+                        _ => {
+                            if let Some(outdated) = outdated {
+                                return self.wait_for_update(
+                                    outdated,
+                                    continuation,
+                                    proposal,
+                                    allocate,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(unanswered) => {
+                    request = question;
+                    unpriced = unpriced_question;
+                    recovered = Some(unanswered);
+                }
+            }
+        }
+
+        let places = replay.is_none() && recovered.is_none() && request.hold_id.is_none();
+        if places
+            && !renews
+            // Compare an answer that is already here with the question it got.
+            && allowed.as_ref().map_or(strict, |allowed| {
+                allowed.asked.strict_placement.is_some()
+            })
+        {
+            request = request.with_strict_placement();
+        }
+        if let Some((run, step)) = moving
+            .as_ref()
+            .filter(|_| replay.is_none() && request.hold_id.is_some())
+        {
+            request.request_id = extension_id(
+                run,
+                *step,
+                &request,
+                estimate.nanos,
+                proposal.chosen_tier.as_deref(),
+                proposal.uses_paid_credits,
+            );
+        }
+        let quoted_estimate = estimate;
         let asked_unpriced = unpriced;
-        let (endpoint, reply) = match allowed {
-            Some(mut allowed) => {
+        let (endpoint, reply) = match (allowed, recovered) {
+            (Some(mut allowed), _) => {
                 let refusal = allowed.mismatch(&proposal, &request, unpriced);
                 if let Some(refusal) = refusal {
                     allowed.releasable |= allowed.proposal.run_id() != proposal.run_id()
@@ -1163,13 +1742,122 @@ impl Budget {
                 };
                 (Some(allowed.endpoint), Some(VerdictReply::new(hold)))
             }
-            None => self.1.verdict(endpoint, &request, &mut unpriced).await,
+            (None, Some(answer)) => answer,
+            (None, None) => {
+                self.1
+                    .verdict(
+                        endpoint,
+                        &request,
+                        &mut unpriced,
+                        deadline,
+                        extension_replay.is_some()
+                            || replay.is_some_and(|prior| prior.request.strict_placement.is_some()),
+                    )
+                    .await
+            }
         };
+        let placement = (original.0.clone(), request.request_id.clone());
+        let mismatch = match reply.as_ref().map(|reply| &reply.verdict) {
+            Some(Verdict::PlacementMismatch) => true,
+            Some(Verdict::Allow { hold_id, .. }) => {
+                self.note_allowed(&original.0, &request, hold_id.as_deref());
+                false
+            }
+            Some(Verdict::Refuse { .. } | Verdict::Pending { .. }) => false,
+            // Silence doesn't take a mismatch back, as it takes back no other
+            // refusal. A renewal wasn't part of the dispute.
+            _ => {
+                request.hold_id.is_none()
+                    && !renews
+                    && self.0.lock().unwrap().disputes.is_open(&placement)
+            }
+        };
+        if mismatch {
+            return self.refuse_placement(
+                &original,
+                &request,
+                moving.is_some(),
+                proposal.decision_id,
+                continuation,
+                allocate,
+            );
+        }
+        // An older tracker that took over during the call can't have checked
+        // the placement. That isn't the silence of an absent one.
+        if reply.is_none()
+            && request.strict_placement.is_some()
+            && self
+                .1
+                .endpoint()
+                .is_ok_and(|owner| !owner.accepts_strict_placement())
+        {
+            return self.wait_for_update(
+                Outdated::SpendingTracker,
+                continuation,
+                proposal,
+                allocate,
+            );
+        }
+        if let Some(Verdict::Allow { hold_id, .. }) = reply.as_ref().map(|reply| &reply.verdict) {
+            if extension_replay.is_some()
+                && (replay_terms_changed
+                    || hold_id
+                        .as_ref()
+                        .is_some_and(|hold| Some(hold) != request.hold_id.as_ref()))
+            {
+                let mut state = self.0.lock().unwrap();
+                state.refused.remove(&original);
+                state.pending_cards.remove(&original, &request.request_id);
+                if continuation {
+                    state.continuation_pending.remove(&original);
+                } else {
+                    state.forget_standing(&original);
+                }
+                return Attempt::Answered(R::refused(price_moved()));
+            }
+        }
+        if let (
+            Some((run, _)),
+            Some(endpoint),
+            Some(VerdictReply {
+                verdict:
+                    Verdict::Allow {
+                        hold_id: Some(id),
+                        hold_expires_at_ms: Some(expires),
+                    },
+                ..
+            }),
+        ) = (&moving, &endpoint, &reply)
+        {
+            let hold = BudgetHold::new(id, *expires);
+            match self.keep_for_run(run, &hold, endpoint.module(), watch.as_ref()) {
+                Ok(kept) if continuation => existing_hold = Some(kept),
+                Ok(kept) => run_hold = Some(kept),
+                Err(ended) => {
+                    return self
+                        .refuse_ended_run(&original, endpoint, &hold, ended)
+                        .await;
+                }
+            }
+        }
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {
-                rule: "unpriced_minimum",
+                rule: estimate::UNPRICED_MINIMUM_RULE,
                 nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
             };
+        }
+        if let (Some((run, _)), Some(reply)) = (&moving, &reply) {
+            // An extension's id names its key, so only the run's own id can
+            // have a card for another one.
+            recovering |= previous.is_none()
+                && request.hold_id.is_none()
+                && request.request_id == run.1
+                && matches!(reply.verdict, Verdict::Pending { .. })
+                && self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .is_older_card(&original, &request, reply);
         }
         let (verdict, mut card_expires_at_ms) = reply.map_or((None, None), |reply| {
             (Some(reply.verdict), reply.card_expires_at_ms)
@@ -1252,6 +1940,13 @@ impl Budget {
             // limit contains an unknown field. Keep the breakdown internally
             // but send only the total until runners can read the extra field.
             limit.limit.held_nanos = None;
+            // An unpriced extension may have sent the fallback minimum. The
+            // card still stands for an unknown price, not a quoted minimum.
+            let estimate = if request.hold_id.is_some() {
+                quoted_estimate
+            } else {
+                estimate
+            };
             if continuation {
                 let mut state = self.0.lock().unwrap();
                 if let Some(owner) = pending_owner {
@@ -1263,15 +1958,18 @@ impl Budget {
                             owner,
                             unpriced,
                             estimate,
+                            recovery: recovering,
                         },
                     );
                 } else if has_answer {
                     state.continuation_pending.remove(&original);
                 }
                 drop(state);
+                let mut hold = ContinueHold::new(CODE, json!(limit));
+                hold.until_ms = Some(limit.limit.resets_at_ms);
                 return Attempt::Answered(allocate(Pass {
                     decision_id: proposal.decision_id,
-                    phase: Phase::Hold(limit),
+                    phase: Phase::Continue(ContinueAnswer::Hold(hold)),
                 }));
             }
             // Without a new answer nothing changes: the runner asks again soon,
@@ -1299,7 +1997,10 @@ impl Budget {
                         standing: None,
                         paid_credits: Arc::default(),
                         run: Arc::default(),
+                        inheritance: None,
                         plans_only: true,
+                        probe: false,
+                        needs_live_terms: false,
                     },
                 });
                 if !reply.is_error() {
@@ -1318,6 +2019,7 @@ impl Budget {
                         owner,
                         unpriced,
                         estimate,
+                        recovery: recovering,
                     },
                 );
             } else if has_answer {
@@ -1334,11 +2036,13 @@ impl Budget {
         };
         // Releasing an extension of the still-running original hold would close
         // that hold, not just undo this continuation. The same holds for a
-        // renewal that repeated the run's question.
+        // renewal that repeated the run's question, and for every hold that a move
+        // gets: it is the run's, also when the move fails.
         let releasable = hold
             .as_ref()
             .is_some_and(|hold| request.hold_id.as_ref() != Some(&hold.hold_id))
-            && run_key.is_none();
+            && run_key.is_none()
+            && moving.is_none();
         if let Some(settings) = replaced_settings() {
             let allowed = endpoint.zip(hold).map(|(endpoint, hold)| {
                 Box::new(Allowed {
@@ -1375,6 +2079,11 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
+                extension_check: extension_replay.map(|prior| ExtensionCheck {
+                    now,
+                    nanos: prior.estimate.nanos,
+                    paid_credits: Arc::default(),
+                }),
                 run: live_run.clone(),
                 changed: changed.clone(),
             },
@@ -1384,13 +2093,19 @@ impl Budget {
             let live = live_run.lock().unwrap().take();
             let run_changed = changed.is_some()
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
-            if run_changed {
-                // A card for the other run's question answers no later one.
-                self.0.lock().unwrap().forget_standing(&original);
+            if run_changed || (moving.is_some() && changed.is_some()) {
+                // A card for the other run's question, or for another login,
+                // answers no later one.
+                let mut state = self.0.lock().unwrap();
+                if continuation {
+                    state.continuation_pending.remove(&original);
+                } else {
+                    state.forget_standing(&original);
+                }
             }
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 if releasable || (run_changed && self.left_behind(run_hold.as_ref(), hold)) {
-                    self.1.release(endpoint, &hold.hold_id).await;
+                    self.give_back(endpoint, &hold.hold_id).await;
                 }
             }
             // A changed placement needs its own verdict. The runner decides
@@ -1417,25 +2132,147 @@ impl Budget {
             if let Some(run) = run_key {
                 let kept = RunHold {
                     hold: hold.clone(),
-                    paid_moves: run_hold.as_ref().map_or(0, |run| run.paid_moves),
                     placed_by: placed_by(&run, run_hold.as_ref()),
+                    unannounced: false,
                 };
                 state.holds.insert(run, kept);
             }
             let previous = existing_hold.filter(|_| continuation);
             let kept = RunHold {
-                paid_moves: previous.as_ref().map_or(u64::from(continuation), |run| {
-                    run.paid_moves.saturating_add(1)
-                }),
                 placed_by: placed_by(&original, previous.as_ref()),
                 hold: hold.clone(),
+                unannounced: false,
             };
             state.holds.insert(original, kept);
-        } else if continuation {
-            if let Some(run) = state.holds.get_mut(&original) {
-                run.paid_moves = run.paid_moves.saturating_add(1);
-            }
+        } else if let Some(found) = run_hold.filter(|run| moving.is_some() && run.unannounced) {
+            // The extension got no answer, so this answer names no hold. The
+            // moved run still needs the one of the run that it goes on from.
+            let kept = RunHold {
+                placed_by: None,
+                ..found
+            };
+            state.holds.insert(original, kept);
         }
         Attempt::Answered(answer)
+    }
+
+    /// The Spending Tracker allowed `request`, which may be about a request id
+    /// that is disputed.
+    fn note_allowed(&self, principal: &str, request: &VerdictRequest, hold: Option<&str>) {
+        if request.hold_id.is_none() {
+            let placement = (principal.to_owned(), request.request_id.clone());
+            let strict = request.strict_placement.is_some();
+            self.0
+                .lock()
+                .unwrap()
+                .disputes
+                .allowed(&placement, hold, strict);
+        }
+    }
+
+    /// The earlier answer to `request` is for other terms. Forget the question
+    /// of `original`, but neither withdraw its card nor give a hold back: they
+    /// belong to those terms.
+    fn refuse_placement<R: AllocationReply>(
+        &self,
+        original: &Key,
+        request: &VerdictRequest,
+        for_live_run: bool,
+        decision_id: String,
+        continuation: bool,
+        allocate: impl Fn(Pass) -> R,
+    ) -> Attempt<R> {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.refused.remove(original);
+            state.pending_cards.remove(original, &request.request_id);
+            if continuation {
+                state.continuation_pending.remove(original);
+            } else {
+                state.forget_standing(original);
+            }
+            state.dispute(
+                (original.0.clone(), request.request_id.clone()),
+                request.hold_id.clone(),
+                for_live_run,
+                crate::now_ms(),
+            );
+        }
+        let refusal = placement_changed();
+        Attempt::Answered(if continuation {
+            allocate(Pass {
+                decision_id,
+                phase: Phase::Continue(ContinueAnswer::Refuse(ContinueRefusal::new(
+                    refusal.code.as_str(),
+                    json!(refusal.detail),
+                ))),
+            })
+        } else {
+            R::refused(refusal)
+        })
+    }
+
+    /// Have paid work wait until the modules can check it safely.
+    fn wait_for_update<R: AllocationReply>(
+        &self,
+        outdated: Outdated,
+        continuation: bool,
+        proposal: Proposal,
+        allocate: impl Fn(Pass) -> R,
+    ) -> Attempt<R> {
+        let refusal = update_needed(outdated);
+        if !continuation {
+            return Attempt::Answered(R::refused(refusal));
+        }
+        let mut detail = refusal.detail;
+        detail.insert("message".into(), json!(refusal.message));
+        let mut hold = ContinueHold::new(refusal.code.as_str(), json!(detail));
+        hold.until_ms = Some(crate::now_ms().saturating_add(UPDATE_RETRY_S * 1000));
+        Attempt::Answered(allocate(Pass {
+            decision_id: proposal.decision_id,
+            phase: Phase::Continue(ContinueAnswer::Hold(hold)),
+        }))
+    }
+
+    /// The question that looked for the run's hold was allowed. Its card is
+    /// closed, and what it once refused says nothing about an open card.
+    fn forget_recovery(&self, original: &Key, request_id: &str) {
+        let mut state = self.0.lock().unwrap();
+        let state = &mut *state;
+        state.pending_cards.remove(original, request_id);
+        let recovery = |prior: Option<&Standing>| prior.is_some_and(|prior| prior.recovery);
+        if recovery(state.continuation_pending.get(original)) {
+            state.continuation_pending.remove(original);
+        }
+        if recovery(state.standing.get(original)) {
+            state.forget_standing(original);
+        }
+        if let Some(refused) = state
+            .refused
+            .get_mut(original)
+            .filter(|refused| refused.request_id == request_id)
+        {
+            refused.limit.card_id = None;
+        }
+    }
+
+    /// The run ended while a move of it waited for the Spending Tracker, so
+    /// nobody is left to go on with the hold.
+    async fn refuse_ended_run<R: AllocationReply>(
+        &self,
+        original: &Key,
+        endpoint: &transport::Endpoint,
+        hold: &BudgetHold,
+        ended: RunEnded,
+    ) -> Attempt<R> {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.forget_standing(original);
+            state.refused.remove(original);
+        }
+        if ended.left_behind {
+            self.give_back(endpoint.clone(), &hold.hold_id).await;
+        }
+        Attempt::Answered(R::refused(run_moved()))
     }
 }

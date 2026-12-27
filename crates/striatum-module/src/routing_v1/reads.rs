@@ -32,19 +32,36 @@ pub(super) fn consumer_models(
         &crate::provider_auth_types(None),
         &aliases,
     );
-    let key_plan_covered = {
+    let (key_plan_covered, alias_subscriptions, keyless) = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases)
+        (
+            crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases, None),
+            if aliases.is_empty() {
+                Default::default()
+            } else {
+                crate::plan_coverage::key_plan_covered_routes(
+                    &credentials,
+                    &facts,
+                    &aliases,
+                    Some(&config.compiled_routing_policy().subscription),
+                )
+            },
+            super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms()),
+        )
     };
-    let keyless = {
-        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms())
+    let alias_plan = |route: striatum_core::RouteId<&str>| {
+        !keyless.contains(&route as &dyn striatum_core::model_identity::RouteLookup)
+            && alias_subscriptions.contains_exact(route)
     };
     let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
         let route = fact.route_id();
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
-            subscriptions.contains_exact(route) || key_plan_covered.contains_exact(route),
+            if aliases.contains_key(&fact.provider_id) {
+                alias_plan(route)
+            } else {
+                subscriptions.contains_exact(route) || key_plan_covered.contains_exact(route)
+            },
         )
     });
     // Inventory is model-level, like the available-models list: sibling variants
@@ -65,7 +82,10 @@ pub(super) fn consumer_models(
         let capacity = striatum_core::CapacityId::from_parts(provider.as_str(), model.as_str());
         let model_key = capacity.legacy_capacity_key();
         let route = fact.route_id();
-        let key_covered = key_plan_covered.contains_exact(route);
+        let borrowed = aliases.contains_key(&provider);
+        let key_covered = key_plan_covered.contains_exact(route)
+            && !(borrowed
+                && keyless.contains(&route as &dyn striatum_core::model_identity::RouteLookup));
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
@@ -84,18 +104,21 @@ pub(super) fn consumer_models(
         entry.elo = fact.scores.elo.is_finite().then_some(fact.scores.elo);
         entry.eq = fact.scores.eq.is_finite().then_some(fact.scores.eq);
         // This read describes standing subscription coverage, not whether an
-        // account has quota right now. The settings decide first; an API key's
+        // account has quota right now. The settings decide first; a credential's
         // own cost setting covers a model the settings don't mark.
-        let covered = subscriptions
-            .contains_exact(striatum_core::RouteId::with_capacity(capacity, None))
-            || (key_covered
-                && crate::plan_coverage::route_plan_covered(
-                    config
-                        .compiled_routing_policy()
-                        .subscription
-                        .override_for(&model_key),
-                    true,
-                ));
+        let covered = if borrowed {
+            alias_plan(route)
+        } else {
+            subscriptions.contains_exact(striatum_core::RouteId::with_capacity(capacity, None))
+                || (key_covered
+                    && crate::plan_coverage::route_plan_covered(
+                        config
+                            .compiled_routing_policy()
+                            .subscription
+                            .override_for(&model_key),
+                        true,
+                    ))
+        };
         entry.billing = Some(if covered {
             consumer_models::Billing::Subscription
         } else {

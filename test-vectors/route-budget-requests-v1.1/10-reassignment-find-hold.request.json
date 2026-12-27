@@ -1,0 +1,1 @@
+{"method":"budget.verdict","params":{"agent_id":"fixture-head-agent","card":"never","decision_id":"acd_f2b96695e5e23a9fb2000075","est_cost_nanos":0,"kind":"model","project_id":"fixture-project","request_id":"sample-run-reassigned"}}

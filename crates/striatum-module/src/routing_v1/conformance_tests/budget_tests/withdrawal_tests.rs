@@ -180,7 +180,7 @@ async fn run_finish_releases_its_hold_before_withdrawing_a_continuation_card() {
     runner.call("route.account_observe", &finish).await;
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 4, "{calls:?}");
-    let continuation_id = format!("{id}:continue-1");
+    let continuation_id = continuation_extension(id, &calls[1]["params"]);
     assert_eq!(calls[1]["params"]["request_id"], continuation_id);
     assert_eq!(
         calls[2],

@@ -68,6 +68,7 @@ mod quota_consumer;
 mod quota_events;
 mod registration_session;
 mod repeated_failures;
+mod request_order;
 mod request_settings;
 mod retention;
 mod route_access;

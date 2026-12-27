@@ -1,20 +1,96 @@
-use super::{continuation_budget_key, AdmissionError, Estimate, Pass, Phase};
+use super::moves::{extension_id, Move};
+use super::{AdmissionError, Estimate, Pass, Phase};
+use cortexkit_role_budget::{Kind, VerdictRequest};
 use serde_json::json;
 use std::sync::Arc;
 
 #[test]
-fn a_long_admission_id_gets_a_bounded_stable_extension_key() {
+fn an_extension_id_is_bounded_and_belongs_to_one_move_onto_one_key() {
+    let id = |principal: &str, run: &str, step, key| {
+        let ask = extension_request(key);
+        extension_id(
+            &(principal.into(), run.into()),
+            step,
+            &ask,
+            Some(99),
+            None,
+            false,
+        )
+    };
+    let continuation = |selection| Move::Continuation { selection };
     let run = "a".repeat(128);
-    let first = continuation_budget_key(&run, 0);
-    assert_eq!(
-        continuation_budget_key("fixture-run", 0),
-        "fixture-run:continue-1"
-    );
-    assert_eq!(first, continuation_budget_key(&run, 0));
-    assert_ne!(first, continuation_budget_key(&run, 1));
-    assert!(first.starts_with("continue-"));
+    let first = id("runner", &run, continuation("move"), "key-b");
+    assert_eq!(first, id("runner", &run, continuation("move"), "key-b"));
+    let reassignment = Move::Reassignment { admission: "move" };
+    for other in [
+        id("runner", &run, continuation("move"), "key-c"),
+        id("runner", &run, continuation("next"), "key-b"),
+        id("runner", &run, reassignment, "key-b"),
+        id("runner", "other", continuation("move"), "key-b"),
+        id("other", &run, continuation("move"), "key-b"),
+        // The same bytes, divided differently.
+        id("runner", &run, continuation("movek"), "ey-b"),
+    ] {
+        assert_ne!(first, other);
+    }
+    assert!(!first.contains("key-b"), "the login stays out of the id");
+    assert!(first.starts_with("move-"));
     assert!(first.len() <= 128);
     assert!(first.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
+}
+
+fn extension_request(credential: &str) -> VerdictRequest {
+    let mut ask = VerdictRequest::new("run", Kind::Model, 1);
+    ask.credential_id = Some(credential.into());
+    ask.hold_id = Some("fixture-hold".into());
+    ask
+}
+
+#[test]
+fn extension_ids_distinguish_all_spending_terms_but_not_the_decision_id() {
+    let ask = extension_request("key-b");
+    let run = ("runner".into(), "run".into());
+    let step = Move::Continuation { selection: "move" };
+    let id = |ask: &VerdictRequest, nanos, tier, credits| {
+        extension_id(&run, step, ask, nanos, tier, credits)
+    };
+
+    // Unknown, explicit zero and the quoted minimum can all represent different
+    // checks, even when both the unknown price and the minimum send one nano.
+    let unknown = id(&ask, None, None, false);
+    let zero = id(&ask, Some(0), None, false);
+    let minimum = id(&ask, Some(1), None, false);
+    assert_ne!(unknown, zero);
+    assert_ne!(unknown, minimum);
+    assert_ne!(zero, minimum);
+    assert_eq!(minimum, id(&ask, Some(1), Some("standard"), false));
+    assert_ne!(minimum, id(&ask, Some(1), Some("fast"), false));
+    assert_ne!(minimum, id(&ask, Some(1), None, true));
+
+    let mut other = ask.clone();
+    other.decision_id = Some("fresh-routing-decision".into());
+    assert_eq!(minimum, id(&other, Some(1), None, false));
+    other.hold_id = Some("different-hold".into());
+    assert_ne!(minimum, id(&other, Some(1), None, false));
+
+    let scope_id = |agent: Option<&str>, project: Option<&str>| {
+        let mut scoped = ask.clone();
+        scoped.agent_id = agent.map(str::to_owned);
+        scoped.project_id = project.map(str::to_owned);
+        id(&scoped, Some(1), None, false)
+    };
+    assert_eq!(minimum, scope_id(None, None));
+    assert_ne!(minimum, scope_id(Some(""), None));
+    assert_ne!(minimum, scope_id(None, Some("")));
+    assert_ne!(scope_id(Some(""), None), scope_id(None, Some("")));
+    assert_ne!(
+        scope_id(Some("agent-a"), Some("project-a")),
+        scope_id(Some("agent-b"), Some("project-a"))
+    );
+    assert_ne!(
+        scope_id(Some("agent-a"), Some("project-a")),
+        scope_id(Some("agent-a"), Some("project-b"))
+    );
 }
 
 #[test]
@@ -28,7 +104,10 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             standing: None,
             paid_credits: Arc::default(),
             run: Arc::default(),
+            inheritance: None,
             plans_only: false,
+            probe: false,
+            needs_live_terms: false,
         },
     };
     let result = json!({
@@ -74,7 +153,10 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             standing: None,
             paid_credits: Arc::default(),
             run: Arc::default(),
+            inheritance: None,
             plans_only: false,
+            probe: false,
+            needs_live_terms: false,
         },
     };
     let mut result = json!({
@@ -104,6 +186,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
                 rule: "fixture",
                 nanos: Some(1),
             },
+            extension_check: None,
             run: Arc::default(),
             changed: Arc::default(),
         },

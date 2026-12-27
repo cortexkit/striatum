@@ -775,6 +775,8 @@ async fn answer_account_request(
                 let question = Question {
                     surface: Surface::CallerBearing,
                     original: (principal.to_owned(), (*id).to_owned()),
+                    selection: None,
+                    reassign: params["mode"] == "reassign",
                     caller,
                     card: routing_v1::accounts::requested_card(params),
                     settings: &settings,

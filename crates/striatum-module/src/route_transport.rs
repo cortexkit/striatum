@@ -4,6 +4,16 @@
 use super::health_report::{Area, Concern};
 use super::*;
 
+#[cfg(test)]
+use super::test_thread_state::{hold_request, HeldAt};
+
+/// How far a request got on the blocking thread that read its body.
+enum Read<T, J> {
+    Served(T),
+    /// The rest of the work, which has to wait for an earlier request.
+    Waits(J),
+}
+
 /// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
 pub(super) async fn handle_frame(
     frame: Frame,
@@ -52,6 +62,10 @@ pub(super) async fn handle_frame(
             else {
                 return Ok(true);
             };
+            // A cancellation must not overtake the question that it cancels,
+            // on whichever routes the two came. Only this loop knows which of
+            // them was first.
+            let arrival = Arc::new(routes.arrive(&caller.principal));
             // Data-plane request on a route channel. Spawn so a slow selection
             // never head-of-line-blocks another route, and run the handler on
             // the blocking pool because it calls the SQLite store synchronously
@@ -70,154 +84,188 @@ pub(super) async fn handle_frame(
                     // with every other request. It is then answered from this
                     // task, so that it holds no blocking thread while it waits.
                     let settings_reply = reply.clone();
-                    let checked = run_route_handler_off_async_workers(async move {
+                    let turn = Arc::clone(&arrival);
+                    let started = Arc::clone(&arrival);
+                    let read = run_route_handler_off_async_workers(async move {
+                        #[cfg(test)]
+                        hold_request(HeldAt::Unread, corr);
                         let request = routing_v1::parse_route_body(&frame.body);
-                        let parsed = request.as_ref().unwrap_or(&serde_json::Value::Null);
-                        routing_v1::record_call(parsed, &caller, &store)?;
-                        let op = parsed["method"].as_str().unwrap_or_default();
-                        // A flow-scoped route reaches only the ops in
-                        // diagnostics_findings::FLOW_SCOPE_OPS.
-                        if let Some(refusal) = diagnostics_findings::flow_route_refusal(op, &caller)
-                        {
-                            if matches!(op, "route.account_for" | "route.account_observe") {
-                                account_refusal_log::emit(
-                                    op,
-                                    &caller.principal,
-                                    &parsed["params"],
-                                    &refusal.code,
-                                    "flow_scope",
-                                    "",
-                                );
+                        let may_start =
+                            started.read(request.as_ref().unwrap_or(&serde_json::Value::Null));
+                        let job = Box::pin(async move {
+                            // Whoever waits for this request waits for this work, too,
+                            // even if the task that answers it is gone.
+                            let _started = started;
+                            #[cfg(test)]
+                            hold_request(HeldAt::Read, corr);
+                            let parsed = request.as_ref().unwrap_or(&serde_json::Value::Null);
+                            routing_v1::record_call(parsed, &caller, &store)?;
+                            let op = parsed["method"].as_str().unwrap_or_default();
+                            // A flow-scoped route reaches only the ops in
+                            // diagnostics_findings::FLOW_SCOPE_OPS.
+                            if let Some(refusal) =
+                                diagnostics_findings::flow_route_refusal(op, &caller)
+                            {
+                                if matches!(op, "route.account_for" | "route.account_observe") {
+                                    account_refusal_log::emit(
+                                        op,
+                                        &caller.principal,
+                                        &parsed["params"],
+                                        &refusal.code,
+                                        "flow_scope",
+                                        "",
+                                    );
+                                }
+                                return send_route_error_body(
+                                    &reply,
+                                    ver,
+                                    channel,
+                                    route_epoch,
+                                    corr,
+                                    refusal,
+                                )
+                                .await
+                                .map(|()| None);
                             }
-                            return send_route_error_body(
-                                &reply,
-                                ver,
-                                channel,
-                                route_epoch,
-                                corr,
-                                refusal,
-                            )
-                            .await
-                            .map(|()| None);
-                        }
-                        let deps = routing_v1::Deps {
-                            quota_cache: &quota_cache,
-                            store: &store,
-                            settings: request_settings::RequestSettings::read(&config_path),
-                            broca_credentials: &broca_credentials,
-                        };
-                        if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps) {
-                            if matches!(op, "route.account_for" | "route.account_observe") {
-                                account_refusal_log::emit(
-                                    op,
-                                    &caller.principal,
-                                    &parsed["params"],
-                                    &refusal.code,
-                                    "caller_check",
-                                    "",
-                                );
-                            }
-                            return send_route_error_body(
-                                &reply,
-                                ver,
-                                channel,
-                                route_epoch,
-                                corr,
-                                refusal,
-                            )
-                            .await
-                            .map(|()| None);
-                        }
-                        // Both request surfaces choose from the same catalog, so
-                        // its trust is checked once, before either handler and
-                        // before any runner is asked about the request.
-                        if let Err(refusal) =
-                            catalog_trust::check(op, &parsed["params"], &broca_credentials).await
-                        {
-                            let refusal = ErrorBody {
-                                code: refusal.code.as_str().to_owned(),
-                                message: refusal.message,
-                                detail: Some(serde_json::Value::Object(refusal.detail)),
+                            let deps = routing_v1::Deps {
+                                quota_cache: &quota_cache,
+                                store: &store,
+                                settings: request_settings::RequestSettings::read(&config_path),
+                                broca_credentials: &broca_credentials,
                             };
-                            if op == account_selection::ACCOUNT_FOR_OP {
-                                account_refusal_log::emit(
-                                    op,
-                                    &caller.principal,
-                                    &parsed["params"],
-                                    &refusal.code,
-                                    "catalog_trust",
-                                    "",
-                                );
+                            if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps)
+                            {
+                                if matches!(op, "route.account_for" | "route.account_observe") {
+                                    account_refusal_log::emit(
+                                        op,
+                                        &caller.principal,
+                                        &parsed["params"],
+                                        &refusal.code,
+                                        "caller_check",
+                                        "",
+                                    );
+                                }
+                                return send_route_error_body(
+                                    &reply,
+                                    ver,
+                                    channel,
+                                    route_epoch,
+                                    corr,
+                                    refusal,
+                                )
+                                .await
+                                .map(|()| None);
                             }
-                            return send_route_error_body(
-                                &reply,
-                                ver,
-                                channel,
-                                route_epoch,
-                                corr,
-                                refusal,
+                            // Both request surfaces choose from the same catalog, so
+                            // its trust is checked once, before either handler and
+                            // before any runner is asked about the request.
+                            if let Err(refusal) =
+                                catalog_trust::check(op, &parsed["params"], &broca_credentials)
+                                    .await
+                            {
+                                let refusal = ErrorBody {
+                                    code: refusal.code.as_str().to_owned(),
+                                    message: refusal.message,
+                                    detail: Some(serde_json::Value::Object(refusal.detail)),
+                                };
+                                if op == account_selection::ACCOUNT_FOR_OP {
+                                    account_refusal_log::emit(
+                                        op,
+                                        &caller.principal,
+                                        &parsed["params"],
+                                        &refusal.code,
+                                        "catalog_trust",
+                                        "",
+                                    );
+                                }
+                                return send_route_error_body(
+                                    &reply,
+                                    ver,
+                                    channel,
+                                    route_epoch,
+                                    corr,
+                                    refusal,
+                                )
+                                .await
+                                .map(|()| None);
+                            }
+                            // Before anything reads the lists of the runners or the vault.
+                            routing_v1::lapsed_lists::read_again_for(
+                                op,
+                                &parsed["params"],
+                                &broca_credentials,
                             )
-                            .await
-                            .map(|()| None);
-                        }
-                        // Before anything reads the lists of the runners or the vault.
-                        routing_v1::lapsed_lists::read_again_for(
-                            op,
-                            &parsed["params"],
-                            &broca_credentials,
-                        )
-                        .await;
-                        let decision = account_selection::RequestDecision::of_request(
-                            op,
-                            &parsed["params"],
-                            &store,
-                        );
-                        routing_v1::runners::refresh_admission_tiers(
-                            parsed, &caller, &deps, &decision,
-                        )
-                        .await;
-                        if let Some(settings) = routing_v1::SettingsRequest::new(
-                            &frame,
-                            route_epoch,
-                            parsed,
-                            &caller,
-                            &deps,
-                        ) {
-                            return Ok(Some(settings));
-                        }
-                        if routing_v1::claims_request(parsed) {
-                            return routing_v1::serve_request(
+                            .await;
+                            let decision = account_selection::RequestDecision::of_request(
+                                op,
+                                &parsed["params"],
+                                &store,
+                            );
+                            routing_v1::runners::refresh_admission_tiers(
+                                parsed, &caller, &deps, &decision,
+                            )
+                            .await;
+                            if let Some(settings) = routing_v1::SettingsRequest::new(
+                                &frame,
+                                route_epoch,
+                                parsed,
+                                &caller,
+                                &deps,
+                            ) {
+                                return Ok(Some(settings));
+                            }
+                            if routing_v1::claims_request(parsed) {
+                                return routing_v1::serve_request(
+                                    frame,
+                                    route_epoch,
+                                    request,
+                                    caller,
+                                    &reply,
+                                    &deps,
+                                    &decision,
+                                )
+                                .await
+                                .map(|()| None);
+                            }
+                            select::handle_legacy_request(
                                 frame,
                                 route_epoch,
-                                request,
-                                caller,
+                                parsed,
+                                &caller,
                                 &reply,
                                 &deps,
                                 &decision,
                             )
                             .await
-                            .map(|()| None);
-                        }
-                        select::handle_legacy_request(
-                            frame,
-                            route_epoch,
-                            parsed,
-                            &caller,
-                            &reply,
-                            &deps,
-                            &decision,
-                        )
-                        .await
-                        .map(|()| None)
+                            .map(|()| None)
+                        });
+                        Ok(if may_start {
+                            Read::Served(job.await?)
+                        } else {
+                            Read::Waits(job)
+                        })
                     });
                     async move {
-                        match checked.await? {
+                        let checked = match read.await? {
+                            Read::Served(checked) => checked,
+                            Read::Waits(job) => {
+                                // Waiting here holds no blocking thread: enough
+                                // waiting requests would otherwise leave none to
+                                // the requests that they wait for.
+                                turn.turn().await;
+                                run_route_handler_off_async_workers(job).await?
+                            }
+                        };
+                        match checked {
                             Some(settings) => settings.serve(&settings_reply).await,
                             None => Ok(()),
                         }
                     }
                 })
                 .await;
+                // Kept until the answer is on its way, so that the answers leave
+                // in the order of the requests as well.
+                drop(arrival);
             };
             #[cfg(test)]
             let handler = routing_v1::inherit_capabilities(Box::pin(handler));
@@ -392,6 +440,7 @@ pub(super) async fn handle_control_request_with_readiness(
             route_channel,
             epoch,
             principal,
+            consumer_capabilities,
             scope,
             identity,
             ..
@@ -427,17 +476,19 @@ pub(super) async fn handle_control_request_with_readiness(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await?;
-            routes.bind(
-                route_channel,
-                BoundRoute::new(
-                    epoch,
-                    principal.as_ref(),
-                    own,
-                    operator_app,
-                    scope.as_ref(),
-                    &identity.harness,
-                ),
+            let mut bound = BoundRoute::new(
+                epoch,
+                principal.as_ref(),
+                own,
+                operator_app,
+                scope.as_ref(),
+                &identity.harness,
             );
+            // A runner can roll back while its old catalog entry is still visible.
+            // Only the program that opened this channel knows what it can read.
+            bound.account_final_on_resume = consumer_capabilities
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "account-final-on-resume/v1"));
+            routes.bind(route_channel, bound);
             Ok(())
         }
         ModuleControlRequest::HealthCheck {} => {

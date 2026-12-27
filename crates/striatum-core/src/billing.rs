@@ -57,7 +57,7 @@ pub fn plan_pays(plane: Option<&BillingPlane>, account_covered: bool) -> bool {
     account_covered || plane.is_some_and(|plane| plane.kind == "quota_proxy")
 }
 
-/// Gateway credentials use the upstream API's metered rates, not subscription quota.
+/// Login methods that may bill at the API's metered rates when no plan covers them.
 pub fn is_api_metered_auth_method(method: &str) -> bool {
     matches!(method, "apikey" | "gateway")
 }
