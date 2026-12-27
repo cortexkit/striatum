@@ -239,6 +239,11 @@ impl Selection<'_> {
         block: &AccountBlock,
         provider: Option<&str>,
     ) -> Option<cortexkit_causes::Cause> {
+        // The pin reason `quota_exhausted` covers both credit and quota.
+        // A credit recheck is not a promise that the plan resets then.
+        if block.limit_window == Some("credit") {
+            return facts::for_provider(&crate::causes::accounts::CREDIT_EXHAUSTED, provider);
+        }
         if !block.out_of_quota() {
             return None;
         }

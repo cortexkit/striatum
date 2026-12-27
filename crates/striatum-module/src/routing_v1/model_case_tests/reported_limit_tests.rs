@@ -114,6 +114,12 @@ async fn without_another_model_the_refusal_names_the_test_and_credit() {
         "reset_at_ms":NOW + LONG});
     let refusal = refused(world.choose().await);
     assert_eq!(refusal["code"], "no_route", "{refusal}");
+    let refusal = crate::causes::common::tests::paired(
+        "credit-recheck",
+        refusal,
+        json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}]),
+        false,
+    );
     assert_eq!(refusal["detail"], expected, "{refusal}");
     let preview = world.preview().await;
     assert_eq!(preview["pick"], Value::Null, "{preview}");
@@ -122,6 +128,10 @@ async fn without_another_model_the_refusal_names_the_test_and_credit() {
     let admission = refused(world.admit(&request(MODEL, "next")).await);
     assert_eq!(admission["detail"]["reset_at_ms"], NOW + LONG);
     assert_eq!(admission["detail"]["limit_window"], "credit");
+    assert_eq!(
+        admission["detail"]["causes"],
+        json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}])
+    );
 }
 
 /// Two requests when the test is due: one gets the model and the login, the
@@ -267,6 +277,10 @@ async fn a_named_model_behaves_alike_behind_credit_and_behind_a_used_up_window()
             assert_eq!(refusal["detail"]["reason"], "quota_exhausted", "{window}");
             assert_eq!(refusal["detail"]["limit_window"], window, "{refusal}");
             if window == "credit" {
+                assert_eq!(
+                    refusal["detail"]["causes"],
+                    json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}])
+                );
                 // Quota is looked at again after 15 minutes, credit when the
                 // block's test is due.
                 assert_eq!(refusal["detail"]["reset_at_ms"], NOW + LONG, "{refusal}");
@@ -276,6 +290,10 @@ async fn a_named_model_behaves_alike_behind_credit_and_behind_a_used_up_window()
                 assert_eq!(moved["detail"]["pin_reason"], "quota_exhausted", "{moved}");
             } else {
                 // The window closes the login for the other model as well.
+                assert_eq!(
+                    refusal["detail"]["causes"],
+                    json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":PROVIDER},"when":NOW+LONG}}])
+                );
                 assert_eq!(refused(fallback)["code"], "no_route");
             }
         }

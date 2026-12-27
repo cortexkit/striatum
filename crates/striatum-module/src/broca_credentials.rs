@@ -1309,13 +1309,16 @@ impl CredentialData {
             .collect()
     }
 
-    pub(crate) fn confirmed_empty_model_listing(&self, now_ms: u64) -> bool {
+    pub(crate) fn can_confirm_missing_login(&self, now_ms: u64) -> bool {
         self.listing_is_fresh(now_ms)
             && self.last_error.is_none()
             && !self.listing_incomplete
-            && self.model_list_granted
             && self.unreadable == 0
-            && self.listed.is_empty()
+            && self.withheld_chat_groups().is_empty()
+    }
+
+    pub(crate) fn confirmed_empty_model_listing(&self, now_ms: u64) -> bool {
+        self.can_confirm_missing_login(now_ms) && self.model_list_granted && self.listed.is_empty()
     }
 
     /// Ask the runners for their lists again, because somebody looks at a picker

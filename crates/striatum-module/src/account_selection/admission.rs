@@ -2779,7 +2779,7 @@ pub(super) fn serve_with_details(
             };
             return Ok(because(
                 "route_fence",
-                limit_window::pool_reply(reply, window),
+                limit_window::pool_reply(reply, window, provider, now),
             ));
         }
     }

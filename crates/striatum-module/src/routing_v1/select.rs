@@ -427,7 +427,15 @@ async fn select_with_profile_lookup_kind(
         |inputs| inputs.operator_config.clone(),
     );
     let consumers = super::consumers::effective(&config);
-    let request = parse_admitted_request(params, caller, &consumers, false)?;
+    // A task that declares a default difficulty checks ownership during
+    // parsing, before the ordinary admission check in admitted_demand.
+    let request = parse_admitted_request(params, caller, &consumers, false).map_err(|refusal| {
+        if panel_seat {
+            refusal
+        } else {
+            crate::causes::selection::task_admission(refusal)
+        }
+    })?;
     let (project_layers, project_settings) = super::scoped_settings(
         request.settings.as_ref(),
         caller,
@@ -1091,19 +1099,12 @@ fn admitted_demand(
     shared: &RequestInputs,
     consumers: &super::consumers::Registry,
     evaluation: bool,
-    live_reply: bool,
 ) -> Result<AdmittedDemand, Refusal> {
     validate_request_members(params)?;
     let operator_config = &shared.operator_config;
     let consumer = parse_admitted_request(params, caller, consumers, evaluation)?.consumer;
     if !evaluation {
-        consumers.admit(&consumer, caller).map_err(|refusal| {
-            if live_reply {
-                crate::causes::selection::task_admission(refusal)
-            } else {
-                refusal
-            }
-        })?;
+        consumers.admit(&consumer, caller)?;
     }
     let declared = super::describe::capabilities()
         .contains(&"consumer_declarations")
@@ -1157,13 +1158,14 @@ async fn prepare_selection(
         workload,
         ladder,
         placement: declared_placement,
-    } = admitted_demand(
-        params,
-        caller,
-        shared,
-        &consumers,
-        evaluation.is_some(),
-        live_reply,
+    } = admitted_demand(params, caller, shared, &consumers, evaluation.is_some()).map_err(
+        |refusal| {
+            if live_reply {
+                crate::causes::selection::task_admission(refusal)
+            } else {
+                refusal
+            }
+        },
     )?;
     let consumer = request.consumer.clone();
     use crate::broca_credentials::BillingReadiness;

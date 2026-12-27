@@ -250,7 +250,9 @@ fn select_request(
     // Previews require registration in their own handler, but deliberately do
     // not require the operator to own the consumer being inspected.
     if evaluation.is_none() {
-        consumers.admit(&request.consumer, caller)?;
+        consumers
+            .admit(&request.consumer, caller)
+            .map_err(facts::task_admission)?;
     }
     let policy = media.map(|media| {
         // Resolve only media defaults. The consumer registry's general

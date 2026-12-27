@@ -164,9 +164,6 @@ pub(crate) fn allocator(
     } else {
         match code {
             "account_selection_unsupported" => local_cause(&LOGIN_NEEDED, []),
-            "auth_required" if detail.is_none_or(|d| d.get("cause").is_none()) => {
-                local_cause(&LOGIN_NEEDED, [])
-            }
             "account_not_authorized" => local_cause(&CALLER_NOT_ALLOWED, []),
             "account_quota_unknown" => local_cause(&QUOTA_UNKNOWN, []),
             "account_hold" => wait(&ACCOUNT_PAUSED, deadline.and_then(|at| at.checked_sub(now))),
@@ -179,6 +176,11 @@ pub(crate) fn allocator(
                 selection::timed(&selection::CONCURRENT_LIMIT, None, deadline, now)
             }
             "account_selection_unavailable" => detail.and_then(|d| {
+                // While routing starts, only the code checking the catalog or
+                // login list knows whether it could validate the request.
+                if d.get("cause").is_some() {
+                    return None;
+                }
                 let retry = d["retry_after_ms"]
                     .as_u64()
                     .or_else(|| d["retry_after_s"].as_u64()?.checked_mul(1000))?;

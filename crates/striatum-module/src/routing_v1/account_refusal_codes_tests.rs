@@ -969,7 +969,6 @@ fn contract_codes_map_with_contract_detail() {
         assert!(refusal.wait_until_ms().is_none(), "{code}");
         let cause = match code {
             "account_not_authorized" => Some(("caller_not_allowed", "permission")),
-            "auth_required" => Some(("login_needed", "sign_in")),
             "account_quota_unknown" => Some(("quota_unknown", "connection")),
             "admission_conflict" => Some(("admission_conflict", "defect")),
             "pin_generation_conflict" => Some(("account_choice_changed", "wait")),
@@ -1148,7 +1147,7 @@ async fn policy_excluded_is_not_authorized_on_both_entrypoints() {
         crate::causes::common::tests::paired(
             "account-policy",
             refused.1,
-            json!([{"code":"caller_not_allowed","group":"permission"}]),
+            json!([{"code":"account_unavailable","group":"other"}]),
             false,
         ),
     );

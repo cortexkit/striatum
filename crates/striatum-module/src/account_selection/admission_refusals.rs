@@ -462,7 +462,7 @@ pub(super) fn route_fence_refusal(
         "exclusions": exclusions,
         "reset_at_ms": until,
     });
-    if let Some(window) = classes.and_then(|classes| {
+    let window = classes.and_then(|classes| {
         limit_window::earliest(
             fenced
                 .iter()
@@ -483,23 +483,7 @@ pub(super) fn route_fence_refusal(
                     )
                 }),
         )
-    }) {
-        detail["limit_window"] = json!(window);
-        // The fence's deadline is a recheck, even when a quota window is known.
-        let cause = if window == "credit" {
-            crate::causes::selection::for_provider(
-                &crate::causes::accounts::CREDIT_EXHAUSTED,
-                Some(&params.provider),
-            )
-        } else {
-            crate::causes::selection::quota_exhausted(
-                Some(&params.provider),
-                None,
-                now.max(0) as u64,
-            )
-        };
-        detail = crate::causes::accounts::detail(detail, cause);
-    }
+    });
     let unoffered: Vec<_> = roster
         .roster
         .iter()
@@ -519,7 +503,7 @@ pub(super) fn route_fence_refusal(
             "count": unoffered.len(), "credential_ids": credentials,
         });
     }
-    Some(OpReply::typed(
+    let reply = OpReply::typed(
         "account_pool_exhausted",
         format!(
             "a failed report closed {}/{} on every account this request may use until {}",
@@ -528,6 +512,12 @@ pub(super) fn route_fence_refusal(
             rfc3339(until)
         ),
         detail,
+    );
+    Some(limit_window::pool_reply(
+        reply,
+        window,
+        &params.provider,
+        now,
     ))
 }
 
@@ -652,6 +642,35 @@ fn empty_roster_refusal_scoped(
             detail,
         ))
     };
+    // A login may be missing, or the last list from the vault may be too
+    // old to use. Only a current list justifies sign-in advice.
+    let missing_login = |empty_class: bool, exclusions: &[Value]| {
+        use crate::causes::{self, accounts, common};
+        let mut reply = untimed(
+            "auth_required",
+            format!("routing selects no accounts for provider `{provider}`"),
+            exclusions,
+        )?;
+        if let Ok(at) = u64::try_from(now) {
+            if classes.credentials.can_confirm_missing_login(at) {
+                let definition = if empty_class
+                    && params.is_some_and(|p| !p.moves_a_run())
+                    && classes.credentials.confirmed_empty_model_listing(at)
+                {
+                    &common::LOGINS_MISSING
+                } else {
+                    &accounts::LOGIN_NEEDED
+                };
+                if let OpReply::Error { detail, .. } = &mut reply {
+                    *detail = causes::attach_to_detail(
+                        detail.take(),
+                        common::single(definition).as_ref(),
+                    );
+                }
+            }
+        }
+        Some(reply)
+    };
     let fact = classes.fact_for(provider, model);
     let route_class = fact.map(|fact| classes.class(fact, priced));
     let paid_rows = if params.is_some_and(|params| params.model_decision_id.is_none())
@@ -766,33 +785,12 @@ fn empty_roster_refusal_scoped(
             ));
         }
         checking("missing_model_credentials");
-        return untimed(
-            "auth_required",
-            format!("routing selects no accounts for provider `{provider}`"),
-            &exclusions,
-        );
+        return missing_login(false, &exclusions);
     }
     let rows = class_rows;
     if rows.is_empty() {
         checking("missing_class_credentials");
-        let mut reply = untimed(
-            "auth_required",
-            format!("routing selects no accounts for provider `{provider}`"),
-            &exclusions,
-        );
-        if params.is_some_and(|params| !params.moves_a_run())
-            && u64::try_from(now)
-                .is_ok_and(|at| classes.credentials.confirmed_empty_model_listing(at))
-        {
-            use crate::causes::{self, common};
-            if let Some(OpReply::Error { detail, .. }) = &mut reply {
-                *detail = causes::attach_to_detail(
-                    detail.take(),
-                    common::single(&common::LOGINS_MISSING).as_ref(),
-                );
-            }
-        }
-        return reply;
+        return missing_login(true, &exclusions);
     }
     let rows: Vec<_> = rows
         .into_iter()
@@ -1019,11 +1017,22 @@ fn empty_roster_refusal_scoped(
         return Some(refusal);
     }
     checking("account_policy_filter");
-    untimed(
+    let mut reply = untimed(
         "account_not_authorized",
         format!("routing selects no accounts for provider `{provider}`"),
         &exclusions,
-    )
+    )?;
+    // The runner may request an account, but none fits this request (for
+    // example, a provider may have refused inputs of this size). The public
+    // error code alone would wrongly blame the runner's permissions.
+    if let OpReply::Error { detail, .. } = &mut reply {
+        use crate::causes::{self, accounts};
+        *detail = causes::attach_to_detail(
+            detail.take(),
+            causes::common::single(&accounts::ACCOUNT_UNAVAILABLE).as_ref(),
+        );
+    }
+    Some(reply)
 }
 
 /// When the first of the accounts that a decision excluded is worth asking for

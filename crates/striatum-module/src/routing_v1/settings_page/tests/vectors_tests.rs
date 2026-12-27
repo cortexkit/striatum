@@ -90,6 +90,13 @@ async fn paid_choice_samples() -> BTreeMap<String, Value> {
         Some("no_route"),
     )
     .await;
+    let reply = &mut cases.get_mut("refused-job").unwrap()["reply"];
+    *reply = crate::causes::common::tests::paired(
+        "refused-job",
+        reply.take(),
+        json!([{"code":"paid_use_not_allowed","group":"permission","values":{"provider":{"id":NOVA}}}]),
+        false,
+    );
     for (name, on) in [("after-yes", true), ("after-no", false)] {
         let click = click(&open, answer(NOVA, on));
         let answered = sample(&mut cases, name, &person, OP, click, None).await;
