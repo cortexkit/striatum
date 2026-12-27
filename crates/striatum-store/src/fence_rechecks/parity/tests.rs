@@ -2,6 +2,7 @@
 //! is separate from this adapter-versus-reference comparison driver.
 
 use super::*;
+use std::collections::BTreeSet;
 
 #[path = "functions/tests.rs"]
 mod functions;
@@ -56,6 +57,25 @@ impl SqliteRouteStateStore {
     /// Compare reference SQL and the actual adapter in one read snapshot.
     /// The reference reader never calls the adapter whose output is checked.
     pub fn block_parity(&self, now: i64) -> RouteStateResult<BlockParity> {
+        self.block_parity_with_domain(now, None)
+    }
+
+    /// Also test coordinates preserved from an older fixture schema, even if
+    /// those coordinates can no longer be derived from its native rows.
+    pub fn block_parity_for_domain_for_test(
+        &self,
+        now: i64,
+        times: &BTreeSet<i64>,
+        identities: &[[String; 4]],
+    ) -> RouteStateResult<BlockParity> {
+        self.block_parity_with_domain(now, Some((times, identities)))
+    }
+
+    fn block_parity_with_domain(
+        &self,
+        now: i64,
+        domain: Option<(&BTreeSet<i64>, &[[String; 4]])>,
+    ) -> RouteStateResult<BlockParity> {
         self.store.with_read(|conn| {
             let current=native(conn)?;
             let started=std::time::Instant::now();
@@ -89,33 +109,100 @@ impl SqliteRouteStateStore {
                     }
                 }
             }
-            compare_block_functions(conn,now,&expected,&loaded.blocks,&mut report)?;
+            if let Some((times, identities)) = domain {
+                functions::compare_domain(times, identities, &expected, &loaded.blocks, &mut report);
+            } else {
+                compare_block_functions(conn,now,&expected,&loaded.blocks,&mut report)?;
+            }
             Ok(report)
         }).map_err(err)
     }
 }
 
+fn fixture_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden=0 ORDER BY cid")?
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
 impl SqliteRouteStateStore {
-    /// Copy a migrated synthetic fixture through one captured command. Preserve
-    /// its logical keys and columns, but allocate destination rowids because
-    /// this destination may already contain the benchmark's unrelated rows.
+    /// Upgrade a separate copy of the active fixture. The opener rejects old
+    /// stores with rows in tables now kept in the history database. Empty only
+    /// those tables on the copy, leaving the archived fixture intact.
+    pub fn open_active_block_fixture_for_test(
+        &self,
+        descriptor: &crate::StorageDescriptor,
+    ) -> RouteStateResult<Self> {
+        let crate::StorageBackend::Sqlite { path } = &descriptor.backend else {
+            return Err(err("an active block fixture needs a SQLite file"));
+        };
+        let original = self.with_writer_for_test(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                assert_eq!(row.get::<_, i64>(0)?, 0, "checkpoint the archived fixture");
+                Ok(())
+            })?;
+            Ok(conn.path().expect("an on-disk fixture").to_owned())
+        })?;
+        {
+            let mut input = std::fs::File::open(&original).map_err(err)?;
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(err)?;
+            std::io::copy(&mut input, &mut output).map_err(err)?;
+        }
+        let copy = Connection::open(path).map_err(err)?;
+        while let Some(table) = crate::history::pair::moved_table_with_rows(&copy).map_err(err)? {
+            copy.execute(&format!("DELETE FROM {table}"), [])
+                .map_err(err)?;
+        }
+        copy.execute("ATTACH DATABASE ?1 AS original", [&original])
+            .map_err(err)?;
+        for table in crate::block_state::BLOCK_TABLES {
+            let exists: bool = copy.query_row(
+                "SELECT EXISTS(SELECT 1 FROM original.sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            ).map_err(err)?;
+            if !exists {
+                continue;
+            }
+            for (left, right) in [("main", "original"), ("original", "main")] {
+                let same: bool = copy
+                    .query_row(
+                        &format!(
+                            "SELECT NOT EXISTS(SELECT rowid,* FROM {left}.{table}
+                         EXCEPT SELECT rowid,* FROM {right}.{table})"
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                assert!(
+                    same,
+                    "active fixture rows changed in {table} before upgrade"
+                );
+            }
+        }
+        drop(copy);
+        Self::open(descriptor)
+    }
+
+    /// Copy a fixture on the destination schema through a maintenance command
+    /// so the destination's in-memory state sees the new rows. SQLite recomputes
+    /// generated keys and allocates rowids beside the benchmark's unrelated rows.
     pub fn import_native_block_fixture_for_test(&self, source: &Self) -> RouteStateResult<()> {
         let tables = source
             .store
             .with_read(|conn| {
                 let mut tables = Vec::new();
                 for table in crate::block_state::BLOCK_TABLES {
-                    let columns = conn
-                        .prepare(
-                            "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden=0 ORDER BY cid",
-                        )?
-                        .query_map([table], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    // A source opened at an older version lacks tables added
-                    // later; it has no rows of theirs to import.
-                    if columns.is_empty() {
-                        continue;
-                    }
+                    let columns = fixture_columns(conn, table)?;
+                    assert!(
+                        !columns.is_empty(),
+                        "fixture is missing native table {table}"
+                    );
                     let mut statement = conn.prepare(&format!(
                         "SELECT {} FROM {table} ORDER BY rowid",
                         columns.join(",")
@@ -134,6 +221,11 @@ impl SqliteRouteStateStore {
             .map_err(err)?;
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
             for (table, columns, rows) in &tables {
+                if *columns != fixture_columns(tx.conn, table).map_err(err)? {
+                    return Err(err(format!(
+                        "fixture and destination must share the writable columns of {table}"
+                    )));
+                }
                 let params = (1..=columns.len())
                     .map(|index| format!("?{index}"))
                     .collect::<Vec<_>>()

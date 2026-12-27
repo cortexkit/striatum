@@ -1,5 +1,5 @@
 use super::super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn request_groups<K: Eq>(
@@ -19,8 +19,6 @@ fn request_groups<K: Eq>(
     groups
 }
 
-/// Evaluate every identity/time/flag combination. Each worker reads
-/// the same immutable SQL inputs and owns its counts and mismatch messages.
 pub(in crate::fence_rechecks) fn compare(
     conn: &Connection,
     now: i64,
@@ -28,9 +26,22 @@ pub(in crate::fence_rechecks) fn compare(
     blocks: &[Block],
     report: &mut BlockParity,
 ) -> rusqlite::Result<()> {
-    use striatum_core::blocks::{self, Target};
     let identities = parity_identities(conn)?;
     let times = parity_times(conn, now)?;
+    compare_domain(&times, &identities, rows, blocks, report);
+    Ok(())
+}
+
+/// Evaluate every identity/time/flag combination. Each worker reads
+/// the same immutable SQL inputs and owns its counts and mismatch messages.
+pub(super) fn compare_domain(
+    times: &BTreeSet<i64>,
+    identities: &[[String; 4]],
+    rows: &BTreeMap<(String, String), FenceRecheck>,
+    blocks: &[Block],
+    report: &mut BlockParity,
+) {
+    use striatum_core::blocks::{self, Target};
     report.identities = identities.len();
     report.combinations_per_identity = times.len() * 16 * 3 * 2 * 2;
     let pairs: Vec<_> = blocks
@@ -53,8 +64,6 @@ pub(in crate::fence_rechecks) fn compare(
     let results = std::thread::scope(|scope| {
         let mut threads = Vec::new();
         for _ in 0..workers {
-            let identities = &identities;
-            let times = &times;
             let pairs = &pairs;
             let request_groups = &request_groups;
             let next = &next;
@@ -121,5 +130,4 @@ pub(in crate::fence_rechecks) fn compare(
         report.identities as u64 * report.combinations_per_identity as u64 * pairs.len() as u64 * 3,
         "each identity, request combination and matched origin must be compared"
     );
-    Ok(())
 }
