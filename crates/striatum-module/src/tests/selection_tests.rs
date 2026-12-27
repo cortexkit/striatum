@@ -273,7 +273,8 @@ fn prepared_inputs_price_and_reserve_every_candidate_on_the_held_configuration()
 
     let quota = Arc::new(Mutex::new(QuotaCache::default()));
     let judged = |config: &config_overrides::LiveConfig| {
-        let prepared = prepare_selection_inputs(&quota, &store, config).unwrap();
+        let prepared =
+            prepare_selection_inputs(&quota, &store, config, None, &Default::default()).unwrap();
         let a = prepared
             .facts
             .iter()
@@ -336,6 +337,8 @@ fn prepare_selection_inputs_preserves_the_catalog_observed_speed_overlay() {
         &Arc::new(Mutex::new(QuotaCache::default())),
         &store,
         &config_overrides::LiveConfig::default(),
+        None,
+        &Default::default(),
     )
     .unwrap();
     let actual = prepared

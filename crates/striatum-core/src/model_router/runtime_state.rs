@@ -100,6 +100,15 @@ fn route_state_mut<'a>(
 /// Resolve only undecodable rows, against the unfiltered serving facts. A
 /// corroborated pair already filed by the store never takes this path.
 pub fn resolve_legacy_route_states(snapshot: &mut ModelRouteStateSnapshot, facts: &[ModelFact]) {
+    resolve_legacy_route_ids(snapshot, facts.iter().map(ModelFact::route_id));
+}
+
+/// A serving route can be declared by an engine without a row in the chat
+/// catalog. Accept both sources without traversing either for ordinary stores.
+pub fn resolve_legacy_route_ids<'a>(
+    snapshot: &mut ModelRouteStateSnapshot,
+    routes: impl Iterator<Item = RouteId<&'a str>>,
+) {
     if snapshot.legacy_routes.is_empty() {
         return;
     }
@@ -121,11 +130,12 @@ pub fn resolve_legacy_route_states(snapshot: &mut ModelRouteStateSnapshot, facts
             (key.as_str(), (corroborated, Evidence::default()))
         })
         .collect();
-    for fact in facts {
-        let route = fact.route_id();
+    for route in routes {
         if let Some((corroborated, matches)) = evidence.get_mut(route.legacy_route_key().as_str()) {
-            if matches.first.is_some() {
-                matches.several = true;
+            if let Some(first) = matches.first {
+                // Several modules can declare the same model. Only distinct
+                // readings of the stored bytes make its identity ambiguous.
+                matches.several |= first != route;
             } else {
                 matches.first = Some(route);
             }

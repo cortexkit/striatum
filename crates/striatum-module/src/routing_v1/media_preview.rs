@@ -75,12 +75,17 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
     // Capture account state and catalogue once before reading preview rows.
     let accounts =
         Arc::new(crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?);
+    let joined = {
+        let credentials = credentials.lock().map_err(store_refusal)?;
+        super::super::consumers::media_routes(&credentials)
+    };
     let inputs = Arc::new(
-        crate::select::prepare_selection_inputs_for_sweep(
+        crate::select::prepare_selection_inputs(
             &quota,
             deps.store,
             &config,
             Some(&accounts),
+            &joined,
         )
         .map_err(store_refusal)?,
     );
@@ -91,10 +96,6 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
         &inputs.catalog_snapshot.facts,
         engines::now(deps) as i64,
     )?;
-    let joined = {
-        let credentials = credentials.lock().map_err(store_refusal)?;
-        super::super::consumers::media_routes(&credentials)
-    };
     let identities: Vec<_> = joined
         .by_kind
         .get(request.kind.as_str())

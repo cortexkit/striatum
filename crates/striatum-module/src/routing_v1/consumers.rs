@@ -61,15 +61,30 @@ pub(super) struct MediaKind {
 }
 
 #[derive(Default)]
-pub(super) struct MediaRoutes {
-    pub by_kind: BTreeMap<String, MediaKind>,
-    pub issues: Vec<String>,
+pub(crate) struct MediaRoutes {
+    pub(super) by_kind: BTreeMap<String, MediaKind>,
+    pub(super) issues: Vec<String>,
     /// Modules that accept a word list even when the local engine cannot use it.
-    pub takes_words_locally: BTreeSet<String>,
+    pub(super) takes_words_locally: BTreeSet<String>,
     catalog_targets: BTreeMap<String, String>,
 }
 
 impl MediaRoutes {
+    /// Include every serving name, even when only the provider it borrows
+    /// prices from is present in the catalog. Request filters apply later.
+    pub(crate) fn route_ids(&self) -> impl Iterator<Item = striatum_core::RouteId<&str>> {
+        self.by_kind
+            .values()
+            .flat_map(|kind| &kind.routes)
+            .map(|route| {
+                striatum_core::RouteId::from_parts(
+                    route.engine.provider.as_str(),
+                    route.engine.model.as_str(),
+                    None,
+                )
+            })
+    }
+
     pub(super) fn catalog_provider<'a>(&'a self, provider: &'a str) -> &'a str {
         striatum_core::score_alias::alias_target(&self.catalog_targets, provider)
             .unwrap_or(provider)

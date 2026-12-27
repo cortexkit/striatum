@@ -342,14 +342,6 @@ fn select_request(
         )?;
     }
     let now = now(deps);
-    let inputs = if let Some(view) = evaluation.as_ref() {
-        view.inputs.clone()
-    } else {
-        std::sync::Arc::new(
-            crate::prepare_selection_inputs(deps.quota_cache, deps.store, &config)
-                .map_err(store_refusal)?,
-        )
-    };
     let mut candidates: Vec<EngineCandidate<EvalScore, FactNumber>> = Vec::new();
     let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
     let catalog = credentials.catalog_snapshot.clone();
@@ -361,6 +353,14 @@ fn select_request(
     #[cfg(test)]
     let media_facts = credentials.engine_test_facts.clone();
     drop(credentials);
+    let inputs = if let Some(view) = evaluation.as_ref() {
+        view.inputs.clone()
+    } else {
+        std::sync::Arc::new(
+            crate::prepare_selection_inputs(deps.quota_cache, deps.store, &config, None, &joined)
+                .map_err(store_refusal)?,
+        )
+    };
     if media.is_some() {
         for route in joined
             .by_kind

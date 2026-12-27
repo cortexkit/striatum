@@ -176,7 +176,9 @@ async fn media_snapshot_fence_is_exact_for_choices_and_pins() {
     let (frame, baseline) = route.call("route.select", &pin).await;
     assert_eq!(frame, FrameType::Response, "{baseline}");
 
-    for capacity in [BASE, EFFORT_CAPACITY] {
+    // Older reports could name just the provider as capacity. The declared
+    // engine still identifies the model even without a chat catalog row.
+    for capacity in [BASE, EFFORT_CAPACITY, "fixture-provider"] {
         h.store()
             .update_route_state(
                 BASE,

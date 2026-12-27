@@ -269,15 +269,8 @@ pub(super) fn prepare_selection_inputs(
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
     config: &config_overrides::LiveConfig,
-) -> Result<PreparedSelectionInputs, StoreFailure> {
-    prepare_selection_inputs_for_sweep(quota_cache, store, config, None)
-}
-
-pub(super) fn prepare_selection_inputs_for_sweep(
-    quota_cache: &SharedQuotaCache,
-    store: &SharedStore,
-    config: &config_overrides::LiveConfig,
     sweep: Option<&account_selection::Sweep>,
+    engines: &crate::routing_v1::consumers::MediaRoutes,
 ) -> Result<PreparedSelectionInputs, StoreFailure> {
     let now = now_ms() as f64;
     let pricing = config.pricing();
@@ -329,7 +322,13 @@ pub(super) fn prepare_selection_inputs_for_sweep(
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
     // Engine selection and discovery do not use chat pricing. Bind legacy
     // restrictions before either path narrows the facts to one kind or pin.
-    striatum_core::model_router::resolve_legacy_route_states(&mut snapshot, &facts);
+    striatum_core::model_router::resolve_legacy_route_ids(
+        &mut snapshot,
+        facts
+            .iter()
+            .map(striatum_core::ModelFact::route_id)
+            .chain(engines.route_ids()),
+    );
     let quota_signal_json = quota_signal_json(
         &snapshot,
         &QuotaSignalView {

@@ -41,7 +41,10 @@ use crate::task_profile::{TaskProfile, TokenVector};
 mod admitted_keys;
 use admitted_keys::AdmittedKeys;
 mod runtime_state;
-pub use runtime_state::{resolve_legacy_route_states, LegacyRouteState, ModelRouteStateSnapshot};
+pub use runtime_state::{
+    resolve_legacy_route_ids, resolve_legacy_route_states, LegacyRouteState,
+    ModelRouteStateSnapshot,
+};
 
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection

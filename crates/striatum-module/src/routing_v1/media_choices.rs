@@ -78,11 +78,12 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
 
     let now = engines::now(deps);
     let sweep = crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
-    let inputs = crate::select::prepare_selection_inputs_for_sweep(
+    let inputs = crate::select::prepare_selection_inputs(
         deps.quota_cache,
         deps.store,
         &config,
         Some(&sweep),
+        joined,
     )
     .map_err(store_refusal)?;
     let mut accounts = None;
