@@ -333,18 +333,32 @@ pub(super) struct ConnectionStore {
     metrics: Arc<WriterMetrics>,
 }
 
-// SQLite can run the rollback hook during close, after releasing the
-// metrics the hook needs. End the transaction while the writer is still
-// borrowed, before unwinding can poison its lock. Normal transaction guards
-// run first; a raw savepoint has no such guard.
-struct WriterCall<C: std::ops::Deref<Target = Connection>>(C);
-
-impl<C: std::ops::Deref<Target = Connection>> Drop for WriterCall<C> {
-    fn drop(&mut self) {
-        if std::thread::panicking() && !self.0.is_autocommit() {
-            let _ = self.0.execute_batch("ROLLBACK");
+// Tests copy account state into a bare in-memory connection. Match the
+// shared store's rule so a failed call cannot trap the next write in its savepoint.
+#[cfg(any(test, feature = "test-support"))]
+fn projected_write<T>(
+    connection: &Mutex<Connection>,
+    f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    struct Guard<'a> {
+        conn: &'a mut Connection,
+        rollback: bool,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if self.rollback && !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
         }
     }
+    let mut conn = connection.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = Guard {
+        rollback: conn.is_autocommit(),
+        conn: &mut conn,
+    };
+    let result = f(guard.conn);
+    guard.rollback &= result.is_err();
+    result
 }
 
 // SQLITE_IGNORE disables SQLite's whole-table delete shortcut, which would
@@ -494,8 +508,7 @@ impl ConnectionStore {
             self.metrics.queue_ns.fetch_add(queue, Ordering::Relaxed);
             let start = std::time::Instant::now();
             let commit_before = COMMIT_NS.with(|n| n.get());
-            let call = WriterCall(conn);
-            let result = f(call.0);
+            let result = f(conn);
             failed.set(sqlite_failure(&result));
             finish_commit_timing();
             let commit = COMMIT_NS.with(|n| n.get()) - commit_before;
@@ -523,10 +536,8 @@ impl ConnectionStore {
         let result = match &self.backend {
             Backend::Live(store) => store.with_conn(measured),
             #[cfg(any(test, feature = "test-support"))]
-            Backend::Projection(connection) => {
-                measured(&connection.lock().unwrap_or_else(|error| error.into_inner()))
-                    .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string()))
-            }
+            Backend::Projection(connection) => projected_write(connection, |conn| measured(conn))
+                .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string())),
         }
         .map_err(|error| ConnectionError::new(failed.take(), error));
         if let Err(error) = &result {
@@ -602,21 +613,16 @@ impl ConnectionStore {
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, ConnectionError> {
         let failed = std::cell::Cell::new(None);
-        let guarded = |conn: &mut Connection| {
-            let call = WriterCall(conn);
-            f(&mut *call.0)
-        };
         match &self.backend {
             Backend::Live(store) => store
                 .with_conn_mut(|conn| {
-                    let result = guarded(conn);
+                    let result = f(conn);
                     failed.set(sqlite_failure(&result));
                     result
                 })
                 .map_err(|error| ConnectionError::new(failed.take(), error)),
             Backend::Projection(conn) => {
-                guarded(&mut conn.lock().unwrap_or_else(|p| p.into_inner()))
-                    .map_err(ConnectionError::from_sqlite)
+                projected_write(conn, f).map_err(ConnectionError::from_sqlite)
             }
         }
     }
@@ -882,6 +888,60 @@ impl SqliteRouteStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_writer_does_not_capture_the_next_call() {
+        let scratch = cortexkit_test_support::ScratchDir::new("writer-error");
+        let descriptor = crate::dev_descriptor(
+            "writer-error",
+            scratch.path().join("store.db").to_string_lossy(),
+        );
+        let live = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let projection =
+            ConnectionStore::projection(Mutex::new(Connection::open_in_memory().unwrap()));
+        for writer in [&live.store, &projection] {
+            writer
+                .with_conn(|conn| conn.execute_batch("CREATE TABLE durable (n INTEGER)"))
+                .unwrap();
+            for mutable in [false, true] {
+                let before = rollbacks_on_this_thread();
+                let write = |conn: &Connection| {
+                    conn.execute_batch("SAVEPOINT interrupted; INSERT INTO durable VALUES (0)")?;
+                    Err::<(), _>(rusqlite::Error::InvalidQuery)
+                };
+                if mutable {
+                    writer.with_conn_mut(|conn| write(conn)).unwrap_err();
+                } else {
+                    writer.with_conn(write).unwrap_err();
+                }
+                assert_eq!(
+                    rollbacks_on_this_thread(),
+                    before + 1,
+                    "projection={}, mutable={mutable}",
+                    writer.is_projection()
+                );
+                writer
+                    .with_conn(|conn| {
+                        assert!(conn.is_autocommit());
+                        conn.execute_batch("INSERT INTO durable VALUES (1)")
+                    })
+                    .unwrap();
+            }
+            writer
+                .with_conn(|conn| {
+                    let (rows, total): (i64, i64) =
+                        conn.query_row("SELECT count(*),sum(n) FROM durable", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    assert_eq!((rows, total), (2, 2));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(live);
+        let reopened = SqliteRouteStateStore::open(&descriptor).unwrap();
+        assert_eq!(count(&reopened, "SELECT count(*) FROM durable"), 2);
+    }
 
     #[test]
     fn interrupted_writer_rolls_back_before_the_lock_is_released() {

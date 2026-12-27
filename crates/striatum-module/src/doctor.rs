@@ -286,27 +286,32 @@ fn pair_findings(
     Ok(())
 }
 
-/// What routing left behind when it couldn't use its history file. This only
-/// looks at file names, so it also works while routing runs.
+/// File names alone prove neither damage nor a successful replacement.
+/// Startup can stop after moving the old history file aside but before
+/// opening a new one.
 fn leftover_findings(findings: &mut Vec<Finding>, data: &Path) -> Result<(), CheckError> {
     let leftovers = history_leftovers(&data.join("store.db")).map_err(|_| CheckError)?;
     if leftovers.check_due {
-        findings.push(with_explanations(finding(
-            "history.check_due",
-            Severity::Info,
-            "AI Model Routing found damage in its history file. It works without the file and repairs this the next time it starts. Nothing has to be done.",
-            vec![path_evidence(
-                "path",
-                PathCategory::Data,
-                &data.join("history.db"),
-            )?],
-        ), local_cause(&explanation::HISTORY_CHECK_DUE, []), None));
+        findings.push(with_explanations(
+            finding(
+                "history.check_due",
+                Severity::Info,
+                "AI Model Routing will check its history file the next time it starts.",
+                vec![path_evidence(
+                    "path",
+                    PathCategory::Data,
+                    &data.join("history.db"),
+                )?],
+            ),
+            local_cause(&explanation::HISTORY_CHECK_DUE, []),
+            None,
+        ));
     }
     if let Some(copy) = leftovers.set_aside {
         findings.push(with_explanations(finding(
             "history.set_aside",
             Severity::Info,
-            "AI Model Routing couldn't use an old history file, kept it under a new name and started an empty one. Nothing has to be done. You can delete the old file.",
+            "AI Model Routing found a separate history file. Keep it. This check cannot confirm that a new history file is in use.",
             vec![path_evidence("path", PathCategory::Data, &copy)?],
         ), local_cause(&explanation::HISTORY_COPY_FOUND, []), None));
     }

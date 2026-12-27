@@ -93,6 +93,10 @@ struct World {
 
 impl World {
     async fn new(label: &str) -> Self {
+        Self::with_trace(label, Default::default()).await
+    }
+
+    async fn with_trace(label: &str, trace: striatum_store::writer_entry_trace::Trace) -> Self {
         let subject = KitSubject {
             observe_blocks: Mutex::new(false),
             media: Mutex::new(Default::default()),
@@ -156,7 +160,6 @@ impl World {
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
         let coordination = harness.bind(reserved("prefrontal"), None).await;
         let store = harness.store();
-        let trace = striatum_store::writer_entry_trace::Trace::default();
         let trace_install = trace.install();
         let bridge_loads =
             crate::account_state::initialize_counted_at(&store, START as i64).unwrap();
@@ -767,8 +770,10 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // group runs 14 times and each time also stores or clears the mark that
         // the model catalog was withdrawn, adding 14 comparisons. Selecting a
         // run before delivering an older route wall adds one comparison in
-        // each of the 12 outside-state worlds.
-        assert_eq!((seeds, groups, states), (6, 264, 6_527));
+        // each of the 12 outside-state worlds. The separate completion check
+        // adds seven states per seed: initial, select, admit and two pairs of
+        // a delayed wall and a completion report.
+        assert_eq!((seeds, groups, states), (6, 264, 6_569));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };
@@ -792,6 +797,7 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         world.credential_witnesses(seed).await;
         world.shared_key_witnesses(seed).await;
         world.report_class_witnesses(seed).await;
+        world.completion_replay_witness(seed).await;
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);
         world.assert_semantic_coverage();

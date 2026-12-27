@@ -103,8 +103,8 @@ pub(super) fn record_cooldown_update(
 /// that capacity. A capacity that is not the route's own would therefore move the
 /// route's walls and pressure onto another model. Routing builds both keys with
 /// `make_route_key` and `make_capacity_key`, so a route's capacity is the route
-/// key itself or a prefix of it that ends at a `/`. Provider-wide writes are
-/// checked by the store, which requires both keys to name the same provider.
+/// key itself or a prefix of it that ends at a `/`. A provider-wide report
+/// only needs matching providers, unless it actually names a login to pause.
 /// Quota pressure is a 0..=1 score that selection adds to a route's cost, so a
 /// value outside that range is refused rather than stored.
 fn record_cooldown_params_error(params: &RecordCooldownParams) -> Option<String> {
@@ -115,7 +115,13 @@ fn record_cooldown_params_error(params: &RecordCooldownParams) -> Option<String>
             ));
         }
     }
-    if !params.provider_wide {
+    if params.provider_wide {
+        let provider = derive_provider_key(&params.route_key);
+        if provider.is_none() || provider != derive_provider_key(&params.capacity_key) {
+            return Some("provider cooldown route/provider keys do not match".into());
+        }
+    }
+    if !params.provider_wide || params.credential_id.is_some() {
         let capacity = params.capacity_key.as_str();
         let paired = !capacity.is_empty()
             && params

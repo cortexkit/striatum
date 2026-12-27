@@ -720,8 +720,13 @@ impl crate::AccountTx<'_> {
             let route_key = if !candidates.is_empty() || exact {
                 requested.to_owned()
             } else if let Some((base, variant)) = requested.rsplit_once(':') {
-                let key = format!("{base}/{variant}");
+                let Some(capacity) = CapacityId::from_legacy_key(base) else { return Ok(None); };
+                let target = RouteId::with_capacity(capacity, Some(variant));
+                let key = target.legacy_route_key();
                 candidates = clear_route_candidates(tx, &key, has_retirements)?;
+                // A model name may contain a slash. Match the parsed model
+                // and variant, not another route with the same spelling.
+                candidates.retain(|id| id.as_view() == target);
                 if candidates.is_empty() { return Ok(None); }
                 key
             } else { return Ok(None); };
@@ -1038,11 +1043,10 @@ impl crate::AccountTx<'_> {
                 // row, inheritance row, and existing-route fanout therefore
                 // commit together or roll back together.
                 let tx = c;
-                let identity = direct_route_identity(tx, route_key, capacity_key)?;
-                let Some(route) = identity.typed().filter(|route| route.capacity().provider() == provider_key) else {
+                if derive_provider_key(route_key) != Some(provider_key.as_str())
+                    || derive_provider_key(capacity_key) != Some(provider_key.as_str()) {
                     return self.update_route_state_for_identity(tx, route_key, capacity_key, &RouteIdentity::Spelling(route_key.to_owned()), update, observed_at);
-                };
-                let capacity_key = route.capacity().legacy_capacity_key();
+                }
                 let new_wall=update.cooldown_until.is_some() || update.quota_exhausted_until.is_some();
                 // Read only to decide this writer's own write of the row (see `route_write_read`).
                 let prior_at:Option<i64>=tx.query_row(ROUTE_READ_PROVIDER_PRIOR_OBSERVED,[&provider_key],|row|row.get(0)).optional()?.flatten();
@@ -1107,19 +1111,29 @@ impl crate::AccountTx<'_> {
                     params![provider_key,quota_pressure,last_error,last_error_at,updated_at],
                 )?;
 
-                // A direct cooldown signal can name a route that is not in the
-                // catalog yet. Materialize it from the just-merged provider row
-                // before the fanout, so it cannot miss this write.
-                let inserted=tx.execute(
-                    "INSERT OR IGNORE INTO model_route_state (
-                       route_key,capacity_key,provider_id,model_id,variant,quota_pressure,
-                       latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,0,0,?7,?8,?9,?10)",
-                    params![route_key,capacity_key,provider_key,route.capacity().model(),route.variant(),quota_pressure,last_error,last_error_at,updated_at,prior_at],
-                )?;
-
-                if inserted>0 {inherited.push(InheritedRouteState {identity,wall_observed_at:prior_at,
-                    last_error:last_error.clone(),last_error_at,wall_class:wall_class.map(|class|class.as_str().to_owned()),wall_unscoped:existing.wall_unscoped});}
+                // A provider-wide report can name the provider correctly without
+                // identifying one model. Only create a new route if both keys
+                // also agree on its capacity. Existing routes inherit either way.
+                let identity = RouteIdentity::from_pair(route_key, capacity_key);
+                if let Some(route) = identity.typed().filter(|route| route.capacity().provider() == provider_key) {
+                    let inserted = tx.execute(
+                        "INSERT OR IGNORE INTO model_route_state (
+                           route_key,capacity_key,provider_id,model_id,variant,quota_pressure,
+                           latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,0,0,?7,?8,?9,?10)",
+                        params![route_key,capacity_key,provider_key,route.capacity().model(),route.variant(),quota_pressure,last_error,last_error_at,updated_at,prior_at],
+                    )?;
+                    if inserted > 0 {
+                        inherited.push(InheritedRouteState {
+                            identity: identity.to_owned_identity(),
+                            wall_observed_at: prior_at,
+                            last_error: last_error.clone(),
+                            last_error_at,
+                            wall_class: wall_class.map(|class| class.as_str().to_owned()),
+                            wall_unscoped: existing.wall_unscoped,
+                        });
+                    }
+                }
                 let unscoped=if new_wall {update.unscoped_wall} else {existing.wall_unscoped};
                 let wall_observed=if new_wall {Some(updated_at)} else {prior_at};
                 let source_at=wall_observed.or(last_error_at).unwrap_or(updated_at);

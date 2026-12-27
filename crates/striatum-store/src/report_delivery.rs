@@ -533,6 +533,10 @@ impl AccountTx<'_> {
         now: i64,
         decision: &str,
     ) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::report_delivery::heal_report_selected_route",
+        );
         if let Some(route) = RouteIdentity::selected_for_capacity(
             route_key,
             selected_provider,

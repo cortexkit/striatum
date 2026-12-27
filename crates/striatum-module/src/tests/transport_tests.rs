@@ -507,6 +507,38 @@ mod select_wire_error_reporting {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn provider_wide_evidence_requires_one_provider_but_not_one_model() {
+        for (capacity, accepted) in [("p", true), ("p/other", true), ("q/m", false), ("", false)] {
+            let rig = Rig::new("provider-wide-evidence");
+            let store = Arc::new(rig.open_store());
+            for provider in ["p", "q"] {
+                store
+                    .upsert_fact(&fact(provider, "sibling"), FactSource::Override)
+                    .unwrap();
+            }
+            let reply = record_cooldown(
+                &store,
+                json!({
+                    "routeKey": "p/m/high", "capacityKey": capacity,
+                    "providerWide": true, "cooldownUntil": 1.0e15, "quotaPressure": 0.6,
+                }),
+            )
+            .await;
+            if accepted {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                assert_eq!(stored_pressure(&rig, "p/sibling"), Some(Some(0.6)));
+                assert!(store.get_provider_cooldown("p").unwrap().is_some());
+            } else {
+                assert_eq!(error_body(&reply).code, "invalid_request");
+                assert!(store.get_provider_cooldown("p").unwrap().is_none());
+                assert_eq!(stored_pressure(&rig, "p/sibling").flatten(), None);
+            }
+            assert_eq!(stored_pressure(&rig, "q/sibling").flatten(), None);
+            assert!(store.get_provider_cooldown("q").unwrap().is_none());
+        }
+    }
+
     /// A route-scoped cooldown names its own capacity and a 0..=1 pressure;
     /// anything else is refused before it reaches the store.
     #[tokio::test]

@@ -790,9 +790,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.5.13"
+version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68cb9e8e731ad1ccd6c252487cd9aec25b1f31479d200903785469831cef2667"
+checksum = "dc41fac81f850ad79840676332f69b7c9b7219730d74b1c8db25e5c774e3e569"
 dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "striatum-module"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-nats",
  "async-trait",
