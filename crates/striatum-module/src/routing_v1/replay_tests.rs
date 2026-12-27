@@ -23,6 +23,8 @@ mod fusiform_media_wave;
 mod legacy_decode;
 #[path = "replay_tests/selection_identity_tests.rs"]
 mod selection_identity;
+#[path = "replay_tests/unresolved_outcome_tests.rs"]
+mod unresolved_outcome;
 pub(super) use effort_delta::cleared_catalog_fingerprint;
 
 const NOW: i64 = 1_800_000_000_000;

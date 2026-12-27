@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use cortexkit_test_support::ScratchDir;
@@ -12,27 +13,35 @@ use crate::config_overrides::LiveConfig;
 use crate::select::{price_selection_inputs_for_sweep, SelectionPolicySources};
 use crate::work_model_pin;
 
-const KEY: &str = "p/team/small";
-const COOLDOWN: f64 = (NOW + 4_000) as f64;
-const QUOTA: f64 = (NOW + 5_000) as f64;
+pub(super) const KEY: &str = "p/team/small";
+pub(super) const COOLDOWN: f64 = (NOW + 4_000) as f64;
+pub(super) const QUOTA: f64 = (NOW + 5_000) as f64;
 
-fn after_restart(
+pub(super) fn open_store(path: &Path) -> SqliteRouteStateStore {
+    let descriptor = dev_descriptor(crate::DEFAULT_MODULE_ID, path.to_string_lossy());
+    SqliteRouteStateStore::open(&descriptor).unwrap()
+}
+
+pub(super) fn after_restart(
     seed: impl FnOnce(&SqliteRouteStateStore),
-    mut check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
+    check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
 ) {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let scratch = ScratchDir::new("legacy-decode");
     let path = scratch.path().join("store.db");
-    let descriptor = dev_descriptor(crate::DEFAULT_MODULE_ID, path.to_string_lossy());
-    {
-        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        seed(&store);
-    }
-    let store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
+    seed(&open_store(&path));
+    check_restarted(&path, check);
+}
+
+pub(super) fn check_restarted(
+    path: &Path,
+    mut check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
+) {
+    let store = Arc::new(open_store(path));
     // A separate read-only connection detects writes by either reader, even if
     // the reader later restores the original values in a second transaction.
     let observer =
-        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     let data_version = || {
         observer
@@ -75,7 +84,7 @@ fn store_wall(store: &SqliteRouteStateStore, route_key: &str, capacity_key: &str
         .unwrap();
 }
 
-fn store_legacy_wall(store: &SqliteRouteStateStore, model_column: &'static str) {
+pub(super) fn store_legacy_wall(store: &SqliteRouteStateStore, model_column: &'static str) {
     store_wall(store, KEY, "p");
     // Existing stores can have guessed identity columns. The state should use
     // them as evidence only when the stored route key corroborates them.
@@ -90,7 +99,7 @@ fn store_legacy_wall(store: &SqliteRouteStateStore, model_column: &'static str) 
     assert_eq!(rows, 1);
 }
 
-fn price(
+pub(super) fn price(
     store: &crate::SharedStore,
     snapshot: &mut ModelRouteStateSnapshot,
     facts: &mut Vec<ModelFact>,
@@ -119,34 +128,41 @@ fn price(
     .unwrap();
 }
 
-fn pin(
-    name: &str,
+pub(super) fn selection_input(
     facts: &[ModelFact],
     snapshot: &ModelRouteStateSnapshot,
-) -> Result<SelectedModelRoute, work_model_pin::Refusal> {
+) -> striatum_core::SelectModelRouteInput<'static> {
     let mut available_models = RouteSet::default();
     for fact in facts {
         available_models.insert_row(fact.route_id());
     }
+    striatum_core::SelectModelRouteInput {
+        target_agent: "fixture-worker".into(),
+        target_is_head: false,
+        requirements: striatum_core::ModelRequirements { iq: 0.0, eq: 0.0 },
+        available_models,
+        facts: facts.to_vec(),
+        runtime_snapshot: Some(snapshot.clone()),
+        exclude_route_keys: vec![],
+        operator_exclude_keys: vec![],
+        computed_operator_exclusions: vec![],
+        required_capabilities: None,
+        is_subscription_route: None,
+        min_best_effort_adequacy: None,
+        prefer_prompt_cache: false,
+        providers_without_prompt_cache: Default::default(),
+        providers_without_cache_write_reports: Default::default(),
+    }
+}
+
+pub(super) fn pin(
+    name: &str,
+    facts: &[ModelFact],
+    snapshot: &ModelRouteStateSnapshot,
+) -> Result<SelectedModelRoute, work_model_pin::Refusal> {
     work_model_pin::select(
         name,
-        striatum_core::SelectModelRouteInput {
-            target_agent: "fixture-worker".into(),
-            target_is_head: false,
-            requirements: striatum_core::ModelRequirements { iq: 0.0, eq: 0.0 },
-            available_models,
-            facts: facts.to_vec(),
-            runtime_snapshot: Some(snapshot.clone()),
-            exclude_route_keys: vec![],
-            operator_exclude_keys: vec![],
-            computed_operator_exclusions: vec![],
-            required_capabilities: None,
-            is_subscription_route: None,
-            min_best_effort_adequacy: None,
-            prefer_prompt_cache: false,
-            providers_without_prompt_cache: Default::default(),
-            providers_without_cache_write_reports: Default::default(),
-        },
+        selection_input(facts, snapshot),
         &Default::default(),
         None,
         None,
@@ -154,7 +170,7 @@ fn pin(
     )
 }
 
-fn assert_open(
+pub(super) fn assert_open(
     name: &str,
     route: RouteId<&str>,
     facts: &[ModelFact],
@@ -165,7 +181,7 @@ fn assert_open(
     assert_eq!(selected.route_id, route.to_owned_id());
 }
 
-fn assert_cooled(name: &str, facts: &[ModelFact], snapshot: &ModelRouteStateSnapshot) {
+pub(super) fn assert_cooled(name: &str, facts: &[ModelFact], snapshot: &ModelRouteStateSnapshot) {
     let refused = pin(name, facts, snapshot).expect_err("pin should hit the stored cooldown");
     assert_eq!(
         refused.code, "cooldown_active",
