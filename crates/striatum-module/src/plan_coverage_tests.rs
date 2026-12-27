@@ -108,13 +108,73 @@ fn whole_route_coverage_follows_the_serving_keys_and_the_marks() {
     let targets = BTreeMap::from([("fixture-alias".to_string(), "fixture-provider".to_string())]);
     let covered = key_plan_covered_routes(&credentials, &[fact, borrowed], &targets);
     assert_eq!(
-        covered,
+        covered
+            .exact()
+            .map(RouteId::legacy_route_key)
+            .collect::<HashSet<_>>(),
         HashSet::from(["fixture-provider/model".to_string()])
     );
 
-    let mut keys = HashSet::new();
+    let mut keys = RouteSet::default();
     extend_subscription_keys(&mut keys, &specs(&["-fixture-provider"]), &covered);
     assert!(keys.is_empty());
     extend_subscription_keys(&mut keys, &specs(&[]), &covered);
     assert_eq!(keys, covered);
+}
+
+#[test]
+fn availability_identity_plan_coverage_attaches_to_the_serving_route() {
+    let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+    credentials.apply_listing(
+        &cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "plan-coverage".into(),
+            credentials: vec![row("key", "apikey", ChargeBasis::SubscriptionIncluded)],
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+    let mut effort = crate::tests::fact("fixture-provider", "team");
+    effort.variant = Some("small".into());
+    let slash = crate::tests::fact("fixture-provider", "team/small");
+    for (mut covered, mut uncovered) in [(slash.clone(), effort.clone()), (effort, slash)] {
+        covered.auth_methods = Some(vec!["apikey".into()]);
+        uncovered.auth_methods = Some(vec!["oauth".into()]);
+        let rows = [covered, uncovered];
+        let plans = key_plan_covered_routes(&credentials, &rows, &BTreeMap::new());
+        assert!(crate::select_policy::subscription_covered(
+            false,
+            &plans,
+            rows[0].route_id()
+        ));
+        assert!(!crate::select_policy::subscription_covered(
+            false,
+            &plans,
+            rows[1].route_id()
+        ));
+    }
+}
+
+#[test]
+fn availability_identity_subscription_base_still_covers_a_negated_effort() {
+    let base = crate::tests::fact("p", "m");
+    let mut high = base.clone();
+    high.variant = Some("high".into());
+    let policy = striatum_core::launch_policy::CompiledRoutingPolicy::compile(
+        striatum_core::ModelRoutingPolicyInput {
+            subscription: vec!["p/m".into(), "-p/m/high".into()],
+            ..Default::default()
+        },
+    );
+    let covered = striatum_core::launch_policy::catalog_subscription_routes(
+        [base.route_id(), high.route_id()],
+        &policy,
+        &Default::default(),
+        &Default::default(),
+    );
+    assert!(!covered.contains_exact(high.route_id()));
+    assert!(crate::select_policy::subscription_covered(
+        false,
+        &covered,
+        high.route_id()
+    ));
 }

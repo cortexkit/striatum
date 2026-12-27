@@ -82,7 +82,7 @@ pub struct RoutePreview<'a> {
     input: SelectModelRouteInput<'a>,
     config: RoutingConfig,
     operator_group: Vec<String>,
-    availability_rejections: HashMap<String, String>,
+    availability_rejections: crate::AvailabilityRejections,
     allow_unscored_decisions: bool,
     admitted: Vec<PreviewRoute>,
     rejected: Vec<RejectedRoute>,
@@ -185,13 +185,13 @@ impl<'a> RoutePreview<'a> {
         input: SelectModelRouteInput<'a>,
         config: RoutingConfig,
         operator_group: &[String],
-        availability_rejections: &HashMap<String, String>,
+        availability_rejections: &crate::AvailabilityRejections,
         allow_unscored_decisions: bool,
         concurrency: &ConcurrencyAvailability,
     ) -> Self {
         let HardAdmission {
             admitted,
-            mut rejected,
+            rejected,
             top_routable,
             quality_scale,
         } = admit_without_demand(
@@ -208,6 +208,7 @@ impl<'a> RoutePreview<'a> {
             availability_rejections,
             allow_unscored_decisions,
         );
+        let mut rejected: Vec<_> = rejected.into_iter().map(|(_, row)| row).collect();
         let mut grades = Vec::new();
         let mut kept = Vec::new();
         for (route, runtime) in admitted {
@@ -440,6 +441,7 @@ impl<'a> RoutePreview<'a> {
         Ok(PreviewPick {
             selected: SelectedModelRoute {
                 model: selected_model(&chosen.route.fact),
+                route_id: chosen.route.id().clone(),
                 route_key: chosen.route.id().legacy_route_key(),
                 capacity_key: chosen.route.id().capacity().legacy_capacity_key(),
                 score: SelectedRouteScore {
@@ -480,7 +482,7 @@ impl<'a> RoutePreview<'a> {
         keys: impl Iterator<Item = &'k str>,
         concurrency: &ConcurrencyAvailability,
     ) -> AloneCandidates {
-        let admit = |facts: &[ModelFact], available: &HashSet<String>| {
+        let admit = |facts: &[ModelFact], available: &crate::RouteSet| {
             admit_without_demand(
                 facts,
                 self.input.runtime_snapshot.as_ref(),
@@ -498,7 +500,7 @@ impl<'a> RoutePreview<'a> {
         };
         // Routes known to be reachable raise the bar even when they cannot be
         // offered, so they count for every candidate.
-        let reachable = admit(&self.input.facts, &HashSet::new()).top_routable;
+        let reachable = admit(&self.input.facts, &crate::RouteSet::default()).top_routable;
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, fact) in self.input.facts.iter().enumerate() {
             let route = fact.route_id();
@@ -522,7 +524,8 @@ impl<'a> RoutePreview<'a> {
                 .flatten()
                 .map(|&idx| self.input.facts[idx].clone())
                 .collect();
-            let admission = admit(&facts, &HashSet::from([key.to_owned()]));
+            let available = facts.iter().map(ModelFact::route_id).collect();
+            let admission = admit(&facts, &available);
             let mut top_routable = admission.top_routable;
             top_routable.elo = top_routable.elo.max(reachable.elo);
             top_routable.eq = top_routable.eq.max(reachable.eq);

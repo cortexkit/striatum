@@ -880,7 +880,7 @@ pub(super) struct Field {
     pausing: HashSet<String>,
     stored_ids: HashMap<String, String>,
     /// Routes that cost nothing.
-    free: HashSet<String>,
+    free: HashSet<striatum_core::RouteId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,7 +949,7 @@ fn field(
         &registry,
         &runners,
         policy.runner.as_deref(),
-        |runner, route, capacity| registry.runs(runner, route, capacity),
+        |runner, route| registry.runs(runner, route),
     );
     if let Some(classes) = priced.classes.as_mut().filter(|_| dry.is_none()) {
         let without_logins =
@@ -981,9 +981,10 @@ fn field(
             metered,
         );
         let credentialed = || {
-            facts
-                .iter()
-                .filter(|fact| keyless.is_empty() || !keyless.contains(&fact_route_key(fact)))
+            facts.iter().filter(|fact| {
+                !keyless
+                    .contains(&fact.route_id() as &dyn striatum_core::model_identity::RouteLookup)
+            })
         };
         classes.apply_eligibility(&mut snapshot, credentialed(), metered, false);
         // Asked of the logins that offer the service level chosen above. While
@@ -1008,6 +1009,10 @@ fn field(
         .filter(|id| !id.trim().is_empty())
         .collect();
     let mut rejected = Vec::new();
+    let available_capacities = request
+        .available_routes
+        .as_deref()
+        .map(super::select::route_keys::available_capacities);
     facts.retain(|fact| {
         // Keep withdrawn facts until core admission can count their rejection
         // before runner or capability shortfalls in the candidate funnel.
@@ -1016,7 +1021,6 @@ fn field(
         }
         let route = fact_route_keys(fact);
         let legacy_route = route.id.legacy_route_key();
-        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
         {
             rejected.push(PanelRejectedCandidate::new(legacy_route, reason));
@@ -1064,19 +1068,15 @@ fn field(
                 "model_duplicate",
                 "the canonical model is already represented by a standing seat",
             ))
-        } else if !request
-            .available_routes
+        } else if !available_capacities
             .as_ref()
-            .is_none_or(|routes| routes.contains(&legacy_capacity))
+            .is_none_or(|routes| routes.contains(route.id.capacity()))
         {
             Some((
                 "unavailable",
                 "route is not in the request's available_routes",
             ))
-        } else if !runners
-            .iter()
-            .any(|r| registry.runs(r, &legacy_route, &legacy_capacity))
-        {
+        } else if !runners.iter().any(|r| registry.runs(r, route.id)) {
             Some((
                 "unavailable",
                 "no eligible requested runner serves this route",
@@ -1275,28 +1275,31 @@ fn candidates_with_inputs(
         facts
             .iter()
             .filter(|f| {
-                let route = fact_route_key(f);
-                let key_covered = key_plan_covered.contains(&route);
+                let route = f.route_id();
+                let key_covered = key_plan_covered.contains_exact(route);
                 !config.route_allowed_on_plane(
                     &request.consumer,
-                    &route,
+                    &route.legacy_route_key(),
                     false,
-                    RouteCost::of(f, free.contains(&route)),
+                    RouteCost::of(
+                        f,
+                        free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+                    ),
                     key_covered,
                 )
             })
             .map(|f| fact_route_key(f)),
     );
-    let available: Vec<_> = facts.iter().map(|f| fact_route_key(f)).collect();
-    let resolved = striatum_core::launch_policy::resolve_compiled_routing_policy(
-        available.iter().cloned(),
+    let available = facts
+        .iter()
+        .map(striatum_core::ModelFact::route_id)
+        .collect();
+    let mut subscription = striatum_core::launch_policy::catalog_subscription_routes(
+        facts.iter().map(striatum_core::ModelFact::route_id),
         &operator_policy,
-        &Default::default(),
         &crate::provider_auth_types(None),
         &aliases,
-        true,
     );
-    let mut subscription: HashSet<_> = resolved.subscription_keys.into_iter().collect();
     crate::plan_coverage::extend_subscription_keys(
         &mut subscription,
         &operator_policy.subscription,
@@ -1454,21 +1457,20 @@ fn candidates_with_inputs(
                 .collect(),
             operator_exclude_keys: operator_exclude,
             required_capabilities: None,
-            available_models: available.into_iter().collect(),
+            available_models: available,
             availability_substrate: scoring::AvailabilitySubstrate::Broca,
             availability_label: crate::legacy_wire::availability_label(
                 scoring::AvailabilitySubstrate::Broca,
             )
             .to_owned(),
             is_subscription_route: Some(Box::new(|route| {
-                subscription.contains(&route.id().legacy_route_key())
-                    || subscription.contains(&route.id().capacity().legacy_capacity_key())
+                subscription.contains(route.id().as_view())
             })),
         },
         &outcome.routing_config,
         &panel_policy,
         &context,
-        &HashMap::new(),
+        &Default::default(),
     )
     .map_err(|e| Refusal::invalid_request("class", e.0))?;
     // The scorer groups unlabeled lineages as `other`; the public answer keeps
@@ -1715,7 +1717,10 @@ mod in_memory_tests {
             target_agent: "worker".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
-            available_models: facts.iter().map(fact_route_key).collect(),
+            available_models: facts
+                .iter()
+                .map(striatum_core::ModelFact::route_id)
+                .collect(),
             facts: facts.to_vec(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),

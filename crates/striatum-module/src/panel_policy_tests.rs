@@ -77,7 +77,7 @@ mod class_panel_policy {
                     panel_spec,
                     available_models: facts
                         .iter()
-                        .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
+                        .map(striatum_core::ModelFact::route_id)
                         .collect(),
                     facts,
                     runtime_snapshot: None,

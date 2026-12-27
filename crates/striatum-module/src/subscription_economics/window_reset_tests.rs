@@ -75,10 +75,7 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         target_agent: "prefrontal.mason".into(),
         target_is_head: false,
         requirements: striatum_core::model_facts::ModelRequirements { iq: 50.0, eq: 0.0 },
-        available_models: facts
-            .iter()
-            .map(|fact| fact.route_id().capacity().legacy_capacity_key())
-            .collect(),
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         facts,
         runtime_snapshot: Some(snapshot(economics, now, 20.0)),
         exclude_route_keys: Vec::new(),

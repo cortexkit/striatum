@@ -72,7 +72,7 @@ pub fn legacy_variant_after_capacity<'a>(
 // from a fact. Hash and equality must agree with the owned structural key.
 macro_rules! identity_lookup {
     ($identity:ident, $lookup:ident) => {
-        pub(crate) trait $lookup {
+        pub trait $lookup {
             fn view(&self) -> $identity<&str>;
         }
 

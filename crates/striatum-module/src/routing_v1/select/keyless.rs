@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use striatum_core::{fact_route_keys, ModelFact, ModelRouteStateSnapshot};
+use striatum_core::model_identity::RouteLookup;
+use striatum_core::{ModelFact, ModelRouteStateSnapshot, RouteId};
 
 use crate::config_policy::RunnerPolicy;
 use crate::routing_v1::runners::Registry;
@@ -19,17 +20,15 @@ pub(in crate::routing_v1) fn models_without_logins<'a>(
     let mut credentialed = HashSet::new();
     if registry.has_keyless_routes() {
         for fact in facts {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            let route = fact.route_id();
             for policy in policies
                 .iter()
-                .filter(|policy| registry.runs(*policy, &legacy_route, &legacy_capacity))
+                .filter(|policy| registry.runs(*policy, route))
             {
                 let model = (fact.provider_id.as_str(), fact.model_id.as_str());
                 if registry
                     .get(policy)
-                    .is_some_and(|runner| runner.keyless(&legacy_route, &legacy_capacity))
+                    .is_some_and(|runner| runner.keyless(route))
                 {
                     keyless.insert(model);
                 } else {
@@ -47,27 +46,19 @@ pub(in crate::routing_v1) fn routes(
     registry: &Registry,
     policies: &[RunnerPolicy],
     preferred: Option<&str>,
-    runs: impl Fn(&RunnerPolicy, &str, &str) -> bool,
-) -> HashSet<String> {
+    runs: impl Fn(&RunnerPolicy, RouteId<&str>) -> bool,
+) -> HashSet<RouteId> {
     if !registry.has_keyless_routes() {
         return HashSet::new();
     }
     facts
         .iter()
         .filter_map(|fact| {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
-            crate::select_policy::choose_runner(
-                policies,
-                preferred,
-                &legacy_route,
-                &legacy_capacity,
-                &runs,
-            )
-            .and_then(|policy| registry.get(policy))
-            .filter(|runner| runner.keyless(&legacy_route, &legacy_capacity))
-            .map(|_| legacy_route)
+            let route = fact.route_id();
+            crate::select_policy::choose_runner(policies, preferred, route, &runs)
+                .and_then(|policy| registry.get(policy))
+                .filter(|runner| runner.keyless(route))
+                .map(|_| route.to_owned_id())
         })
         .collect()
 }
@@ -78,7 +69,7 @@ pub(in crate::routing_v1) fn chat_routes(
     credentials: &crate::broca_credentials::BrocaCredentials,
     facts: &[ModelFact],
     now_ms: u64,
-) -> HashSet<String> {
+) -> HashSet<RouteId> {
     let policy = crate::config_policy::ConsumerPolicy::default();
     let registry = Registry::build_for_task(
         crate::routing_v1::runners::RunnerPolicies::for_consumer(config, &policy),
@@ -89,13 +80,13 @@ pub(in crate::routing_v1) fn chat_routes(
         &cortexkit_role_routing::select::Requirements::iq(0),
     );
     let runners = registry.task_policies();
-    routes(facts, &registry, &runners, None, |runner, route, model| {
-        registry.can_run(runner, route, model)
+    routes(facts, &registry, &runners, None, |runner, route| {
+        registry.can_run(runner, route)
     })
 }
 
 pub(in crate::routing_v1) fn clear_account_state(
-    routes: &HashSet<String>,
+    routes: &HashSet<RouteId>,
     facts: &mut [ModelFact],
     snapshot: &mut ModelRouteStateSnapshot,
 ) {
@@ -105,25 +96,28 @@ pub(in crate::routing_v1) fn clear_account_state(
     snapshot.keyless_routes = routes.clone();
     let shared: HashSet<_> = facts
         .iter()
-        .map(fact_route_keys)
-        .filter(|route| !routes.contains(&route.id.legacy_route_key()))
-        .map(|route| route.id.capacity().to_owned_id())
+        .map(ModelFact::route_id)
+        .filter(|route| !routes.contains(route as &dyn RouteLookup))
+        .map(|route| route.capacity().to_owned_id())
         .collect();
     for fact in facts {
-        let route = fact_route_keys(fact);
-        let legacy_route = route.id.legacy_route_key();
-        if !routes.contains(&legacy_route) {
+        let route = fact.route_id();
+        if !routes.contains(&route as &dyn RouteLookup) {
             continue;
         }
-        if let Some(state) = snapshot.route_state_mut(route.id) {
+        if let Some(state) = snapshot.route_state_mut(route) {
             state.clear_account_state();
         }
-        if shared.contains(&route.id.capacity().to_owned_id()) {
-            snapshot.keyless_mixed_routes.insert(legacy_route);
-        } else if let Some(state) = snapshot.capacity_state_mut(*route.id.capacity()) {
+        if shared.contains(route.capacity() as &dyn striatum_core::model_identity::CapacityLookup) {
+            snapshot.keyless_mixed_routes.insert(route.to_owned_id());
+        } else if let Some(state) = snapshot.capacity_state_mut(*route.capacity()) {
             state.clear_account_state();
         }
         fact.billing_plane = None;
         fact.subscription_multiplier = None;
     }
 }
+
+#[cfg(test)]
+#[path = "keyless_tests.rs"]
+mod tests;

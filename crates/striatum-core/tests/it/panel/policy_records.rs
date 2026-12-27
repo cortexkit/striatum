@@ -14,7 +14,7 @@ fn choose(
         &DEFAULT_ROUTING_CONFIG,
         &policy,
         context,
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap()
 }

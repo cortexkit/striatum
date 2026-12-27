@@ -60,7 +60,7 @@ fn evaluate(
         &config(quality_at_100),
         None,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         &RouteTaskProfiles::new(),
         Some(&mut evaluation),
     );

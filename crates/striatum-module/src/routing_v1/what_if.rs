@@ -14,7 +14,7 @@ use striatum_core::model_router::{
     RouteEvaluation, SelectedModelRoute, REASON_AFTER_PLANS, REASON_EXCLUDED_BY_OPERATOR,
 };
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
-use striatum_core::{make_route_key, ModelFact};
+use striatum_core::ModelFact;
 
 use super::{operator_config, select, store_refusal, Caller, Deps};
 use crate::config_overrides::{LiveConfig, RouteCost};
@@ -36,10 +36,14 @@ impl SweepEvidence {
         operator: &LiveConfig,
         consumer: &str,
         facts: &[ModelFact],
-        keyless: &HashSet<String>,
-        free: &HashSet<String>,
-        key_plan_covered: &HashSet<String>,
+        keyless: &HashSet<striatum_core::RouteId>,
+        free: &HashSet<striatum_core::RouteId>,
+        key_plan_covered: &striatum_core::RouteSet,
     ) {
+        let keyless: HashSet<_> = keyless
+            .iter()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .collect();
         for route in &mut self.scoring.adequate {
             if keyless.contains(&route.route) {
                 route.billing = RouteBilling::Free;
@@ -65,16 +69,21 @@ impl SweepEvidence {
             .iter()
             .enumerate()
             .map(|(index, fact)| {
-                let key =
-                    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
-                let cost = RouteCost::of(fact, free.contains(&key));
-                (key, (index, cost))
+                let route = fact.route_id();
+                let cost = RouteCost::of(
+                    fact,
+                    free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+                );
+                (
+                    route.legacy_route_key(),
+                    (index, cost, key_plan_covered.contains_exact(route)),
+                )
             })
             .collect();
         let source = |key| {
-            let (index, cost) = *by_route.get(key)?;
+            let (index, cost, covered) = *by_route.get(key)?;
             operator
-                .exclusion_setting(consumer, key, cost, key_plan_covered.contains(key))
+                .exclusion_setting(consumer, key, cost, covered)
                 .map(|setting| (index, setting))
         };
         for rejected in &self.scoring.excluded {

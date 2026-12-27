@@ -71,15 +71,15 @@ pub(crate) struct EffectiveRunner {
     #[serde(skip)]
     route_policy: Option<std::sync::Arc<CompiledSpecs>>,
     #[serde(skip)]
-    reachable_models: BTreeSet<String>,
+    reachable_models: std::collections::HashSet<striatum_core::CapacityId>,
     #[serde(skip)]
-    statically_reachable_models: BTreeSet<String>,
+    statically_reachable_models: std::collections::HashSet<striatum_core::CapacityId>,
     #[serde(skip)]
-    keyless_models: BTreeSet<String>,
+    keyless_models: std::collections::HashSet<striatum_core::CapacityId>,
     #[serde(skip)]
     serves_status: BTreeMap<Option<String>, ListStatus>,
     #[serde(skip)]
-    no_account_models: BTreeSet<String>,
+    no_account_models: std::collections::HashSet<striatum_core::CapacityId>,
     #[serde(skip)]
     harness_choices: Option<Vec<harness_choice::Candidate>>,
     #[serde(skip)]
@@ -164,16 +164,18 @@ impl EffectiveRunner {
         }
     }
 
-    pub(crate) fn reaches_picker_model(&self, capacity: &str) -> bool {
-        self.reachable_models.contains(capacity)
+    pub(crate) fn reaches_picker_model(&self, capacity: striatum_core::CapacityId<&str>) -> bool {
+        self.reachable_models
+            .contains(&capacity as &dyn striatum_core::model_identity::CapacityLookup)
     }
 
     pub(super) fn wire_declaration(&self) -> Option<&RunnerDeclaration> {
         self.wire_declaration.as_ref()
     }
 
-    pub(crate) fn has_keyless_model(&self, capacity: &str) -> bool {
-        self.keyless_models.contains(capacity)
+    pub(crate) fn has_keyless_model(&self, capacity: striatum_core::CapacityId<&str>) -> bool {
+        self.keyless_models
+            .contains(&capacity as &dyn striatum_core::model_identity::CapacityLookup)
     }
     pub(crate) fn selection_harness(&self, requested: Option<&str>) -> Option<String> {
         if let Some(requested) = requested {
@@ -416,7 +418,6 @@ struct Reach<'a> {
 struct ReachRow<'a> {
     fact: &'a ModelFact,
     route: String,
-    capacity: String,
 }
 
 type LoginAnswers = Vec<Option<LoginReach>>;
@@ -456,7 +457,6 @@ impl<'a> Reach<'a> {
                         &fact.model_id,
                         fact.variant.as_deref(),
                     ),
-                    capacity: format!("{}/{}", fact.provider_id, fact.model_id),
                 })
                 .collect(),
             now_ms,
@@ -544,10 +544,10 @@ impl<'a> Reach<'a> {
             now_ms,
             false,
         );
-        let mut statically_reachable_models = BTreeSet::new();
-        let mut reachable_models = BTreeSet::new();
-        let mut keyless_models = BTreeSet::new();
-        let mut no_account_models = BTreeSet::new();
+        let mut statically_reachable_models = std::collections::HashSet::new();
+        let mut reachable_models = std::collections::HashSet::new();
+        let mut keyless_models = std::collections::HashSet::new();
+        let mut no_account_models = std::collections::HashSet::new();
         for (position, row) in self.rows.iter().enumerate() {
             let fact = row.fact;
             let Some(entries) = entries.get(fact.provider_id.as_str()) else {
@@ -566,22 +566,23 @@ impl<'a> Reach<'a> {
             if !keyless && !needs_login {
                 continue;
             }
-            let key = &row.capacity;
+            let route = fact.route_id();
+            let key = route.capacity();
             if keyless {
-                keyless_models.insert(key.clone());
+                keyless_models.insert(key.to_owned_id());
             }
             let login = (needs_login && !keyless)
                 .then(|| self.login(&policy.module, follows_account_choice, position));
             if keyless || login.is_some_and(|login| login.usable) {
-                statically_reachable_models.insert(key.clone());
+                statically_reachable_models.insert(key.to_owned_id());
                 // A vault listing past its limit can still define the
                 // quality range used for ranking, but cannot authorize a
                 // new send. Keyless models don't use the listing.
                 if keyless || listing_usable {
-                    reachable_models.insert(key.clone());
+                    reachable_models.insert(key.to_owned_id());
                 }
             } else if login.is_some_and(|login| login.unoffered) {
-                no_account_models.insert(key.clone());
+                no_account_models.insert(key.to_owned_id());
             }
         }
         no_account_models.retain(|model| !statically_reachable_models.contains(model));
@@ -590,7 +591,8 @@ impl<'a> Reach<'a> {
             .rows
             .iter()
             .filter(|row| {
-                reachable_models.contains(&row.capacity)
+                reachable_models.contains(row.fact.route_id().capacity()
+                    as &dyn striatum_core::model_identity::CapacityLookup)
                     && route_policy
                         .as_ref()
                         .is_none_or(|specs| specs.resolve(&row.route, false))
@@ -736,7 +738,7 @@ impl Registry {
             return Self::default();
         }
         super::classifier::report_missing_rows(credentials, module, now_ms as i64);
-        let models: BTreeSet<String> = facts
+        let models: std::collections::HashSet<_> = facts
             .iter()
             .filter(|fact| {
                 super::classifier::meets_capabilities(
@@ -747,19 +749,26 @@ impl Registry {
                     now_ms as i64,
                 )
             })
-            .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
+            .map(|fact| fact.route_id().capacity().to_owned_id())
             .collect();
         let reachable = if credentials.listing_serves_selection(now_ms) {
             models.clone()
         } else {
-            BTreeSet::new()
+            std::collections::HashSet::new()
         };
+        let mut reported: Vec<_> = reachable.iter().collect();
+        reported.sort_by(|a, b| striatum_core::model_identity::compare_legacy_capacity_keys(a, b));
+        let mut routes: Vec<_> = reported
+            .into_iter()
+            .map(striatum_core::CapacityId::legacy_capacity_key)
+            .collect();
+        routes.dedup();
         Self {
             entries: vec![EffectiveRunner {
                 policy: RunnerPolicy {
                     module: module.into(),
                     harness: None,
-                    routes: Some(reachable.iter().cloned().collect()),
+                    routes: Some(routes),
                     tool_capabilities: Vec::new(),
                     via_vault: true,
                 },
@@ -772,9 +781,9 @@ impl Registry {
                 route_policy: None,
                 reachable_models: reachable,
                 statically_reachable_models: models,
-                keyless_models: BTreeSet::new(),
+                keyless_models: Default::default(),
                 serves_status: BTreeMap::new(),
-                no_account_models: BTreeSet::new(),
+                no_account_models: Default::default(),
                 harness_choices: None,
                 placement_baseline: None,
                 shared_placement_key: false,
@@ -868,38 +877,32 @@ impl Registry {
     pub(crate) fn runs(
         &self,
         key: &(impl RunnerKey + ?Sized),
-        route: &str,
-        capacity: &str,
+        route: striatum_core::RouteId<&str>,
     ) -> bool {
         self.get(key).is_some_and(|runner| {
             // Variants share their model's transport and credential reach, but
             // operator route rules still judge the exact requested variant.
-            runner.matches_route(route, capacity, |runner| &runner.reachable_models)
+            runner.matches_route(route, |runner| &runner.reachable_models)
         })
     }
 
     pub(crate) fn can_run(
         &self,
         key: &(impl RunnerKey + ?Sized),
-        route: &str,
-        capacity: &str,
+        route: striatum_core::RouteId<&str>,
     ) -> bool {
         self.get(key).is_some_and(|runner| {
-            runner.matches_route(route, capacity, |runner| {
-                &runner.statically_reachable_models
-            })
+            runner.matches_route(route, |runner| &runner.statically_reachable_models)
         })
     }
 
     pub(crate) fn no_runner_account(
         &self,
         key: &(impl RunnerKey + ?Sized),
-        route: &str,
-        capacity: &str,
+        route: striatum_core::RouteId<&str>,
     ) -> bool {
-        self.get(key).is_some_and(|runner| {
-            runner.matches_route(route, capacity, |runner| &runner.no_account_models)
-        })
+        self.get(key)
+            .is_some_and(|runner| runner.matches_route(route, |runner| &runner.no_account_models))
     }
 }
 
@@ -1070,31 +1073,29 @@ mod compiled_registry_tests {
                     );
                     for policy in config.v1_runners() {
                         for fact in &facts {
-                            let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
-                            for route in [capacity.clone(), format!("{capacity}/variant/extra")] {
+                            let capacity = *fact.route_id().capacity();
+                            for variant in [None, Some("variant/extra")] {
+                                let route =
+                                    striatum_core::RouteId::with_capacity(capacity, variant);
                                 assert_eq!(
-                                    from_config.runs(&policy.module, &route, &capacity),
-                                    from_vec.runs(&policy.module, &route, &capacity)
+                                    from_config.runs(&policy.module, route),
+                                    from_vec.runs(&policy.module, route)
                                 );
                                 assert_eq!(
-                                    from_config.can_run(&policy.module, &route, &capacity),
-                                    from_vec.can_run(&policy.module, &route, &capacity)
+                                    from_config.can_run(&policy.module, route),
+                                    from_vec.can_run(&policy.module, route)
                                 );
                                 assert_eq!(
-                                    from_config.no_runner_account(
-                                        &policy.module,
-                                        &route,
-                                        &capacity
-                                    ),
-                                    from_vec.no_runner_account(&policy.module, &route, &capacity)
+                                    from_config.no_runner_account(&policy.module, route,),
+                                    from_vec.no_runner_account(&policy.module, route)
                                 );
                                 assert_eq!(
                                     from_config
                                         .get(&policy.module)
-                                        .map(|runner| runner.keyless(&route, &capacity)),
+                                        .map(|runner| runner.keyless(route)),
                                     from_vec
                                         .get(&policy.module)
-                                        .map(|runner| runner.keyless(&route, &capacity)),
+                                        .map(|runner| runner.keyless(route)),
                                 );
                             }
                         }

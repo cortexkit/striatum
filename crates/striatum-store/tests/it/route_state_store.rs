@@ -631,7 +631,12 @@ fn quota_outcome_retry_after_cools_route_until_the_reported_reset_mutation_proof
         .get_fact_by_route_key(ROUTE)
         .unwrap()
         .expect("qwen fact");
-    let available: std::collections::HashSet<String> = [ROUTE.to_string()].into_iter().collect();
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_legacy_key(
+            ROUTE,
+        )
+        .unwrap()
+        .to_owned_id()]);
     let blocked = admit_routes(
         std::slice::from_ref(&fact),
         Some(&snapshot),
@@ -839,7 +844,11 @@ fn ten_request_invalid_outcomes_leave_the_route_admissible_and_audited() {
         Some(&snapshot),
         ExclusionPolicy::default(),
         None,
-        &[ROUTE.to_string()].into_iter().collect(),
+        &striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_legacy_key(
+            ROUTE,
+        )
+        .unwrap()
+        .to_owned_id()]),
         &ModelRequirements { iq: 0.0, eq: 0.0 },
         &RoutingConfig::default(),
     );
@@ -950,7 +959,11 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
         Some(&snapshot),
         ExclusionPolicy::default(),
         None,
-        &[ROUTE.to_string()].into_iter().collect(),
+        &striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_legacy_key(
+            ROUTE,
+        )
+        .unwrap()
+        .to_owned_id()]),
         &ModelRequirements { iq: 80.0, eq: 20.0 },
         &RoutingConfig::default(),
     );
@@ -983,7 +996,11 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
         Some(&backoff_only),
         ExclusionPolicy::default(),
         None,
-        &[ROUTE.to_string()].into_iter().collect(),
+        &striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_legacy_key(
+            ROUTE,
+        )
+        .unwrap()
+        .to_owned_id()]),
         &ModelRequirements { iq: 80.0, eq: 20.0 },
         &RoutingConfig::default(),
     );
@@ -1711,7 +1728,11 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
             target_agent: "mason".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 10.0, eq: 0.0 },
-            available_models: std::collections::HashSet::from([route_key.clone()]),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(&route_key)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             facts: vec![route.clone()],
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: Vec::new(),
@@ -3433,15 +3454,7 @@ fn catalog_trust_is_stored_beside_the_cursor_and_survives_an_upgrade() {
 }
 
 fn route_input<'a>(facts: Vec<ModelFact>) -> SelectModelRouteInput<'a> {
-    let mut available_models = std::collections::HashSet::new();
-    for f in &facts {
-        available_models.insert(make_route_key(
-            &f.provider_id,
-            &f.model_id,
-            f.variant.as_deref(),
-        ));
-        available_models.insert(make_capacity_key(&f.provider_id, &f.model_id));
-    }
+    let available_models = facts.iter().map(ModelFact::route_id).collect();
     SelectModelRouteInput {
         target_agent: "mason".to_string(),
         target_is_head: false,

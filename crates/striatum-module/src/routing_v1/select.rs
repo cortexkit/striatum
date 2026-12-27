@@ -26,6 +26,7 @@ use cortexkit_role_routing::select::{
     ToolsRequirement, EXPLANATION_MAX_CHARS,
 };
 use serde_json::{json, Value};
+use striatum_core::model_identity::RouteLookup;
 use striatum_core::model_router::{
     ModelRouteStateSnapshot, NoRouteError, RejectedRoute, RequiredCapabilities, RouteFailureReason,
     SelectedModelRoute,
@@ -33,7 +34,10 @@ use striatum_core::model_router::{
 use striatum_core::provider_model_spec::{ExclusionSpecs, RequestEntry};
 use striatum_core::route_state_store::ChosenBy;
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
-use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
+use striatum_core::{
+    fact_route_key, fact_route_keys, AvailabilityRejections, ModelFact, ModelRequirements, RouteId,
+    RouteSet, RoutingConfig,
+};
 use striatum_store::{
     BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
 };
@@ -1474,7 +1478,7 @@ enum SelectionAttempt {
     Selected(Value),
     ProbeLost(i64),
     /// A capped request can't take this route at its final price.
-    PriceRefused(String, price_answer::PriceRefusal),
+    PriceRefused(RouteId, price_answer::PriceRefusal),
     /// Try once more with these accounts open.
     Opened(account_selection::saved_reset::Opened),
 }
@@ -1654,9 +1658,7 @@ async fn select_at_tier_attempt(
         service_tier,
         configured_tiers,
     );
-    let runs = |runner: &RunnerPolicy, route_key: &str, capacity_key: &str| {
-        at_tier.runs(runner, route_key, capacity_key)
-    };
+    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| at_tier.runs(runner, route);
 
     // Operator score targets allow fractions; keep them in the internal demand
     // rather than sending them through the integer-only request validator.
@@ -1740,16 +1742,14 @@ async fn select_at_tier_attempt(
         !fact.decommissioned
             && !fact.is_deprecated_upstream()
             && fact.mode_of.is_none()
-            && exclusions
-                .source_for(key, &route.id.capacity().legacy_capacity_key())
-                .is_none()
-            && !rejections.contains_key(key)
+            && exclusions.source_for(route.id).is_none()
+            && rejections.exact_reason(route.id).is_none()
             && operator_config.route_allowed_on_plane(
                 &consumer,
                 key,
                 consumer_policy.operator_order_names(&route),
-                RouteCost::of(fact, free_routes.contains(key)),
-                key_plan_covered.contains(key),
+                RouteCost::of(fact, free_routes.contains(&route.id as &dyn RouteLookup)),
+                key_plan_covered.contains_exact(route.id),
             )
             && !snapshot
                 .route_state(route.id)
@@ -1760,7 +1760,7 @@ async fn select_at_tier_attempt(
         // refuses it, and a refused request names it with its reason.
         let reachable: Vec<_> = facts
             .iter()
-            .filter(|fact| available.contains(&fact_route_key(fact)))
+            .filter(|fact| available.contains_exact(fact.route_id()))
             .collect();
         let ladder = consumer_policy.ladder.clone().unwrap_or_default();
         // Only policy- and requirement-eligible grades set the threshold.
@@ -1780,20 +1780,21 @@ async fn select_at_tier_attempt(
             .filter_map(|fact| {
                 let route = fact.route_id();
                 let key = route.legacy_route_key();
-                (available.contains(&key)
+                (available.contains_exact(route)
                     && order.is_none_or(|order| {
                         order.permits_recovery(&key, &route.capacity().legacy_capacity_key())
                     }))
-                .then_some(key)
+                .then_some((route, key))
             })
-            .filter(|key| {
+            .filter(|(_, key)| {
                 consumer_policy.mode != Some(crate::config_policy::ConsumerMode::Ladder)
                     || consumer_policy.ladder.iter().flatten().any(|entry| {
                         work_model_pin::parse_pin(entry, facts)
                             .is_some_and(|route| route.route_key() == *key)
                     })
             })
-            .collect::<HashSet<String>>()
+            .map(|(route, _)| route)
+            .collect::<RouteSet>()
     };
     let recovery_available = recoverable(classifier_order.as_ref());
     let ledger_pin = request
@@ -1810,8 +1811,12 @@ async fn select_at_tier_attempt(
         now as i64,
         evaluation.map(|view| view.accounts.initial.as_ref()),
         |fact| {
-            !keyless_routes.contains(&fact_route_key(fact))
-                && crate::select_concurrency::considered(fact, available, ledger_pin.as_deref())
+            !keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)
+                && crate::select_concurrency::considered(
+                    fact,
+                    available,
+                    ledger_pin.as_ref().map(Option::as_ref),
+                )
                 && request.eligible_routes.as_ref().is_none_or(|routes| {
                     routes.iter().any(|route| {
                         route.provider == fact.provider_id && route.model == fact.model_id
@@ -2035,7 +2040,7 @@ async fn select_at_tier_attempt(
                     if service_tier.is_none() {
                         inputs.priced.classes = attempt::take_classes(&mut attempt);
                     }
-                    return Ok(SelectionAttempt::PriceRefused(selected.route_key, refused));
+                    return Ok(SelectionAttempt::PriceRefused(selected.route_id, refused));
                 }
             }
         } else {
@@ -2043,7 +2048,7 @@ async fn select_at_tier_attempt(
         };
 
     let (runner, keyless) = selection
-        .runner(&selected.route_key, &selected.capacity_key)
+        .runner(selected.route_id.as_view())
         .ok_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None))?;
 
     if evaluation.is_some() {
@@ -2090,11 +2095,7 @@ async fn select_at_tier_attempt(
                 });
             }
             if let Some(harness) = registry.get(runner).and_then(|runner| {
-                runner.harness_for_route(
-                    request.harness.as_deref(),
-                    &selected.route_key,
-                    &selected.capacity_key,
-                )
+                runner.harness_for_route(request.harness.as_deref(), selected.route_id.as_view())
             }) {
                 runner_ref = runner_ref.with_harness(harness);
             }
@@ -2335,11 +2336,7 @@ async fn select_at_tier_attempt(
         runner_ref = runner_ref.with_auth(auth);
     }
     if let Some(harness) = registry.get(runner).and_then(|runner| {
-        runner.harness_for_route(
-            request.harness.as_deref(),
-            &selected.route_key,
-            &selected.capacity_key,
-        )
+        runner.harness_for_route(request.harness.as_deref(), selected.route_id.as_view())
     }) {
         runner_ref = runner_ref.with_harness(harness);
     }
@@ -2473,7 +2470,7 @@ fn concurrency_rejected_routes(refusal: &Refusal) -> Vec<String> {
 }
 
 /// Whether a runner can run a route, by its route and capacity keys.
-type RunsRoute<'a> = dyn Fn(&RunnerPolicy, &str, &str) -> bool + 'a;
+type RunsRoute<'a> = dyn Fn(&RunnerPolicy, RouteId<&str>) -> bool + 'a;
 
 /// The models whose workload marks are lifted, among those that the catalog's
 /// publisher marked. See [`Selection::decide`].
@@ -2500,13 +2497,13 @@ struct Selection<'a> {
     project_pin: Option<&'a str>,
     /// The model of the conversation this request continues.
     continuing: Option<String>,
-    available: &'a HashSet<String>,
+    available: &'a RouteSet,
     /// The available routes that an account can serve right now.
-    usable: &'a HashSet<String>,
+    usable: &'a RouteSet,
     unpriceable: &'a price_answer::Unpriceable,
     /// Routes a runner serves only outside the requested harness.
-    other_harness_routes: &'a HashSet<String>,
-    statically_available: &'a HashSet<String>,
+    other_harness_routes: &'a HashSet<RouteId>,
+    statically_available: &'a HashSet<RouteId>,
     registry: &'a super::runners::Registry,
     runner_diagnostics: &'a super::runners::TaskRunnerDiagnostics,
     runners: &'a [RunnerPolicy],
@@ -2554,12 +2551,12 @@ struct Selection<'a> {
     exclude: &'a [RequestEntry],
     operator_exclude: &'a [String],
     consumer_exclude: &'a [String],
-    subscription_keys: &'a HashSet<String>,
-    key_plan_covered: &'a HashSet<String>,
+    subscription_keys: &'a RouteSet,
+    key_plan_covered: &'a RouteSet,
     /// Route-local refusals, by route key.
-    rejections: &'a HashMap<String, String>,
-    runtime_unavailable: &'a HashSet<String>,
-    recovery_available: HashSet<String>,
+    rejections: &'a AvailabilityRejections,
+    runtime_unavailable: &'a RouteSet,
+    recovery_available: RouteSet,
     account_blocks: &'a HashMap<String, AccountBlock>,
     routing_config: &'a RoutingConfig,
     slots: Option<&'a ConcurrencySlots>,
@@ -2570,8 +2567,8 @@ struct Selection<'a> {
     reasoning: Option<&'a striatum_store::ReasoningCatalog>,
     account_flags: config_overrides::AccountSelectionFlags,
     classes: Option<&'a account_selection::ClassContext>,
-    keyless_routes: &'a HashSet<String>,
-    free_routes: &'a HashSet<String>,
+    keyless_routes: &'a HashSet<RouteId>,
+    free_routes: &'a HashSet<RouteId>,
     /// The scope the selecting route is bound under, recorded with a refusal
     /// the same way a decision records it.
     scope: Option<crate::DecisionScope>,
@@ -2596,11 +2593,13 @@ impl<'a> Selection<'a> {
         let allowed = excluded
             .union(hostable)
             .filter(|key| {
-                self.sources
-                    .operator_config
-                    .route_allowed(self.consumer, key, false)
+                self.sources.operator_config.route_allowed(
+                    self.consumer,
+                    &key.legacy_route_key(),
+                    false,
+                )
             })
-            .cloned()
+            .map(RouteId::as_view)
             .collect();
         let mut input = self.pass().input(&allowed, Default::default());
         let variants = self.catalog_scoring(&mut input, false, None, None, false);
@@ -2627,14 +2626,14 @@ impl<'a> Selection<'a> {
         !admission
             .admitted
             .iter()
-            .any(|entry| hostable.contains(&entry.route.id().legacy_route_key()))
+            .any(|entry| hostable.contains(entry.route.id()))
             && admission
                 .admitted
                 .iter()
-                .any(|entry| excluded.contains(&entry.route.id().legacy_route_key()))
+                .any(|entry| excluded.contains(entry.route.id()))
     }
 
-    fn score(&self, available: &HashSet<String>) -> Result<SelectedModelRoute, NoRouteError> {
+    fn score(&self, available: &RouteSet) -> Result<SelectedModelRoute, NoRouteError> {
         if let Some(order) = &self.classifier_order {
             let mut failure: Option<NoRouteError> = None;
             let mut rejected = Vec::new();
@@ -2696,7 +2695,7 @@ impl<'a> Selection<'a> {
             }
             let mut error = match failure {
                 Some(error) => error,
-                None => match self.score_candidates(&HashSet::new()) {
+                None => match self.score_candidates(&RouteSet::default()) {
                     Ok(selected) => return Ok(selected),
                     Err(error) => error,
                 },
@@ -2715,28 +2714,25 @@ impl<'a> Selection<'a> {
     /// Score one entry of the order of decision models.
     fn score_decision_models(
         &self,
-        available: &HashSet<String>,
+        available: &RouteSet,
         route: &str,
         exact: bool,
     ) -> Result<SelectedModelRoute, NoRouteError> {
         let only = if exact {
-            available.get(route).into_iter().cloned().collect()
+            select_policy::exact_routes_named(available, route)
         } else {
             select_policy::routes_matching(available, self.facts, route)
         };
         self.score_candidates_evaluated(&only, false, None, Some(route), None)
     }
 
-    fn score_candidates(
-        &self,
-        available: &HashSet<String>,
-    ) -> Result<SelectedModelRoute, NoRouteError> {
+    fn score_candidates(&self, available: &RouteSet) -> Result<SelectedModelRoute, NoRouteError> {
         self.score_candidates_evaluated(available, false, None, None, None)
     }
 
     fn score_ladder(
         &self,
-        available: &HashSet<String>,
+        available: &RouteSet,
         policy: &crate::config_policy::ConsumerPolicy,
         variant: Option<&str>,
         key: Option<&str>,
@@ -2799,10 +2795,10 @@ impl<'a> Selection<'a> {
         }
         let route = fact.route_id();
         let key = route.legacy_route_key();
-        if !self.runtime_unavailable.contains(&key)
+        if !self.runtime_unavailable.contains_exact(route)
             && !(self.without_paid.get()
-                && self.available.contains(&key)
-                && !self.rejections.contains_key(&key))
+                && self.available.contains_exact(route)
+                && self.rejections.exact_reason(route).is_none())
         {
             return;
         }
@@ -2823,7 +2819,7 @@ impl<'a> Selection<'a> {
 
     fn score_candidates_evaluated(
         &self,
-        available: &HashSet<String>,
+        available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
         recovery_key: Option<&str>,
@@ -2915,21 +2911,20 @@ impl<'a> Selection<'a> {
     /// margin of a pinned route was lifted in it.
     fn scoring_input(
         &self,
-        available: &HashSet<String>,
+        available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
         recovery_key: Option<&str>,
     ) -> (striatum_core::SelectModelRouteInput<'static>, bool) {
         let named = self.names_model(pinned, recovery_key);
-        let allowed = available
-            .iter()
-            .filter(|route| {
-                self.sources
-                    .operator_config
-                    .route_allowed(self.consumer, route, named)
-            })
-            .cloned()
-            .collect();
+        let mut allowed = available.clone();
+        allowed.retain(|route| {
+            self.sources.operator_config.route_allowed(
+                self.consumer,
+                &route.legacy_route_key(),
+                named,
+            )
+        });
         let mut snapshot = clone_scoring_snapshot(self.snapshot);
         let keep_free_exempt = pinned
             && recovery_key
@@ -2960,8 +2955,8 @@ impl<'a> Selection<'a> {
                 let legacy_route = route.id.legacy_route_key();
                 let legacy_capacity = route.id.capacity().legacy_capacity_key();
                 let key = &legacy_route;
-                if self.keyless_routes.contains(key)
-                    || !self.recovery_available.contains(key)
+                if self.keyless_routes.contains(&route.id as &dyn RouteLookup)
+                    || !self.recovery_available.contains_exact(route.id)
                     || recovery_key.is_some_and(|only| {
                         !select_policy::names_route(only, key, &legacy_capacity)
                     })
@@ -2978,8 +2973,7 @@ impl<'a> Selection<'a> {
                     || !select_policy::subscription_covered(
                         self.priced_per_token,
                         self.subscription_keys,
-                        &legacy_route,
-                        &legacy_capacity,
+                        route.id,
                     ) {
                     0.0
                 } else {
@@ -3036,7 +3030,7 @@ impl<'a> Selection<'a> {
         recoveries: &HashMap<String, AccountBlock>,
     ) -> (
         striatum_core::SelectModelRouteInput<'static>,
-        std::borrow::Cow<'_, HashMap<String, String>>,
+        std::borrow::Cow<'_, AvailabilityRejections>,
         HashMap<String, f64>,
     ) {
         // The scorer looks a route up with the effort that the ladder entry
@@ -3058,24 +3052,26 @@ impl<'a> Selection<'a> {
         let of_entry = recovery_key
             .map(|only| select_policy::routes_matching(&self.recovery_available, self.facts, only));
         let named = self.names_model(pinned, recovery_key);
-        let mut recovery_available: HashSet<_> = of_entry
+        let mut recovery_available = of_entry
             .as_ref()
             .unwrap_or(&self.recovery_available)
-            .iter()
-            .filter(|key| {
-                self.sources
-                    .operator_config
-                    .route_allowed(self.consumer, key, named)
-                    && (!self.account_blocks.contains_key(*key)
-                        || account_resets.contains_key(*key))
-            })
-            .cloned()
-            .collect();
-        recovery_available.extend(account_resets.keys().cloned());
+            .clone();
+        recovery_available.retain(|route| {
+            let key = &route.legacy_route_key();
+            self.sources
+                .operator_config
+                .route_allowed(self.consumer, key, named)
+                && (!self.account_blocks.contains_key(key) || account_resets.contains_key(key))
+        });
         let mut recovery_snapshot = clone_scoring_snapshot(self.snapshot);
         for fact in self.facts {
             let route = fact_route_keys(fact);
             let legacy_route = route.id.legacy_route_key();
+            if account_resets.contains_key(&legacy_route)
+                && self.recovery_available.contains_exact(route.id)
+            {
+                recovery_available.insert_row(route.id);
+            }
             if recoveries.get(&legacy_route).is_some_and(|block| {
                 block
                     .credential_code
@@ -3112,16 +3108,18 @@ impl<'a> Selection<'a> {
         );
         let mut recovery_rejections = self.eligible_rejections(&recovery_input.facts, &variants);
         recovery_rejections.to_mut().retain(|key, reason| {
-            !recoveries.get(key).is_some_and(|block| {
-                block
-                    .credential_code
-                    .as_deref()
-                    .is_some_and(crate::credential_fences::is_billing_code)
-                    && matches!(
-                        reason.as_str(),
-                        "credential_billing_exhausted" | "credential_unentitled"
-                    )
-            })
+            !recoveries
+                .get(&key.legacy_route_key())
+                .is_some_and(|block| {
+                    block
+                        .credential_code
+                        .as_deref()
+                        .is_some_and(crate::credential_fences::is_billing_code)
+                        && matches!(
+                            reason,
+                            "credential_billing_exhausted" | "credential_unentitled"
+                        )
+                })
         });
         (recovery_input, recovery_rejections, account_resets)
     }
@@ -3236,7 +3234,7 @@ impl<'a> Selection<'a> {
                 fact.provider_id == selected.model.provider_id
                     && fact.model_id == selected.model.model_id
             })
-            .min_by_key(|fact| fact_route_key(fact) != selected.route_key)
+            .min_by_key(|fact| fact.route_id() != selected.route_id.as_view())
             .expect("selection has a model fact");
         let pinned = !self.panel_seat
             && (matches!(
@@ -3253,18 +3251,17 @@ impl<'a> Selection<'a> {
     }
 
     /// The runner for a chosen route, and whether it needs no login for it.
-    fn runner(&self, route_key: &str, capacity_key: &str) -> Option<(&'a RunnerPolicy, bool)> {
+    fn runner(&self, route: RouteId<&str>) -> Option<(&'a RunnerPolicy, bool)> {
         let runner = select_policy::choose_runner(
             self.runners,
             self.consumer_policy.runner.as_deref(),
-            route_key,
-            capacity_key,
+            route,
             self.runs,
         )?;
         let keyless = self
             .registry
             .get(runner)
-            .is_some_and(|runner| runner.keyless(route_key, capacity_key));
+            .is_some_and(|runner| runner.keyless(route));
         Some((runner, keyless))
     }
 
@@ -3296,7 +3293,7 @@ impl<'a> Selection<'a> {
         pinned_route: Option<&str>,
         explicit_variant: Option<&str>,
         record: bool,
-    ) -> HashMap<String, Option<String>> {
+    ) -> HashMap<RouteId, Option<String>> {
         let mut diagnostics = record.then(|| self.effort_diagnostics.lock().unwrap());
         let mut variants = HashMap::new();
         let available = &input.available_models;
@@ -3309,7 +3306,7 @@ impl<'a> Selection<'a> {
             let explicit = pinned.then_some(explicit_variant).flatten();
             match self.effort(fact, pinned, explicit) {
                 Ok(choice) => {
-                    if available.contains(&legacy_route) || available.contains(&legacy_capacity) {
+                    if available.contains(route.id) {
                         if let Some(diag) = &mut diagnostics {
                             if choice.minimum_unverified.is_some()
                                 && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
@@ -3318,7 +3315,7 @@ impl<'a> Selection<'a> {
                                     .insert(legacy_route.clone(), legacy_capacity);
                             }
                         }
-                        variants.insert(legacy_route, choice.variant.clone());
+                        variants.insert(route.id.to_owned_id(), choice.variant.clone());
                     }
                     choice.apply_scores(fact);
                     true
@@ -3393,7 +3390,7 @@ impl<'a> Selection<'a> {
     /// none may raise the quality bar.
     fn attempt_input(
         &self,
-        available: &HashSet<String>,
+        available: &RouteSet,
         snapshot: ModelRouteStateSnapshot,
         pinned: bool,
         route: Option<&str>,
@@ -3422,16 +3419,16 @@ impl<'a> Selection<'a> {
     fn pin(
         &self,
         pin: &str,
-        available: &HashSet<String>,
+        available: &RouteSet,
         keep_free_exempt: bool,
     ) -> Result<SelectedModelRoute, Refusal> {
         let parsed = work_model_pin::parse_pin(pin, self.facts)
             .ok_or_else(|| Refusal::pin_unavailable(pin, PinUnavailableReason::Invalid, None))?;
-        if self.facts.iter().any(|fact| {
-            fact.decommissioned
-                && fact.provider_id == parsed.provider
-                && fact.model_id == parsed.model
-        }) {
+        let variant = parsed.variant.as_deref();
+        let requested =
+            RouteId::from_parts(parsed.provider.as_str(), parsed.model.as_str(), variant);
+        let source = work_model_pin::source_row(self.facts, requested);
+        if source.is_some_and(|fact| fact.decommissioned) {
             return Err(Refusal::pin_unavailable(
                 pin,
                 PinUnavailableReason::parse("decommissioned"),
@@ -3453,10 +3450,9 @@ impl<'a> Selection<'a> {
                 None,
             ));
         }
-        let variant = parsed.variant.as_deref();
         let pin_id = work_model_pin::route_keys(&parsed, self.facts);
         let pin_key = pin_id.legacy_route_key();
-        if let Some(refused) = self.unpriceable.get(&pin_key) {
+        if let Some(refused) = self.unpriceable.get(&pin_id as &dyn RouteLookup) {
             return Err(refused.refusal());
         }
         let mut snapshot = self.snapshot.clone();
@@ -3488,7 +3484,7 @@ impl<'a> Selection<'a> {
             });
             let unknown = reason == PinUnavailableReason::NotAvailable;
             let mut quota_time = true;
-            if !self.keyless_routes.contains(&pin_key)
+            if !self.keyless_routes.contains(&pin_id as &dyn RouteLookup)
                 && ((unknown
                     && matches!(
                         code,
@@ -3548,30 +3544,10 @@ impl<'a> Selection<'a> {
         self.check_eligible_pin(pin, &selected, variant)?;
         // Hard pin admission remains shared with legacy selection. Reprice only
         // the admitted route, retaining its real demand's profile bucket.
-        let mut fact = self
-            .facts
-            .iter()
-            .find(|fact| {
-                fact.provider_id == selected.model.provider_id
-                    && fact.model_id == selected.model.model_id
-                    && fact.variant == selected.prompt_params.variant
-            })
-            .or_else(|| {
-                self.facts.iter().find(|fact| {
-                    fact.provider_id == selected.model.provider_id
-                        && fact.model_id == selected.model.model_id
-                        && fact.variant.is_none()
-                })
-            })
-            .or_else(|| {
-                self.facts.iter().find(|fact| {
-                    fact.provider_id == selected.model.provider_id
-                        && fact.model_id == selected.model.model_id
-                })
-            })
+        let mut fact = source
             .expect("pin admission selected a catalog fact")
             .clone();
-        fact.variant = selected.prompt_params.variant.clone();
+        fact.variant = selected.route_id.variant().map(str::to_owned);
         let mut input = select_policy::SelectionPass {
             facts: &[fact],
             ..self.pass()
@@ -3641,15 +3617,11 @@ impl<'a> Selection<'a> {
         &self,
         pin_id: striatum_core::RouteId<&str>,
         variant: Option<&str>,
-        available: &HashSet<String>,
+        available: &RouteSet,
         snapshot: &ModelRouteStateSnapshot,
     ) -> Option<AccountBlock> {
         let pin_key = pin_id.legacy_route_key();
-        let pin_capacity = pin_id.capacity().legacy_capacity_key();
-        if ![pin_key.as_str(), pin_capacity.as_str()]
-            .iter()
-            .any(|key| available.contains(*key) || self.runtime_unavailable.contains(*key))
-        {
+        if !available.contains(pin_id) && !self.runtime_unavailable.contains(pin_id) {
             return None;
         }
         let mut fact = self
@@ -3713,7 +3685,7 @@ impl<'a> Selection<'a> {
             }
         }
         input.facts = vec![fact];
-        input.available_models.insert(pin_key.clone());
+        input.available_models.insert_row(pin_id);
         input.operator_exclude_keys.clear();
         // A pin bypasses quality ranking, but its recovery must still pass hard
         // admission. Narrowing to the pinned fact prevents an unrelated route's
@@ -3743,7 +3715,7 @@ impl<'a> Selection<'a> {
     /// the `normal` answer queues too. `None` keeps the normal answer.
     fn preferred(
         &self,
-        usable: &HashSet<String>,
+        usable: &RouteSet,
         prefer: &[String],
         normal: &SelectedModelRoute,
     ) -> Option<SelectedModelRoute> {
@@ -3753,12 +3725,12 @@ impl<'a> Selection<'a> {
             .is_some_and(|saturation| saturation.queued_on.is_some());
         prefer.iter().find_map(|entry| {
             let entry = RequestEntry::from(entry.as_str());
-            let only: HashSet<String> = self
+            let only: RouteSet = self
                 .facts
                 .iter()
                 .filter(|fact| entry.covers(&fact.provider_id, &fact.model_id))
-                .map(fact_route_key)
-                .filter(|key| usable.contains(key))
+                .map(ModelFact::route_id)
+                .filter(|route| usable.contains_exact(*route))
                 .collect();
             if only.is_empty() {
                 return None;
@@ -3773,7 +3745,7 @@ impl<'a> Selection<'a> {
     }
 
     fn account_check(&self, selected: &SelectedModelRoute) -> Result<(), Refusal> {
-        if self.keyless_routes.contains(&selected.route_key) {
+        if self.keyless_routes.contains(&selected.route_id) {
             return Ok(());
         }
         let policy = self
@@ -3913,20 +3885,20 @@ struct ProfileShortlist {
 impl ProfileShortlist {
     fn new(
         input: &striatum_core::SelectModelRouteInput<'_>,
-        catalog_variants: &HashMap<String, Option<String>>,
+        catalog_variants: &HashMap<RouteId, Option<String>>,
     ) -> Self {
         let mut identities = Vec::new();
         let mut served_facts = Vec::new();
         for fact in &input.facts {
             let route = fact_route_keys(fact);
             let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
-            if !input.available_models.contains(&legacy_route)
-                && !input.available_models.contains(&legacy_capacity)
-            {
+            if !input.available_models.contains(route.id) {
                 continue;
             }
-            let variant = catalog_variants.get(&legacy_route).cloned().flatten();
+            let variant = catalog_variants
+                .get(&route.id as &dyn RouteLookup)
+                .cloned()
+                .flatten();
             let mut served = fact.clone();
             served.variant = variant;
             // Profiles follow the variant that will run, while routing keeps

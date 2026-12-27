@@ -97,7 +97,7 @@ pub(super) struct LadderStep {
     pub route_key: String,
     pub variant: Option<String>,
     /// The entry's routes that a runner can reach and an account can serve.
-    pub routes: HashSet<String>,
+    pub routes: RouteSet,
 }
 
 impl Selection<'_> {
@@ -519,7 +519,7 @@ impl Selection<'_> {
         self.plans_come_first()
             && !choice.preferred
             && !selected.score.objective.subscription_covered
-            && !self.keyless_routes.contains(&selected.route_key)
+            && !self.keyless_routes.contains(&selected.route_id)
             && !self
                 .facts
                 .iter()
@@ -595,21 +595,16 @@ impl Selection<'_> {
         let find = || {
             let classes = self.classes.filter(|_| !self.available.is_empty())?;
             let mut conditions = account_selection::class_context::LoginConditions::default();
-            let all_marked = self.available.iter().all(|key| {
+            let all_marked = self.available.exact().all(|route| {
+                let key = route.legacy_route_key();
                 no_route
                     .rejected
                     .iter()
-                    .any(|row| row.route_key == *key && row.reason == "login_condition")
+                    .any(|row| row.route_key == key && row.reason == "login_condition")
                     && self
                         .facts
                         .iter()
-                        .find(|fact| {
-                            striatum_core::make_route_key(
-                                &fact.provider_id,
-                                &fact.model_id,
-                                fact.variant.as_deref(),
-                            ) == *key
-                        })
+                        .find(|fact| fact.route_id() == route.as_view())
                         .and_then(|fact| {
                             classes.login_condition_detail(
                                 &fact.provider_id,
@@ -659,7 +654,8 @@ impl Selection<'_> {
         self.account_blocks.keys().any(|key| {
             #[cfg(test)]
             self.count_account_block_check();
-            self.ladder_names(key) && self.available.contains(key) && {
+            let only = select_policy::exact_routes_named(self.available, key);
+            self.ladder_names(key) && !only.is_empty() && {
                 let consumer_policy = self.consumer_policy;
                 let variant = consumer_policy
                     .operator_ladder()
@@ -673,13 +669,8 @@ impl Selection<'_> {
                         })
                     })
                     .flatten();
-                self.score_ladder(
-                    &HashSet::from([key.clone()]),
-                    consumer_policy,
-                    variant.as_deref(),
-                    Some(key),
-                )
-                .is_ok()
+                self.score_ladder(&only, consumer_policy, variant.as_deref(), Some(key))
+                    .is_ok()
             }
         })
     }

@@ -72,7 +72,7 @@ pub(super) fn lift_quota_walls<'a>(
 
 /// One set of routes that the selection tries together.
 struct Step {
-    routes: HashSet<String>,
+    routes: RouteSet,
     /// Named by a pin, or by the ladder in a person's settings.
     named: bool,
     /// A pin is taken whatever the demand is.
@@ -156,7 +156,7 @@ impl Selection<'_> {
                     .entries()
                     .map(|(route, exact)| Step {
                         routes: if exact {
-                            self.available.get(route).into_iter().cloned().collect()
+                            select_policy::exact_routes_named(self.available, route)
                         } else {
                             select_policy::routes_matching(self.available, self.facts, route)
                         },
@@ -228,23 +228,21 @@ impl Selection<'_> {
     ) -> Result<Vec<Route<'c>>, OtherReason> {
         let (named, variant, key) = (step.named, step.variant.as_deref(), step.key.as_deref());
         let permitted = self.names_model(named, key);
-        let allowed: HashSet<String> = step
-            .routes
-            .iter()
-            .filter(|route| {
-                self.sources
-                    .operator_config
-                    .route_allowed(self.consumer, route, permitted)
-            })
-            .cloned()
-            .collect();
+        let mut allowed = step.routes.clone();
+        allowed.retain(|route| {
+            self.sources.operator_config.route_allowed(
+                self.consumer,
+                &route.legacy_route_key(),
+                permitted,
+            )
+        });
         let mut snapshot = clone_scoring_snapshot(self.snapshot);
         lift_quota_walls(
             &mut snapshot,
             false,
             self.facts
                 .iter()
-                .filter(|fact| allowed.contains(&fact_route_key(fact))),
+                .filter(|fact| allowed.contains_exact(fact.route_id())),
         );
         let input = self.attempt_input(&allowed, snapshot, named, key);
         let scoring = Scoring::of_input(self, input, named, variant, key);
@@ -257,7 +255,7 @@ impl Selection<'_> {
         let mut good = Vec::new();
         for fact in self.facts {
             let route_key = fact_route_key(fact);
-            if !allowed.contains(&route_key)
+            if !allowed.contains_exact(fact.route_id())
                 || seen.contains(&route_key)
                 || !(step.pin || routes.could_serve(&route_key, &self.demand))
             {
@@ -267,7 +265,12 @@ impl Selection<'_> {
                 Some(&("cooldown_active" | "backoff_active")) => return Err(OtherReason),
                 // Not for this job, or closed until a person does something.
                 Some(_) => continue,
-                None if self.keyless_routes.contains(&route_key) => return Err(OtherReason),
+                None if self
+                    .keyless_routes
+                    .contains(&fact.route_id() as &dyn RouteLookup) =>
+                {
+                    return Err(OtherReason)
+                }
                 None => {}
             }
             let route = route_for_selection(classes, fact, self.priced_per_token);

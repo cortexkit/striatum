@@ -7,6 +7,15 @@ use cortexkit_role_routing::select::{
 
 use super::RequestInputs;
 
+pub(in crate::routing_v1) fn available_capacities(
+    entries: &[String],
+) -> std::collections::HashSet<striatum_core::CapacityId<&str>> {
+    entries
+        .iter()
+        .filter_map(|entry| striatum_core::CapacityId::from_legacy_key(entry))
+        .collect()
+}
+
 /// Refuse a list that names one variant of a model. The contract's parser can't:
 /// some models have a `:` in their own name, so only `knows` tells the two
 /// apart. A model that isn't known matches nothing, and that's no error.

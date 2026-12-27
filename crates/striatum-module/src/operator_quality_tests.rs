@@ -21,7 +21,7 @@ fn decommissioned_select(facts: Vec<ModelFact>) -> Result<striatum_core::Selecte
     striatum_core::select_model_route(striatum_core::SelectModelRouteInput {
         target_agent:"withdrawal-test".into(), target_is_head:false,
         requirements:striatum_core::ModelRequirements {iq:1.0,eq:1.0},
-        available_models:facts.iter().map(|fact|format!("{}/{}",fact.provider_id,fact.model_id)).collect(),
+        available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
         facts, runtime_snapshot:None, exclude_route_keys:Vec::new(), operator_exclude_keys:Vec::new(),
         required_capabilities:None, is_subscription_route:None, min_best_effort_adequacy:None,
         prefer_prompt_cache:false, providers_without_prompt_cache:Default::default(),
@@ -76,7 +76,7 @@ fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring() {
     let panel = select_panel_with_availability(SelectPanelInput {
         package_tokens:None,
         panel_spec:PanelSpec {class:PanelClass::Audit,temperature_spread:None},
-        available_models:facts.iter().map(|f|format!("{}/{}",f.provider_id,f.model_id)).collect(),
+        available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
         facts,runtime_snapshot:None,exclude_route_keys:Vec::new(),operator_exclude_keys:Vec::new(),
         required_capabilities:None,availability_substrate:AvailabilitySubstrate::Broca,
         availability_label:"test".into(),is_subscription_route:None,
@@ -225,7 +225,7 @@ fn quality_precedence_for_mapping(catalog_provider: &str, mapped_provider: &str)
     let selected = striatum_core::select_model_route(
         striatum_core::SelectModelRouteInput {
             target_agent: "quality-test".into(), target_is_head: false, requirements,
-            available_models: facts.iter().map(|f| format!("{}/{}", f.provider_id, f.model_id)).collect(),
+            available_models: facts.iter().map(striatum_core::ModelFact::route_id).collect(),
             facts, runtime_snapshot: None, exclude_route_keys: Vec::new(),
             operator_exclude_keys: Vec::new(), required_capabilities: None,
             is_subscription_route: None, min_best_effort_adequacy: None,

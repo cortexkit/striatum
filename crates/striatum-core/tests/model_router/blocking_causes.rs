@@ -84,7 +84,7 @@ fn snapshot_recovery_lifts_a_synthetic_pins_unresolved_wall_only_in_its_copy() {
             &attempt,
             &DEFAULT_ROUTING_CONFIG,
             &[],
-            &HashMap::new(),
+            &Default::default(),
             &HashMap::new(),
             false,
         ),
@@ -262,7 +262,7 @@ fn blocking_causes_put_adequate_unavailable_routes_before_retired_catalog_rows()
         facts,
         req(70.0, 0.0),
         Extra {
-            available_models: Some(HashSet::new()),
+            available_models: Some(Default::default()),
             runtime_snapshot: Some(snapshot),
             ..Default::default()
         },
@@ -323,7 +323,10 @@ fn quota_cooldown_refusal_lists_adequate_causes_first_and_keeps_alphabetical_tie
         ],
         req(100.0, 100.0),
         Extra {
-            available_models: Some(HashSet::from(["p/cooldown".into(), "p/quota".into()])),
+            available_models: Some(striatum_core::RouteSet::from_capacities(
+                ["cooldown", "quota"]
+                    .map(|model| striatum_core::CapacityId::from_parts("p", model).to_owned_id()),
+            )),
             runtime_snapshot: Some(snapshot),
             ..Default::default()
         },
@@ -389,7 +392,9 @@ fn below_bar_refusal_names_adequate_blockers_before_unavailable_counts() {
             ..Default::default()
         },
     );
-    selection.available_models.remove("p/offline");
+    selection
+        .available_models
+        .remove_row(striatum_core::RouteId::from_parts("p", "offline", None));
     selection.exclude_route_keys = vec!["openai".into()];
     selection.operator_exclude_keys = vec!["fenced".into()];
     let error = select_model_route_with_config(

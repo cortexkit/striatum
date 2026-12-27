@@ -404,7 +404,11 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
             target_agent: WORKER.into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 85.0, eq: 0.0 },
-            available_models: [MODEL.into()].into_iter().collect(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(MODEL)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             facts: vec![model_fact(false)],
             runtime_snapshot: Some(ModelRouteStateSnapshot {
                 now: fixture["now_ms"].as_f64().unwrap(),

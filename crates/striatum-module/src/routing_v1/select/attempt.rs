@@ -10,19 +10,19 @@ pub(super) struct Attempt {
     pub priced: crate::select::PricedSelection,
     /// The tier the settings give each model, when the request names none.
     pub configured_tiers: std::collections::BTreeMap<String, ServiceTier>,
-    pub keyless_routes: HashSet<String>,
-    pub other_harness_routes: HashSet<String>,
-    pub statically_available: HashSet<String>,
-    pub available: HashSet<String>,
+    pub keyless_routes: HashSet<RouteId>,
+    pub other_harness_routes: HashSet<RouteId>,
+    pub statically_available: HashSet<RouteId>,
+    pub available: RouteSet,
     /// The available routes that an account can serve right now.
-    pub usable: HashSet<String>,
-    pub rejections: HashMap<String, String>,
-    pub runtime_unavailable: HashSet<String>,
+    pub usable: RouteSet,
+    pub rejections: AvailabilityRejections,
+    pub runtime_unavailable: RouteSet,
     pub account_blocks: HashMap<String, AccountBlock>,
-    pub subscription_keys: HashSet<String>,
-    pub key_plan_covered: HashSet<String>,
+    pub subscription_keys: RouteSet,
+    pub key_plan_covered: RouteSet,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
-    pub free_routes: HashSet<String>,
+    pub free_routes: HashSet<RouteId>,
     /// The caller's cap excluded every model that costs something.
     pub paid_over_cap: bool,
 }
@@ -176,10 +176,10 @@ impl<'a> AtTier<'a> {
         }
     }
 
-    pub fn runs(&self, runner: &RunnerPolicy, route_key: &str, capacity_key: &str) -> bool {
-        self.registry.runs(runner, route_key, capacity_key)
-            && self
-                .service_tier
+    pub fn runs(&self, runner: &RunnerPolicy, route: RouteId<&str>) -> bool {
+        self.registry.runs(runner, route) && {
+            let capacity_key = &route.capacity().legacy_capacity_key();
+            self.service_tier
                 .or_else(|| self.configured_tiers.get(capacity_key).copied())
                 .filter(|tier| !tier.is_standard())
                 .is_none_or(|tier| {
@@ -189,12 +189,13 @@ impl<'a> AtTier<'a> {
                             .get(capacity_key)
                             .is_some_and(|fact| {
                                 self.registry.get(runner).is_some_and(|runner| {
-                                    !runner.keyless(route_key, capacity_key)
+                                    !runner.keyless(route)
                                         && classes.tier_runner_serves(runner, fact, tier.as_str())
                                 })
                             })
                     })
                 })
+        }
     }
 }
 
@@ -293,9 +294,7 @@ pub(super) fn prepare(
         service_tier,
         &configured_tiers,
     );
-    let runs = |runner: &RunnerPolicy, route_key: &str, capacity_key: &str| {
-        at_tier.runs(runner, route_key, capacity_key)
-    };
+    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| at_tier.runs(runner, route);
     let eligible_catalog_empty = request.eligible_routes.is_some()
         && !facts
             .iter()
@@ -308,27 +307,26 @@ pub(super) fn prepare(
         &runs,
     );
     keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
+    let available_capacities = request
+        .available_routes
+        .as_deref()
+        .map(route_keys::available_capacities);
     let available_fact = |fact: &ModelFact| {
         eligible_routes::includes_model(request.eligible_routes.as_deref(), fact)
-            && request.available_routes.as_ref().is_none_or(|routes| {
-                routes.contains(&fact.route_id().capacity().legacy_capacity_key())
-            })
+            && available_capacities
+                .as_ref()
+                .is_none_or(|routes| routes.contains(fact.route_id().capacity()))
     };
-    let runner_rejections: HashMap<String, String> = facts
-        .iter()
-        .filter_map(|fact| {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
-            (!runners
+    let mut runner_rejections = AvailabilityRejections::default();
+    for route in facts.iter().map(ModelFact::route_id) {
+        if !runners.iter().any(|runner| runs(runner, route))
+            && runners
                 .iter()
-                .any(|runner| runs(runner, &legacy_route, &legacy_capacity))
-                && runners.iter().any(|runner| {
-                    registry.no_runner_account(runner, &legacy_route, &legacy_capacity)
-                }))
-            .then_some((legacy_route, "no_runner_account".into()))
-        })
-        .collect();
+                .any(|runner| registry.no_runner_account(runner, route))
+        {
+            runner_rejections.insert_row(route, "no_runner_account".into());
+        }
+    }
     let requirements = &request.requirements;
     let mut context_fit = context_fit::ContextFit::new(
         live_config.model_limits(),
@@ -408,15 +406,8 @@ pub(super) fn prepare(
                 {
                     return false;
                 }
-                let route = fact_route_keys(fact);
                 striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
-                    && runners.iter().any(|runner| {
-                        runs(
-                            runner,
-                            &route.id.legacy_route_key(),
-                            &route.id.capacity().legacy_capacity_key(),
-                        )
-                    })
+                    && runners.iter().any(|runner| runs(runner, fact.route_id()))
             },
         )?;
     }
@@ -448,33 +439,28 @@ pub(super) fn prepare(
 
     // A route served on a different harness can explain why the requested
     // harness has no candidates, but cannot be selected there.
-    let other_harness_routes: HashSet<String> = capable
+    let other_harness_routes: HashSet<RouteId> = capable
         .iter()
         .filter_map(|fact| {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
-            (!runners
-                .iter()
-                .any(|runner| registry.can_run(runner, &legacy_route, &legacy_capacity)))
-            .then_some(legacy_route)
+            let route = fact.route_id();
+            (!runners.iter().any(|runner| registry.can_run(runner, route)))
+                .then(|| route.to_owned_id())
         })
         .collect();
-    let statically_available: HashSet<String> = capable
+    let statically_available: HashSet<RouteId> = capable
         .iter()
-        .map(|fact| fact_route_key(fact))
-        .filter(|key| !other_harness_routes.contains(key))
+        .map(|fact| fact.route_id())
+        .filter(|route| !other_harness_routes.contains(route as &dyn RouteLookup))
+        .map(|route| route.to_owned_id())
         .collect();
-    let available: HashSet<String> = capable
+    let available: RouteSet = capable
         .iter()
         .filter_map(|fact| {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            let route = fact.route_id();
             runners
                 .iter()
-                .any(|runner| runs(runner, &legacy_route, &legacy_capacity))
-                .then_some(legacy_route)
+                .any(|runner| runs(runner, route))
+                .then_some(route)
         })
         .collect();
     if available.is_empty()
@@ -489,7 +475,7 @@ pub(super) fn prepare(
             &mut snapshot,
             facts
                 .iter()
-                .filter(|fact| !keyless_routes.contains(&fact_route_key(fact))),
+                .filter(|fact| !keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)),
             priced_per_token,
             false,
         );
@@ -517,15 +503,17 @@ pub(super) fn prepare(
     );
     let mut rejections = candidates.rejected;
     let mut available = candidates.available;
-    for (key, refused) in unpriceable {
-        available.remove(key);
-        rejections.insert(key.clone(), refused.reason().into());
+    for (route, refused) in unpriceable {
+        available.remove_row(route.as_view());
+        rejections.insert_row(route.as_view(), refused.reason().into());
     }
     let mut usable = available.clone();
-    let mut runtime_unavailable: HashSet<String> = statically_available
-        .difference(&available)
-        .filter(|key| !rejections.contains_key(*key))
-        .cloned()
+    let mut runtime_unavailable: RouteSet = statically_available
+        .iter()
+        .map(RouteId::as_view)
+        .filter(|route| {
+            !available.contains_exact(*route) && rejections.exact_reason(*route).is_none()
+        })
         .collect();
     let mut account_blocks = HashMap::new();
     if let Some(classes) = &priced.classes {
@@ -544,7 +532,7 @@ pub(super) fn prepare(
         };
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
-            if keyless_routes.contains(&fact_route_key(fact)) {
+            if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup) {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
@@ -572,10 +560,11 @@ pub(super) fn prepare(
                 }
             }
             if let Err(block) = admission {
-                let key = fact_route_key(fact);
-                if usable.remove(&key) && !rejections.contains_key(&key) {
-                    runtime_unavailable.insert(key);
+                let route = fact.route_id();
+                if usable.contains_exact(route) && rejections.exact_reason(route).is_none() {
+                    runtime_unavailable.insert_row(route);
                 }
+                usable.remove_row(route);
                 if let Some(block) = block {
                     account_blocks.insert(fact_route_key(fact), block);
                 }
@@ -607,11 +596,11 @@ pub(super) fn prepare(
         priced.provenance = priced.provenance.with_account_snapshot(&account_snapshot);
     }
     let free_routes = crate::plan_coverage::free_routes(&facts, &keyless_routes, |fact| {
-        let key = fact_route_key(fact);
+        let route = fact.route_id();
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
-            candidates.subscription_keys.contains(&key)
-                || candidates.key_plan_covered.contains(&key),
+            candidates.subscription_keys.contains_exact(route)
+                || candidates.key_plan_covered.contains_exact(route),
         )
     });
     Ok(Attempt {

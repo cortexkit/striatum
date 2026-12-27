@@ -283,20 +283,28 @@ mod compiled_tests {
 /// model ids can contain a slash, so there `team` and `team/small` are two
 /// models and an entry that the catalog doesn't know covers nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestEntry(String);
+pub enum RequestEntry {
+    Provider(String),
+    Capacity(crate::CapacityId),
+}
 
 impl From<&str> for RequestEntry {
     fn from(entry: &str) -> Self {
-        Self(entry.to_owned())
+        crate::CapacityId::from_legacy_key(entry).map_or_else(
+            || Self::Provider(entry.to_owned()),
+            |capacity| Self::Capacity(capacity.to_owned_id()),
+        )
     }
 }
 
 impl RequestEntry {
     /// Whether this entry names the model, or its provider.
     pub fn covers(&self, provider_id: &str, model_id: &str) -> bool {
-        match self.0.split_once('/') {
-            Some(named) => named == (provider_id, model_id),
-            None => self.0 == provider_id,
+        match self {
+            Self::Capacity(named) => {
+                named.as_view() == crate::CapacityId::from_parts(provider_id, model_id)
+            }
+            Self::Provider(provider) => provider == provider_id,
         }
     }
 }
@@ -354,22 +362,25 @@ pub enum ExclusionSource {
 pub struct ExclusionSpecs {
     operator: CompiledSpecs,
     operator_group: CompiledSpecs,
-    /// Model keys and bare provider ids. Only a model key contains a slash, so
-    /// one set can hold both.
-    caller: std::collections::HashSet<Box<str>>,
+    caller_providers: std::collections::HashSet<String>,
+    caller_capacities: std::collections::HashSet<crate::CapacityId>,
 }
 
 impl ExclusionSpecs {
     pub fn parse(policy: ExclusionPolicy<'_>) -> Self {
-        Self {
+        let mut specs = Self {
             operator: CompiledSpecs::compile(policy.operator),
-            operator_group: CompiledSpecs::default(),
-            caller: policy
-                .caller
-                .iter()
-                .map(|entry| entry.0.as_str().into())
-                .collect(),
+            ..Self::default()
+        };
+        for entry in policy.caller {
+            match entry {
+                RequestEntry::Provider(provider) => specs.caller_providers.insert(provider.clone()),
+                RequestEntry::Capacity(capacity) => {
+                    specs.caller_capacities.insert(capacity.clone())
+                }
+            };
         }
+        specs
     }
 
     /// Resolve the consumer's exclusion list separately from the machine-wide
@@ -383,14 +394,17 @@ impl ExclusionSpecs {
     /// checked first so a route that both lists name is reported as the standing
     /// policy decision it is, not as one attempt's local exclusion.
     ///
-    /// The settings can name one variant, so they read the `route_key`. A caller
-    /// names whole models, which only the `capacity_key` tells apart: the route
-    /// key of variant `b` of model `a` looks like that of model `a/b`.
-    pub fn source_for(&self, route_key: &str, capacity_key: &str) -> Option<ExclusionSource> {
-        if self.operator_excludes(route_key) {
+    /// Settings match the historical spelling, while a caller names a whole
+    /// model or provider. The caller must not exclude model `a/b` by naming `a`.
+    pub fn source_for(&self, route: crate::RouteId<&str>) -> Option<ExclusionSource> {
+        if self.operator_excludes(&route.legacy_route_key()) {
             return Some(ExclusionSource::Operator);
         }
-        if self.caller.contains(capacity_key) || self.caller.contains(key_provider(capacity_key)) {
+        if self
+            .caller_capacities
+            .contains(route.capacity() as &dyn crate::model_identity::CapacityLookup)
+            || self.caller_providers.contains(route.capacity().provider())
+        {
             return Some(ExclusionSource::Caller);
         }
         None
@@ -446,13 +460,23 @@ mod tests {
             "local/unsafe",
         ] {
             assert_eq!(
-                policy.source_for(key, key),
+                policy.source_for(crate::RouteId::with_capacity(
+                    crate::CapacityId::from_legacy_key(key).unwrap(),
+                    None
+                )),
                 Some(ExclusionSource::Operator),
                 "{key}"
             );
         }
         for key in ["openai/pin/high", "local/safe", "other/model"] {
-            assert_eq!(policy.source_for(key, key), None, "{key}");
+            assert_eq!(
+                policy.source_for(crate::RouteId::with_capacity(
+                    crate::CapacityId::from_legacy_key(key).unwrap(),
+                    None
+                )),
+                None,
+                "{key}"
+            );
         }
         let group = vec!["openai/pin/high".into()];
         let policy = ExclusionSpecs::parse(ExclusionPolicy {
@@ -518,7 +542,11 @@ mod tests {
             caller: &caller,
         });
         assert_eq!(
-            specs.source_for("anthropic/claude-opus-4-8", "anthropic/claude-opus-4-8"),
+            specs.source_for(crate::RouteId::from_parts(
+                "anthropic",
+                "claude-opus-4-8",
+                None
+            )),
             Some(ExclusionSource::Operator)
         );
 
@@ -526,10 +554,13 @@ mod tests {
         let caller_only: Vec<RequestEntry> = vec!["openai/gpt-5.4".into()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy::caller_only(&caller_only));
         assert_eq!(
-            specs.source_for("openai/gpt-5.4", "openai/gpt-5.4"),
+            specs.source_for(crate::RouteId::from_parts("openai", "gpt-5.4", None)),
             Some(ExclusionSource::Caller)
         );
-        assert_eq!(specs.source_for("openai/gpt-5.5", "openai/gpt-5.5"), None);
+        assert_eq!(
+            specs.source_for(crate::RouteId::from_parts("openai", "gpt-5.5", None)),
+            None
+        );
 
         // An operator negation inside the operator's OWN list still works: the
         // union is between lists, not within one.
@@ -538,9 +569,12 @@ mod tests {
             operator: &operator,
             caller: &[],
         });
-        assert_eq!(specs.source_for("openai/gpt-5.5", "openai/gpt-5.5"), None);
         assert_eq!(
-            specs.source_for("openai/gpt-5.4", "openai/gpt-5.4"),
+            specs.source_for(crate::RouteId::from_parts("openai", "gpt-5.5", None)),
+            None
+        );
+        assert_eq!(
+            specs.source_for(crate::RouteId::from_parts("openai", "gpt-5.4", None)),
             Some(ExclusionSource::Operator)
         );
     }
@@ -565,14 +599,13 @@ mod tests {
             (None, "teams", false, false),
         ] {
             let route_key = crate::make_route_key("synthetic", model, variant);
-            let capacity_key = crate::make_capacity_key("synthetic", model);
             assert_eq!(
-                setting.source_for(&route_key, &capacity_key),
+                setting.source_for(crate::RouteId::from_parts("synthetic", model, variant)),
                 by_setting.then_some(ExclusionSource::Operator),
                 "{route_key}"
             );
             assert_eq!(
-                request.source_for(&route_key, &capacity_key),
+                request.source_for(crate::RouteId::from_parts("synthetic", model, variant)),
                 by_request.then_some(ExclusionSource::Caller),
                 "{route_key}"
             );
@@ -591,24 +624,30 @@ mod tests {
             ..ExclusionPolicy::default()
         });
         assert_eq!(
-            specs.source_for(
-                "anthropic-platform/claude-opus-4-1",
-                "anthropic-platform/claude-opus-4-1"
-            ),
+            specs.source_for(crate::RouteId::from_parts(
+                "anthropic-platform",
+                "claude-opus-4-1",
+                None
+            )),
             Some(ExclusionSource::Operator)
         );
         // The subscription provider whose name the platform provider extends
         // stays an ordinary automatic candidate.
         assert_eq!(
-            specs.source_for("anthropic/claude-opus-4-1", "anthropic/claude-opus-4-1"),
+            specs.source_for(crate::RouteId::from_parts(
+                "anthropic",
+                "claude-opus-4-1",
+                None
+            )),
             None
         );
         // A pinned selection passes no operator list and admits the route.
         assert_eq!(
-            ExclusionSpecs::parse(ExclusionPolicy::none()).source_for(
-                "anthropic-platform/claude-opus-4-1",
-                "anthropic-platform/claude-opus-4-1"
-            ),
+            ExclusionSpecs::parse(ExclusionPolicy::none()).source_for(crate::RouteId::from_parts(
+                "anthropic-platform",
+                "claude-opus-4-1",
+                None
+            )),
             None
         );
     }

@@ -3,28 +3,31 @@
 use striatum_core::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
 use striatum_core::model_router::{NoRouteError, RouteFailureReason};
 
-pub(crate) fn pin_capacity(pin: &str, facts: &[striatum_core::ModelFact]) -> String {
+pub(crate) fn pin_capacity(
+    pin: &str,
+    facts: &[striatum_core::ModelFact],
+) -> Option<striatum_core::CapacityId> {
     crate::work_model_pin::parse_pin(pin, facts).map_or_else(
-        || pin.to_owned(),
-        |route| striatum_core::make_capacity_key(&route.provider, &route.model),
+        || striatum_core::CapacityId::from_legacy_key(pin).map(|id| id.to_owned_id()),
+        |route| {
+            Some(striatum_core::CapacityId::from_parts(
+                route.provider,
+                route.model,
+            ))
+        },
     )
 }
 
 pub(crate) fn considered(
     fact: &striatum_core::ModelFact,
-    available: &std::collections::HashSet<String>,
-    pin: Option<&str>,
+    available: &striatum_core::RouteSet,
+    pin: Option<Option<&striatum_core::CapacityId>>,
 ) -> bool {
-    let capacity = striatum_core::model_facts::make_capacity_key(&fact.provider_id, &fact.model_id);
+    let route = fact.route_id();
     if let Some(pin) = pin {
-        return capacity == pin;
+        return pin.is_some_and(|pin| pin.as_view() == *route.capacity());
     }
-    available.contains(&capacity)
-        || available.contains(&striatum_core::model_facts::make_route_key(
-            &fact.provider_id,
-            &fact.model_id,
-            fact.variant.as_deref(),
-        ))
+    available.contains(route)
 }
 
 /// An operator preview supplies its captured account-state snapshot. Live

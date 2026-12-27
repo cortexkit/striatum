@@ -1063,7 +1063,7 @@ async fn ten_default_admissions_never_spend_after_subscription_exhaustion_or_ent
 
 #[test]
 fn demand_prices_only_the_class_that_account_for_may_serve() {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use striatum_core::RouteStateStore;
     let _clock = crate::InjectedClock::set(NOW);
@@ -1125,8 +1125,12 @@ fn demand_prices_only_the_class_that_account_for_may_serve() {
         let candidates = crate::select_policy::prepare_candidates(
             &facts,
             &mut snapshot,
-            HashSet::from(["synthetic/model".into()]),
-            HashMap::new(),
+            striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+                "synthetic",
+                "model",
+            )
+            .to_owned_id()]),
+            Default::default(),
             crate::select_policy::CandidateSource::Vault {
                 credentials: &credentials,
                 fences: &priced.entitlement_fences,
@@ -1144,7 +1148,13 @@ fn demand_prices_only_the_class_that_account_for_may_serve() {
             priced.classes.as_ref(),
         );
         assert_eq!(
-            candidates.subscription_keys.contains("synthetic/model"),
+            candidates
+                .subscription_keys
+                .contains(striatum_core::RouteId::from_parts(
+                    "synthetic",
+                    "model",
+                    None
+                )),
             expected_subscription
         );
     }

@@ -52,7 +52,7 @@ fn cost_pair(far_cost: f64, iq: f64) -> striatum_core::SelectedModelRoute {
         &cost_scaled_config(),
         None,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         &profiles,
     )
     .unwrap()
@@ -181,7 +181,7 @@ fn replay(config: &RoutingConfig) -> Vec<serde_json::Value> {
             config,
             None,
             &[],
-            &HashMap::new(),
+            &Default::default(),
             &profiles,
         )
         .unwrap();

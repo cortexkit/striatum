@@ -735,7 +735,11 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
         let (routes, fallback) = cache.served_routes(&facts, 1);
         assert!(fallback.is_none());
         assert!(routes.iter().any(|key| key == "meta/unrestricted"));
-        let available = routes.into_iter().collect();
+        let available = facts
+            .iter()
+            .map(ModelFact::route_id)
+            .filter(|id| routes.contains(&id.legacy_route_key()))
+            .collect();
         let admission = admit_routes(
             &facts,
             None,
@@ -1165,7 +1169,11 @@ fn antigravity_task_objective(
             target_agent: "athena".into(),
             target_is_head: false,
             requirements: striatum_core::ModelRequirements { iq: 20.0, eq: 0.0 },
-            available_models: [key.into()].into(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(key)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             facts: vec![fact],
             runtime_snapshot: Some(ModelRouteStateSnapshot {
                 by_capacity: [(

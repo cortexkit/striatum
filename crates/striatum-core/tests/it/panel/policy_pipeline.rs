@@ -33,14 +33,17 @@ fn panel_shortfall_reports_candidate_funnel_not_catalog_noise() {
     ];
     let select = |facts: Vec<ModelFact>| {
         let mut input = panel_input(facts);
-        input.available_models.remove("p/third");
+        input
+            .available_models
+            .remove_row(striatum_core::RouteId::from_parts("p", "third", None));
         input.required_capabilities = Some(RequiredCapabilities {
             vision: Some(true),
             ..Default::default()
         });
-        input
-            .available_models
-            .retain(|key| !key.contains("unreachable") && !key.contains("unscored"));
+        input.available_models.retain(|route| {
+            let key = route.legacy_route_key();
+            !key.contains("unreachable") && !key.contains("unscored")
+        });
         select_panel_with_policy(
             input,
             &DEFAULT_ROUTING_CONFIG,
@@ -380,7 +383,9 @@ fn walled_strong_family_leaves_a_top_seat_empty_instead_of_seating_a_weak_model(
             }
             "excluded" => input.operator_exclude_keys.push("p/strong".into()),
             "unavailable" => {
-                input.available_models.remove("p/strong");
+                input
+                    .available_models
+                    .remove_row(striatum_core::RouteId::from_parts("p", "strong", None));
             }
             "package" => input.package_tokens = Some(100_000),
             _ => unreachable!(),

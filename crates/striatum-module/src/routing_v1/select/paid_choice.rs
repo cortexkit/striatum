@@ -83,7 +83,9 @@ impl Selection<'_> {
             return BTreeSet::new();
         }
         let subscription = |fact: &ModelFact| {
-            !self.keyless_routes.contains(&fact_route_key(fact))
+            !self
+                .keyless_routes
+                .contains(&fact.route_id() as &dyn RouteLookup)
                 && plan_pays(
                     fact.billing_plane.as_ref(),
                     classes.class(fact, false).subscription,
@@ -95,7 +97,7 @@ impl Selection<'_> {
             !fact.named_only
                 // Most subscriptions serve only chat models. For a decision they
                 // count only with a model that could take this very request.
-                && (!classifier || self.statically_available.contains(&key))
+                && (!classifier || self.statically_available.contains(&fact.route_id() as &dyn RouteLookup))
                 && !fact.decommissioned
                 && !fact.is_deprecated_upstream()
                 && striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
@@ -104,7 +106,7 @@ impl Selection<'_> {
                     &key,
                     false,
                     self.cost(fact, &key),
-                    self.key_plan_covered.contains(&key),
+                    self.key_plan_covered.contains_exact(fact.route_id()),
                 )
                 && subscription(fact)
         });
@@ -120,7 +122,9 @@ impl Selection<'_> {
                 let of_plan = || self.facts.iter().filter(|fact| fact.provider_id == *plan);
                 !of_plan().any(subscription)
                     && of_plan().any(|fact| {
-                        !self.keyless_routes.contains(&fact_route_key(fact))
+                        !self
+                            .keyless_routes
+                            .contains(&fact.route_id() as &dyn RouteLookup)
                             && RouteBilling::from_priced_fact(fact, false)
                                 == RouteBilling::PayPerToken
                             && !classes.class(fact, false).rows.is_empty()
@@ -144,8 +148,8 @@ impl Selection<'_> {
                 .flatten()
                 .filter(|_| !self.consumer_policy.operator_ladder())
                 .filter_map(|entry| self.ladder_step(entry))
-                .flat_map(|step| step.routes)
-                .collect::<HashSet<String>>()
+                .flat_map(|step| step.routes.into_exact())
+                .collect::<HashSet<RouteId>>()
         });
         let free = |model: &str| {
             self.facts.iter().any(|fact| {
@@ -153,16 +157,16 @@ impl Selection<'_> {
                     && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
             })
         };
-        let waiting: HashSet<String> = self
+        let waiting: RouteSet = self
             .facts
             .iter()
             .filter(|fact| !fact.named_only)
             .filter_map(|fact| {
                 let key = fact_route_key(fact);
-                if !self.available.contains(&key)
-                    || ordered
-                        .as_ref()
-                        .is_some_and(|routes| !routes.contains(&key))
+                if !self.available.contains_exact(fact.route_id())
+                    || ordered.as_ref().is_some_and(|routes| {
+                        !routes.contains(&fact.route_id() as &dyn RouteLookup)
+                    })
                     || self
                         .consumer_policy
                         .operator_order_names(&fact_route_keys(fact))
@@ -171,12 +175,13 @@ impl Selection<'_> {
                 }
                 let billing = Billing {
                     plane: fact.billing_plane.clone(),
-                    key_plan_covered: self.key_plan_covered.contains(&key),
+                    key_plan_covered: self.key_plan_covered.contains_exact(fact.route_id()),
                     free: self.cost(fact, &key) == RouteCost::Free,
                     plan_class: None,
                 };
                 let config = self.sources.operator_config;
-                waits_for_answer(config, self.consumer, &key, &billing, &free).then_some(key)
+                waits_for_answer(config, self.consumer, &key, &billing, &free)
+                    .then(|| fact.route_id())
             })
             .collect();
         if waiting.is_empty() {
@@ -206,15 +211,15 @@ impl Selection<'_> {
             &rejections,
             classifier,
         );
-        let admitted: HashSet<String> = admission
+        let admitted: HashSet<_> = admission
             .admitted
             .iter()
-            .map(|entry| entry.route.id().legacy_route_key())
-            .filter(|key| waiting.contains(key.as_str()))
+            .map(|entry| entry.route.id().as_view())
+            .filter(|route| waiting.contains_exact(*route))
             .collect();
         self.facts
             .iter()
-            .filter(|fact| admitted.contains(fact_route_key(fact).as_str()))
+            .filter(|fact| admitted.contains(&fact.route_id()))
             .map(|fact| fact.provider_id.as_str())
             .collect()
     }

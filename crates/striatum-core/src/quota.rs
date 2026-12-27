@@ -1524,10 +1524,7 @@ mod tests {
     }
 
     fn select(facts: Vec<ModelFact>, snapshot: ModelRouteStateSnapshot) -> String {
-        let available_models: HashSet<String> = facts
-            .iter()
-            .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
-            .collect();
+        let available_models = facts.iter().map(ModelFact::route_id).collect();
         // Both fixture routes sit at the frontier and the demand is iq 20, so the
         // over-qualification term would be equal for both; it is switched off so
         // the abundance ordering under test is reached.

@@ -492,9 +492,18 @@ fn variants_share_model_reach_but_never_bypass_operator_variant_rules() {
             &facts,
             NOW,
         );
-        assert!(registry.runs("fixture-runner", "vendor-a/model/high", "vendor-a/model"));
-        assert!(!registry.runs("fixture-runner", "vendor-a/model/low", "vendor-a/model"));
-        assert!(!registry.runs("fixture-runner", "vendor-a/model", "vendor-a/model"));
+        assert!(registry.runs(
+            "fixture-runner",
+            striatum_core::RouteId::from_parts("vendor-a", "model", Some("high"))
+        ));
+        assert!(!registry.runs(
+            "fixture-runner",
+            striatum_core::RouteId::from_parts("vendor-a", "model", Some("low"))
+        ));
+        assert!(!registry.runs(
+            "fixture-runner",
+            striatum_core::RouteId::from_parts("vendor-a", "model", None)
+        ));
     }
 }
 
@@ -782,11 +791,17 @@ fn broca_account_reach_uses_raw_vault_identity_but_api_keys_keep_their_fallback(
             let registry = Registry::build(vec![runner], &credentials, &facts, NOW);
             let expected = method == "apikey" || module != "broca";
             assert_eq!(
-                registry.runs(module, "xai/grok-4.7", "xai/grok-4.7"),
+                registry.runs(
+                    module,
+                    striatum_core::RouteId::from_parts("xai", "grok-4.7", None)
+                ),
                 expected
             );
             assert_eq!(
-                registry.no_runner_account(module, "xai/grok-4.7", "xai/grok-4.7"),
+                registry.no_runner_account(
+                    module,
+                    striatum_core::RouteId::from_parts("xai", "grok-4.7", None)
+                ),
                 !expected
             );
         }
@@ -805,8 +820,14 @@ fn broca_account_reach_uses_raw_vault_identity_but_api_keys_keep_their_fallback(
         let mut runner = policy(None);
         runner.module = "broca".into();
         let registry = Registry::build(vec![runner], &credentials, &facts, NOW);
-        assert!(registry.runs("broca", "xai/grok-4.7", "xai/grok-4.7"));
-        assert!(!registry.no_runner_account("broca", "xai/grok-4.7", "xai/grok-4.7"));
+        assert!(registry.runs(
+            "broca",
+            striatum_core::RouteId::from_parts("xai", "grok-4.7", None)
+        ));
+        assert!(!registry.no_runner_account(
+            "broca",
+            striatum_core::RouteId::from_parts("xai", "grok-4.7", None)
+        ));
     }
 }
 

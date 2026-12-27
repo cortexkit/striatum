@@ -3,10 +3,11 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use striatum_core::model_facts::ModelRequirements;
+use striatum_core::model_identity::RouteLookup;
 use striatum_core::model_router::{SelectModelRouteInput, SelectedModelRoute};
-use striatum_core::{RequestEntry, RoutingConfig};
+use striatum_core::{AvailabilityRejections, RequestEntry, RouteId, RouteSet, RoutingConfig};
 
-use striatum_core::model_facts::{fact_route_key, fact_route_keys, ModelFact};
+use striatum_core::model_facts::{fact_route_keys, ModelFact};
 
 /// Normalized selection inputs. Wire adapters supply reachability and hard-pin
 /// admission, but share requirements, entity rules, ordering and scoring here.
@@ -19,11 +20,11 @@ pub(crate) struct SelectionPass<'a> {
     pub facts: &'a [ModelFact],
     pub exclude: &'a [RequestEntry],
     pub operator_exclude: &'a [String],
-    pub subscription_keys: &'a std::collections::HashSet<String>,
+    pub subscription_keys: &'a RouteSet,
     /// Routes an API key serves whose vault cost setting makes it plan-covered.
-    pub key_plan_covered: &'a std::collections::HashSet<String>,
+    pub key_plan_covered: &'a RouteSet,
     /// Routes that cost nothing.
-    pub free_routes: &'a std::collections::HashSet<String>,
+    pub free_routes: &'a std::collections::HashSet<RouteId>,
     pub priced_per_token: bool,
     pub config: &'a RoutingConfig,
     pub min_band: Option<f64>,
@@ -53,7 +54,7 @@ impl SelectionPass<'_> {
 
     pub fn input(
         &self,
-        available: &std::collections::HashSet<String>,
+        available: &RouteSet,
         snapshot: striatum_core::ModelRouteStateSnapshot,
     ) -> SelectModelRouteInput<'static> {
         self.input_with_policy(available, snapshot, false, |_, _| {})
@@ -61,7 +62,7 @@ impl SelectionPass<'_> {
 
     pub fn input_with_policy(
         &self,
-        available: &std::collections::HashSet<String>,
+        available: &RouteSet,
         mut snapshot: striatum_core::ModelRouteStateSnapshot,
         pinned: bool,
         mut annotate: impl FnMut(&mut striatum_core::ModelRouteStateSnapshot, &ModelFact),
@@ -103,12 +104,7 @@ impl SelectionPass<'_> {
             operator_exclude_keys,
             required_capabilities: self.required_capabilities,
             is_subscription_route: Some(Box::new(move |route| {
-                subscription_covered(
-                    priced_per_token,
-                    &subscription_keys,
-                    &route.id().legacy_route_key(),
-                    &route.id().capacity().legacy_capacity_key(),
-                )
+                subscription_covered(priced_per_token, &subscription_keys, route.id().as_view())
             })),
             min_best_effort_adequacy: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,
@@ -127,13 +123,7 @@ pub(crate) fn apply_explicit_variant(input: &mut SelectModelRouteInput<'_>, vari
     let Some(variant) = variant else { return };
     for fact in &mut input.facts {
         let route = fact_route_keys(fact);
-        if input
-            .available_models
-            .contains(&route.id.legacy_route_key())
-            || input
-                .available_models
-                .contains(&route.id.capacity().legacy_capacity_key())
-        {
+        if input.available_models.contains(route.id) {
             fact.variant = Some(variant.into());
             let defaults = fact.prompt_defaults.get_or_insert_with(Default::default);
             defaults.variant = Some(variant.into());
@@ -156,27 +146,27 @@ pub(crate) enum CandidateSource<'a> {
         /// Legacy pool pins report per-key lease failures through the pool's
         /// existing refusal adapter. Automatic and v1 selection reject here.
         defer_pool_pin: bool,
-        keyless_routes: Option<&'a std::collections::HashSet<String>>,
+        keyless_routes: Option<&'a std::collections::HashSet<RouteId>>,
     },
 }
 
 pub(crate) struct Candidates {
-    pub available: std::collections::HashSet<String>,
-    pub subscription_keys: std::collections::HashSet<String>,
+    pub available: RouteSet,
+    pub subscription_keys: RouteSet,
     /// Routes an API key serves whose vault cost setting makes it plan-covered
     /// (see [`crate::plan_coverage`]); the built-in pin-only rule reads it.
-    pub key_plan_covered: std::collections::HashSet<String>,
-    pub rejected: HashMap<String, String>,
+    pub key_plan_covered: RouteSet,
+    pub rejected: AvailabilityRejections,
 }
 
 /// A ladder tries its configured entries in order. Credential refusals stay in
 /// the explanation even when a later entry succeeds; they are never a hold.
 pub(crate) fn select_in_order(
-    available: &std::collections::HashSet<String>,
+    available: &RouteSet,
     policy: &crate::config_policy::ConsumerPolicy,
     facts: &[ModelFact],
     mut attempt: impl FnMut(
-        &std::collections::HashSet<String>,
+        &RouteSet,
         Option<&str>,
         Option<&str>,
     )
@@ -259,7 +249,7 @@ pub(crate) fn select_in_order(
     }
     let mut error = concurrency_error
         .or(last)
-        .unwrap_or_else(|| attempt(&std::collections::HashSet::new(), None, None).unwrap_err());
+        .unwrap_or_else(|| attempt(&RouteSet::default(), None, None).unwrap_err());
     error.rejected = rejected;
     if error.reason == striatum_core::model_router::RouteFailureReason::ConcurrencyFull {
         earliest_reset = concurrency_reset;
@@ -303,8 +293,8 @@ impl PolicySource for striatum_core::launch_policy::ModelRoutingPolicyInput {
 pub(crate) fn prepare_candidates(
     facts: &[ModelFact],
     snapshot: &mut striatum_core::ModelRouteStateSnapshot,
-    available: std::collections::HashSet<String>,
-    mut rejected: HashMap<String, String>,
+    available: RouteSet,
+    mut rejected: AvailabilityRejections,
     source: CandidateSource<'_>,
     classifier: bool,
     consumer: Option<Consumer>,
@@ -318,8 +308,8 @@ pub(crate) fn prepare_candidates(
     use striatum_core::model_router::CredentialRefusalMark;
     let policy = policy.compiled_policy();
     let specs = &policy.subscription;
-    let mut subscription_keys = std::collections::HashSet::new();
-    let mut key_plan_covered = std::collections::HashSet::new();
+    let mut subscription_keys = RouteSet::default();
+    let mut key_plan_covered = RouteSet::default();
     let filters;
     match source {
         CandidateSource::Vault {
@@ -360,8 +350,9 @@ pub(crate) fn prepare_candidates(
             let mut metered_accounts = std::collections::HashSet::new();
             for fact in facts {
                 let route = fact_route_keys(fact);
-                let legacy_route = route.id.legacy_route_key();
-                if keyless_routes.is_some_and(|routes| routes.contains(&legacy_route)) {
+                if keyless_routes
+                    .is_some_and(|routes| routes.contains(&route.id as &dyn RouteLookup))
+                {
                     continue;
                 }
                 let provider_rows: Vec<_> = provider_logins
@@ -393,7 +384,7 @@ pub(crate) fn prepare_candidates(
                         .iter()
                         .any(|row| crate::plan_coverage::key_plan_covered(row))
                 {
-                    key_plan_covered.insert(legacy_route.clone());
+                    key_plan_covered.insert_row(route.id);
                 }
                 let resolved = classes.map_or_else(
                     || {
@@ -412,10 +403,10 @@ pub(crate) fn prepare_candidates(
                     |classes| classes.class(fact, priced_per_token),
                 );
                 if priced_per_token && !resolved.rows.is_empty() && !resolved.subscription {
-                    metered_accounts.insert(legacy_route.clone());
+                    metered_accounts.insert(route.id.to_owned_id());
                 }
                 if resolved.subscription {
-                    subscription_keys.insert(legacy_route.clone());
+                    subscription_keys.insert_row(route.id);
                 }
                 let class: Vec<_> = serving
                     .iter()
@@ -479,22 +470,16 @@ pub(crate) fn prepare_candidates(
             filters = policy_rejections;
         }
     }
-    rejected.extend(filters.clone());
-    let structural: HashMap<_, _> = facts
-        .iter()
-        .flat_map(|fact| {
+    for (route, reason) in filters {
+        rejected.insert_row(route.as_view(), reason);
+    }
+    for fact in facts {
+        if let Some(reason) =
             striatum_core::model_facts::llm_classification_rejection(fact, classifier)
-                .into_iter()
-                .flat_map(|reason| {
-                    let route = fact_route_keys(fact);
-                    [
-                        (route.id.legacy_route_key(), reason.clone()),
-                        (route.id.capacity().legacy_capacity_key(), reason),
-                    ]
-                })
-        })
-        .collect();
-    rejected.extend(structural);
+        {
+            rejected.insert_chat_classification(fact.route_id(), reason);
+        }
+    }
     Candidates {
         available,
         subscription_keys,
@@ -695,13 +680,31 @@ pub(crate) fn routes_named<'a>(
 }
 
 /// The routes in `available` that `name` stands for, see [`names_route`].
-pub(crate) fn routes_matching(
-    available: &std::collections::HashSet<String>,
-    facts: &[ModelFact],
-    name: &str,
-) -> std::collections::HashSet<String> {
-    routes_named(facts, name)
-        .filter(|route| available.contains(route))
+pub(crate) fn routes_matching(available: &RouteSet, facts: &[ModelFact], name: &str) -> RouteSet {
+    facts
+        .iter()
+        .map(ModelFact::route_id)
+        .filter(|route| {
+            names_route(
+                name,
+                &route.legacy_route_key(),
+                &route.capacity().legacy_capacity_key(),
+            )
+        })
+        .filter(|route| {
+            available.contains_exact(*route)
+                || (route.variant().is_none() && available.contains_capacity(*route.capacity()))
+        })
+        .collect()
+}
+
+/// A classifier entry still carries a legacy name. Match only the rendered
+/// exact route when it asks for one, rather than broadening to capacity.
+pub(crate) fn exact_routes_named(available: &RouteSet, name: &str) -> RouteSet {
+    available
+        .exact()
+        .filter(|id| id.legacy_route_key() == name)
+        .map(RouteId::as_view)
         .collect()
 }
 
@@ -715,9 +718,9 @@ pub(crate) fn routes_matching(
 pub(crate) fn select_ordered<T, PinE, ScoreE>(
     request_pin: Option<&str>,
     project_pin: Option<&str>,
-    continuing: Option<std::collections::HashSet<String>>,
+    continuing: Option<RouteSet>,
     mut admit_pin: impl FnMut(&str) -> Result<T, PinE>,
-    mut score: impl FnMut(&std::collections::HashSet<String>) -> Result<T, ScoreE>,
+    mut score: impl FnMut(&RouteSet) -> Result<T, ScoreE>,
     mode: impl FnOnce() -> Result<T, ScoreE>,
 ) -> Result<(T, OrderBasis), OrderFailure<PinE, ScoreE>> {
     if let Some(pin) = request_pin {
@@ -747,30 +750,25 @@ pub(crate) fn select_ordered<T, PinE, ScoreE>(
 pub(crate) fn choose_runner<'a>(
     runners: &'a [crate::config_policy::RunnerPolicy],
     consumer_runner: Option<&str>,
-    route_key: &str,
-    capacity_key: &str,
-    runs: impl Fn(&crate::config_policy::RunnerPolicy, &str, &str) -> bool,
+    route: RouteId<&str>,
+    runs: impl Fn(&crate::config_policy::RunnerPolicy, RouteId<&str>) -> bool,
 ) -> Option<&'a crate::config_policy::RunnerPolicy> {
     if let Some(module) = consumer_runner.filter(|module| !module.is_empty()) {
         return runners
             .iter()
-            .find(|runner| runner.module == *module && runs(runner, route_key, capacity_key));
+            .find(|runner| runner.module == *module && runs(runner, route));
     }
-    runners
-        .iter()
-        .find(|runner| runs(runner, route_key, capacity_key))
+    runners.iter().find(|runner| runs(runner, route))
 }
 
 /// Whether selection prices `route` as paid from subscription quota: it is
 /// on the subscription list, and this selection is not priced per token.
 pub(crate) fn subscription_covered(
     priced_per_token: bool,
-    subscription_keys: &std::collections::HashSet<String>,
-    route_key: &str,
-    capacity_key: &str,
+    subscription_keys: &RouteSet,
+    route: RouteId<&str>,
 ) -> bool {
-    !priced_per_token
-        && (subscription_keys.contains(route_key) || subscription_keys.contains(capacity_key))
+    !priced_per_token && subscription_keys.contains(route)
 }
 
 /// Admission uses these route-local refusals after exclusions and before scoring,
@@ -790,6 +788,9 @@ pub(crate) fn candidate_rejections(
         subscription_plan_providers,
         None,
     )
+    .into_iter()
+    .map(|(route, reason)| (route.legacy_route_key(), reason))
+    .collect()
 }
 
 pub(crate) fn candidate_rejections_priced(
@@ -798,8 +799,8 @@ pub(crate) fn candidate_rejections_priced(
     priced_per_token: bool,
     allowed_providers: Option<&[String]>,
     subscription_plan_providers: Option<&std::collections::HashSet<String>>,
-    metered_accounts: Option<&std::collections::HashSet<String>>,
-) -> HashMap<String, String> {
+    metered_accounts: Option<&std::collections::HashSet<RouteId>>,
+) -> HashMap<RouteId, String> {
     facts
         .iter()
         .filter_map(|fact| {
@@ -812,7 +813,7 @@ pub(crate) fn candidate_rejections_priced(
                     && fact.billing_plane.as_ref().is_some_and(|plane| plane.is_api_metered())
                     && metered_accounts.map_or_else(
                         || subscription_plan_providers.is_some_and(|providers| !providers.contains(&fact.provider_id)),
-                        |routes| routes.contains(&fact_route_key(fact))))
+                        |routes| routes.contains(&fact.route_id() as &dyn RouteLookup)))
             {
                 Some(format!(
                     "consumer {} requires a priced-per-token account, known metered auth methods and a metered billing plane with a known output price",
@@ -821,7 +822,7 @@ pub(crate) fn candidate_rejections_priced(
             } else {
                 None
             };
-            detail.map(|detail| (fact_route_key(fact), detail))
+            detail.map(|detail| (fact.route_id().to_owned_id(), detail))
         })
         .collect()
 }
@@ -920,8 +921,10 @@ mod candidate_tests {
                 crate::tests::fact("other", "model"),
             ],
             &mut snapshot,
-            HashSet::from(["example/model".into()]),
-            HashMap::new(),
+            RouteSet::from_capacities([
+                striatum_core::CapacityId::from_parts("example", "model").to_owned_id()
+            ]),
+            Default::default(),
             CandidateSource::Vault {
                 credentials: &credentials,
                 fences,
@@ -976,8 +979,8 @@ mod candidate_tests {
         prepare_candidates(
             std::slice::from_ref(&model),
             &mut snapshot,
-            HashSet::new(),
-            HashMap::new(),
+            RouteSet::default(),
+            Default::default(),
             CandidateSource::Vault {
                 credentials: &credentials,
                 fences: &[],
@@ -1033,13 +1036,94 @@ mod candidate_tests {
     }
 
     #[test]
+    fn availability_identity_chat_classification_reaches_sibling_but_not_colliding_model() {
+        for (blocked_effort, requested_effort, chat_sibling) in
+            [("low", "high", false), ("high", "low", true)]
+        {
+            let mut specialist = crate::tests::fact("p", "m");
+            specialist.variant = Some(blocked_effort.into());
+            specialist.model_type = Some("embedding".into());
+            let collision = crate::tests::fact("p", &format!("m/{blocked_effort}"));
+            let mut facts = vec![specialist, collision];
+            if chat_sibling {
+                let mut chat = crate::tests::fact("p", "m");
+                chat.variant = Some(requested_effort.into());
+                facts.push(chat);
+            }
+            let credentials = Arc::new(Mutex::new(
+                crate::broca_credentials::BrocaCredentials::default(),
+            ));
+            let mut snapshot = ModelRouteStateSnapshot::default();
+            let candidates = prepare_candidates(
+                &facts,
+                &mut snapshot,
+                facts.iter().map(ModelFact::route_id).collect(),
+                Default::default(),
+                CandidateSource::Vault {
+                    credentials: &credentials,
+                    fences: &[],
+                    stale: &[],
+                    defer_pool_pin: false,
+                    keyless_routes: None,
+                },
+                false,
+                None,
+                false,
+                None,
+                None,
+                &ModelRoutingPolicyInput::default(),
+                &BTreeMap::new(),
+                None,
+            );
+            let run = |pin: &str| {
+                crate::work_model_pin::select_with_availability(
+                    pin,
+                    SelectModelRouteInput {
+                        facts: facts.clone(),
+                        available_models: candidates.available.clone(),
+                        target_agent: "fixture".into(),
+                        target_is_head: false,
+                        requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
+                        runtime_snapshot: None,
+                        exclude_route_keys: vec![],
+                        operator_exclude_keys: vec![],
+                        required_capabilities: None,
+                        is_subscription_route: None,
+                        min_best_effort_adequacy: None,
+                        prefer_prompt_cache: false,
+                        providers_without_prompt_cache: Default::default(),
+                        providers_without_cache_write_reports: Default::default(),
+                    },
+                    &striatum_core::DEFAULT_ROUTING_CONFIG,
+                    None,
+                    None,
+                    &BTreeMap::new(),
+                    &candidates.rejected,
+                    false,
+                    false,
+                )
+            };
+            let refused = run(&format!("p/m:{requested_effort}"))
+                .err()
+                .expect("model is not chat-eligible");
+            assert_eq!(refused.code, "not_chat_model:embedding");
+            assert_eq!(refused.message, "p/m: not_chat_model:embedding");
+            let selected = run(&format!("p/m/{blocked_effort}"))
+                .unwrap_or_else(|refused| panic!("{}", refused.message));
+            assert_eq!(selected.route_id.as_view(), facts[1].route_id());
+        }
+    }
+
+    #[test]
     fn subscription_uses_the_vault_type_per_account_without_an_auth_file() {
         let (candidates, _) = prepare(
             vec![row("opaque-a", "oauth", "oauth")],
             &[],
             Default::default(),
         );
-        assert!(candidates.subscription_keys.contains("example/model"));
+        assert!(candidates
+            .subscription_keys
+            .contains(RouteId::from_parts("example", "model", None)));
         let (candidates, _) = prepare(
             vec![row("opaque-b", "apikey", "oauth")],
             &[],
@@ -1057,7 +1141,9 @@ mod candidate_tests {
                 ..Default::default()
             },
         );
-        assert!(candidates.subscription_keys.contains("example/model"));
+        assert!(candidates
+            .subscription_keys
+            .contains(RouteId::from_parts("example", "model", None)));
     }
 
     #[test]
@@ -1078,7 +1164,9 @@ mod candidate_tests {
             &[fence],
             Default::default(),
         );
-        assert!(candidates.subscription_keys.contains("example/model"));
+        assert!(candidates
+            .subscription_keys
+            .contains(RouteId::from_parts("example", "model", None)));
         let mark = snapshot.by_capacity
             [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
             .credential_refusal
@@ -1093,7 +1181,7 @@ mod candidate_tests {
         let mut facts = ["team", "team", "team/small", "teams"]
             .map(|model| crate::tests::fact("example", model));
         facts[1].variant = Some("high".into());
-        let available: HashSet<String> = facts.iter().map(fact_route_key).collect();
+        let available: RouteSet = facts.iter().map(ModelFact::route_id).collect();
         for (name, routes) in [
             ("example/team", &["example/team", "example/team/high"][..]),
             ("example/team/high", &["example/team/high"][..]),
@@ -1101,7 +1189,10 @@ mod candidate_tests {
         ] {
             let expected: HashSet<String> = routes.iter().map(|key| (*key).to_owned()).collect();
             assert_eq!(
-                routes_matching(&available, &facts, name),
+                routes_matching(&available, &facts, name)
+                    .exact()
+                    .map(RouteId::legacy_route_key)
+                    .collect::<HashSet<_>>(),
                 expected,
                 "{name}"
             );
@@ -1129,7 +1220,9 @@ mod candidate_tests {
         credential.provider_ids.clear();
         credential.serves = vec!["example".into()];
         let (candidates, snapshot) = prepare(vec![credential.clone()], &[], Default::default());
-        assert!(candidates.subscription_keys.contains("example/model"));
+        assert!(candidates
+            .subscription_keys
+            .contains(RouteId::from_parts("example", "model", None)));
         assert!(snapshot
             .by_capacity
             .get(&striatum_core::CapacityId::from_parts(
@@ -1168,7 +1261,7 @@ mod candidate_tests {
 mod order_unit_tests {
     use super::{choose_runner, select_ordered, OrderBasis, OrderFailure};
     use crate::config_policy::RunnerPolicy;
-    use std::collections::HashSet;
+    use striatum_core::{RouteId, RouteSet};
 
     fn runners(modules: &[&str]) -> Vec<RunnerPolicy> {
         modules
@@ -1185,9 +1278,9 @@ mod order_unit_tests {
 
     #[test]
     fn order_is_request_pin_then_project_pin_then_continuing_then_mode() {
-        let continuing = || Some(HashSet::from(["c/m".to_owned()]));
+        let continuing = || Some([RouteId::from_parts("c", "m", None)].into_iter().collect());
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
-        let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
+        let score = |set: &RouteSet| Ok::<_, &str>(format!("score:{}", set.exact().count()));
         let mode = || Ok::<_, &str>("mode".to_owned());
 
         let (chosen, basis) =
@@ -1198,7 +1291,7 @@ mod order_unit_tests {
         );
 
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
-        let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
+        let score = |set: &RouteSet| Ok::<_, &str>(format!("score:{}", set.exact().count()));
         let mode = || Ok::<_, &str>("mode".to_owned());
         let (chosen, basis) =
             select_ordered(None, Some("b/m"), continuing(), admit, score, mode).unwrap();
@@ -1208,14 +1301,14 @@ mod order_unit_tests {
         );
 
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
-        let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
+        let score = |set: &RouteSet| Ok::<_, &str>(format!("score:{}", set.exact().count()));
         let mode = || Ok::<_, &str>("mode".to_owned());
         let (chosen, basis) = select_ordered(None, None, continuing(), admit, score, mode).unwrap();
         assert_eq!(basis, OrderBasis::Continuing);
         assert_eq!(chosen, "score:1");
 
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
-        let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
+        let score = |set: &RouteSet| Ok::<_, &str>(format!("score:{}", set.exact().count()));
         let mode = || Ok::<_, &str>("mode".to_owned());
         let (chosen, basis) = select_ordered(None, None, None, admit, score, mode).unwrap();
         assert_eq!((chosen, basis), ("mode".to_owned(), OrderBasis::Mode));
@@ -1226,9 +1319,9 @@ mod order_unit_tests {
         let (chosen, basis) = select_ordered(
             None,
             None,
-            Some(HashSet::from(["a/m".to_owned()])),
+            Some([RouteId::from_parts("a", "m", None)].into_iter().collect()),
             |_: &str| Ok::<_, &str>("pin"),
-            |_: &HashSet<String>| Err("not allowed"),
+            |_: &RouteSet| Err("not allowed"),
             || Ok::<_, &str>("mode"),
         )
         .unwrap();
@@ -1242,7 +1335,7 @@ mod order_unit_tests {
             Some("b/m"),
             None,
             |_: &str| Err("refused"),
-            |_: &HashSet<String>| Ok::<_, &str>("score"),
+            |_: &RouteSet| Ok::<_, &str>("score"),
             || Ok::<_, &str>("mode"),
         )
         .unwrap_err();
@@ -1252,23 +1345,28 @@ mod order_unit_tests {
     #[test]
     fn runner_choice_uses_the_consumer_then_array_order_not_module_id_order() {
         let listed = runners(&["zeta-runner", "alpha-runner"]);
-        let runs = |_: &RunnerPolicy, _: &str, _: &str| true;
+        let runs = |_: &RunnerPolicy, _: RouteId<&str>| true;
         assert_eq!(
-            choose_runner(&listed, None, "p/m", "p/m", runs)
+            choose_runner(&listed, None, RouteId::from_parts("p", "m", None), runs)
                 .unwrap()
                 .module,
             "zeta-runner"
         );
         assert_eq!(
-            choose_runner(&listed, Some("alpha-runner"), "p/m", "p/m", runs)
-                .unwrap()
-                .module,
+            choose_runner(
+                &listed,
+                Some("alpha-runner"),
+                RouteId::from_parts("p", "m", None),
+                runs
+            )
+            .unwrap()
+            .module,
             "alpha-runner"
         );
         // A runner the route cannot use is skipped when the consumer named none.
-        let runs = |runner: &RunnerPolicy, _: &str, _: &str| runner.module == "alpha-runner";
+        let runs = |runner: &RunnerPolicy, _: RouteId<&str>| runner.module == "alpha-runner";
         assert_eq!(
-            choose_runner(&listed, None, "p/m", "p/m", runs)
+            choose_runner(&listed, None, RouteId::from_parts("p", "m", None), runs)
                 .unwrap()
                 .module,
             "alpha-runner"

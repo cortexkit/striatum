@@ -22,6 +22,8 @@ pub mod launch_policy;
 pub mod model_facts;
 pub mod model_facts_seed;
 pub mod model_identity;
+mod route_availability;
+pub use route_availability::{AvailabilityRejections, RouteSet};
 #[cfg(test)]
 mod model_identity_eligibility_tests;
 pub mod model_router;

@@ -117,7 +117,8 @@ pub(crate) fn ladder_choices(
         if provider.is_empty() || provider.contains(['/', ':']) || model.is_empty() {
             continue;
         }
-        let capacity = format!("{provider}/{model}");
+        let capacity_id = striatum_core::CapacityId::from_parts(provider, model);
+        let capacity = capacity_id.legacy_capacity_key();
         if capacity.chars().any(char::is_whitespace) || rows.iter().any(|row| row.decommissioned) {
             continue;
         }
@@ -137,14 +138,15 @@ pub(crate) fn ladder_choices(
             std::iter::once(None).chain(variants.iter().map(|value| Some(value.as_str())))
         {
             let fact = by_variant.get(&variant).copied().unwrap_or(default_fact);
-            let route = striatum_core::make_route_key(provider, model, variant);
+            let id = striatum_core::RouteId::with_capacity(capacity_id, variant);
+            let route = id.legacy_route_key();
             if !pickable_fact(fact, classifier) || !config.route_allowed(consumer, &route, true) {
                 continue;
             }
             let value = match variant {
                 None => capacity.clone(),
                 Some(variant) => {
-                    let value = format!("{capacity}:{variant}");
+                    let value = id.legacy_pin();
                     // This is the suffix case of work_model_pin::parse_pin.
                     // Validate the split without scanning all facts per choice.
                     if exact_ids.contains(&value)
@@ -163,13 +165,13 @@ pub(crate) fn ladder_choices(
             };
             let mut served = false;
             for runner in &runners {
-                if !registry.runs(runner, &route, &capacity) {
+                if !registry.runs(runner, id) {
                     continue;
                 }
                 let Some(runner) = registry.get(runner) else {
                     continue;
                 };
-                let billing = if runner.keyless(&route, &capacity) {
+                let billing = if runner.keyless(id) {
                     ServingBilling::Keyless
                 } else {
                     let rows = accounts.reachable_credentials(runner, fact);

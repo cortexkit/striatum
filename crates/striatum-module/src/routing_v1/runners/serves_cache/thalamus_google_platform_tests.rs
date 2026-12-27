@@ -329,13 +329,25 @@ fn google_platform_samples_list_their_models_under_google_only() {
                 Registry::build_for_harness(policy(), &credentials, &facts, NOW, Some(harness));
             let route = format!("google/{PLATFORM}");
             assert_eq!(
-                registry.runs(MODULE, &route, &route),
+                registry.runs(
+                    MODULE,
+                    striatum_core::RouteId::with_capacity(
+                        striatum_core::CapacityId::from_legacy_key(&route).unwrap(),
+                        None
+                    )
+                ),
                 harness == sample.host,
                 "{case}: {harness} {route}"
             );
             for route in [format!("google/{GEMINI}"), format!("google/{ALIAS}")] {
                 assert!(
-                    !registry.runs(MODULE, &route, &route),
+                    !registry.runs(
+                        MODULE,
+                        striatum_core::RouteId::with_capacity(
+                            striatum_core::CapacityId::from_legacy_key(&route).unwrap(),
+                            None
+                        )
+                    ),
                     "{case}: {harness} {route}"
                 );
             }

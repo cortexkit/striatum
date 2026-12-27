@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::collections::HashMap;
 
 use striatum_core::model_facts::{
-    make_capacity_key, make_route_key, Confidence, ModelFact, ModelPromptDefaults,
-    ModelRequirements, ModelRoute, ModelScores, ReasoningEffort, ScoreProvenance,
+    make_route_key, Confidence, ModelFact, ModelPromptDefaults, ModelRequirements, ModelRoute,
+    ModelScores, ReasoningEffort, ScoreProvenance,
 };
 use striatum_core::model_facts_seed::model_facts_seed;
 use striatum_core::model_router::{
@@ -112,22 +112,13 @@ fn req(iq: f64, eq: f64) -> ModelRequirements {
     ModelRequirements { iq, eq }
 }
 
-fn availability_of(facts: &[ModelFact]) -> HashSet<String> {
-    let mut s = HashSet::new();
-    for f in facts {
-        s.insert(make_route_key(
-            &f.provider_id,
-            &f.model_id,
-            f.variant.as_deref(),
-        ));
-        s.insert(make_capacity_key(&f.provider_id, &f.model_id));
-    }
-    s
+fn availability_of(facts: &[ModelFact]) -> striatum_core::RouteSet {
+    facts.iter().map(ModelFact::route_id).collect()
 }
 
 #[derive(Default)]
 struct Extra<'a> {
-    available_models: Option<HashSet<String>>,
+    available_models: Option<striatum_core::RouteSet>,
     runtime_snapshot: Option<ModelRouteStateSnapshot>,
     required_capabilities: Option<striatum_core::model_router::RequiredCapabilities>,
     is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
@@ -192,7 +183,7 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 &DEFAULT_ROUTING_CONFIG,
                 None,
                 &[],
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
                 None,
                 None,
@@ -262,7 +253,7 @@ fn specialist_catalog_types_only_bypass_chat_admission_for_classifiers() {
                 &availability_of(&facts),
                 &req(0.0, 0.0),
                 &DEFAULT_ROUTING_CONFIG,
-                &HashMap::new(),
+                &Default::default(),
                 classifier,
             );
             if classifier && serves_classifier {
@@ -276,6 +267,46 @@ fn specialist_catalog_types_only_bypass_chat_admission_for_classifiers() {
             }
         }
     }
+}
+
+#[test]
+fn availability_identity_request_capacity_admits_all_efforts_but_not_its_slash_sibling() {
+    let mut small = fact(FactBuilder {
+        provider_id: "p".into(),
+        model_id: "team".into(),
+        ..Default::default()
+    });
+    small.variant = Some("small".into());
+    let mut large = small.clone();
+    large.variant = Some("large".into());
+    let slash = fact(FactBuilder {
+        provider_id: "p".into(),
+        model_id: "team/small".into(),
+        ..Default::default()
+    });
+    let facts = [small, large, slash];
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+            "p", "team",
+        )
+        .to_owned_id()]);
+    let outcome = striatum_core::admit_routes(
+        &facts,
+        None,
+        ExclusionPolicy::none(),
+        None,
+        &available,
+        &req(0.0, 0.0),
+        &DEFAULT_ROUTING_CONFIG,
+    );
+    let admitted: Vec<_> = outcome
+        .admitted
+        .iter()
+        .map(|row| row.route.id().as_view())
+        .collect();
+    assert_eq!(admitted, [facts[0].route_id(), facts[1].route_id()]);
+    assert_eq!(outcome.rejected.len(), 1);
+    assert_eq!(outcome.rejected[0].reason, "not_available");
 }
 
 // ── exclusion spec-list semantics ───────────────────────────────────────────
@@ -718,11 +749,10 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
     })
     .collect();
     let operator = vec!["p/pin-only".to_string()];
-    let available = HashSet::from([
-        "p/top".to_string(),
-        "p/weak".to_string(),
-        "p/pin-only".to_string(),
-    ]);
+    let available = striatum_core::RouteSet::from_capacities(
+        ["top", "weak", "pin-only"]
+            .map(|model| striatum_core::CapacityId::from_parts("p", model).to_owned_id()),
+    );
     let demand = req(90.0, 0.0);
     let baseline = admit_routes_with_availability(
         &facts,
@@ -736,7 +766,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         &available,
         &demand,
         &DEFAULT_ROUTING_CONFIG,
-        &HashMap::new(),
+        &Default::default(),
     );
     let baseline_weak = &baseline
         .admitted
@@ -774,11 +804,15 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         }
         let mut current = available.clone();
         if !keep_available {
-            current.remove("p/top");
+            current.remove_row(striatum_core::RouteId::from_parts("p", "top", None));
         }
-        let rejections = detail
-            .map(|detail| HashMap::from([("p/top".into(), detail.to_string())]))
-            .unwrap_or_default();
+        let mut rejections = striatum_core::AvailabilityRejections::default();
+        if let Some(detail) = detail {
+            rejections.insert_row(
+                striatum_core::RouteId::from_parts("p", "top", None),
+                detail.to_string(),
+            );
+        }
         let blocked = admit_routes_with_availability(
             &facts,
             Some(&snapshot),
@@ -1109,7 +1143,7 @@ fn ok_fact() -> ModelFact {
 #[test]
 fn no_available_model_typed_failure() {
     let extra = Extra {
-        available_models: Some(HashSet::new()),
+        available_models: Some(Default::default()),
         ..Default::default()
     };
     let err = select_model_route(input(vec![ok_fact()], req(50.0, 10.0), extra)).unwrap_err();
@@ -1158,9 +1192,11 @@ fn mixed_rejections_classify_as_quota_cooldown() {
         by_capacity,
         ..Default::default()
     };
-    let mut available = HashSet::new();
-    available.insert(make_route_key("p", "blocked", None));
-    available.insert(make_capacity_key("p", "blocked"));
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+            "p", "blocked",
+        )
+        .to_owned_id()]);
     let extra = Extra {
         available_models: Some(available),
         runtime_snapshot: Some(snapshot),
@@ -2572,7 +2608,8 @@ fn select_with_token_profile(
             )
         })
         .collect();
-    select_model_route_with_profiles(input, config, None, &[], &HashMap::new(), &profiles).unwrap()
+    select_model_route_with_profiles(input, config, None, &[], &Default::default(), &profiles)
+        .unwrap()
 }
 
 fn select_subscription_task(input: SelectModelRouteInput<'_>) -> striatum_core::SelectedModelRoute {
@@ -3263,7 +3300,7 @@ fn subscription_panel(
             floor,
         },
         &PanelSelectionContext::default(),
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap()
 }
@@ -3454,7 +3491,11 @@ fn subscription_task_cost_examples_and_api_list_cost() {
                     rates: [("rate.output".into(), BillingRate::Priced { rate: 1.0 })].into(),
                 });
             }
-            input.available_models = [make_capacity_key(provider, model)].into();
+            input.available_models =
+                striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+                    provider, model,
+                )
+                .to_owned_id()]);
             input.is_subscription_route = Some(Box::new(move |_| multiplier.is_some()));
             let snapshot = input.runtime_snapshot.as_mut().unwrap();
             snapshot.by_capacity.clear();
@@ -3602,11 +3643,7 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
         }));
         input.operator_exclude_keys.push(format!("google/{model}"));
     }
-    input.available_models = input
-        .facts
-        .iter()
-        .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
-        .collect();
+    input.available_models = input.facts.iter().map(ModelFact::route_id).collect();
     input.is_subscription_route = Some(Box::new(|route| {
         route.id().capacity().provider() == "anthropic"
     }));

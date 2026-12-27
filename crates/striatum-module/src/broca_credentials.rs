@@ -2626,6 +2626,9 @@ mod tests {
             cache.subscription_plan_providers().as_ref(),
             None,
         )
+        .into_iter()
+        .map(|(route, reason)| (route.legacy_route_key(), reason))
+        .collect()
     }
 
     #[test]

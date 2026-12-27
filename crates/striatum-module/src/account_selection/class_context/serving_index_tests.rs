@@ -394,19 +394,14 @@ fn assert_differential(base: &ClassContext) {
                         );
                         for runner in &new.entries {
                             for fact in &facts {
-                                let route = striatum_core::make_route_key(
-                                    &fact.provider_id,
-                                    &fact.model_id,
-                                    fact.variant.as_deref(),
-                                );
-                                let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+                                let route = fact.route_id();
                                 assert_eq!(
-                                    new.runs(&runner.policy.module, &route, &capacity),
-                                    old.runs(&runner.policy.module, &route, &capacity)
+                                    new.runs(&runner.policy.module, route),
+                                    old.runs(&runner.policy.module, route)
                                 );
                                 assert_eq!(
-                                    new.can_run(&runner.policy.module, &route, &capacity),
-                                    old.can_run(&runner.policy.module, &route, &capacity)
+                                    new.can_run(&runner.policy.module, route),
+                                    old.can_run(&runner.policy.module, route)
                                 );
                             }
                         }

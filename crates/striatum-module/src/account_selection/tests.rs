@@ -1040,7 +1040,11 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
             exclude_route_keys: vec![],
             operator_exclude_keys: vec![],
             required_capabilities: None,
-            available_models: [route.to_string()].into_iter().collect(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(route)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             availability_substrate: striatum_core::AvailabilitySubstrate::Broca,
             availability_label: crate::legacy_wire::availability_label(
                 striatum_core::AvailabilitySubstrate::Broca,

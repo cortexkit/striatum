@@ -143,12 +143,11 @@ async fn billing_wall_state(kind: &str) {
                 target_agent: "mason".into(),
                 target_is_head: false,
                 requirements: ModelRequirements { iq: 30.0, eq: 0.0 },
-                available_models: [
-                    format!("{provider}/{model}"),
-                    "anthropic/claude-opus-4-8".into(),
-                ]
-                .into_iter()
-                .collect(),
+                available_models: striatum_core::RouteSet::from_capacities([
+                    striatum_core::CapacityId::from_parts(provider, model).to_owned_id(),
+                    striatum_core::CapacityId::from_parts("anthropic", "claude-opus-4-8")
+                        .to_owned_id(),
+                ]),
                 facts: harness.store().get_facts().unwrap(),
                 runtime_snapshot: Some(
                     harness

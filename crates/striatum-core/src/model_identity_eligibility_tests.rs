@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::model_router::CandidateQualityScore;
 use crate::{
@@ -74,7 +74,11 @@ fn core_eligibility_does_not_follow_a_colliding_route_key() {
         target_agent: "worker".into(),
         target_is_head: false,
         requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
-        available_models: HashSet::from(["p/team/small".into()]),
+        available_models: crate::RouteSet::from_capacities([crate::CapacityId::from_parts(
+            "p",
+            "team/small",
+        )
+        .to_owned_id()]),
         facts: colliding_facts(),
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
@@ -97,32 +101,35 @@ fn core_eligibility_does_not_follow_a_colliding_route_key() {
 #[test]
 fn panel_eligibility_does_not_follow_a_colliding_route_key() {
     let class = PanelClass::Audit;
-    let panel = select_panel_with_availability(
-        SelectPanelInput {
-            package_tokens: None,
-            panel_spec: PanelSpec {
-                class,
-                temperature_spread: None,
+    let panel =
+        select_panel_with_availability(
+            SelectPanelInput {
+                package_tokens: None,
+                panel_spec: PanelSpec {
+                    class,
+                    temperature_spread: None,
+                },
+                facts: colliding_facts(),
+                runtime_snapshot: None,
+                available_models: crate::RouteSet::from_capacities([
+                    crate::CapacityId::from_parts("p", "team/small").to_owned_id(),
+                ]),
+                exclude_route_keys: Vec::new(),
+                operator_exclude_keys: Vec::new(),
+                required_capabilities: None,
+                availability_substrate: AvailabilitySubstrate::Host,
+                availability_label: "host".into(),
+                is_subscription_route: None,
             },
-            facts: colliding_facts(),
-            runtime_snapshot: None,
-            available_models: HashSet::from(["p/team/small".into()]),
-            exclude_route_keys: Vec::new(),
-            operator_exclude_keys: Vec::new(),
-            required_capabilities: None,
-            availability_substrate: AvailabilitySubstrate::Host,
-            availability_label: "host".into(),
-            is_subscription_route: None,
-        },
-        &DEFAULT_ROUTING_CONFIG,
-        &ClassPanelPolicy {
-            floor: None,
-            ..ClassPanelPolicy::default_for_class(class)
-        },
-        &PanelSelectionContext::default(),
-        &HashMap::new(),
-    )
-    .expect("the effort route can sit");
+            &DEFAULT_ROUTING_CONFIG,
+            &ClassPanelPolicy {
+                floor: None,
+                ..ClassPanelPolicy::default_for_class(class)
+            },
+            &PanelSelectionContext::default(),
+            &Default::default(),
+        )
+        .expect("the effort route can sit");
     assert_eq!(panel.members.len(), 1);
     assert_separate_eligibility(&panel.candidates);
 }

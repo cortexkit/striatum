@@ -1058,12 +1058,7 @@ impl ClassContext {
         let Some(runner) = registry.get(runner) else {
             return BTreeSet::new();
         };
-        let route = striatum_core::fact_route_keys(fact);
-        if !registry.runs(
-            &runner.policy,
-            &route.id.legacy_route_key(),
-            &route.id.capacity().legacy_capacity_key(),
-        ) {
+        if !registry.runs(&runner.policy, fact.route_id()) {
             return BTreeSet::new();
         }
         let class = self.class(fact, priced);
@@ -1148,7 +1143,7 @@ impl ClassContext {
                         continue;
                     }
                     if !runners.iter().any(|runner| {
-                        registry.runs(runner, &striatum_core::fact_route_key(fact), &key)
+                        registry.runs(runner, fact.route_id())
                             && registry.get(runner).is_some_and(|runner| {
                                 crate::service_tiers::runner_supports(
                                     &self.credentials,

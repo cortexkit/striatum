@@ -28,9 +28,9 @@ pub struct ModelRouteStateSnapshot {
     pub legacy_capacities: HashMap<String, RouteRuntimeState>,
     /// Keyless routes sharing a capacity with a login-requiring sibling.
     /// The shared account state remains available for those siblings only.
-    pub keyless_mixed_routes: HashSet<String>,
+    pub keyless_mixed_routes: HashSet<RouteId>,
     /// Every route that a runner serves without a login.
-    pub keyless_routes: HashSet<String>,
+    pub keyless_routes: HashSet<RouteId>,
 }
 
 /// Keep the old exact-byte match only for records left without an identity.

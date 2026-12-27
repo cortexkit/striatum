@@ -2329,10 +2329,11 @@ mod multiplier_fallback_tests {
                 target_agent: "mason".into(),
                 target_is_head: false,
                 requirements: striatum_core::ModelRequirements { iq: 20.0, eq: 0.0 },
-                available_models: ["giraffe/stripes-1", "interchange/thoroughfare-1"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
+                available_models: striatum_core::RouteSet::from_capacities([
+                    striatum_core::CapacityId::from_parts("giraffe", "stripes-1").to_owned_id(),
+                    striatum_core::CapacityId::from_parts("interchange", "thoroughfare-1")
+                        .to_owned_id(),
+                ]),
                 facts: vec![plan.clone(), api.clone()],
                 runtime_snapshot: None,
                 exclude_route_keys: Vec::new(),
@@ -2370,10 +2371,9 @@ mod multiplier_fallback_tests {
                 target_agent: "mason".into(),
                 target_is_head: false,
                 requirements: striatum_core::ModelRequirements { iq: 20.0, eq: 0.0 },
-                available_models: ["giraffe/stripes-1"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
+                available_models: striatum_core::RouteSet::from_capacities([
+                    striatum_core::CapacityId::from_parts("giraffe", "stripes-1").to_owned_id(),
+                ]),
                 facts: vec![priced],
                 runtime_snapshot: None,
                 exclude_route_keys: Vec::new(),

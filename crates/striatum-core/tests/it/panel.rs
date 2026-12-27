@@ -2,13 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 use striatum_core::{
-    demand_bar, make_route_key, model_facts_seed, select_model_route,
-    select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, Confidence,
-    InvalidPanelRequest, ModelFact, ModelPromptDefaults, ModelRequirements,
-    ModelRouteStateSnapshot, ModelScores, PanelCauseReason, PanelClass, PanelExtraOrder,
-    PanelOrder, PanelSelectionContext, PanelShortfallCode, PanelSpec, RequiredCapabilities,
-    RouteRuntimeState, RoutingConfig, ScoreProvenance, SelectModelRouteInput, SelectPanelInput,
-    SelectedPanel, DEFAULT_DEMAND_EXPONENT, DEFAULT_ROUTING_CONFIG,
+    demand_bar, model_facts_seed, select_model_route, select_panel_with_availability,
+    AvailabilitySubstrate, ClassPanelPolicy, Confidence, InvalidPanelRequest, ModelFact,
+    ModelPromptDefaults, ModelRequirements, ModelRouteStateSnapshot, ModelScores, PanelCauseReason,
+    PanelClass, PanelExtraOrder, PanelOrder, PanelSelectionContext, PanelShortfallCode, PanelSpec,
+    RequiredCapabilities, RouteRuntimeState, RoutingConfig, ScoreProvenance, SelectModelRouteInput,
+    SelectPanelInput, SelectedPanel, DEFAULT_DEMAND_EXPONENT, DEFAULT_ROUTING_CONFIG,
 };
 
 mod named_only;
@@ -58,11 +57,8 @@ fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {
     }
 }
 
-fn availability(facts: &[ModelFact]) -> HashSet<String> {
-    facts
-        .iter()
-        .map(|fact| make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref()))
-        .collect()
+fn availability(facts: &[ModelFact]) -> striatum_core::RouteSet {
+    facts.iter().map(ModelFact::route_id).collect()
 }
 
 fn panel_input(facts: Vec<ModelFact>) -> SelectPanelInput<'static> {
@@ -100,7 +96,7 @@ fn select_panel_with_policy(
         config,
         policy,
         &PanelSelectionContext::default(),
-        &HashMap::new(),
+        &Default::default(),
     )
 }
 
@@ -294,10 +290,10 @@ fn admission_is_shared_not_reimplemented() {
     incapable.supports_vision = Some(false);
     let winner = fact("winner", 60.0, Some("e"));
     let facts = vec![excluded, unavailable, quota, incapable, winner];
-    let available: HashSet<String> = ["p/excluded", "p/quota", "p/incapable", "p/winner"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let available = striatum_core::RouteSet::from_capacities(
+        ["excluded", "quota", "incapable", "winner"]
+            .map(|model| striatum_core::CapacityId::from_parts("p", model).to_owned_id()),
+    );
     let snapshot = ModelRouteStateSnapshot {
         now: 10.0,
         by_route: HashMap::from([(
@@ -370,6 +366,39 @@ fn admission_is_shared_not_reimplemented() {
     );
 }
 
+#[test]
+fn availability_identity_panel_does_not_attribute_a_veto_to_a_colliding_row() {
+    let mut effort = fact("team", 1800.0, Some("effort-family"));
+    effort.variant = Some("small".into());
+    let slash = fact("team/small", 1800.0, Some("slash-family"));
+    let open = fact("open", 1800.0, Some("open-family"));
+    let effort_id = effort.route_id().to_owned_id();
+    let mut input = panel_input(vec![effort, slash, open]);
+    // Both rows are unavailable, but only one has a recorded reason.
+    input.available_models =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+            "p", "open",
+        )
+        .to_owned_id()]);
+    let mut refusals = striatum_core::AvailabilityRejections::default();
+    refusals.insert_row(effort_id.as_view(), "fixture exact veto".into());
+    let panel = select_panel_with_availability(
+        input,
+        &DEFAULT_ROUTING_CONFIG,
+        &best(2),
+        &PanelSelectionContext::default(),
+        &refusals,
+    )
+    .unwrap();
+    assert_eq!(panel.members[0].route_key, "p/open");
+    assert_eq!(panel.availability_rejections.len(), 1);
+    assert_eq!(panel.availability_rejections[0].model, "p/team/small");
+    assert_eq!(
+        panel.availability_rejections[0].detail.as_deref(),
+        Some("fixture exact veto")
+    );
+}
+
 /// A rejection that says only "unavailable" cannot be acted on: whether the route
 /// is unreachable for the sender or merely missing from the caller's host list
 /// have different fixes. The cause names the list that was consulted.
@@ -380,7 +409,7 @@ fn an_availability_rejection_names_the_substrate_whose_list_was_consulted() {
     let detail_for = |substrate: AvailabilitySubstrate, label: &str| {
         let facts = vec![fact("absent", 1_700.0, Some("a"))];
         let mut input = panel_input(facts);
-        input.available_models = HashSet::new();
+        input.available_models = Default::default();
         input.availability_substrate = substrate;
         input.availability_label = label.to_string();
         let causes = select_panel(input)
@@ -655,7 +684,7 @@ fn ordering_temperature_and_promotion() {
 #[test]
 fn shortfall_precedence_and_empty_success() {
     let mut input = panel_input(vec![fact("unavailable", 60.0, Some("a"))]);
-    input.available_models = HashSet::new();
+    input.available_models = Default::default();
     let zero_admission = select_panel(input).unwrap();
     assert_eq!(
         zero_admission.shortfall.unwrap().code,

@@ -16,7 +16,7 @@ use striatum_core::quota::{
 use striatum_core::quota_pace::{
     project_quota_pressure, PaceError, PaceInput, DEFAULT_PACE_CONFIG,
 };
-use striatum_core::{extract_windows, make_capacity_key, make_route_key, ModelRequirements};
+use striatum_core::{extract_windows, make_capacity_key, ModelRequirements};
 
 const NOW: f64 = 1_000_000.0;
 
@@ -492,11 +492,7 @@ fn exhausted_provider_loses_selection_to_unpressured_peer_end_to_end() {
     }))];
     let snap = overlay(&windows, &facts);
 
-    let mut available = std::collections::HashSet::new();
-    for f in &facts {
-        available.insert(make_route_key(&f.provider_id, &f.model_id, None));
-        available.insert(make_capacity_key(&f.provider_id, &f.model_id));
-    }
+    let available = facts.iter().map(ModelFact::route_id).collect();
     let r = select_model_route(SelectModelRouteInput {
         target_agent: "mason".into(),
         target_is_head: false,
@@ -793,10 +789,12 @@ fn balance_only_positive_pool_keeps_provider_servable() {
         "the remaining-to-total ratio supplies a best-effort pacing signal"
     );
 
-    let available = std::collections::HashSet::from([
-        make_route_key("balance-provider", "budget-model", None),
-        cap,
-    ]);
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_legacy_key(
+            &cap,
+        )
+        .unwrap()
+        .to_owned_id()]);
     let selected = select_model_route(SelectModelRouteInput {
         target_agent: "mason".into(),
         target_is_head: false,
@@ -1017,10 +1015,7 @@ fn an_idle_account_keeps_its_provider_off_the_all_accounts_wall() {
                 "claude-opus-5".to_owned(),
             ))
             .and_then(|s| s.quota_exhausted_until);
-        let available = facts
-            .iter()
-            .map(|f| make_capacity_key(&f.provider_id, &f.model_id))
-            .collect();
+        let available = facts.iter().map(ModelFact::route_id).collect();
         let result = select_model_route(SelectModelRouteInput {
             target_agent: "mason".into(),
             target_is_head: false,
@@ -1103,10 +1098,7 @@ fn an_exhausted_rolling_window_still_walls_its_route() {
                 "gpt-5.4".to_owned(),
             ))
             .and_then(|state| state.quota_exhausted_until);
-        let available = facts
-            .iter()
-            .map(|f| make_capacity_key(&f.provider_id, &f.model_id))
-            .collect();
+        let available = facts.iter().map(ModelFact::route_id).collect();
         let result = select_model_route(SelectModelRouteInput {
             target_agent: "mason".into(),
             target_is_head: false,

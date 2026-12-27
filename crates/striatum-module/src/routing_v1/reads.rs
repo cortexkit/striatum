@@ -26,15 +26,12 @@ pub(super) fn consumer_models(
         .map_err(store_refusal)?
         .price_facts(&mut facts, config.pricing());
     config.apply(&mut facts);
-    let resolved = crate::resolve_routing_policy_with_catalog_targets(
-        facts.iter().map(|fact| striatum_core::fact_route_key(fact)),
-        &config.routing_policy_for(&request.consumer).input,
-        &Default::default(),
+    let subscriptions = striatum_core::launch_policy::catalog_subscription_routes(
+        facts.iter().map(striatum_core::ModelFact::route_id),
+        &config.routing_policy_for(&request.consumer),
         &crate::provider_auth_types(None),
         &aliases,
     );
-    let subscriptions: std::collections::HashSet<_> =
-        resolved.subscription_keys.into_iter().collect();
     let key_plan_covered = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
         crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases)
@@ -44,10 +41,10 @@ pub(super) fn consumer_models(
         super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms())
     };
     let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
-        let route = striatum_core::fact_route_key(fact);
+        let route = fact.route_id();
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
-            subscriptions.contains(&route) || key_plan_covered.contains(&route),
+            subscriptions.contains_exact(route) || key_plan_covered.contains_exact(route),
         )
     });
     // Inventory is model-level, like the available-models list: sibling variants
@@ -65,9 +62,10 @@ pub(super) fn consumer_models(
         &request.consumer,
     );
     for ((provider, model), fact) in models {
-        let model_key = format!("{provider}/{model}");
-        let route = striatum_core::fact_route_key(fact);
-        let key_covered = key_plan_covered.contains(&route);
+        let capacity = striatum_core::CapacityId::from_parts(provider.as_str(), model.as_str());
+        let model_key = capacity.legacy_capacity_key();
+        let route = fact.route_id();
+        let key_covered = key_plan_covered.contains_exact(route);
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
@@ -76,7 +74,10 @@ pub(super) fn consumer_models(
                     &request.consumer,
                     &model_key,
                     false,
-                    crate::config_overrides::RouteCost::of(fact, free.contains(&route)),
+                    crate::config_overrides::RouteCost::of(
+                        fact,
+                        free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+                    ),
                     key_covered,
                 ),
         );
@@ -85,7 +86,8 @@ pub(super) fn consumer_models(
         // This read describes standing subscription coverage, not whether an
         // account has quota right now. The settings decide first; an API key's
         // own cost setting covers a model the settings don't mark.
-        let covered = subscriptions.contains(&model_key)
+        let covered = subscriptions
+            .contains_exact(striatum_core::RouteId::with_capacity(capacity, None))
             || (key_covered
                 && crate::plan_coverage::route_plan_covered(
                     config

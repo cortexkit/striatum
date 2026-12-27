@@ -1819,7 +1819,9 @@ mod tests {
             requirements: striatum_core::ModelRequirements { iq: 70.0, eq: 0.0 },
             facts: vec![fact],
             runtime_snapshot: Some(snapshot),
-            available_models: [format!("{provider}/fixture")].into(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_parts(provider, "fixture").to_owned_id(),
+            ]),
             is_subscription_route: Some(Box::new(|_| true)),
             exclude_route_keys: Vec::new(),
             operator_exclude_keys: Vec::new(),
@@ -2615,7 +2617,9 @@ mod tests {
                     requirements: striatum_core::ModelRequirements { iq: 70.0, eq: 0.0 },
                     facts: vec![fact],
                     runtime_snapshot: Some(snapshot),
-                    available_models: [format!("{provider}/fixture")].into(),
+                    available_models: striatum_core::RouteSet::from_capacities([
+                        striatum_core::CapacityId::from_parts(provider, "fixture").to_owned_id(),
+                    ]),
                     is_subscription_route: Some(Box::new(|_| true)),
                     exclude_route_keys: Vec::new(),
                     operator_exclude_keys: Vec::new(),
@@ -3148,7 +3152,7 @@ mod tests {
             requirements: striatum_core::model_facts::ModelRequirements { iq: 70.0, eq: 0.0 },
             available_models: facts
                 .iter()
-                .map(|f| f.route_id().capacity().legacy_capacity_key())
+                .map(striatum_core::ModelFact::route_id)
                 .collect(),
             facts,
             runtime_snapshot: Some(snapshot),

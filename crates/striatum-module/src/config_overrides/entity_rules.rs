@@ -157,16 +157,19 @@ impl SelectionPolicyMemo {
         consumer: &str,
         facts: &[ModelFact],
         pinned: bool,
-        key_plan_covered: &std::collections::HashSet<String>,
-        free: &std::collections::HashSet<String>,
+        key_plan_covered: &striatum_core::RouteSet,
+        free: &std::collections::HashSet<striatum_core::RouteId>,
     ) -> Vec<String> {
         let routes: Vec<_> = facts
             .iter()
             .map(|fact| {
-                let route = striatum_core::fact_route_key(fact);
-                let covered = key_plan_covered.contains(&route);
-                let cost = RouteCost::of(fact, free.contains(&route));
-                (route, cost, covered)
+                let route = fact.route_id();
+                let covered = key_plan_covered.contains_exact(route);
+                let cost = RouteCost::of(
+                    fact,
+                    free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+                );
+                (route.legacy_route_key(), cost, covered)
             })
             .collect();
         let mut entries = self.0.lock().unwrap();

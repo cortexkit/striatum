@@ -1,6 +1,6 @@
 //! Exact worker pins share hard admission, but never the quality/cost competition.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use cortexkit_role_routing::select::RouteRef;
 use striatum_core::model_facts::{fact_route_key, ModelFact, ModelRequirements};
@@ -9,7 +9,9 @@ use striatum_core::model_router::{
     SelectedModelRoute,
 };
 use striatum_core::provider_model_spec::ExclusionPolicy;
-use striatum_core::{make_capacity_key, CapacityId, ConcurrencySlots, RouteId, RoutingConfig};
+use striatum_core::{
+    make_capacity_key, AvailabilityRejections, CapacityId, ConcurrencySlots, RouteId, RoutingConfig,
+};
 use striatum_store::{PublishedEfforts, ReasoningCatalog};
 
 use crate::variant_policy;
@@ -81,6 +83,28 @@ fn matches_route(fact: &ModelFact, route: RouteId<&str>) -> bool {
     fact.route_id() == route
 }
 
+/// A pin can synthesize an effort, but catalog checks still judge the row
+/// from which it borrows capabilities and lifecycle status.
+pub(crate) fn source_row<'a>(
+    facts: &'a [ModelFact],
+    requested: RouteId<&str>,
+) -> Option<&'a ModelFact> {
+    let (mut base, mut first) = (None, None);
+    for fact in facts
+        .iter()
+        .filter(|fact| matches_capacity(fact, *requested.capacity()))
+    {
+        if matches_route(fact, requested) {
+            return Some(fact);
+        }
+        if fact.variant.is_none() {
+            base.get_or_insert(fact);
+        }
+        first.get_or_insert(fact);
+    }
+    base.or(first)
+}
+
 pub(crate) fn route_keys<'a>(pin: &'a RouteRef, facts: &'a [ModelFact]) -> RouteId<&'a str> {
     let capacity = CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str());
     let variant = pin.variant.as_deref().or_else(|| {
@@ -121,7 +145,7 @@ pub(crate) fn select(
         slots,
         catalog,
         catalog_targets,
-        &HashMap::new(),
+        &AvailabilityRejections::default(),
         false,
         false,
     )
@@ -135,7 +159,7 @@ pub(crate) fn select_with_availability(
     slots: Option<&ConcurrencySlots>,
     catalog: Option<&ReasoningCatalog>,
     catalog_targets: &BTreeMap<String, String>,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &AvailabilityRejections,
     classifier: bool,
     tools_required: bool,
 ) -> Result<SelectedModelRoute, Refusal> {
@@ -168,41 +192,19 @@ pub(crate) fn select_with_availability(
     let (model, variant) = split_model_and_variant(provider, requested_model, &input.facts);
     let capacity = CapacityId::from_parts(provider, model);
     let identity = capacity.legacy_capacity_key();
-    let facts: Vec<_> = input
-        .facts
-        .iter()
-        .filter(|fact| matches_capacity(fact, capacity))
-        .collect();
-    if facts.is_empty() {
+    let Some(source) = source_row(&input.facts, RouteId::with_capacity(capacity, variant)) else {
         return Err(refuse("unknown_model", format!("unknown model {model:?} for provider {provider:?}; valid variants: none (unknown model)")));
-    }
+    };
     let variant_warning =
         validate_variant(pin, provider, model, variant, catalog, catalog_targets)?;
-    let mut fact = facts
-        .iter()
-        .copied()
-        .find(|fact| matches_route(fact, RouteId::with_capacity(capacity, variant)))
-        .or_else(|| {
-            facts
-                .iter()
-                .copied()
-                .find(|fact| matches_route(fact, RouteId::with_capacity(capacity, None)))
-        })
-        .unwrap_or(facts[0])
-        .clone();
+    let mut fact = source.clone();
     if fact.decommissioned {
         return Err(refuse(
             "decommissioned",
             format!("{pin}: model is decommissioned"),
         ));
     }
-    if let Some(reason) = availability_rejections
-        .get(&fact_route_key(&fact))
-        .or_else(|| availability_rejections.get(&identity))
-        .filter(|reason| {
-            reason.starts_with("not_chat_model:") || reason.starts_with("not_chat_kind:")
-        })
-    {
+    if let Some(reason) = availability_rejections.chat_classification(fact.route_id()) {
         return Err(refuse(reason, format!("{identity}: {reason}")));
     }
     // A withdrawn model fails at the provider whatever else is true of it, so
@@ -486,9 +488,12 @@ mod tests {
                     eq: 100.0,
                 },
                 available_models: if available {
-                    HashSet::from(["openai/gpt-5.5".into()])
+                    striatum_core::RouteSet::from_capacities([CapacityId::from_parts(
+                        "openai", "gpt-5.5",
+                    )
+                    .to_owned_id()])
                 } else {
-                    HashSet::new()
+                    striatum_core::RouteSet::default()
                 },
                 facts: vec![fact],
                 runtime_snapshot: None,
@@ -516,7 +521,7 @@ mod tests {
                     None,
                     None,
                     &BTreeMap::new(),
-                    &HashMap::new(),
+                    &AvailabilityRejections::default(),
                     false,
                     tools,
                 ),
@@ -535,7 +540,10 @@ mod tests {
             target_agent: "mason".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
-            available_models: HashSet::from([make_capacity_key(provider, model)]),
+            available_models: striatum_core::RouteSet::from_capacities([CapacityId::from_parts(
+                provider, model,
+            )
+            .to_owned_id()]),
             facts: vec![crate::tests::fact(provider, model)],
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
@@ -546,6 +554,70 @@ mod tests {
             prefer_prompt_cache: false,
             providers_without_prompt_cache: HashSet::new(),
             providers_without_cache_write_reports: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn availability_identity_pin_uses_the_admitted_effort_and_its_own_veto() {
+        let run = |facts: Vec<ModelFact>, reject: Option<RouteId<&str>>, pin: &str| {
+            let mut input = pin_input("route-provider", "team");
+            input.available_models = facts.iter().map(ModelFact::route_id).collect();
+            input.facts = facts;
+            let mut rejections = AvailabilityRejections::default();
+            if let Some(reject) = reject {
+                rejections.insert_row(reject, "fixture veto".into());
+            }
+            select_with_availability(
+                pin,
+                input,
+                &striatum_core::DEFAULT_ROUTING_CONFIG,
+                None,
+                None,
+                &BTreeMap::new(),
+                &rejections,
+                false,
+                false,
+            )
+        };
+        let base = crate::tests::fact("route-provider", "team");
+        let mut small = base.clone();
+        small.variant = Some("small".into());
+        let mut large = base.clone();
+        large.variant = Some("large".into());
+        let collision = crate::tests::fact("route-provider", "team/small");
+
+        let synthesized = run(vec![base.clone()], None, "route-provider/team:small")
+            .unwrap_or_else(|refused| panic!("{}", refused.message));
+        assert_eq!(synthesized.route_id.as_view(), small.route_id());
+        let wire = serde_json::to_string(&synthesized).unwrap();
+        assert!(
+            wire.contains(
+                r#""routeKey":"route-provider/team/small","capacityKey":"route-provider/team""#
+            ),
+            "{wire}"
+        );
+        assert!(!wire.contains("routeId"));
+
+        let rows = [base, small.clone(), large, collision];
+        let veto = run(
+            rows.to_vec(),
+            Some(small.route_id()),
+            "route-provider/team:small",
+        )
+        .err()
+        .expect("an exact veto wins over available capacity");
+        assert_eq!(veto.code, "not_available");
+        assert!(veto.message.contains("fixture veto"));
+        for (pin, model, effort) in [
+            ("route-provider/team:large", "team", Some("large")),
+            ("route-provider/team/small", "team/small", None),
+        ] {
+            let selected = run(rows.to_vec(), Some(small.route_id()), pin)
+                .unwrap_or_else(|refused| panic!("{}", refused.message));
+            assert_eq!(
+                selected.route_id.as_view(),
+                RouteId::from_parts("route-provider", model, effort)
+            );
         }
     }
 

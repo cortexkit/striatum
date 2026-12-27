@@ -153,7 +153,6 @@ use routing_clock::INJECTED_NOW_MS;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use startup_settings::{check_config_at, ModuleConfig};
-use striatum_core::launch_policy::resolve_routing_policy_with_catalog_targets;
 #[cfg(test)]
 use striatum_core::model_facts::RoutePricing;
 #[cfg(test)]

@@ -260,7 +260,13 @@ fn imported_thalamus_describe_bodies_keep_the_opt_in_serves_placements() {
             for fact in &facts {
                 let route = format!("{PROVIDER}/{}", fact.model_id);
                 assert_eq!(
-                    registry.runs(MODULE, &route, &route),
+                    registry.runs(
+                        MODULE,
+                        striatum_core::RouteId::with_capacity(
+                            striatum_core::CapacityId::from_legacy_key(&route).unwrap(),
+                            None
+                        )
+                    ),
                     with_serves && harness == "opencode2" && fact.model_id != "unsupported",
                     "{sample}: {harness}, with serves: {with_serves}, model {route}"
                 );
@@ -398,7 +404,13 @@ fn imported_broca_serves_platform_aliases_by_the_vaults_catalog_link() {
         striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
         assert_eq!(
             Registry::build_for_harness(policies.clone(), credentials, &facts, 3, Some("broca"))
-                .runs("broca", route, route),
+                .runs(
+                    "broca",
+                    striatum_core::RouteId::with_capacity(
+                        striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                        None
+                    )
+                ),
             expected,
             "{alias}"
         );
@@ -448,11 +460,8 @@ fn runner_serves_expires_a_missing_harness_without_extending_the_last_good_read(
     );
     let facts = [crate::tests::fact("opencode", "free")];
     let place = |credentials: &BrocaCredentials, now: i64| {
-        Registry::build_for_selection(policy(), credentials, &facts, now as u64, None).runs(
-            MODULE,
-            "opencode/free",
-            "opencode/free",
-        )
+        Registry::build_for_selection(policy(), credentials, &facts, now as u64, None)
+            .runs(MODULE, facts[0].route_id())
     };
     assert!(
         !place(&credentials, 0),
@@ -790,8 +799,26 @@ fn runner_list_uses_catalog_login_methods_not_transport_to_split_google_models()
             0
         ));
         let registry = Registry::build(policy(), &credentials, &facts, 0);
-        assert!(registry.runs(MODULE, allowed, allowed), "{method}");
-        assert!(!registry.runs(MODULE, refused, refused), "{method}");
+        assert!(
+            registry.runs(
+                MODULE,
+                striatum_core::RouteId::with_capacity(
+                    striatum_core::CapacityId::from_legacy_key(allowed).unwrap(),
+                    None
+                )
+            ),
+            "{method}"
+        );
+        assert!(
+            !registry.runs(
+                MODULE,
+                striatum_core::RouteId::with_capacity(
+                    striatum_core::CapacityId::from_legacy_key(refused).unwrap(),
+                    None
+                )
+            ),
+            "{method}"
+        );
     }
 }
 

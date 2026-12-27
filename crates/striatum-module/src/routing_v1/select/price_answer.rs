@@ -1,8 +1,6 @@
 //! Settlement prices use catalog rates and task tokens, never the quota-scarcity
 //! adjustment used to rank routes.
 
-use std::collections::BTreeMap;
-
 use cortexkit_role_routing::{
     errors::{NoRouteReason, Refusal, RefusalCode},
     price::{Price, RatesPerMtok},
@@ -33,7 +31,7 @@ pub(super) enum PriceRefusal {
 }
 
 /// The routes refused for their final price, by route key.
-pub(super) type Unpriceable = BTreeMap<String, PriceRefusal>;
+pub(super) type Unpriceable = std::collections::HashMap<striatum_core::RouteId, PriceRefusal>;
 
 impl PriceRefusal {
     /// The reason listed for a rejected route.
@@ -81,7 +79,8 @@ pub(super) fn apply_max_cost(
             .zip(cap)
             .map(|(price, cap)| within_cap(price, input_tokens, cap));
         if otherwise_capable(fact) {
-            let final_price_over_cap = unpriceable.get(&striatum_core::fact_route_key(fact))
+            let final_price_over_cap = unpriceable
+                .get(&fact.route_id() as &dyn striatum_core::model_identity::RouteLookup)
                 == Some(&PriceRefusal::OverCap);
             if price == Some(0.0) && !final_price_over_cap {
                 any_free = true;
@@ -127,9 +126,18 @@ pub(super) fn record_rejections(rejected: &mut Vec<RejectedRoute>, unpriceable: 
     }
     // The generic availability filter marks excluded candidates as unavailable.
     // Preserve the specific reason even when an ordered pass omits those rows.
-    rejected.retain(|row| !unpriceable.contains_key(&row.route_key));
-    rejected.extend(unpriceable.iter().map(|(key, refused)| RejectedRoute {
-        route_key: key.clone(),
+    let mut rendered: Vec<_> = unpriceable
+        .iter()
+        .map(|(route, refusal)| (route.legacy_route_key(), route, refusal))
+        .collect();
+    rendered.sort_by(|(a, ar, _), (b, br, _)| a.cmp(b).then_with(|| ar.cmp(br)));
+    rejected.retain(|row| {
+        rendered
+            .binary_search_by(|(key, _, _)| key.cmp(&row.route_key))
+            .is_err()
+    });
+    rejected.extend(rendered.into_iter().map(|(key, _, refused)| RejectedRoute {
+        route_key: key,
         reason: refused.reason().into(),
         detail: None,
         credential_ids: Vec::new(),

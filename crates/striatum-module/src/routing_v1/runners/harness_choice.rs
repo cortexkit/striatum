@@ -108,15 +108,12 @@ impl Registry {
     pub(crate) fn serves_on_other_harness(
         &self,
         key: &(impl RunnerKey + ?Sized),
-        route: &str,
-        capacity: &str,
+        route: striatum_core::RouteId<&str>,
     ) -> bool {
         self.get(key).is_some_and(|runner| {
-            !self.can_run(key, route, capacity)
+            !self.can_run(key, route)
                 && (runner.placement_baseline.as_ref().is_some_and(|baseline| {
-                    baseline.matches_route(route, capacity, |runner| {
-                        &runner.statically_reachable_models
-                    })
+                    baseline.matches_route(route, |runner| &runner.statically_reachable_models)
                 }))
         })
     }
@@ -225,9 +222,7 @@ impl Registry {
                     .rows
                     .iter()
                     .filter(|row| {
-                        parent.matches_route(&row.route, &row.capacity, |runner| {
-                            &runner.reachable_models
-                        })
+                        parent.matches_route(row.fact.route_id(), |runner| &runner.reachable_models)
                     })
                     .map(|row| row.route.clone())
                     .collect(),
@@ -293,48 +288,43 @@ impl EffectiveRunner {
 
     pub(super) fn matches_route(
         &self,
-        route: &str,
-        capacity: &str,
-        models: impl Fn(&Self) -> &std::collections::BTreeSet<String> + Copy,
+        route: striatum_core::RouteId<&str>,
+        models: impl Fn(&Self) -> &std::collections::HashSet<striatum_core::CapacityId> + Copy,
     ) -> bool {
         if let Some(choices) = &self.harness_choices {
             return choices
                 .iter()
-                .any(|candidate| candidate.admits(route, capacity, models));
+                .any(|candidate| candidate.admits(route, models));
         }
-        models(self).contains(capacity)
+        models(self)
+            .contains(route.capacity() as &dyn striatum_core::model_identity::CapacityLookup)
             && self
                 .route_policy
                 .as_ref()
-                .is_none_or(|specs| specs.resolve(route, false))
+                .is_none_or(|specs| specs.resolve(&route.legacy_route_key(), false))
     }
 
     pub(crate) fn harness_for_route(
         &self,
         requested: Option<&str>,
-        route: &str,
-        capacity: &str,
+        route: striatum_core::RouteId<&str>,
     ) -> Option<String> {
         match &self.harness_choices {
             Some(choices) => choices
                 .iter()
-                .find(|candidate| {
-                    candidate.admits(route, capacity, |runner| &runner.reachable_models)
-                })
+                .find(|candidate| candidate.admits(route, |runner| &runner.reachable_models))
                 .map(|candidate| candidate.harness.clone()),
             None => self.selection_harness(requested.or(self.policy.harness.as_deref())),
         }
     }
 
-    pub(crate) fn keyless(&self, route: &str, capacity: &str) -> bool {
+    pub(crate) fn keyless(&self, route: striatum_core::RouteId<&str>) -> bool {
         match &self.harness_choices {
             Some(choices) => choices
                 .iter()
-                .find(|candidate| {
-                    candidate.admits(route, capacity, |runner| &runner.reachable_models)
-                })
-                .is_some_and(|candidate| candidate.runner.keyless_models.contains(capacity)),
-            None => self.matches_route(route, capacity, |runner| &runner.keyless_models),
+                .find(|candidate| candidate.admits(route, |runner| &runner.reachable_models))
+                .is_some_and(|candidate| candidate.runner.has_keyless_model(*route.capacity())),
+            None => self.matches_route(route, |runner| &runner.keyless_models),
         }
     }
 }
@@ -342,10 +332,10 @@ impl EffectiveRunner {
 impl Candidate {
     fn admits(
         &self,
-        route: &str,
-        capacity: &str,
-        models: impl Fn(&EffectiveRunner) -> &std::collections::BTreeSet<String> + Copy,
+        route: striatum_core::RouteId<&str>,
+        models: impl Fn(&EffectiveRunner) -> &std::collections::HashSet<striatum_core::CapacityId>
+            + Copy,
     ) -> bool {
-        self.runner.matches_route(route, capacity, models)
+        self.runner.matches_route(route, models)
     }
 }

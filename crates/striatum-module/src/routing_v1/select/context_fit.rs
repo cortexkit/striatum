@@ -4,7 +4,7 @@ use crate::config_overrides::model_limits::{ModelLimits, ResolvedLimits};
 use crate::fusiform_catalog::{PlaneCatalog, PlaneTokenLimits};
 use crate::routing_v1::runners::Registry;
 use cortexkit_role_routing::{limits::ResolvedLimits as WireLimits, select::RouteRef};
-use striatum_core::{fact_route_keys, ModelFact};
+use striatum_core::ModelFact;
 
 pub(super) struct ContextFit<'a> {
     limits: &'a ModelLimits,
@@ -54,12 +54,10 @@ impl<'a> ContextFit<'a> {
             .iter_mut()
             .filter(|fact| available(fact))
             .filter(|fact| {
-                let route = fact_route_keys(fact);
-                let legacy_route = route.id.legacy_route_key();
-                let legacy_capacity = route.id.capacity().legacy_capacity_key();
+                let route = fact.route_id();
                 runners.iter().any(|runner| {
-                    registry.can_run(runner, &legacy_route, &legacy_capacity)
-                        || registry.serves_on_other_harness(runner, &legacy_route, &legacy_capacity)
+                    registry.can_run(runner, route)
+                        || registry.serves_on_other_harness(runner, route)
                 })
             })
             .map(|fact| {

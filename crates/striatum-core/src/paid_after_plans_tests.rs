@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
-use crate::fact_route_key;
 use crate::panel::{
     select_panel_with_availability, ClassPanelPolicy, PanelCauseReason, PanelClass,
     PanelExtraOrder, PanelOrder, PanelPhase, PanelSelectionContext, PanelSpec, SelectPanelInput,
@@ -49,10 +48,19 @@ fn pick(
         target_agent: "worker".into(),
         target_is_head: false,
         requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
-        available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         facts: facts.to_vec(),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
-            keyless_routes: keyless.into_iter().map(str::to_owned).collect(),
+            keyless_routes: keyless
+                .into_iter()
+                .map(|name| {
+                    crate::RouteId::with_capacity(
+                        crate::CapacityId::from_legacy_key(name).unwrap(),
+                        None,
+                    )
+                    .to_owned_id()
+                })
+                .collect(),
             ..Default::default()
         }),
         exclude_route_keys: Vec::new(),
@@ -69,7 +77,7 @@ fn pick(
         &config,
         None,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         &RouteTaskProfiles::new(),
         None,
         Some(&concurrency),
@@ -136,7 +144,7 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
             target_agent: "worker".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
-            available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+            available_models: facts.iter().map(ModelFact::route_id).collect(),
             facts: facts.to_vec(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
@@ -184,7 +192,7 @@ fn panel(
 ) -> SelectedPanel {
     let input = SelectPanelInput {
         package_tokens: None,
-        available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         availability_substrate: crate::AvailabilitySubstrate::Host,
         availability_label: "host".into(),
         panel_spec: PanelSpec {
@@ -205,7 +213,7 @@ fn panel(
         seed: seed.into(),
         ..Default::default()
     };
-    select_panel_with_availability(input, &config, &policy, &context, &HashMap::new()).unwrap()
+    select_panel_with_availability(input, &config, &policy, &context, &Default::default()).unwrap()
 }
 
 fn members(panel: &SelectedPanel) -> Vec<String> {

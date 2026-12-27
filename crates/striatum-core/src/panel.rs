@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::model_facts::{ModelFact, ModelRequirements, ModelRoute, FAST_SUFFIX};
+use crate::model_facts::{ModelFact, ModelRoute, FAST_SUFFIX};
 use crate::model_identity::compare_legacy_route_keys;
 use crate::model_router::{
-    admit_routes_with_availability, compute_objective, normalized_metered_cost, CostBasis,
-    ModelRouteStateSnapshot, RequiredCapabilities, REASON_DEPRECATED_UPSTREAM, REASON_EXCLUDED,
-    REASON_EXCLUDED_BY_OPERATOR, REASON_NOT_AVAILABLE,
+    compute_objective, normalized_metered_cost, CostBasis, ModelRouteStateSnapshot,
+    RequiredCapabilities, REASON_DEPRECATED_UPSTREAM, REASON_EXCLUDED, REASON_EXCLUDED_BY_OPERATOR,
+    REASON_NOT_AVAILABLE,
 };
 use crate::package_ceiling::seat_package_ceiling;
 use crate::provider_model_spec::{ExclusionPolicy, RequestEntry};
@@ -151,7 +151,7 @@ pub struct SelectPanelInput<'a> {
     /// The routes the sending substrate can reach. Which substrate that is comes
     /// from `availability_substrate`; `availability_label` labels every
     /// rejection here.
-    pub available_models: HashSet<String>,
+    pub available_models: crate::RouteSet,
     /// The substrate whose availability `available_models` describes.
     pub availability_substrate: AvailabilitySubstrate,
     /// The text every availability rejection carries, naming the list that
@@ -426,7 +426,7 @@ pub fn select_panel_with_availability(
     config: &RoutingConfig,
     class_policy: &ClassPanelPolicy,
     context: &PanelSelectionContext,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
 ) -> Result<SelectedPanel, InvalidPanelRequest> {
     class_policy.validate()?;
     select_panel_admitted(
@@ -510,7 +510,7 @@ fn select_panel_admitted(
     config: &RoutingConfig,
     class_policy: &ClassPanelPolicy,
     context: &PanelSelectionContext,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     package_tokens: Option<usize>,
     explain_shortfall: bool,
 ) -> Result<SelectedPanel, InvalidPanelRequest> {
@@ -519,9 +519,8 @@ fn select_panel_admitted(
 
     let mut causes = Vec::new();
     let considered_facts = &input.facts;
-    // Panel selection has no adequacy fallback. The zero requirements are only an
-    // unused scoring input to the shared hard-admission implementation.
-    let admission = admit_routes_with_availability(
+    // Panel selection ranks by phase after the shared hard-admission checks.
+    let admission = crate::model_router::admit_without_demand(
         considered_facts,
         input.runtime_snapshot.as_ref(),
         ExclusionPolicy {
@@ -531,9 +530,9 @@ fn select_panel_admitted(
         &[],
         input.required_capabilities,
         &input.available_models,
-        &ModelRequirements { iq: 0.0, eq: 0.0 },
         config,
         availability_rejections,
+        false,
     );
     let quality_scale = admission.quality_scale;
     // Shared admission is first-match. Subtract each disjoint gate population
@@ -542,7 +541,7 @@ fn select_panel_admitted(
         admission
             .rejected
             .iter()
-            .filter(|row| reasons.contains(&row.reason.as_str()))
+            .filter(|(_, row)| reasons.contains(&row.reason.as_str()))
             .count()
     };
     let scored = considered_facts.len().saturating_sub(rejected_count(&[
@@ -579,8 +578,8 @@ fn select_panel_admitted(
         ..Default::default()
     };
     let availability_label = input.availability_label.clone();
-    let reset_facts = std::cell::OnceCell::new();
-    causes.extend(admission.rejected.into_iter().map(|rejected| {
+    let mut availability_causes = Vec::new();
+    for (route, rejected) in admission.rejected {
         // Use the same merged route/capacity deadlines as admission. Display text
         // may change independently, and must not become a retry protocol.
         let reset_at_ms = matches!(
@@ -588,25 +587,8 @@ fn select_panel_admitted(
             "quota_exhausted" | "cooldown_active"
         )
         .then(|| {
-            reset_facts
-                .get_or_init(|| {
-                    let mut by_key = HashMap::new();
-                    for fact in considered_facts {
-                        let key = crate::model_facts::make_route_key(
-                            &fact.provider_id,
-                            &fact.model_id,
-                            fact.variant.as_deref(),
-                        );
-                        by_key.entry(key).or_insert(fact);
-                    }
-                    by_key
-                })
-                .get(&rejected.route_key)
-        })
-        .flatten()
-        .and_then(|fact| {
             let runtime = crate::model_router::merged_runtime_state(
-                fact.route_id(),
+                route.as_view(),
                 input.runtime_snapshot.as_ref(),
             );
             if rejected.reason == "quota_exhausted" {
@@ -615,9 +597,10 @@ fn select_panel_admitted(
                 runtime.cooldown_until
             }
         })
+        .flatten()
         .filter(|until| until.is_finite() && *until > 0.0)
         .map(|until| until.ceil() as i64);
-        PanelCause {
+        let cause = PanelCause {
             reason: match rejected.reason.as_str() {
                 "decommissioned" => PanelCauseReason::Decommissioned,
                 REASON_EXCLUDED => PanelCauseReason::Excluded,
@@ -640,16 +623,20 @@ fn select_panel_admitted(
             },
             model: rejected.route_key,
             reset_at_ms,
+        };
+        if cause.reason == PanelCauseReason::Unavailable
+            && (availability_rejections
+                .exact_reason(route.as_view())
+                .is_some()
+                || (route.variant().is_none()
+                    && availability_rejections
+                        .chat_classification(route.as_view())
+                        .is_some()))
+        {
+            availability_causes.push(cause.clone());
         }
-    }));
-    let availability_causes = causes
-        .iter()
-        .filter(|cause| {
-            cause.reason == PanelCauseReason::Unavailable
-                && availability_rejections.contains_key(&cause.model)
-        })
-        .cloned()
-        .collect();
+        causes.push(cause);
+    }
 
     // Reserved subscription headroom is an admission wall, not an IQ failure.
     // Apply it before counting survivors so an entirely reserved panel reports
@@ -657,32 +644,31 @@ fn select_panel_admitted(
     let admitted = admission
         .admitted
         .into_iter()
-        .filter_map(|admitted| {
+        .filter_map(|(route, runtime)| {
             let is_subscription = crate::model_router::subscription_route_covered(
-                &admitted.route,
+                &route,
                 input.is_subscription_route.as_deref(),
             );
             if is_subscription
-                && !crate::model_router::subscription_budget_available(&admitted.runtime, false)
+                && !crate::model_router::subscription_budget_available(&runtime, false)
             {
-                let unread = admitted
-                    .runtime
+                let unread = runtime
                     .subscription_pool
                     .as_ref()
                     .is_some_and(|pool| pool.quota_is_unknown());
                 causes.push(PanelCause {
-                    model: admitted.route.id().capacity().legacy_capacity_key(),
+                    model: route.id().capacity().legacy_capacity_key(),
                     reason: PanelCauseReason::QuotaExhausted,
                     detail: Some(if unread {
                         crate::subscription::QUOTA_UNKNOWN.into()
                     } else {
                         "no live account has weekly quota above its keep-free margin".into()
                     }),
-                    reset_at_ms: reserved_headroom_reset_at_ms(&admitted.runtime),
+                    reset_at_ms: reserved_headroom_reset_at_ms(&runtime),
                 });
                 None
             } else {
-                Some((admitted, is_subscription))
+                Some((route, runtime, is_subscription))
             }
         })
         .collect::<Vec<_>>();
@@ -695,12 +681,12 @@ fn select_panel_admitted(
     let mut candidates = Vec::new();
     let mut largest_package_ceiling = None;
     let mut package_limits = Vec::new();
-    for (admitted, is_subscription) in admitted {
+    for (route, runtime, is_subscription) in admitted {
         if let Some(tokens) = package_tokens {
             let ceiling = seat_package_ceiling(
-                &admitted.route.id().legacy_route_key(),
-                context_window_tokens(&admitted.route.fact),
-                admitted.route.fact.max_output_tokens,
+                &route.id().legacy_route_key(),
+                context_window_tokens(&route.fact),
+                route.fact.max_output_tokens,
             );
             largest_package_ceiling = Some(
                 largest_package_ceiling
@@ -710,17 +696,17 @@ fn select_panel_admitted(
             if tokens > ceiling.tokens {
                 // A larger context window cannot make a below-floor route a
                 // usable seat, so do not suggest it as a package-size remedy.
-                if iq_bar.is_none_or(|bar| admitted.route.fact.scores.elo >= bar) {
+                if iq_bar.is_none_or(|bar| route.fact.scores.elo >= bar) {
                     package_limits.push((ceiling.route_key.clone(), ceiling.tokens));
                 }
                 causes.push(PanelCause {
-                    model: admitted.route.id().capacity().legacy_capacity_key(),
+                    model: route.id().capacity().legacy_capacity_key(),
                     reason: PanelCauseReason::PackageTooLarge,
                     reset_at_ms: None,
                     detail: Some(package_cause_detail(
                         tokens,
                         &ceiling,
-                        admitted.route.fact.max_output_tokens,
+                        route.fact.max_output_tokens,
                     )),
                 });
                 continue;
@@ -728,13 +714,13 @@ fn select_panel_admitted(
         }
         let paid = config.paid_after_plans
             && crate::model_router::route_is_paid(
-                &admitted.route,
+                &route,
                 is_subscription,
                 input.runtime_snapshot.as_ref(),
             );
         let (objective, _) = compute_objective(
-            &admitted.route,
-            &admitted.runtime,
+            &route,
+            &runtime,
             is_subscription,
             CostBasis::OutputOnly,
             false,
@@ -743,9 +729,9 @@ fn select_panel_admitted(
         candidates.push(Candidate {
             paid,
             price_unknown: objective.price_unknown,
-            metered_cost: normalized_metered_cost(&admitted.route.fact),
-            prompt_params: fact_prompt_params(&admitted.route.fact),
-            route: admitted.route,
+            metered_cost: normalized_metered_cost(&route.fact),
+            prompt_params: fact_prompt_params(&route.fact),
+            route,
             selection_cost: objective.selection_cost,
             free_reset: objective
                 .subscription_pricing
@@ -1206,11 +1192,7 @@ mod reset_tests {
                 class: PanelClass::Audit,
                 temperature_spread: None,
             },
-            available_models: facts
-                .iter()
-                .skip(900)
-                .map(|fact| fact.route_id().capacity().legacy_capacity_key())
-                .collect(),
+            available_models: facts.iter().skip(900).map(ModelFact::route_id).collect(),
             facts,
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: Vec::new(),
@@ -1225,7 +1207,7 @@ mod reset_tests {
             &crate::routing_config::DEFAULT_ROUTING_CONFIG,
             &ClassPanelPolicy::default_for_class(PanelClass::Audit),
             &PanelSelectionContext::default(),
-            &HashMap::new(),
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(panel.members.len(), 3);
