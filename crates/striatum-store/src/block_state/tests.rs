@@ -250,22 +250,15 @@ impl Rig {
                     .unwrap()
                     .unwrap();
                 assert_eq!(derived, sql, "{at}");
-                let mut keys: Vec<(&String, &String)> = sql
+                let keys = sql
                     .by_route
                     .keys()
-                    .map(|route| (route, route))
-                    .chain(sql.by_capacity.keys().map(|capacity| (capacity, capacity)))
-                    .collect();
-                // A variant route asked with its capacity's key.
-                for route in sql.by_route.keys() {
-                    if let Some(capacity) = sql.by_capacity.keys().find(|capacity| {
-                        route.len() > capacity.len() && route.starts_with(capacity.as_str())
-                    }) {
-                        keys.push((route, capacity));
-                    }
-                }
-                for (route, capacity) in keys {
-                    let provider = striatum_core::derive_provider_key(route).unwrap_or("");
+                    .map(striatum_core::RouteId::as_view)
+                    .chain(sql.by_capacity.keys().map(|capacity| {
+                        striatum_core::RouteId::with_capacity(capacity.as_view(), None)
+                    }));
+                for route in keys {
+                    let provider = route.capacity().provider();
                     let from_memory = memory.provider_cooldown(provider).unwrap();
                     let from_sql = self.store.get_provider_cooldown(provider).unwrap();
                     assert_eq!(from_memory, from_sql, "provider {provider}: {at}");
@@ -273,7 +266,6 @@ impl Rig {
                         from_memory.as_ref(),
                         &derived,
                         route,
-                        capacity,
                         now as f64,
                     );
                     assert_eq!(
@@ -282,10 +274,9 @@ impl Rig {
                             from_sql.as_ref(),
                             &sql,
                             route,
-                            capacity,
                             now as f64,
                         ),
-                        "cooldown_status of {route} on {capacity}: {at}"
+                        "cooldown_status of {route:?}: {at}"
                     );
                     COOLED.with(|seen| seen.borrow_mut().insert(cooled));
                 }
@@ -2688,12 +2679,17 @@ fn the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes()
                         [],
                         |r| r.get::<_, i64>(0),
                     )? > 0;
-                    let stored: Vec<(String, Option<f64>)> = conn
-                        .prepare("SELECT m.route_key,b.cooldown_until FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.source_present=1")?
-                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    let stored: Vec<(String, String, Option<f64>)> = conn
+                        .prepare("SELECT m.route_key,m.capacity_key,b.cooldown_until FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.source_present=1")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
-                    clock_scheduled |= stored.iter().any(|(route, raw)| {
-                        let scheduled = snapshot.by_route[route].cooldown_until;
+                    clock_scheduled |= stored.iter().any(|(route, capacity, raw)| {
+                        let typed = striatum_core::CapacityId::from_legacy_key(capacity).zip(
+                            striatum_core::model_identity::legacy_variant_after_capacity(route, capacity));
+                        let scheduled = match typed {
+                            Some((capacity, variant)) => snapshot.by_route[&striatum_core::RouteId::with_capacity(capacity, variant).to_owned_id()].cooldown_until,
+                            None => snapshot.legacy_routes[route].state.cooldown_until,
+                        };
                         scheduled.is_some() && scheduled != *raw
                     });
                     Ok(())

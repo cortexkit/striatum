@@ -749,7 +749,13 @@ async fn harness_choice_own_limits_allow_fallback_only_after_a_fact_is_declared(
             answer["route"]["provider"].as_str().unwrap(),
             answer["route"]["model"].as_str().unwrap()
         );
-        assert!(!registry.can_run("declaring", &key, &key));
+        assert!(!registry.can_run(
+            "declaring",
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(&key).unwrap(),
+                None
+            )
+        ));
     })
     .await;
 }
@@ -789,7 +795,13 @@ async fn harness_choice_keeps_each_candidates_serves_list_separate() {
                     Some(name),
                 );
                 assert_eq!(
-                    registry.can_run("declaring", &key, &key),
+                    registry.can_run(
+                        "declaring",
+                        striatum_core::RouteId::with_capacity(
+                            striatum_core::CapacityId::from_legacy_key(&key).unwrap(),
+                            None
+                        )
+                    ),
                     admitted,
                     "{name}: {key}"
                 );
@@ -871,18 +883,14 @@ async fn harness_choice_shares_login_checks_but_no_list() {
         let runner = task.get("declaring").unwrap();
         let mut chosen = std::collections::BTreeSet::new();
         for fact in &facts {
-            let keys = striatum_core::fact_route_keys(fact);
-            let (route, capacity) = (&keys.route_key, &keys.capacity_key);
+            let id = fact.route_id();
+            let route = id.legacy_route_key();
             let expected = alone
                 .iter()
-                .find(|(_, registry)| registry.runs("declaring", route, capacity))
+                .find(|(_, registry)| registry.runs("declaring", id))
                 .map(|(name, _)| (*name).to_owned());
             chosen.extend(expected.clone());
-            assert_eq!(
-                runner.harness_for_route(None, route, capacity),
-                expected,
-                "{route}"
-            );
+            assert_eq!(runner.harness_for_route(None, id), expected, "{route}");
         }
         assert!(
             chosen.contains("primary") && chosen.contains("secondary"),

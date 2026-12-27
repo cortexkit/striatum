@@ -103,8 +103,12 @@ fn old_eligible(
         && (!old_probe(c, identity, scope)
             || c.probe_reserved_until(&fact.provider_id, &row.id).is_none())
         && c.tier_accounts.as_ref().is_none_or(|accounts| {
+            let capacity = striatum_core::CapacityId::from_parts(
+                fact.provider_id.as_str(),
+                fact.model_id.as_str(),
+            );
             accounts
-                .get(&format!("{}/{}", fact.provider_id, fact.model_id))
+                .get(&capacity as &dyn striatum_core::model_identity::CapacityLookup)
                 .is_some_and(|ids| ids.contains(&row.id))
         })
         && !c.eligibility.iter().any(|e| {

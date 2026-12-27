@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use striatum_core::{make_capacity_key, ModelFact};
+use striatum_core::{CapacityId, ModelFact};
 
 pub(super) struct TierCatalog<'a> {
-    facts: HashMap<String, &'a ModelFact>,
+    facts: HashMap<CapacityId<&'a str>, &'a ModelFact>,
     #[cfg(test)]
     lookups: std::sync::atomic::AtomicUsize,
 }
@@ -14,7 +14,7 @@ impl<'a> TierCatalog<'a> {
             // A tier belongs to the base model. Keep the first fact when its
             // capacity is shared by several catalog variants.
             by_capacity
-                .entry(make_capacity_key(&fact.provider_id, &fact.model_id))
+                .entry(*fact.route_id().capacity())
                 .or_insert(fact);
         }
         Self {
@@ -24,11 +24,11 @@ impl<'a> TierCatalog<'a> {
         }
     }
 
-    pub(super) fn get(&self, capacity_key: &str) -> Option<&'a ModelFact> {
+    pub(super) fn get(&self, capacity: &CapacityId<&str>) -> Option<&'a ModelFact> {
         #[cfg(test)]
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.facts.get(capacity_key).copied()
+        self.facts.get(capacity).copied()
     }
 }
 
@@ -44,14 +44,17 @@ fn tier_catalog_lookup_count_scales_linearly_and_preserves_first_fact() {
         facts.insert(0, first_variant);
         let catalog = TierCatalog::new(&facts);
         for model in 0..count {
-            let key = format!("provider/model-{model}");
+            let model_id = format!("model-{model}");
+            let key = CapacityId::from_parts("provider", model_id.as_str());
             let fact = catalog.get(&key).unwrap();
             assert!(std::ptr::eq(
                 fact,
                 &facts[if model == 0 { 0 } else { model + 1 }]
             ));
         }
-        assert!(catalog.get("provider/missing").is_none());
+        assert!(catalog
+            .get(&CapacityId::from_parts("provider", "missing"))
+            .is_none());
         assert_eq!(
             catalog.lookups.load(std::sync::atomic::Ordering::Relaxed),
             count + 1,

@@ -384,11 +384,9 @@ pub use crate::quota_poll;
 
 use std::collections::HashMap;
 
-use crate::model_facts::{make_capacity_key, ModelFact};
+use crate::model_facts::ModelFact;
 use crate::model_router::ModelRouteStateSnapshot;
-use crate::quota_extract::{
-    antigravity_pool_capacities, extract_windows, ExtractedWindow, ModelPool, WindowScopeKind,
-};
+use crate::quota_extract::{extract_windows, ExtractedWindow, ModelPool, WindowScopeKind};
 use crate::quota_pace::{
     project_quota_abundance, project_quota_pressure, PaceConfig, PaceError, PaceInput,
     PaceWindowModel, DEFAULT_PACE_CONFIG,
@@ -471,7 +469,22 @@ fn fold_account_abundance(samples: &[AbundanceSample]) -> Option<(f64, String)> 
         .map(|sample| (sample.abundance, sample.window_key.clone()))
 }
 
-type AccountSignals = HashMap<(String, String), HashMap<String, CapacitySignal>>;
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SignalTarget {
+    Capacity(crate::CapacityId),
+    Literal(String),
+}
+
+impl SignalTarget {
+    fn from_quota_scope(key: &str) -> Self {
+        crate::CapacityId::from_legacy_key(key).map_or_else(
+            || Self::Literal(key.to_owned()),
+            |capacity| Self::Capacity(capacity.to_owned_id()),
+        )
+    }
+}
+
+type AccountSignals = HashMap<(String, String), HashMap<SignalTarget, CapacitySignal>>;
 
 /// `pressure` is optional because an OBSERVED wall and a PROJECTED burn rate are
 /// different facts: a provider can report a window fully used while declaring
@@ -480,7 +493,7 @@ type AccountSignals = HashMap<(String, String), HashMap<String, CapacitySignal>>
 fn record_capacity_signal(
     signals: &mut AccountSignals,
     account_key: &(String, String),
-    targets: &[String],
+    targets: impl IntoIterator<Item = SignalTarget>,
     pressure: Option<(f64, PaceWindowModel)>,
     abundance: Option<(f64, &str, Option<f64>)>,
     exhausted_until: Option<f64>,
@@ -489,7 +502,7 @@ fn record_capacity_signal(
         let sig = signals
             .entry(account_key.clone())
             .or_default()
-            .entry(cap.clone())
+            .entry(cap)
             .or_default();
         // Pressure is worst-window. Abundance readings are COLLECTED, not
         // folded here: a later window can still be the scarce one that wins
@@ -832,16 +845,8 @@ fn quota_route_join_with<'a>(
     })
 }
 
-fn quota_join_matches_capacity(join: QuotaRouteJoin<'_>, capacity_key: &str) -> bool {
-    let Some((provider_id, model_id)) = capacity_key.split_once('/') else {
-        return false;
-    };
-    provider_id == join.provider_id
-        && (!join.antigravity_family_only
-            || model_id.starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix))
-}
-
-/// Capacity lookup for repeated quota readings against one resolved catalog.
+/// Index the strings needed by the quota log under each fact's serving provider.
+/// The log keeps the catalog's order, including repeated capacities.
 #[derive(Clone, Default)]
 pub struct QuotaCapacityIndex {
     by_provider: std::collections::HashMap<String, Vec<String>>,
@@ -860,19 +865,20 @@ impl QuotaCapacityIndex {
             ..Default::default()
         };
         for fact in facts {
-            let key = make_capacity_key(&fact.provider_id, &fact.model_id);
-            // Use the same split as the linear matcher, including model IDs with slashes.
-            let (provider, model) = key.split_once('/').expect("capacity key contains slash");
-            if model.starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix) {
+            let key = fact.route_id().capacity().legacy_capacity_key();
+            if fact
+                .model_id
+                .starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix)
+            {
                 index
                     .antigravity
-                    .entry(provider.to_owned())
+                    .entry(fact.provider_id.clone())
                     .or_default()
                     .push(key.clone());
             }
             index
                 .by_provider
-                .entry(provider.to_owned())
+                .entry(fact.provider_id.clone())
                 .or_default()
                 .push(key);
         }
@@ -903,10 +909,14 @@ pub fn quota_capacity_keys(entry: &ProviderUsage, facts: &[ModelFact]) -> Vec<St
     };
     facts
         .iter()
-        .filter_map(|fact| {
-            let capacity_key = make_capacity_key(&fact.provider_id, &fact.model_id);
-            quota_join_matches_capacity(join, &capacity_key).then_some(capacity_key)
+        .filter(|fact| {
+            fact.provider_id == join.provider_id
+                && (!join.antigravity_family_only
+                    || fact
+                        .model_id
+                        .starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix))
         })
+        .map(|fact| fact.route_id().capacity().legacy_capacity_key())
         .collect()
 }
 
@@ -944,12 +954,12 @@ fn merge_quota_overlay_by_window(
 ) {
     // provider_id -> its capacity keys present in the catalog (for window scoping +
     // the antigravity per-model title match).
-    let mut caps_by_provider: HashMap<String, Vec<String>> = HashMap::new();
+    let mut caps_by_provider: HashMap<&str, Vec<crate::CapacityId>> = HashMap::new();
     for fact in facts {
         caps_by_provider
-            .entry(fact.provider_id.clone())
+            .entry(&fact.provider_id)
             .or_default()
-            .push(make_capacity_key(&fact.provider_id, &fact.model_id));
+            .push(fact.route_id().capacity().to_owned_id());
     }
 
     // (account, capacity_key) -> signal. Accounts accumulate SEPARATELY and
@@ -968,21 +978,28 @@ fn merge_quota_overlay_by_window(
         let Some(join) = quota_route_join(entry, facts) else {
             continue;
         };
-        let empty: Vec<String> = Vec::new();
         let mut antigravity_caps = Vec::new();
-        let provider_caps = match caps_by_provider.get(join.provider_id) {
+        let provider_caps: &[_] = match caps_by_provider.get(join.provider_id) {
             Some(caps) if join.antigravity_family_only => {
                 antigravity_caps.extend(
                     caps.iter()
-                        .filter(|capacity| quota_join_matches_capacity(join, capacity))
+                        .filter(|capacity| {
+                            capacity
+                                .model()
+                                .starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix)
+                        })
                         .cloned(),
                 );
                 &antigravity_caps
             }
             Some(caps) => caps,
-            None => &empty,
+            None => &[],
         };
-        let extracted = extract_windows(entry, &entry.provider, provider_caps);
+        let provider_keys: Vec<_> = provider_caps
+            .iter()
+            .map(crate::CapacityId::legacy_capacity_key)
+            .collect();
+        let extracted = extract_windows(entry, &entry.provider, &provider_keys);
 
         let account_key = (
             join.provider_id.to_string(),
@@ -1022,25 +1039,46 @@ fn merge_quota_overlay_by_window(
                     || win.utilization >= hard_block_threshold(join.provider_id, &win));
 
             // The capacities this window applies to.
-            let targets: Vec<String> = match win.scope_kind {
-                WindowScopeKind::Account => provider_caps.clone(),
-                WindowScopeKind::CapacityKey => win.applies_key.clone().into_iter().collect(),
+            let targets: Vec<_> = match win.scope_kind {
+                WindowScopeKind::Account => provider_caps
+                    .iter()
+                    .cloned()
+                    .map(SignalTarget::Capacity)
+                    .collect(),
                 // A pooled window pressures and walls every routed model that
                 // draws on that pool, and no other model of the provider.
                 WindowScopeKind::AntigravityPool => win
                     .applies_key
                     .as_deref()
-                    .map(|pool| antigravity_pool_capacities(pool, provider_caps, model_pools))
+                    .map(|pool| {
+                        provider_caps
+                            .iter()
+                            .zip(&provider_keys)
+                            .filter(|(_, key)| {
+                                crate::quota_extract::antigravity_capacity_draws_on_pool(
+                                    key,
+                                    pool,
+                                    model_pools,
+                                )
+                            })
+                            .map(|(capacity, _)| SignalTarget::Capacity(capacity.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 // ModelFamily/RouteKey are not emitted by the live extractors.
-                WindowScopeKind::ModelFamily | WindowScopeKind::RouteKey => {
-                    win.applies_key.clone().into_iter().collect()
-                }
+                WindowScopeKind::CapacityKey
+                | WindowScopeKind::ModelFamily
+                | WindowScopeKind::RouteKey => win
+                    .applies_key
+                    .as_deref()
+                    .into_iter()
+                    .map(SignalTarget::from_quota_scope)
+                    .collect(),
             };
             record_capacity_signal(
                 &mut signals,
                 &account_key,
-                &targets,
+                targets,
                 pace.map(|pace| (pace.pressure, pace.window_model)),
                 abundance.map(|abundance| (abundance, win.window_key.as_str(), win.window_ms)),
                 blocked.then(|| {
@@ -1068,12 +1106,12 @@ fn merge_quota_overlay_by_window(
         {
             let mut included_caps = Vec::new();
             let mut payg_caps = Vec::new();
-            for cap in provider_caps {
+            for (cap, key) in provider_caps.iter().zip(&provider_keys) {
                 let mut matched = false;
                 let mut any_payg = false;
                 for pool in unmetered {
                     if crate::quota_extract::antigravity_capacity_draws_on_pool(
-                        cap,
+                        key,
                         &pool.id,
                         model_pools,
                     ) {
@@ -1096,7 +1134,7 @@ fn merge_quota_overlay_by_window(
                 record_capacity_signal(
                     &mut signals,
                     &account_key,
-                    &included_caps,
+                    included_caps.into_iter().map(SignalTarget::Capacity),
                     None,
                     None,
                     None,
@@ -1106,7 +1144,7 @@ fn merge_quota_overlay_by_window(
                 record_capacity_signal(
                     &mut signals,
                     &account_key,
-                    &payg_caps,
+                    payg_caps.into_iter().map(SignalTarget::Capacity),
                     None,
                     None,
                     Some(now_ms + NO_RESET_REPROBE_HORIZON_MS),
@@ -1125,8 +1163,8 @@ fn merge_quota_overlay_by_window(
             .iter()
             .any(SpendPool::holds_open_purchased_credit);
         if holds_purchased_credit {
-            for cap in provider_caps {
-                match purchased_credit(entry, cap) {
+            for (cap, key) in provider_caps.iter().zip(&provider_keys) {
+                match purchased_credit(entry, key) {
                     PurchasedCredit::Spend => {
                         paid_caps.push(cap.clone());
                         continue;
@@ -1136,7 +1174,7 @@ fn merge_quota_overlay_by_window(
                         if next_request_spends_purchased_credit(
                             &entry.spend,
                             entry.usage.as_ref(),
-                            cap,
+                            key,
                             model_pools,
                             now_ms,
                         ) {
@@ -1148,7 +1186,14 @@ fn merge_quota_overlay_by_window(
             }
             // This account can serve, so one beside it that is used up must not
             // close the provider.
-            record_capacity_signal(&mut signals, &account_key, &paid_caps, None, None, None);
+            record_capacity_signal(
+                &mut signals,
+                &account_key,
+                paid_caps.into_iter().map(SignalTarget::Capacity),
+                None,
+                None,
+                None,
+            );
         }
         for pool in &entry.spend {
             if !pool.has_supported_funding() {
@@ -1188,7 +1233,7 @@ fn merge_quota_overlay_by_window(
             record_capacity_signal(
                 &mut signals,
                 &account_key,
-                caps,
+                caps.iter().cloned().map(SignalTarget::Capacity),
                 Some((pressure, window_model)),
                 None,
                 exhausted_until,
@@ -1200,11 +1245,11 @@ fn merge_quota_overlay_by_window(
                 let again = plan_pays_again_at(
                     &entry.spend,
                     entry.usage.as_ref(),
-                    &cap,
+                    &cap.legacy_capacity_key(),
                     model_pools,
                     now_ms,
                 );
-                let signal = account.entry(cap).or_default();
+                let signal = account.entry(SignalTarget::Capacity(cap)).or_default();
                 match again {
                     Some(at) => {
                         signal.exhausted_until =
@@ -1221,7 +1266,7 @@ fn merge_quota_overlay_by_window(
     // including when it has no usable perishable window. Tied serving accounts (or
     // a population with no pressure) take MAX abundance because any tied account
     // can serve; a higher-pressure sibling is never used as a fallback.
-    let mut accounts_by_capacity: HashMap<String, Vec<CapacitySignal>> = HashMap::new();
+    let mut accounts_by_capacity: HashMap<SignalTarget, Vec<CapacitySignal>> = HashMap::new();
     for caps in signals.into_values() {
         for (cap, mut signal) in caps {
             // All of this account's windows for this capacity are in: fold its
@@ -1298,7 +1343,10 @@ fn merge_quota_overlay_by_window(
         // Fresh soft values replace stored values. In particular, a serving account
         // with pressure but no perishable window clears stale abundance instead of
         // reaching past that account to a sibling's window.
-        let state = snapshot.by_capacity.entry(cap).or_default();
+        let state = match cap {
+            SignalTarget::Capacity(id) => snapshot.by_capacity.entry(id).or_default(),
+            SignalTarget::Literal(key) => snapshot.legacy_capacities.entry(key).or_default(),
+        };
         if let Some((pressure, window_model)) = pressure {
             state.quota_pressure = Some(pressure);
             state.quota_window_model = Some(window_model);
@@ -1462,7 +1510,8 @@ mod tests {
                 |_| 0.0,
                 |_, _| PurchasedCredit::Ignore,
             );
-            let capacity = &snapshot.by_capacity[&format!("{provider}/{model}")];
+            let capacity = &snapshot.by_capacity
+                [&crate::CapacityId::from_parts(provider, model).to_owned_id()];
             assert_eq!(
                 capacity.quota_exhausted_until.is_some(),
                 blocked,
@@ -1472,10 +1521,7 @@ mod tests {
     }
 
     fn select(facts: Vec<ModelFact>, snapshot: ModelRouteStateSnapshot) -> String {
-        let available_models: HashSet<String> = facts
-            .iter()
-            .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
-            .collect();
+        let available_models = facts.iter().map(ModelFact::route_id).collect();
         // Both fixture routes sit at the frontier and the demand is iq 20, so the
         // over-qualification term would be equal for both; it is switched off so
         // the abundance ordering under test is reached.
@@ -1488,6 +1534,7 @@ mod tests {
                 facts,
                 runtime_snapshot: Some(snapshot),
                 exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: None,
@@ -1499,7 +1546,8 @@ mod tests {
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
         )
         .expect("fixture has an admissible route")
-        .route_key
+        .route_id
+        .legacy_route_key()
     }
 
     fn assert_near(actual: Option<f64>, expected: f64) {
@@ -1546,7 +1594,8 @@ mod tests {
             quota_capacity_keys(&entries[0], &facts),
             vec!["openai/gpt-6-luna"]
         );
-        let signal = &snapshot.by_capacity["openai/gpt-6-luna"];
+        let signal = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("openai".to_owned(), "gpt-6-luna".to_owned())];
         assert!(signal.quota_pressure.unwrap() > 0.0);
         // Raw usage alone cannot wall the 98% account. The consumer's allocator
         // floors, applied by the module, decide whether it can actually serve.
@@ -1570,7 +1619,9 @@ mod tests {
             &model_pools(),
         );
         assert_eq!(
-            snapshot.by_capacity["openai/gpt-6-luna"].quota_exhausted_until,
+            snapshot.by_capacity
+                [&crate::CapacityId::from_parts("openai".to_owned(), "gpt-6-luna".to_owned())]
+                .quota_exhausted_until,
             Some(ms("2026-11-11T06:38:29Z"))
         );
     }
@@ -1623,7 +1674,8 @@ mod tests {
             }
         }));
         let aggregate_snapshot = overlay(&[aggregate], std::slice::from_ref(&openai_fact));
-        let aggregate_state = &aggregate_snapshot.by_capacity["openai/gpt-5.5"];
+        let aggregate_state = &aggregate_snapshot.by_capacity
+            [&crate::CapacityId::from_parts("openai".to_owned(), "gpt-5.5".to_owned())];
         assert_near(aggregate_state.quota_abundance, 0.25);
         assert_eq!(
             aggregate_state.quota_abundance_window.as_deref(),
@@ -1661,8 +1713,14 @@ mod tests {
             ]}
         }));
         let per_model_snapshot = overlay(&[per_model], &google_facts);
-        let x = &per_model_snapshot.by_capacity["google/antigravity-gemini-x"];
-        let y = &per_model_snapshot.by_capacity["google/antigravity-gemini-y"];
+        let x = &per_model_snapshot.by_capacity[&crate::CapacityId::from_parts(
+            "google".to_owned(),
+            "antigravity-gemini-x".to_owned(),
+        )];
+        let y = &per_model_snapshot.by_capacity[&crate::CapacityId::from_parts(
+            "google".to_owned(),
+            "antigravity-gemini-y".to_owned(),
+        )];
         assert_near(x.quota_abundance, 0.1);
         assert_near(y.quota_abundance, 4.0);
         assert_eq!(
@@ -1767,10 +1825,32 @@ mod tests {
         );
         let snapshot = antigravity_overlay(&[entry], &facts);
 
-        assert!(snapshot.by_capacity[AG_ARGON].quota_pressure.is_some());
-        assert_eq!(snapshot.by_capacity[AG_ARGON].quota_exhausted_until, None);
-        assert_eq!(snapshot.by_capacity[AG_GEMINI].quota_exhausted_until, None);
-        assert!(!snapshot.by_capacity.contains_key(API_GEMINI));
+        assert!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_pressure
+                .is_some()
+        );
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
+        assert!(!snapshot.by_capacity.contains_key(
+            &crate::CapacityId::from_legacy_key(API_GEMINI)
+                .unwrap()
+                .to_owned_id()
+        ));
     }
 
     #[test]
@@ -1795,20 +1875,31 @@ mod tests {
         );
         let snapshot = antigravity_overlay(&[entry], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_GEMINI].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms(reset)),
             "walled until the reset of the window at 100%"
         );
         assert_eq!(
             snapshot
                 .by_capacity
-                .get(AG_CLAUDE)
+                .get(
+                    &crate::CapacityId::from_legacy_key(AG_CLAUDE)
+                        .unwrap()
+                        .to_owned_id()
+                )
                 .and_then(|state| state.quota_exhausted_until),
             None,
             "the 3p pool is free, so Claude through Antigravity is not walled"
         );
         assert!(
-            !snapshot.by_capacity.contains_key(API_GEMINI),
+            !snapshot.by_capacity.contains_key(
+                &crate::CapacityId::from_legacy_key(API_GEMINI)
+                    .unwrap()
+                    .to_owned_id()
+            ),
             "the Gemini API product draws on no Antigravity pool"
         );
         // Selection between the walled route and the alternative only: Claude
@@ -1816,7 +1907,7 @@ mod tests {
         let contest: Vec<ModelFact> = facts
             .into_iter()
             .filter(|fact| {
-                let key = make_capacity_key(&fact.provider_id, &fact.model_id);
+                let key = crate::model_facts::make_capacity_key(&fact.provider_id, &fact.model_id);
                 key == AG_GEMINI || key == ALTERNATIVE
             })
             .collect();
@@ -1842,7 +1933,9 @@ mod tests {
             ],
         );
         let snapshot = antigravity_overlay(&[entry], &facts);
-        let state = &snapshot.by_capacity[AG_GEMINI];
+        let state = &snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+            .unwrap()
+            .to_owned_id()];
         assert_eq!(state.quota_exhausted_until, None, "admitted, not walled");
 
         let projected = |used: f64, resets_at: &str, minutes: f64| {
@@ -1886,11 +1979,27 @@ mod tests {
             ],
         );
         let snapshot = antigravity_overlay(&[gemini_walled], &facts);
-        assert!(snapshot.by_capacity[AG_GEMINI]
-            .quota_exhausted_until
-            .is_some());
-        assert_eq!(snapshot.by_capacity[AG_CLAUDE].quota_exhausted_until, None);
-        assert_eq!(snapshot.by_capacity[AG_GPT].quota_exhausted_until, None);
+        assert!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until
+                .is_some()
+        );
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_CLAUDE)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GPT)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
 
         let third_party_walled = antigravity_account(
             "only",
@@ -1901,23 +2010,43 @@ mod tests {
         );
         let snapshot = antigravity_overlay(&[third_party_walled], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_CLAUDE].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_CLAUDE)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms("2030-01-03T00:00:00Z"))
         );
-        assert_eq!(snapshot.by_capacity[AG_GEMINI].quota_exhausted_until, None);
         assert_eq!(
-            snapshot.by_capacity[AG_GPT].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GPT)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms("2030-01-03T00:00:00Z"))
         );
         assert_eq!(
             snapshot
                 .by_capacity
-                .get(AG_ARGON)
+                .get(
+                    &crate::CapacityId::from_legacy_key(AG_ARGON)
+                        .unwrap()
+                        .to_owned_id()
+                )
                 .and_then(|state| state.quota_exhausted_until),
             None,
             "a 3p weekly exhaustion cannot wall Gemini Argon"
         );
-        assert!(!snapshot.by_capacity.contains_key(API_GEMINI));
+        assert!(!snapshot.by_capacity.contains_key(
+            &crate::CapacityId::from_legacy_key(API_GEMINI)
+                .unwrap()
+                .to_owned_id()
+        ));
     }
 
     #[test]
@@ -1938,12 +2067,19 @@ mod tests {
         );
         let snapshot = antigravity_overlay(&[pro.clone()], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_ARGON].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms(argon_reset)),
             "the spent Argon weekly limit walls Argon"
         );
         assert_eq!(
-            snapshot.by_capacity[AG_GEMINI].quota_exhausted_until, None,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None,
             "the Argon limit never walls another Gemini route"
         );
 
@@ -1958,7 +2094,10 @@ mod tests {
         );
         let snapshot = antigravity_overlay(&[gemini_spent], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_ARGON].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms("2030-01-01T01:00:00Z"))
         );
 
@@ -1972,11 +2111,27 @@ mod tests {
             ],
         );
         let snapshot = antigravity_overlay(&[ultra.clone()], &facts);
-        assert_eq!(snapshot.by_capacity[AG_ARGON].quota_exhausted_until, None);
-        assert!(snapshot.by_capacity[AG_ARGON].quota_pressure.is_some());
+        assert_eq!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None
+        );
+        assert!(
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_pressure
+                .is_some()
+        );
         let snapshot = antigravity_overlay(&[pro, ultra], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_ARGON].quota_exhausted_until, None,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_ARGON)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None,
             "the Ultra account keeps Argon open beside a Pro account whose Argon limit is spent"
         );
     }
@@ -2007,13 +2162,20 @@ mod tests {
             &facts,
         );
         assert_eq!(
-            snapshot.by_capacity[AG_GEMINI].quota_exhausted_until, None,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
+            None,
             "one usable account keeps the route open"
         );
 
         let snapshot = antigravity_overlay(&[five_hour_spent, weekly_spent], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_GEMINI].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms("2030-01-01T01:19:00Z")),
             "every account walled: the route reopens at the earliest account reset"
         );
@@ -2039,12 +2201,19 @@ mod tests {
         }));
         let snapshot = antigravity_overlay(&[entry], &facts);
         assert_eq!(
-            snapshot.by_capacity[AG_GEMINI].quota_exhausted_until,
+            snapshot.by_capacity[&crate::CapacityId::from_legacy_key(AG_GEMINI)
+                .unwrap()
+                .to_owned_id()]
+                .quota_exhausted_until,
             Some(ms(reset)),
             "the aggregate walls the Antigravity routes"
         );
         assert!(
-            !snapshot.by_capacity.contains_key(API_GEMINI),
+            !snapshot.by_capacity.contains_key(
+                &crate::CapacityId::from_legacy_key(API_GEMINI)
+                    .unwrap()
+                    .to_owned_id()
+            ),
             "the join still reaches only the Antigravity route family"
         );
         assert_ne!(select(facts, snapshot), AG_GEMINI);
@@ -2089,7 +2258,8 @@ mod tests {
             })),
         ];
         let snapshot = overlay(&windows, &facts);
-        let anthropic = &snapshot.by_capacity["anthropic/claude"];
+        let anthropic = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned())];
         assert_near(anthropic.quota_abundance, 4.0);
         assert_eq!(
             anthropic.quota_abundance_window.as_deref(),
@@ -2136,7 +2306,7 @@ mod tests {
             now: NOW_MS,
             by_route: HashMap::new(),
             by_capacity: HashMap::from([(
-                "anthropic/claude".into(),
+                crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned()),
                 RouteRuntimeState {
                     quota_abundance: Some(8.0),
                     quota_abundance_window: Some("stale-window".into()),
@@ -2155,7 +2325,8 @@ mod tests {
             &model_pools(),
         );
 
-        let state = &snapshot.by_capacity["anthropic/claude"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned())];
         assert_eq!(state.quota_abundance, None);
         assert_eq!(state.quota_abundance_window, None);
     }
@@ -2184,7 +2355,8 @@ mod tests {
         })
         .collect();
         let snapshot = overlay(&windows, &facts);
-        let state = &snapshot.by_capacity["anthropic/claude"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned())];
 
         assert_near(state.quota_abundance, 9.5);
         assert!(
@@ -2230,7 +2402,8 @@ mod tests {
         // the LONGEST window: the weekly surplus is what perishes at reset.
         let snapshot =
             weekly_and_five_hour(47.0, "2030-01-02T09:12:00Z", 65.0, "2030-01-01T01:14:00Z");
-        let state = &snapshot.by_capacity["kimi/kimi-k2-thinking"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("kimi".to_owned(), "kimi-k2-thinking".to_owned())];
         assert_near(state.quota_abundance, 2.681_927_710_843_373_5);
         assert_eq!(
             state.quota_abundance_window.as_deref(),
@@ -2246,7 +2419,8 @@ mod tests {
         // The 5-hour only paces the weekly's spend, so the account reads 3.3.
         let snapshot =
             weekly_and_five_hour(1.0, "2030-01-03T02:24:00Z", 0.0, "2030-01-01T05:00:00Z");
-        let state = &snapshot.by_capacity["kimi/kimi-k2-thinking"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("kimi".to_owned(), "kimi-k2-thinking".to_owned())];
         assert_near(state.quota_abundance, 3.3);
         assert_eq!(
             state.quota_abundance_window.as_deref(),
@@ -2260,7 +2434,8 @@ mod tests {
         // scarcity wins over the weekly's 3.3 surplus.
         let snapshot =
             weekly_and_five_hour(1.0, "2030-01-03T02:24:00Z", 90.0, "2030-01-01T04:00:00Z");
-        let state = &snapshot.by_capacity["kimi/kimi-k2-thinking"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("kimi".to_owned(), "kimi-k2-thinking".to_owned())];
         assert_near(state.quota_abundance, 0.125);
         assert_eq!(
             state.quota_abundance_window.as_deref(),
@@ -2276,7 +2451,8 @@ mod tests {
         // 1.0 — the fold must not take the highest value.
         let snapshot =
             weekly_and_five_hour(50.0, "2030-01-04T12:00:00Z", 25.0, "2030-01-01T01:15:00Z");
-        let state = &snapshot.by_capacity["kimi/kimi-k2-thinking"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("kimi".to_owned(), "kimi-k2-thinking".to_owned())];
         assert_near(state.quota_abundance, 1.0);
         assert_eq!(
             state.quota_abundance_window.as_deref(),
@@ -2323,7 +2499,8 @@ mod tests {
         // branch on a non-Kimi account.
         let snapshot =
             claude_five_hour_and_weekly(2.0, "2030-01-01T01:36:00Z", 91.0, "2030-01-01T05:06:00Z");
-        let state = &snapshot.by_capacity["anthropic/claude"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned())];
         assert_near(state.quota_abundance, 2.964_705_882_352_941_1);
         assert_eq!(
             state.quota_abundance_window.as_deref(),
@@ -2338,7 +2515,8 @@ mod tests {
         // the 5-hour's 3.0625 surplus on a non-Kimi account.
         let snapshot =
             claude_five_hour_and_weekly(2.0, "2030-01-01T01:36:00Z", 91.0, "2030-01-02T05:06:00Z");
-        let state = &snapshot.by_capacity["anthropic/claude"];
+        let state = &snapshot.by_capacity
+            [&crate::CapacityId::from_parts("anthropic".to_owned(), "claude".to_owned())];
         assert_near(state.quota_abundance, 0.519_587_628_865_979_4);
         assert_eq!(
             state.quota_abundance_window.as_deref(),

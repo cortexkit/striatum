@@ -3,12 +3,200 @@
 use super::{quota_cache_tests::health_report_for, *};
 
 #[test]
+fn snapshot_pricing_binds_legacy_rows_after_aliases_and_before_speed_twins_leave() {
+    use striatum_core::model_router::LegacyRouteState;
+    use striatum_core::{RouteId, RouteRuntimeState};
+    let rig = Rig::new("snapshot-pricing-identities");
+    let store = Arc::new(rig.open_store());
+    let path = rig.dir.join("routing.jsonc");
+    crate::test_config::write(&path, "{}").unwrap();
+    let config = config_overrides::settle_live_config(&path);
+    let credentials = Arc::new(Mutex::new(
+        crate::broca_credentials::BrocaCredentials::default(),
+    ));
+    let targets = [("borrowed".into(), "catalog".into())].into();
+    let sources = crate::SelectionPolicySources {
+        live_config: &config,
+        operator_config: &config,
+        operator_config_path: &path,
+        catalog_targets: &targets,
+    };
+    let mut effort = fact("p", "team");
+    effort.variant = Some("small".into());
+    let mut twin = fact("p", "team/small");
+    twin.mode_of = Some(striatum_core::model_facts::SpeedTwin {
+        mode: striatum_core::model_facts::SpeedTwinMode::Fast,
+        model_id: "team".into(),
+    });
+    let mut facts = vec![effort, twin, fact("catalog", "model")];
+    let mut snapshot = ModelRouteStateSnapshot {
+        legacy_routes: [
+            ("p/team/small".into(), ("p", "team/small")),
+            ("borrowed/model".into(), ("borrowed", "unrelated")),
+        ]
+        .into_iter()
+        .map(|(key, (provider, model))| {
+            (
+                key,
+                LegacyRouteState {
+                    capacity_key: provider.into(),
+                    provider_id: provider.into(),
+                    model_id: model.into(),
+                    variant: Some("not-evidence".into()),
+                    state: RouteRuntimeState {
+                        cooldown_until: Some(5_000.0),
+                        ..Default::default()
+                    },
+                },
+            )
+        })
+        .collect(),
+        ..Default::default()
+    };
+    crate::select::price_selection_inputs_for_sweep(
+        &mut facts,
+        &mut snapshot,
+        "{}".into(),
+        &sources,
+        &store.get_selection_catalog().unwrap(),
+        &store,
+        &credentials,
+        false,
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(facts.iter().all(|fact| fact.mode_of.is_none()));
+    assert!(facts
+        .iter()
+        .any(|fact| fact.provider_id == "borrowed" && fact.model_id == "model"));
+    assert!(snapshot.legacy_routes.is_empty());
+    assert!(snapshot.unresolved_routes.is_empty());
+    for (provider, model, effort, expected) in [
+        ("p", "team/small", None, Some(5_000.0)),
+        ("p", "team", Some("small"), None),
+        ("borrowed", "model", None, Some(5_000.0)),
+        ("catalog", "model", None, None),
+    ] {
+        assert_eq!(
+            snapshot
+                .route_state(RouteId::from_parts(provider, model, effort))
+                .and_then(|state| state.cooldown_until),
+            expected
+        );
+    }
+}
+
+#[test]
+fn snapshot_quota_audit_retains_literal_keys_and_legacy_order() {
+    use striatum_core::{CapacityId, RouteRuntimeState};
+    let mut snapshot = ModelRouteStateSnapshot {
+        now: 1_000.0,
+        by_capacity: [("p", "m", 0.6), ("p-x", "m", 0.8)]
+            .into_iter()
+            .map(|(p, m, pressure)| {
+                (
+                    CapacityId::from_parts(p, m).to_owned_id(),
+                    RouteRuntimeState {
+                        quota_pressure: Some(pressure),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        legacy_capacities: [(
+            "p".into(),
+            RouteRuntimeState {
+                quota_pressure: Some(0.7),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let signal = |snapshot: &ModelRouteStateSnapshot, windows: &[ProviderUsage]| {
+        quota_signal_json(
+            snapshot,
+            &QuotaSignalView {
+                windows,
+                available: true,
+                refreshed_at_ms: 1_000,
+                retained_degraded_count: 0,
+                last_error: None,
+                restored_from_ms: None,
+                stale_age_ms: None,
+            },
+        )
+    };
+    let windows: Vec<ProviderUsage> = serde_json::from_value(json!([{
+        "provider": "fixture-quota", "apiProvider": "p",
+        "usage": { "primary": { "usedPercent": 25.0 } }
+    }]))
+    .unwrap();
+    let original = signal(&snapshot, &windows);
+    assert!(original.contains(concat!(r#""signals":[{"capacityKey":"p","exhaustedUntil":null,"pressure":0.7,"windowModel":null},"#,
+        r#"{"capacityKey":"p-x/m","exhaustedUntil":null,"pressure":0.8,"windowModel":null},"#,
+        r#"{"capacityKey":"p/m","exhaustedUntil":null,"pressure":0.6,"windowModel":null}]"#)), "{original}");
+
+    striatum_core::quota::merge_quota_overlay(&mut snapshot, &windows, &[fact("p", "m")], &[]);
+    let fresh = signal(&snapshot, &windows);
+    assert!(fresh.contains(concat!(r#""signals":[{"capacityKey":"p","exhaustedUntil":null,"pressure":0.7,"windowModel":null},"#,
+        r#"{"capacityKey":"p-x/m","exhaustedUntil":null,"pressure":0.8,"windowModel":null},"#,
+        r#"{"capacityKey":"p/m","exhaustedUntil":null,"pressure":0.0,"windowModel":"utilization_fallback"}]"#)), "{fresh}");
+}
+
+#[test]
+fn identity_ranking_quota_signal_json_orders_capacity_bytes() {
+    let snapshot = ModelRouteStateSnapshot {
+        by_capacity: [("acme", 0.6), ("acme-x", 0.8)]
+            .into_iter()
+            .map(|(provider, pressure)| {
+                (
+                    striatum_core::CapacityId::from_parts(provider.to_owned(), "m".to_owned()),
+                    striatum_core::RouteRuntimeState {
+                        quota_pressure: Some(pressure),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let windows: Vec<ProviderUsage> = serde_json::from_value(json!([{
+        "provider": "fixture-quota", "apiProvider": "acme",
+        "usage": { "primary": { "usedPercent": 25.0 } }
+    }]))
+    .unwrap();
+    let raw = quota_signal_json(
+        &snapshot,
+        &QuotaSignalView {
+            windows: &windows,
+            available: true,
+            refreshed_at_ms: 1_000,
+            retained_degraded_count: 0,
+            last_error: None,
+            restored_from_ms: None,
+            stale_age_ms: None,
+        },
+    );
+    assert_eq!(
+        raw,
+        concat!(
+            r#"{"available":true,"healthyProviderCount":1,"refreshedAtMs":1000,"retainedDegradedCount":0,"signals":["#,
+            r#"{"capacityKey":"acme-x/m","exhaustedUntil":null,"pressure":0.8,"windowModel":null},"#,
+            r#"{"capacityKey":"acme/m","exhaustedUntil":null,"pressure":0.6,"windowModel":null}],"state":"present"}"#,
+        )
+    );
+}
+
+#[test]
 fn quota_provenance_records_the_pacing_window_model() {
     let snapshot = ModelRouteStateSnapshot {
         now: 0.0,
         by_route: HashMap::new(),
         by_capacity: HashMap::from([(
-            "openai/gpt-5.6-sol".to_string(),
+            striatum_core::CapacityId::from_parts("openai".to_owned(), "gpt-5.6-sol".to_owned()),
             striatum_core::RouteRuntimeState {
                 quota_pressure: Some(0.7),
                 quota_window_model: Some(striatum_core::PaceWindowModel::UtilizationFallback),
@@ -85,14 +273,16 @@ fn prepared_inputs_price_and_reserve_every_candidate_on_the_held_configuration()
 
     let quota = Arc::new(Mutex::new(QuotaCache::default()));
     let judged = |config: &config_overrides::LiveConfig| {
-        let prepared = prepare_selection_inputs(&quota, &store, config).unwrap();
+        let prepared =
+            prepare_selection_inputs(&quota, &store, config, None, &Default::default()).unwrap();
         let a = prepared
             .facts
             .iter()
             .find(|fact| fact.provider_id == "held-a")
             .unwrap()
             .clone();
-        let reserve = prepared.snapshot.by_capacity["held-b/model"]
+        let reserve = prepared.snapshot.by_capacity
+            [&striatum_core::CapacityId::from_parts("held-b".to_owned(), "model".to_owned())]
             .subscription_pool
             .as_ref()
             .unwrap()
@@ -147,6 +337,8 @@ fn prepare_selection_inputs_preserves_the_catalog_observed_speed_overlay() {
         &Arc::new(Mutex::new(QuotaCache::default())),
         &store,
         &config_overrides::LiveConfig::default(),
+        None,
+        &Default::default(),
     )
     .unwrap();
     let actual = prepared

@@ -203,27 +203,29 @@ async fn an_admission_asks_for_the_price_that_its_selection_answered() {
     )
     .await;
     // Finished tasks used 500 input tokens, at $4/M.
-    let profiles = |_: &str, _: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
-        profiles: facts
-            .iter()
-            .map(|fact| {
-                (
-                    striatum_core::fact_to_route(fact).route_key,
-                    TaskProfile {
-                        tokens: TokenVector {
-                            fresh_input: 500.0,
-                            ..Default::default()
+    let profiles = |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
+        crate::select::TaskProfileLookup {
+            profiles: facts
+                .iter()
+                .map(|fact| {
+                    (
+                        fact.to_owned_id(),
+                        TaskProfile {
+                            tokens: TokenVector {
+                                fresh_input: 500.0,
+                                ..Default::default()
+                            },
+                            level: ProfileLevel::OwnCell,
+                            task_count: 20,
+                            own_task_count: 20,
+                            own_weight: 1.0,
+                            keeps_tokenizer: true,
                         },
-                        level: ProfileLevel::OwnCell,
-                        task_count: 20,
-                        own_task_count: 20,
-                        own_weight: 1.0,
-                        keeps_tokenizer: true,
-                    },
-                )
-            })
-            .collect(),
-        providers_without_cache_write_reports: Default::default(),
+                    )
+                })
+                .collect(),
+            providers_without_cache_write_reports: Default::default(),
+        }
     };
     let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
     let selected = caller

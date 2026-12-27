@@ -356,7 +356,7 @@ fn platform_key_catalog_refresh_preserves_existing_provider_discovery() {
         .get_facts()
         .unwrap()
         .iter()
-        .map(|fact| striatum_core::fact_to_route(fact).route_key)
+        .map(|fact| striatum_core::fact_route_key(fact))
         .collect();
     assert_eq!(stored, [original, "openai/next-model".into()].into());
 }

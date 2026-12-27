@@ -39,7 +39,7 @@ fn package_message_lists_closest_fits_first_and_omits_below_floor_routes() {
     // Typed causes retain the package rejection even when the prose omits a
     // route that would still fail the floor after shrinking the evidence.
     assert!(shortfall.causes.iter().any(|cause| {
-        cause.model == "p/weak"
+        cause.subject.legacy_model() == "p/weak"
             && cause.reason == PanelCauseReason::PackageTooLarge
             && cause
                 .detail
@@ -85,10 +85,11 @@ fn spec_extra_floor_shortfall_is_not_mislabeled_by_an_irrelevant_package_rejecti
         let shortfall = panel.shortfall.unwrap();
         assert_eq!(shortfall.code, PanelShortfallCode::IqFloorUnmeetable);
         assert!(shortfall.causes.iter().any(|cause| {
-            cause.model == "p/fourth" && cause.reason == PanelCauseReason::BelowIqFloor
+            cause.subject.legacy_model() == "p/fourth"
+                && cause.reason == PanelCauseReason::BelowIqFloor
         }));
         assert!(shortfall.causes.iter().any(|cause| {
-            cause.model == "p/too-small-and-below-floor"
+            cause.subject.legacy_model() == "p/too-small-and-below-floor"
                 && cause.reason == PanelCauseReason::PackageTooLarge
                 && cause
                     .detail

@@ -562,7 +562,7 @@ async fn a_route_state_write_during_a_sweep_leaves_its_later_evaluations_alone()
         .keys()
         .next()
         .expect("the fixture holds route rows")
-        .clone();
+        .legacy_route_key();
     // Written through route.cooldown_update's handler, a production
     // route-state writer that runs in an account command.
     crate::record_cooldown_update(

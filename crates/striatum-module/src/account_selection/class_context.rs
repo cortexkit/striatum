@@ -1,9 +1,13 @@
 //! Request-local account classes and indexes.
 //! Keep credential coverage and eligibility together so selection and allocation use the same snapshot.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::storage_answers::StoreFailure;
-use striatum_core::blocks::QuotaWindows;
+use striatum_core::{
+    blocks::QuotaWindows, make_capacity_key, model_identity::CapacityLookup, CapacityId,
+};
 
 mod bought_credit;
 pub(crate) use bought_credit::BoughtCredit;
@@ -83,7 +87,7 @@ pub(crate) struct ClassContext {
     /// The neutral row of the engine that a media request names.
     pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
-    pub(super) tier_accounts: Option<BTreeMap<String, Vec<String>>>,
+    pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
     pub(super) continuation_credential: Option<String>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
@@ -729,7 +733,7 @@ pub(crate) fn resolve_class<'a>(
     metered_fallback: bool,
     usable: impl Fn(&cortexkit_claustrum_client::ListedCredential) -> bool,
 ) -> RouteClass<'a> {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let key = fact.route_id().capacity().legacy_capacity_key();
     let serving: Vec<_> = rows
         .iter()
         .filter(|row| {
@@ -1000,19 +1004,19 @@ impl ClassContext {
         runners: &[crate::config_policy::RunnerPolicy],
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
-    ) -> BTreeMap<String, cortexkit_role_routing::service_tier::ServiceTier> {
+    ) -> HashMap<striatum_core::CapacityId, cortexkit_role_routing::service_tier::ServiceTier> {
         use cortexkit_role_routing::service_tier::fallback;
-        let mut chosen = BTreeMap::new();
-        let mut accounts = BTreeMap::new();
+        let mut chosen = HashMap::new();
+        let mut accounts = HashMap::new();
         facts.retain_mut(|fact| {
             self.tier_accounts = None;
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
             let requested = resolve(fact);
             for tier in fallback(requested.unwrap_or_default()) {
                 self.tier_accounts = None;
                 if tier.is_standard() {
+                    let route = fact.route_id();
                     accounts.insert(
-                        key.clone(),
+                        route.capacity().to_owned_id(),
                         self.class(fact, priced)
                             .rows
                             .iter()
@@ -1020,7 +1024,7 @@ impl ClassContext {
                             .collect(),
                     );
                     if requested.is_some() {
-                        chosen.insert(key, tier);
+                        chosen.insert(route.capacity().to_owned_id(), tier);
                     }
                     return true;
                 }
@@ -1035,8 +1039,9 @@ impl ClassContext {
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
-                    accounts.insert(key.clone(), eligible);
-                    chosen.insert(key, tier);
+                    let route = fact.route_id();
+                    accounts.insert(route.capacity().to_owned_id(), eligible);
+                    chosen.insert(route.capacity().to_owned_id(), tier);
                     return true;
                 }
             }
@@ -1062,8 +1067,7 @@ impl ClassContext {
         let Some(runner) = registry.get(runner) else {
             return BTreeSet::new();
         };
-        let route = striatum_core::fact_route_keys(fact);
-        if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
+        if !registry.runs(&runner.policy, fact.route_id()) {
             return BTreeSet::new();
         }
         let class = self.class(fact, priced);
@@ -1096,10 +1100,11 @@ impl ClassContext {
         keep_used_up: bool,
     ) -> Vec<Value> {
         let running = |id: &str| matches!(own, OwnLogin::Running(own) if own == id);
-        let mut allowed = BTreeMap::new();
+        let mut allowed = HashMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let capacity = fact.route_id().capacity().to_owned_id();
+            let key = capacity.legacy_capacity_key();
             let class = self.class(fact, priced);
             let mut candidates = Vec::new();
             let own_on_credits = matches!(own, OwnLogin::LastRun(own)
@@ -1148,7 +1153,7 @@ impl ClassContext {
                         continue;
                     }
                     if !runners.iter().any(|runner| {
-                        registry.runs(runner, &striatum_core::fact_route_key(fact), &key)
+                        registry.runs(runner, fact.route_id())
                             && registry.get(runner).is_some_and(|runner| {
                                 crate::service_tiers::runner_supports(
                                     &self.credentials,
@@ -1218,7 +1223,7 @@ impl ClassContext {
                     rate,
                 );
             }
-            allowed.insert(key, ids);
+            allowed.insert(capacity, ids);
         }
         self.tier_accounts = Some(allowed);
         rejections
@@ -1254,11 +1259,24 @@ impl ClassContext {
     }
 
     pub(crate) fn service_tier_accounts(&self, provider: &str, model: &str) -> Vec<String> {
+        let capacity = CapacityId::from_parts(provider, model);
         self.tier_accounts
             .as_ref()
-            .and_then(|accounts| accounts.get(&format!("{provider}/{model}")))
+            .and_then(|accounts| accounts.get(&capacity as &dyn CapacityLookup))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(super) fn service_tier_allows(
+        &self,
+        capacity: &CapacityId<&str>,
+        credential: &str,
+    ) -> bool {
+        self.tier_accounts.as_ref().is_none_or(|accounts| {
+            accounts
+                .get(capacity as &dyn CapacityLookup)
+                .is_some_and(|ids| ids.iter().any(|id| id == credential))
+        })
     }
 
     pub(crate) fn tier_runner_serves(
@@ -1300,7 +1318,7 @@ impl ClassContext {
             .map_or(provider, String::as_str);
         let plane = self.credentials.billing_catalog.token_limits(
             &(provider.into(), method.into()),
-            &format!("{provider}/{model}"),
+            &make_capacity_key(provider, model),
         );
         let context = plane.and_then(|limits| limits.context).or_else(|| {
             fact.and_then(|fact| fact.context_window)
@@ -2119,7 +2137,7 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
     ) -> AccountView {
         let account_id = self.account_id(row).to_owned();
-        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
         let model_pools = self.config.quota_model_pools();
         let index = self.reading_index();
         let reading = self
@@ -2295,11 +2313,7 @@ impl ClassContext {
                 || self
                     .probe_reserved_until(&fact.provider_id, &row.id)
                     .is_none())
-            && self.tier_accounts.as_ref().is_none_or(|accounts| {
-                accounts
-                    .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                    .is_some_and(|ids| ids.contains(&row.id))
-            })
+            && self.service_tier_allows(fact.route_id().capacity(), &row.id)
             && !self
                 .block_index()
                 .eligibility
@@ -2737,7 +2751,7 @@ impl ClassContext {
             return None;
         }
         let specs = &self.config.compiled_routing_policy().subscription;
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = fact.route_id().capacity().legacy_capacity_key();
         let borrowed = self.catalog.targets.contains_key(&fact.provider_id);
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
             crate::plan_coverage::row_plan_covered(specs, &key, row, borrowed)
@@ -3438,11 +3452,11 @@ impl ClassContext {
         defer_pool_pin: bool,
     ) {
         for fact in facts {
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = *route.capacity();
             if !priced {
                 if let Some(pool) = snapshot
-                    .by_capacity
-                    .get_mut(&capacity)
+                    .capacity_state_mut(capacity)
                     .and_then(|state| state.subscription_pool.as_mut())
                     .filter(|pool| {
                         pool.free_before_reset
@@ -3468,7 +3482,7 @@ impl ClassContext {
             if let Some(mark) = mark {
                 snapshot
                     .by_capacity
-                    .entry(capacity)
+                    .entry(capacity.to_owned_id())
                     .or_default()
                     .credential_refusal = Some(mark);
             }
@@ -3489,25 +3503,29 @@ impl ClassContext {
         facts: impl IntoIterator<Item = &'a striatum_core::ModelFact>,
         priced: bool,
         defer_pool_pin: bool,
-    ) -> std::collections::HashSet<String> {
+    ) -> std::collections::HashSet<striatum_core::CapacityId> {
         let mut pausing = std::collections::HashSet::new();
         for fact in facts {
             if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
                 continue;
             }
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = route.capacity();
             let block = self.blocked_account(&fact.provider_id, &fact.model_id, priced);
             if block
                 .as_ref()
                 .is_some_and(|block| self.pauses_briefly(fact, block, priced))
             {
-                pausing.insert(capacity.clone());
+                pausing.insert(capacity.to_owned_id());
             }
             if let Some(reset) = block
                 .and_then(|block| block.reset_at_ms)
                 .or_else(|| self.route_fence_reset(&fact.provider_id, &fact.model_id, priced))
             {
-                let state = snapshot.by_capacity.entry(capacity).or_default();
+                let state = snapshot
+                    .by_capacity
+                    .entry(capacity.to_owned_id())
+                    .or_default();
                 state.quota_exhausted_until =
                     Some(state.quota_exhausted_until.unwrap_or(0.0).max(reset as f64));
                 state.quota_pressure = Some(1.0);
@@ -3744,7 +3762,8 @@ impl ClassContext {
                 return Ok(Err(LaunchRefusal::Refused {
                     code: "no_eligible_account".into(),
                     message: format!(
-                        "{provider}/{model}: a probe requires a credential-pinning runner"
+                        "{}: a probe requires a credential-pinning runner",
+                        make_capacity_key(provider, model)
                     ),
                 }));
             }
@@ -3874,7 +3893,7 @@ impl ClassContext {
                         quota_reading_from_entry(
                             entry,
                             account,
-                            Some(&format!("{provider}/{model}")),
+                            Some(&make_capacity_key(provider, model)),
                             self.config.quota_model_pools_ref(),
                         )
                     });

@@ -1,6 +1,9 @@
 //! Ledger capacity is a subtractive filter on the quality-gated shortlist.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use crate::model_identity::{compare_legacy_route_keys, CapacityLookup};
+use crate::{CapacityId, RouteId};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct AccountConcurrency {
@@ -10,39 +13,39 @@ pub struct AccountConcurrency {
     pub reset_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConcurrencyAvailability {
-    pub full_routes: BTreeMap<String, Vec<AccountConcurrency>>,
+    pub full_routes: HashMap<CapacityId, Vec<AccountConcurrency>>,
 }
 
 impl ConcurrencyAvailability {
     /// Whether no account has room for another request to this model. Asked with
     /// the capacity key, because the text of a route key doesn't tell a variant
     /// of `team` from the model `team/small`.
-    pub fn is_full(&self, capacity_key: &str) -> bool {
-        self.full_routes.contains_key(capacity_key)
+    pub fn is_full(&self, capacity: &CapacityId<impl AsRef<str>>) -> bool {
+        self.accounts(capacity).is_some()
     }
 
     /// The accounts that fill a route already known to be full.
-    fn accounts(&self, route: &str) -> Option<&Vec<AccountConcurrency>> {
-        self.full_routes.get(route).or_else(|| {
-            // A variant follows the last slash. The model's own id may hold others.
-            self.full_routes.get(route.rsplit_once('/')?.0)
-        })
+    fn accounts(&self, capacity: &CapacityId<impl AsRef<str>>) -> Option<&Vec<AccountConcurrency>> {
+        self.full_routes.get(capacity as &dyn CapacityLookup)
     }
 
-    pub fn refusal(&self, routes: &[String]) -> crate::model_router::NoRouteError {
+    pub fn refusal(&self, routes: &[RouteId]) -> crate::model_router::NoRouteError {
         use crate::model_router::{NoRouteError, RejectedRoute, RouteFailureReason};
         let earliest = routes
             .iter()
             .filter_map(|route| {
-                self.accounts(route)?
+                self.accounts(route.capacity())?
                     .iter()
                     .map(|account| account.reset_at_ms)
                     .min()
-                    .map(|reset| (reset, route.clone()))
+                    .map(|reset| (reset, route))
             })
-            .min();
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| compare_legacy_route_keys(a.1, b.1))
+            });
         NoRouteError {
             candidates: Vec::new(),
             reason: RouteFailureReason::ConcurrencyFull,
@@ -51,10 +54,10 @@ impl ConcurrencyAvailability {
             rejected: routes
                 .iter()
                 .map(|route| RejectedRoute {
-                    route_key: route.clone(),
+                    route_id: route.clone(),
                     reason: "concurrency_full".into(),
                     detail: self
-                        .accounts(route)
+                        .accounts(route.capacity())
                         .map(|counts| serde_json::to_string(counts).expect("counts serialize")),
                     credential_ids: Vec::new(),
                 })
@@ -62,7 +65,7 @@ impl ConcurrencyAvailability {
             requirements: None,
             best_rejected: None,
             earliest_reset: earliest.as_ref().map(|(reset, _)| *reset as f64),
-            earliest_reset_route: earliest.map(|(_, route)| route),
+            earliest_reset_route: earliest.map(|(_, route)| route.clone()),
             adequate_blockers: Default::default(),
             quality_scale: None,
         }
@@ -82,16 +85,24 @@ mod tests {
             reset_at_ms: 1,
         };
         let availability = ConcurrencyAvailability {
-            full_routes: [("synthetic/hf:zai-org/GLM-5.3".to_owned(), vec![full])].into(),
+            full_routes: [(
+                CapacityId::from_parts("synthetic".into(), "hf:zai-org/GLM-5.3".into()),
+                vec![full],
+            )]
+            .into(),
         };
         for route in [
-            "synthetic/hf:zai-org/GLM-5.3",
-            "synthetic/hf:zai-org/GLM-5.3/high",
+            RouteId::from_parts("synthetic", "hf:zai-org/GLM-5.3", None),
+            RouteId::from_parts("synthetic", "hf:zai-org/GLM-5.3", Some("high")),
         ] {
-            assert!(availability.accounts(route).is_some(), "{route}");
+            assert!(
+                availability.accounts(route.capacity()).is_some(),
+                "{}",
+                route.legacy_route_key()
+            );
         }
         assert!(availability
-            .accounts("synthetic/hf:zai-org/GLM-5")
+            .accounts(&CapacityId::from_parts("synthetic", "hf:zai-org/GLM-5"))
             .is_none());
     }
 }

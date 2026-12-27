@@ -1240,7 +1240,7 @@ async fn decision_rows_record_quota_signal_state_and_policy_revision() {
 async fn refusal_decision_row_carries_per_candidate_rejections() {
     let harness = harness(&[(CHEAP, true, false, 200_000)]);
     for fact in harness.store().get_facts().unwrap() {
-        let route = striatum_core::fact_to_route(&fact).route_key;
+        let route = striatum_core::fact_route_key(&fact);
         if route != CHEAP {
             harness.store().delete_fact(&route).unwrap();
         }
@@ -1351,7 +1351,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     assert!(prior.failure_backoff_until.is_some());
     assert!(prior.failure_backoff_reason.unwrap().contains(message));
@@ -1411,7 +1412,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     let blocked = caller
         .call("route.select", &select("prefrontal.mason"))
@@ -1435,7 +1437,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .store()
         .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .by_route[CHEAP]
+        .by_route
+        [&striatum_core::RouteId::from_parts("cheap-provider", "model-a", None).to_owned_id()]
         .clone();
     assert_eq!(after.cooldown_until, None);
     assert_eq!(after.quota_exhausted_until, None);

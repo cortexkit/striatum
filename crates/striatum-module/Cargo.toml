@@ -63,6 +63,7 @@ cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-routing = { workspace = true, features = ["test-vectors"] }
 # Drives this module through every routing/v1 contract rule.
 cortexkit-role-routing-conformance = { workspace = true }
+striatum-core = { path = "../striatum-core", features = ["test-support"] }
 striatum-store = { path = "../striatum-store", features = ["test-support"] }
 cortexkit-test-support = "=0.1.19"
 rusqlite = { workspace = true, features = ["bundled"] }

@@ -28,21 +28,88 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 
-use striatum_core::model_facts::{
-    make_route_key, ModelFact, ModelRequirements, ModelRoute, RoutePricing,
-};
+use striatum_core::model_facts::{ModelFact, ModelRequirements, ModelRoute, RoutePricing};
 use striatum_core::model_router::price_selection_shortlist;
 use striatum_core::provider_model_spec::ExclusionPolicy;
 use striatum_core::route_state_store::RouteStateStore;
 use striatum_core::{
-    admit_routes, select_model_route_with_config, ModelRouteStateSnapshot, RouteRuntimeState,
-    SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
+    admit_routes, select_model_route_with_config, CapacityId, ModelRouteStateSnapshot, RouteRuntimeState,
+    RouteSet, SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
     OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
 };
 use striatum_store::SqliteRouteStateStore;
 
-mod support;
 use serde_json::{json, Value};
+
+// Keep the replay self-contained when copied into the store's examples.
+mod support {
+    use cortexkit_store_types::StorageDescriptor;
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    use std::path::{Path, PathBuf};
+
+    /// Reuse the recorded owner of a disposable snapshot, if it has one. A legacy
+    /// snapshot can be claimed under a tool identity because it is never published.
+    pub(super) fn descriptor(path: &Path, fallback: &str) -> rusqlite::Result<StorageDescriptor> {
+        let mut descriptor = striatum_store::dev_descriptor(fallback, path.to_string_lossy());
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cortexkit_owner')",
+            [],
+            |row| row.get(0),
+        )?;
+        if owned {
+            let owner = conn
+                .query_row(
+                    "SELECT module_id, storage_namespace FROM cortexkit_owner WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some(owner) = owner {
+                (descriptor.module_id, descriptor.storage_namespace) = owner;
+            }
+        }
+        Ok(descriptor)
+    }
+
+    pub(super) fn history_path(state: &Path) -> PathBuf {
+        let name = state.file_name().unwrap_or_default();
+        if name == "state.db" || name == "store.db" {
+            state.with_file_name("history.db")
+        } else {
+            let mut name = name.to_os_string();
+            name.push(".history.db");
+            state.with_file_name(name)
+        }
+    }
+
+    pub(super) fn clone_clean_pair(source: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+        let local = dir.join(
+            source
+                .file_name()
+                .expect("snapshot path must have a basename"),
+        );
+        for (input, output) in [
+            (source.to_path_buf(), local.clone()),
+            (history_path(source), history_path(&local)),
+        ] {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = input.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                if Path::new(&sidecar).try_exists()? {
+                    return Err(std::io::Error::other(format!(
+                        "snapshot must be cleanly closed: {}",
+                        input.display()
+                    )));
+                }
+            }
+            if input == source || input.try_exists()? {
+                std::fs::copy(input, output)?;
+            }
+        }
+        Ok(local)
+    }
+}
 
 const EFFECTIVELY_FREE: f64 = 0.05;
 
@@ -86,11 +153,12 @@ fn strs(v: &Value) -> Vec<String> {
 }
 
 fn is_covered(cfg: &Config, harness: Option<&str>, route: &ModelRoute) -> bool {
-    if harness == Some("pi") && cfg.metered_on_pi.contains(&route.provider_id) {
+    let provider = route.id().capacity().provider();
+    if harness == Some("pi") && cfg.metered_on_pi.contains(provider) {
         return false;
     }
-    cfg.subscription_routes.contains(&route.route_key)
-        || cfg.subscription_providers.contains(&route.provider_id)
+    cfg.subscription_routes.contains(&route.id().legacy_route_key())
+        || cfg.subscription_providers.contains(provider)
 }
 
 fn normalized_metered_cost(fact: &ModelFact) -> f64 {
@@ -113,6 +181,7 @@ fn canon(x: f64) -> f64 {
 
 struct Cand {
     key: String,
+    iq: f64,
     provider: String,
     covered: bool,
     cost: f64,
@@ -267,17 +336,23 @@ fn main() {
 
         // Availability: the mason's recorded host list when joinable, else every
         // catalog route minus what the decision recorded as not available.
-        let available: HashSet<String> = match d.get("available").and_then(Value::as_array) {
-            Some(list) if !list.is_empty() => strs(&d["available"]).into_iter().collect(),
-            _ => {
-                let na: HashSet<String> = strs(&d["not_available"]).into_iter().collect();
-                facts
-                    .iter()
-                    .map(|f| make_route_key(&f.provider_id, &f.model_id, f.variant.as_deref()))
-                    .filter(|k| !na.contains(k))
-                    .collect()
-            }
-        };
+        // Old host lists matched both spellings: p/team/small could mean the
+        // model team/small or the model team at reasoning effort small.
+        let recorded = d["available"].as_array().is_some_and(|list| !list.is_empty());
+        let host: HashSet<_> = strs(&d["available"]).into_iter().collect();
+        let unavailable: HashSet<_> = strs(&d["not_available"]).into_iter().collect();
+        let available: RouteSet = facts
+            .iter()
+            .map(ModelFact::route_id)
+            .filter(|id| {
+                if !recorded {
+                    !unavailable.contains(&id.legacy_route_key())
+                } else {
+                    host.contains(&id.legacy_route_key())
+                        || host.contains(&id.capacity().legacy_capacity_key())
+                }
+            })
+            .collect();
         // Operator fence: today's list, re-admitting routes that won a decision
         // under the same recorded policy revision, adding the routes
         // calibrate.py inferred were fenced in that revision, then re-excluding
@@ -310,7 +385,11 @@ fn main() {
         if let Some(p) = d["pressure"].as_object() {
             for (cap, v) in p {
                 if let Some(v) = v.as_f64() {
-                    snapshot.by_capacity.entry(cap.clone()).or_default().quota_pressure = Some(v);
+                    let state = match CapacityId::from_legacy_key(cap) {
+                        Some(id) => snapshot.by_capacity.entry(id.to_owned_id()).or_default(),
+                        None => snapshot.legacy_capacities.entry(cap.clone()).or_default(),
+                    };
+                    state.quota_pressure = Some(v);
                 }
             }
         }
@@ -324,7 +403,7 @@ fn main() {
             .unwrap_or_default();
         for f in &facts {
             if let Some(a) = abundance.get(&f.provider_id) {
-                let cap = striatum_core::model_facts::fact_to_route(f).capacity_key;
+                let cap = f.route_id().capacity().to_owned_id();
                 let s = snapshot.by_capacity.entry(cap).or_default();
                 s.quota_abundance = Some(*a);
                 s.quota_abundance_window = Some("replay".into());
@@ -346,6 +425,7 @@ fn main() {
                 runtime_snapshot: Some(snap),
                 exclude_route_keys: Vec::new(),
                 operator_exclude_keys: operator.clone(),
+                computed_operator_exclusions: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: Some(Box::new(move |r: &ModelRoute| {
                     is_covered(cfg_ref, h.as_deref(), r)
@@ -368,7 +448,8 @@ fn main() {
             writeln!(out, "{rec}").unwrap();
             continue;
         };
-        rec["baseline"] = json!(baseline.route_key);
+        let baseline_key = baseline.route_id.legacy_route_key();
+        rec["baseline"] = json!(baseline_key);
         rec["baseline_cost"] = json!(baseline.score.selection_cost);
         if baseline_only {
             writeln!(out, "{rec}").unwrap();
@@ -381,6 +462,7 @@ fn main() {
             Some(&snapshot),
             ExclusionPolicy {
                 operator: &operator,
+                computed_operator: &[],
                 caller: &[],
             },
             None,
@@ -427,23 +509,15 @@ fn main() {
                     .collect()
             })
             .unwrap_or_default();
-        let iq_of: HashMap<String, f64> = shortlist
-            .iter()
-            .map(|a| {
-                (
-                    a.route.route_key.clone(),
-                    model_iq(a.route.fact.scores.elo, top, exponent),
-                )
-            })
-            .collect();
+        let iq_of = |a: &striatum_core::AdmittedRoute| model_iq(a.route.fact.scores.elo, top, exponent);
         rec["shortlist"] = json!(shortlist
             .iter()
             .map(|a| json!({
-                "k": a.route.route_key,
-                "iq": iq_of[&a.route.route_key],
+                "k": a.route.id().legacy_route_key(),
+                "iq": iq_of(a),
                 "eqd": model_iq(a.route.fact.scores.eq, admission.top_routable.eq, exponent),
                 "a": a.adequacy.adequacy,
-                "c": cost_by_key.get(&a.route.route_key),
+                "c": cost_by_key.get(&a.route.id().legacy_route_key()),
                 "cov": is_covered(&cfg, harness, &a.route),
                 "sp": ((a.route.fact.scores.speed - 50.0) / 150.0).clamp(0.0, 1.0),
             }))
@@ -451,10 +525,11 @@ fn main() {
         let mut cands: Vec<Cand> = shortlist
             .iter()
             .map(|a| Cand {
-                key: a.route.route_key.clone(),
-                provider: a.route.provider_id.clone(),
+                key: a.route.id().legacy_route_key(),
+                iq: iq_of(a),
+                provider: a.route.id().capacity().provider().to_owned(),
                 covered: is_covered(&cfg, harness, &a.route),
-                cost: cost_by_key.get(&a.route.route_key).copied().unwrap_or(f64::NAN),
+                cost: cost_by_key.get(&a.route.id().legacy_route_key()).copied().unwrap_or(f64::NAN),
                 pen: 0.0,
                 adequacy: a.adequacy.adequacy,
                 raw_adequacy: a.adequacy.raw_adequacy,
@@ -464,40 +539,38 @@ fn main() {
             })
             .collect();
         let reimpl_base = reimpl_winner(&cands, best_effort, false);
-        rec["reimpl_baseline_ok"] = json!(reimpl_base.as_deref() == Some(baseline.route_key.as_str()));
+        rec["reimpl_baseline_ok"] = json!(reimpl_base.as_deref() == Some(baseline_key.as_str()));
 
         let mut variants = serde_json::Map::new();
         let mut mismatches = 0;
         for g in &grid {
             for c in cands.iter_mut() {
-                c.pen = penalty(iq_of[&c.key], requirements.iq, *g);
+                c.pen = penalty(c.iq, requirements.iq, *g);
             }
             // pre: through the real library via pressure injection.
             let mut snap = snapshot.clone();
-            for c in &cands {
+            for (c, route) in cands.iter().zip(&shortlist) {
                 if c.pen > 0.0 {
-                    let route = shortlist.iter().find(|a| a.route.route_key == c.key).unwrap();
                     let base_state: RouteRuntimeState = {
                         let mut s = snap
-                            .by_capacity
-                            .get(&route.route.capacity_key)
+                            .capacity_state(route.route.id().capacity().as_view())
                             .cloned()
                             .unwrap_or_default();
-                        if let Some(r) = snap.by_route.get(&c.key) {
+                        if let Some(r) = snap.route_state(route.route.id().as_view()) {
                             if r.quota_pressure.is_some() {
                                 s.quota_pressure = r.quota_pressure;
                             }
                         }
                         s
                     };
-                    let entry = snap.by_route.entry(c.key.clone()).or_default();
+                    let entry = snap.route_state_or_default(route.route.id().as_view());
                     entry.quota_pressure = Some(
                         base_state.quota_pressure.unwrap_or(0.0) + c.pen / OBJECTIVE_WEIGHT_QUOTA,
                     );
                 }
             }
             let pre = select_model_route_with_config(make_input(snap), &routing_config)
-                .map(|s| s.route_key)
+                .map(|s| s.route_id.legacy_route_key())
                 .ok();
             let pre_reimpl = reimpl_winner(&cands, best_effort, false);
             if pre != pre_reimpl {
@@ -512,10 +585,10 @@ fn main() {
                 cands.iter().find(|c| c.key == k).map(|c| c.adequacy).unwrap_or(0.0)
             };
             let guard = match &pre_reimpl {
-                Some(w) if adequacy_of(w) >= adequacy_of(&baseline.route_key) - 1e-12 => {
+                Some(w) if adequacy_of(w) >= adequacy_of(&baseline_key) - 1e-12 => {
                     pre_reimpl.clone()
                 }
-                _ => Some(baseline.route_key.clone()),
+                _ => Some(baseline_key.clone()),
             };
             variants.insert(
                 format!("{}|{}|{}", g.x, g.h, g.base),

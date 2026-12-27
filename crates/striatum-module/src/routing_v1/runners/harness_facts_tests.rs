@@ -370,8 +370,8 @@ async fn repeated_selects_parse_no_harness_facts_and_refresh_invalidates_views()
             crate::now_ms(),
             None,
         );
-        assert!(old_registry.runs("broca", "example-provider/model-a", "example-provider/model-a"));
-        assert!(!new_registry.runs("broca", "example-provider/model-a", "example-provider/model-a"));
+        assert!(old_registry.runs("broca", striatum_core::RouteId::from_parts("example-provider", "model-a", None)));
+        assert!(!new_registry.runs("broca", striatum_core::RouteId::from_parts("example-provider", "model-a", None)));
         assert_eq!(PARSES.load(Ordering::Relaxed), parsed + 1);
     })
     .await;

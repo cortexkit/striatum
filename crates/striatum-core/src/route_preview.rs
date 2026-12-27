@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use crate::concurrency_availability::ConcurrencyAvailability;
 use crate::model_facts::{
-    fact_route_keys, fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
+    fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
 };
 use crate::model_router::{
     admit_without_demand, all_zero, classify_empty_admission, cost_basis, hold_back_paid,
@@ -32,6 +32,7 @@ use crate::routing_config::{
     QualityScale, QualityScaleRecord, RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY,
 };
 use crate::task_profile::TaskProfile;
+use crate::RouteId;
 
 /// How many routes after the pick a preview names.
 const FOLLOWING: usize = 4;
@@ -82,7 +83,7 @@ pub struct RoutePreview<'a> {
     input: SelectModelRouteInput<'a>,
     config: RoutingConfig,
     operator_group: Vec<String>,
-    availability_rejections: HashMap<String, String>,
+    availability_rejections: crate::AvailabilityRejections,
     allow_unscored_decisions: bool,
     admitted: Vec<PreviewRoute>,
     rejected: Vec<RejectedRoute>,
@@ -100,7 +101,7 @@ pub struct RoutePreview<'a> {
 pub struct PreviewPick {
     pub selected: SelectedModelRoute,
     /// Keys of the routes that follow it, best first.
-    pub following: Vec<String>,
+    pub following: Vec<RouteId>,
     /// No route clears the quality bar, so the closest one was picked.
     pub below_bar: bool,
 }
@@ -185,13 +186,13 @@ impl<'a> RoutePreview<'a> {
         input: SelectModelRouteInput<'a>,
         config: RoutingConfig,
         operator_group: &[String],
-        availability_rejections: &HashMap<String, String>,
+        availability_rejections: &crate::AvailabilityRejections,
         allow_unscored_decisions: bool,
         concurrency: &ConcurrencyAvailability,
     ) -> Self {
         let HardAdmission {
             admitted,
-            mut rejected,
+            rejected,
             top_routable,
             quality_scale,
         } = admit_without_demand(
@@ -199,6 +200,7 @@ impl<'a> RoutePreview<'a> {
             input.runtime_snapshot.as_ref(),
             ExclusionPolicy {
                 operator: &input.operator_exclude_keys,
+                computed_operator: &input.computed_operator_exclusions,
                 caller: &input.exclude_route_keys,
             },
             operator_group,
@@ -208,6 +210,7 @@ impl<'a> RoutePreview<'a> {
             availability_rejections,
             allow_unscored_decisions,
         );
+        let mut rejected = rejected;
         let mut grades = Vec::new();
         let mut kept = Vec::new();
         for (route, runtime) in admitted {
@@ -224,7 +227,7 @@ impl<'a> RoutePreview<'a> {
                 paid: route_is_paid(&route, covered, input.runtime_snapshot.as_ref()),
                 uncached: route_is_uncached(&input, &route),
                 metered_cost: normalized_metered_cost(&route.fact),
-                full: concurrency.is_full(&route.capacity_key),
+                full: concurrency.is_full(route.id().capacity()),
                 grade: grade_index(&mut grades, &route.fact),
                 route,
                 runtime,
@@ -264,7 +267,7 @@ impl<'a> RoutePreview<'a> {
             routes: self
                 .admitted
                 .iter()
-                .map(|route| profiles.get(&route.route.route_key).cloned())
+                .map(|route| profiles.get(route.route.id()).cloned())
                 .collect(),
             providers_without_cache_write_reports,
         };
@@ -423,9 +426,9 @@ impl<'a> RoutePreview<'a> {
             enforce_concurrency.is_none() || !self.admitted[gate.shortlist[position]].full
         });
         let Some(&winner) = ranking.order.first() else {
-            let full: Vec<String> = candidates
+            let full: Vec<_> = candidates
                 .iter()
-                .map(|candidate| candidate.route.route_key.clone())
+                .map(|candidate| candidate.route.id().clone())
                 .collect();
             let mut error = enforce_concurrency
                 .expect("only a concurrency cap empties a ranked shortlist")
@@ -440,8 +443,7 @@ impl<'a> RoutePreview<'a> {
         Ok(PreviewPick {
             selected: SelectedModelRoute {
                 model: selected_model(&chosen.route.fact),
-                route_key: chosen.route.route_key.clone(),
-                capacity_key: chosen.route.capacity_key.clone(),
+                route_id: chosen.route.id().clone(),
                 score: SelectedRouteScore {
                     candidates: Vec::new(),
                     adequacy: chosen.adequacy,
@@ -467,7 +469,7 @@ impl<'a> RoutePreview<'a> {
             },
             following: ranking.order[1..]
                 .iter()
-                .map(|&position| candidates[position].route.route_key.clone())
+                .map(|&position| candidates[position].route.id().clone())
                 .collect(),
             below_bar: gate.best_effort,
         })
@@ -477,15 +479,16 @@ impl<'a> RoutePreview<'a> {
     /// admit. Keys that no demand can tell apart are held once.
     pub fn alone<'k>(
         &self,
-        keys: impl Iterator<Item = &'k str>,
+        keys: impl Iterator<Item = RouteId<&'k str>>,
         concurrency: &ConcurrencyAvailability,
     ) -> AloneCandidates {
-        let admit = |facts: &[ModelFact], available: &HashSet<String>| {
+        let admit = |facts: &[ModelFact], available: &crate::RouteSet| {
             admit_without_demand(
                 facts,
                 self.input.runtime_snapshot.as_ref(),
                 ExclusionPolicy {
                     operator: &self.input.operator_exclude_keys,
+                    computed_operator: &self.input.computed_operator_exclusions,
                     caller: &self.input.exclude_route_keys,
                 },
                 &self.operator_group,
@@ -498,25 +501,29 @@ impl<'a> RoutePreview<'a> {
         };
         // Routes known to be reachable raise the bar even when they cannot be
         // offered, so they count for every candidate.
-        let reachable = admit(&self.input.facts, &HashSet::new()).top_routable;
-        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        let reachable = admit(&self.input.facts, &crate::RouteSet::default()).top_routable;
+        let mut by_key: HashMap<RouteId<&str>, Vec<usize>> = HashMap::new();
         for (idx, fact) in self.input.facts.iter().enumerate() {
-            let route = fact_route_keys(fact);
-            if route.capacity_key != route.route_key {
-                by_key.entry(route.capacity_key).or_default().push(idx);
+            let route = fact.route_id();
+            if route.variant().is_some() {
+                by_key
+                    .entry(RouteId::with_capacity(*route.capacity(), None))
+                    .or_default()
+                    .push(idx);
             }
-            by_key.entry(route.route_key).or_default().push(idx);
+            by_key.entry(route).or_default().push(idx);
         }
         let mut grades = Vec::new();
         let mut found: Vec<Alone> = Vec::new();
         for key in keys {
             let facts: Vec<ModelFact> = by_key
-                .get(key)
+                .get(&key)
                 .into_iter()
                 .flatten()
                 .map(|&idx| self.input.facts[idx].clone())
                 .collect();
-            let admission = admit(&facts, &HashSet::from([key.to_owned()]));
+            let available = facts.iter().map(ModelFact::route_id).collect();
+            let admission = admit(&facts, &available);
             let mut top_routable = admission.top_routable;
             top_routable.elo = top_routable.elo.max(reachable.elo);
             top_routable.eq = top_routable.eq.max(reachable.eq);
@@ -530,7 +537,7 @@ impl<'a> RoutePreview<'a> {
                 .map(|(route, _)| {
                     (
                         grade_index(&mut grades, &route.fact),
-                        concurrency.is_full(&route.capacity_key),
+                        concurrency.is_full(route.id().capacity()),
                     )
                 })
                 .collect();
@@ -586,13 +593,13 @@ impl<'a> RoutePreview<'a> {
 
     /// Whether a route would be good enough for this demand, if nothing held it
     /// back.
-    pub fn could_serve(&self, route_key: &str, requirements: &ModelRequirements) -> bool {
+    pub fn could_serve(&self, route: RouteId<&str>, requirements: &ModelRequirements) -> bool {
         self.demand_is_valid(requirements)
             && self
                 .input
                 .facts
                 .iter()
-                .filter(|fact| fact_route_keys(fact).route_key == route_key)
+                .filter(|fact| fact.route_id() == route)
                 .any(|fact| {
                     let fits = [self.bars(requirements).fit(fact)];
                     !self.gate(&fits, 0..1).shortlist.is_empty()
@@ -601,19 +608,20 @@ impl<'a> RoutePreview<'a> {
 
     /// Highest clearing IQ for each grade selection can actually run, without
     /// building another scorer or pricing any of the routes again.
-    pub fn fixed_eq_reaches(
-        &self,
+    pub fn fixed_eq_reaches<'s>(
+        &'s self,
         eq: f64,
         fixed_iq: Option<f64>,
-        includes: impl Fn(&str) -> bool,
-    ) -> impl Iterator<Item = (&str, FixedEqReach)> {
+        includes: impl Fn(&RouteId) -> bool + 's,
+    ) -> impl Iterator<Item = (&'s RouteId, FixedEqReach)> + 's {
         use crate::routing_config::{demand_bar, fit_ratio, UNKNOWN_FACT_CONFIDENCE_PENALTY};
         self.admitted.iter().filter_map(move |route| {
             let fact = &route.route.fact;
-            if fact.score_provenance == ScoreProvenance::Unscored
-                || route.full
-                || !includes(&route.route.route_key)
-            {
+            if fact.score_provenance == ScoreProvenance::Unscored || route.full {
+                return None;
+            }
+            let id = route.route.id();
+            if !includes(id) {
                 return None;
             }
             let iq = highest_clearing(|iq| {
@@ -626,7 +634,7 @@ impl<'a> RoutePreview<'a> {
                 )
             });
             Some((
-                route.route.route_key.as_str(),
+                id,
                 FixedEqReach {
                     iq,
                     elo: fact.scores.elo,
@@ -690,7 +698,7 @@ impl<'a> RoutePreview<'a> {
         requirements: &ModelRequirements,
         set: ProfileSet,
         others: &RouteTaskProfiles,
-    ) -> HashMap<String, PreviewCost> {
+    ) -> HashMap<RouteId, PreviewCost> {
         let profiles = self.profiles.borrow()[set.0].clone();
         let bars = self.bars(requirements);
         let fits: Vec<Fit> = self.grades.iter().map(|grade| bars.fit(grade)).collect();
@@ -701,11 +709,11 @@ impl<'a> RoutePreview<'a> {
             gate.shortlist
         };
         let use_profiles = self.use_task_profiles(&shortlist, &profiles);
-        let usable: HashMap<&str, usize> = self
+        let usable: HashMap<_, usize> = self
             .admitted
             .iter()
             .enumerate()
-            .map(|(idx, route)| (route.route.route_key.as_str(), idx))
+            .map(|(idx, route)| (route.route.id(), idx))
             .collect();
         self.input
             .facts
@@ -713,13 +721,16 @@ impl<'a> RoutePreview<'a> {
             .filter_map(|fact| {
                 let route = fact_to_route(fact);
                 let profile = usable
-                    .get(route.route_key.as_str())
+                    .get(route.id())
                     .and_then(|&idx| profiles.routes[idx].as_ref())
-                    .or_else(|| others.get(&route.route_key));
+                    .or_else(|| others.get(route.id()));
                 if use_profiles && profile.is_none() {
                     return None;
                 }
-                let runtime = merged_runtime_state(&route, self.input.runtime_snapshot.as_ref());
+                let runtime = merged_runtime_state(
+                    route.id().as_view(),
+                    self.input.runtime_snapshot.as_ref(),
+                );
                 let covered =
                     subscription_route_covered(&route, self.input.is_subscription_route.as_deref());
                 let (objective, _) = price_route(
@@ -741,7 +752,7 @@ impl<'a> RoutePreview<'a> {
                         .filter(|price| price.price_unit == "task")
                         .and_then(|price| price.final_cost_usd);
                     (
-                        route.route_key,
+                        route.id().clone(),
                         PreviewCost {
                             normalized: objective.cost + objective.quota,
                             task_usd,
@@ -765,7 +776,7 @@ impl<'a> RoutePreview<'a> {
     pub fn runtime_block(&self, fact: &ModelFact) -> Option<RejectedRoute> {
         let snapshot = self.input.runtime_snapshot.as_ref()?;
         let route = fact_to_route(fact);
-        let runtime = merged_runtime_state(&route, Some(snapshot));
+        let runtime = merged_runtime_state(route.id().as_view(), Some(snapshot));
         wall_rejection(&route, &runtime, snapshot.now)
             .or_else(|| reserve_rejection(&route, &runtime, &self.input))
     }
@@ -775,15 +786,12 @@ impl<'a> RoutePreview<'a> {
         &self,
         recoveries: &EarliestRecoveries,
         requirements: &ModelRequirements,
-    ) -> Option<(f64, String)> {
-        recoveries
-            .0
-            .earliest(|fact, scale| {
-                DemandBars::new(requirements, scale, &self.config)
-                    .fit(fact)
-                    .clears
-            })
-            .map(|(at, route)| (at, route.to_owned()))
+    ) -> Option<(f64, crate::RouteId)> {
+        recoveries.0.earliest(|fact, scale| {
+            DemandBars::new(requirements, scale, &self.config)
+                .fit(fact)
+                .clears
+        })
     }
 }
 
@@ -800,7 +808,7 @@ impl EarliestRecoveries {
     pub fn new(mut candidates: RecoveryCandidates) -> Self {
         candidates.routes.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
-                .then_with(|| a.1.route_key.cmp(&b.1.route_key))
+                .then_with(|| crate::model_identity::compare_legacy_route_keys(a.1.id(), b.1.id()))
         });
         let mut grades = Vec::new();
         candidates.routes.retain(|(_, route)| {

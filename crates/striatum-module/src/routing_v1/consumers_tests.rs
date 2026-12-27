@@ -846,6 +846,52 @@ async fn declared_ladder_may_use_a_pin_only_route_only_through_automatic_for() {
     .await;
 }
 
+#[tokio::test]
+async fn declared_ladder_uses_the_parsed_model_without_forcing_its_effort() {
+    super::describe::with_candidate_capabilities(&["consumer_declarations"], async {
+        let h = harness();
+        consumers::replace_catalog(&json!([{
+            "module_id":"magic-context", "nonce_verified":true,
+            "role_declarations":{"routing/v1":{"consumers":[
+                {"name":"magic-context.summary", "iq":0, "ladder":[
+                    "example-provider/model-a:high", "example-provider/model-b"
+                ]}
+            ]}}
+        }]));
+        let owner = h.bind(reserved("magic-context"), None).await;
+        let request = json!({"consumer":"magic-context.summary", "requirements":{}});
+        let reply = owner.call("route.select", &request).await;
+        assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+        assert_eq!(
+            reply.1["result"]["route"]["model"], "model-a",
+            "{}",
+            reply.1
+        );
+        assert!(
+            reply.1["result"]["route"]["variant"].is_null(),
+            "{}",
+            reply.1
+        );
+        let preview = settings_ladder_preview(&h, "magic-context.summary").await;
+        assert_eq!(
+            preview["pick"]["route"], "example-provider/model-a",
+            "{preview}"
+        );
+
+        h.edit_config(|config| {
+            config["models"]["example-provider/model-a"] = json!({"pin_only":true});
+        });
+        let reply = owner.call("route.select", &request).await;
+        assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+        assert_eq!(
+            reply.1["result"]["route"]["model"], "model-b",
+            "{}",
+            reply.1
+        );
+    })
+    .await;
+}
+
 fn settings_ladder_harness() -> Arc<Harness> {
     let h = harness();
     h.edit_config(|config| {
@@ -861,10 +907,14 @@ fn settings_ladder_harness() -> Arc<Harness> {
 }
 
 fn settings_ladder_wall(h: &Harness, key: &str, reset: u64) {
+    settings_ladder_wall_for(h, key, key, reset);
+}
+
+fn settings_ladder_wall_for(h: &Harness, route: &str, capacity: &str, reset: u64) {
     h.store()
         .update_route_state(
-            key,
-            key,
+            route,
+            capacity,
             &striatum_core::RouteStateUpdate {
                 cooldown_until: Some(reset as f64),
                 observed_at_ms: Some(LADDER_NOW as i64 + 1),
@@ -1223,9 +1273,10 @@ async fn settings_ladder_explicit_variant_walls_keep_the_earliest_reset() {
     let h = variant_ladder_harness("high", false);
     let route = h.bind(reserved("magic-context"), None).await;
     for (index, (key, variant)) in SETTINGS_LADDER.iter().zip(LADDER_VARIANTS).enumerate() {
-        settings_ladder_wall(
+        settings_ladder_wall_for(
             &h,
             &format!("{key}/{variant}"),
+            key,
             LADDER_NOW + 20_000 + index as u64 * 10_000,
         );
     }
@@ -1257,6 +1308,28 @@ async fn settings_ladder_explicit_variant_walls_keep_the_earliest_reset() {
         preview["refusal"]["detail"]["reset_at_ms"], reply.1["detail"]["reset_at_ms"],
         "{preview}"
     );
+}
+
+#[tokio::test]
+async fn settings_ladder_effort_ignores_a_wall_for_the_same_spelled_full_model() {
+    let _clock = crate::InjectedClock::set(LADDER_NOW);
+    let h = variant_ladder_harness("high", false);
+    let route = h.bind(reserved("magic-context"), None).await;
+    let full_model = format!("{}/high", SETTINGS_LADDER[0]);
+    settings_ladder_wall(&h, &full_model, LADDER_NOW + 20_000);
+
+    let reply = route
+        .call(
+            "route.select",
+            &json!({"consumer":"magic-context.summary",
+                "requirements":{"iq":0}, "hold_wait_max_s":0}),
+        )
+        .await;
+    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+    assert_eq!(reply.1["result"]["route"]["model"], "model-a");
+    assert_eq!(reply.1["result"]["route"]["variant"], "high");
+    let preview = settings_ladder_preview(&h, "magic-context.summary").await;
+    assert_eq!(preview["pick"]["route"], full_model, "{preview}");
 }
 
 fn admission_refused(reply: (FrameType, Value), code: &str, consumer: &str) {

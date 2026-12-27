@@ -181,6 +181,93 @@ async fn approved_lookup_rows_use_luna_and_exclude_sol_terra_and_carbon() {
 }
 
 #[tokio::test]
+async fn identity_ranking_workload_effort_prices_the_served_profile_but_records_the_base_route() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let _ids = striatum_store::replay::Inputs::new(1_800_000_000_000).install();
+    let (harness, route) = configured().await;
+    let facts = harness.store().get_facts().unwrap();
+    let base: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact.provider_id == "example-provider" && fact.model_id == "model-a")
+        .collect();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].variant, None);
+    harness.edit_config(|config| {
+        config["consumers"][fixture::SUMMARY]["workload"] = json!("code");
+        config["models"][A] = json!({"pin_only":false});
+    });
+    let profiles = crate::routing_v1::profile_tests::lookup(
+        fixture::SUMMARY,
+        50.0,
+        &[
+            ("example-provider/model-a/low", 200.0),
+            ("example-provider/model-a/high", 1_200.0),
+        ],
+    );
+    for (effort, tokens) in [("low", 200.0), ("high", 1_200.0)] {
+        serve_efforts(&harness, |key, row| {
+            if key == A {
+                row["workload.code.effort_default"] = json!(effort);
+            }
+        });
+        let selected = route.select_with_profiles(&json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},"available_routes":[A],"detail":true}), &profiles).await.unwrap();
+        assert_route(&selected, A, effort, "workload_default");
+        let id = selected["decision_id"].as_str().unwrap();
+        let stored = harness
+            .store()
+            .get_decision_with_detail(id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.selected_route_key.as_deref(), Some(A));
+        assert_eq!(stored.selected_variant.as_deref(), Some(effort));
+        assert!(
+            stored
+                .score_json
+                .contains(&format!(r#""outputExcludingReasoning":{tokens:.1}"#)),
+            "{}",
+            stored.score_json
+        );
+        assert_eq!(
+            harness.store().v1_selection_json(id).unwrap().as_deref(),
+            Some(selected.to_string().as_str())
+        );
+        let params = json!({"decision_id":id});
+        let (ty, recalled) = route.call_raw("route.explain", &params).await;
+        assert_eq!(ty, FrameType::Response);
+        assert!(std::str::from_utf8(&recalled)
+            .unwrap()
+            .contains(r#""effort_source":"workload_default""#));
+        assert_eq!(
+            route.call_raw("route.explain", &params).await,
+            (ty, recalled)
+        );
+        use striatum_core::route_state_store::{DecisionOutcomeUpdate, RouteOutcome};
+        harness
+            .store()
+            .set_decision_outcome(
+                id,
+                &DecisionOutcomeUpdate {
+                    outcome: RouteOutcome::Error,
+                    observed_at_ms: 1_800_000_000_000,
+                    provider_outcome: None,
+                    last_error: Some("HTTP 503 provider failure".into()),
+                    failure_backoff: Default::default(),
+                },
+            )
+            .unwrap();
+        let variant: Option<String> = rusqlite::Connection::open(harness.store_path())
+            .unwrap()
+            .query_row(
+                "SELECT variant FROM model_route_state WHERE route_key = ?1",
+                [A],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(variant, None);
+    }
+}
+
+#[tokio::test]
 async fn approved_quick_rows_use_terras_graded_effort() {
     let (_harness, route) = approved().await;
     for consumer in [CODEMODE, FLOW] {

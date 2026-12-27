@@ -21,7 +21,8 @@ fn decommissioned_select(facts: Vec<ModelFact>) -> Result<striatum_core::Selecte
     striatum_core::select_model_route(striatum_core::SelectModelRouteInput {
         target_agent:"withdrawal-test".into(), target_is_head:false,
         requirements:striatum_core::ModelRequirements {iq:1.0,eq:1.0},
-        available_models:facts.iter().map(|fact|format!("{}/{}",fact.provider_id,fact.model_id)).collect(),
+        available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
+        computed_operator_exclusions: Vec::new(),
         facts, runtime_snapshot:None, exclude_route_keys:Vec::new(), operator_exclude_keys:Vec::new(),
         required_capabilities:None, is_subscription_route:None, min_best_effort_adequacy:None,
         prefer_prompt_cache:false, providers_without_prompt_cache:Default::default(),
@@ -41,7 +42,7 @@ fn decommissioned_served_payload_excludes_select_and_canonical_resellers() {
     assert_eq!(facts.len(),2);
     let error = decommissioned_select(facts).expect_err("operator withdrawal must gate both routes");
     for provider in ["vendor", "reseller"] {
-        assert!(error.rejected.iter().any(|r|r.route_key==format!("{provider}/retired") && r.reason=="decommissioned"), "{error:?}");
+        assert!(error.rejected.iter().any(|r|r.route_id.legacy_route_key()==striatum_core::make_capacity_key(provider, "retired") && r.reason=="decommissioned"), "{error:?}");
     }
 }
 
@@ -76,16 +77,17 @@ fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring() {
     let panel = select_panel_with_availability(SelectPanelInput {
         package_tokens:None,
         panel_spec:PanelSpec {class:PanelClass::Audit,temperature_spread:None},
-        available_models:facts.iter().map(|f|format!("{}/{}",f.provider_id,f.model_id)).collect(),
+        available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
+        computed_operator_exclusions: Vec::new(),
         facts,runtime_snapshot:None,exclude_route_keys:Vec::new(),operator_exclude_keys:Vec::new(),
         required_capabilities:None,availability_substrate:AvailabilitySubstrate::Broca,
         availability_label:"test".into(),is_subscription_route:None,
     }, &striatum_core::RoutingConfig::default(), &ClassPanelPolicy {top_k:3,by:PanelOrder::Iq,extra:0,extra_by:None,floor:None},
         &PanelSelectionContext::default(), &Default::default()).unwrap();
     assert_eq!(panel.members.len(),1);
-    assert!(panel.members.iter().all(|m|!m.route_key.contains("retired")));
+    assert!(panel.members.iter().all(|m|!m.legacy_route_key().contains("retired")));
     assert!(panel.candidates.iter().all(|c|!c.model.contains("retired")));
-    assert!(panel.rejected_causes.iter().any(|c|c.model=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
+    assert!(panel.rejected_causes.iter().any(|c|c.subject.legacy_model()=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
     assert!(!serde_json::to_string(&panel.shortfall).unwrap().contains("retired"));
     let funnel=&panel.policy.funnel;
     assert_eq!((funnel.catalog,funnel.scored),(3,1));
@@ -225,8 +227,9 @@ fn quality_precedence_for_mapping(catalog_provider: &str, mapped_provider: &str)
     let selected = striatum_core::select_model_route(
         striatum_core::SelectModelRouteInput {
             target_agent: "quality-test".into(), target_is_head: false, requirements,
-            available_models: facts.iter().map(|f| format!("{}/{}", f.provider_id, f.model_id)).collect(),
+            available_models: facts.iter().map(striatum_core::ModelFact::route_id).collect(),
             facts, runtime_snapshot: None, exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(), required_capabilities: None,
             is_subscription_route: None, min_best_effort_adequacy: None,
             prefer_prompt_cache: false, providers_without_prompt_cache: Default::default(),

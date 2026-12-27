@@ -2,10 +2,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{HashMap, HashSet},
 };
 
-use super::{wire, EngineCandidate, EvalScore, FactNumber, NoRouteReason, Refusal};
+use striatum_core::{model_identity::CapacityLookup, CapacityId};
+
+use super::{
+    engine_capacity, wire, EngineCandidate, EvalScore, FactNumber, NoRouteReason, Refusal,
+};
 use crate::config_policy::{BelowBarPolicy, ConsumerPolicy};
 
 type Candidate = EngineCandidate<EvalScore, FactNumber>;
@@ -14,7 +18,7 @@ type Candidate = EngineCandidate<EvalScore, FactNumber>;
 pub(super) struct Wishes<'a> {
     /// The engines that their module wants used first, best first, as module and
     /// route.
-    pub preferred: &'a [(String, String)],
+    pub preferred: &'a [(String, CapacityId)],
     /// Whether the request brings words that the engine should know.
     pub words: bool,
 }
@@ -47,15 +51,18 @@ impl<'a> Ranked<'a> {
 pub(super) fn rank<'a>(
     request: &wire::SelectEngineRequest,
     candidates: &'a [Candidate],
-    grades: &BTreeMap<String, f64>,
-    top_routes: &BTreeSet<String>,
-    minimums: &BTreeMap<String, f64>,
+    grades: &HashMap<CapacityId, f64>,
+    top_routes: &HashSet<CapacityId>,
+    minimums: &HashMap<CapacityId, f64>,
     policy: &ConsumerPolicy,
     wishes: &Wishes<'_>,
 ) -> Ranked<'a> {
-    let key =
-        |candidate: &Candidate| format!("{}/{}", candidate.engine.provider, candidate.engine.model);
-    let grade = |candidate: &Candidate| grades.get(&key(candidate)).copied().map(FactNumber);
+    let grade = |candidate: &Candidate| {
+        grades
+            .get(&engine_capacity(candidate) as &dyn CapacityLookup)
+            .copied()
+            .map(FactNumber)
+    };
     let fits = |candidate: &Candidate| {
         wire::select_engine(request, std::slice::from_ref(candidate)).is_ok()
     };
@@ -67,7 +74,7 @@ pub(super) fn rank<'a>(
         .filter_map(|(module, route)| {
             candidates.iter().find(|candidate| {
                 candidate.selected.module.as_ref() == Some(module)
-                    && key(candidate) == *route
+                    && engine_capacity(candidate) == route.as_view()
                     && !candidate.fenced
                     && fits(candidate)
             })
@@ -92,7 +99,7 @@ pub(super) fn rank<'a>(
     // and credential fences and account backoff must not lower demand in an outage.
     let top = candidates
         .iter()
-        .filter(|candidate| top_routes.contains(&key(candidate)))
+        .filter(|candidate| top_routes.contains(&engine_capacity(candidate) as &dyn CapacityLookup))
         .filter(|candidate| {
             let mut static_candidate = (*candidate).clone();
             static_candidate.fenced = false;
@@ -105,24 +112,27 @@ pub(super) fn rank<'a>(
         .zip(top)
         .map(|(level, top)| FactNumber(super::grade_bar(top.0, level)));
     let identity = |a: &Candidate, b: &Candidate| {
-        a.engine
-            .provider
-            .cmp(&b.engine.provider)
-            .then_with(|| a.engine.model.cmp(&b.engine.model))
+        engine_capacity(a)
+            .cmp(&engine_capacity(b))
             .then_with(|| a.selected.module.cmp(&b.selected.module))
             .then_with(|| a.selected.index.cmp(&b.selected.index))
     };
+    let minimum = |candidate: &Candidate| {
+        minimums
+            .get(&engine_capacity(candidate) as &dyn CapacityLookup)
+            .copied()
+    };
     let unknown_minimum_costs: Vec<_> = candidates
         .iter()
-        .filter(|candidate| usable(candidate) && !minimums.contains_key(&key(candidate)))
+        .filter(|candidate| usable(candidate) && minimum(candidate).is_none())
         .filter_map(|candidate| candidate.cost)
         .collect();
     let cost_order = |a: &Candidate, b: &Candidate| {
         cost_with_minimum(
             a.cost,
             b.cost,
-            minimums.get(&key(a)).copied(),
-            minimums.get(&key(b)).copied(),
+            minimum(a),
+            minimum(b),
             &unknown_minimum_costs,
         )
     };

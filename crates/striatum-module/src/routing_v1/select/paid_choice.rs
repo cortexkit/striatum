@@ -68,12 +68,12 @@ impl Selection<'_> {
     fn any_model_of(
         &self,
         plan: &str,
-        holds: impl Fn(&ModelRouteStateSnapshot, &str) -> bool,
+        holds: impl Fn(&ModelRouteStateSnapshot, striatum_core::CapacityId<&str>) -> bool,
     ) -> bool {
         self.facts
             .iter()
             .filter(|fact| fact.provider_id == plan)
-            .any(|fact| holds(self.snapshot, &fact_route_keys(fact).capacity_key))
+            .any(|fact| holds(self.snapshot, *fact.route_id().capacity()))
     }
 
     /// The pay-per-use plans nobody has decided about that have a model for
@@ -95,7 +95,9 @@ impl Selection<'_> {
             return Default::default();
         }
         let subscription = |fact: &ModelFact| {
-            !self.keyless_routes.contains(&fact_route_key(fact))
+            !self
+                .keyless_routes
+                .contains(&fact.route_id() as &dyn RouteLookup)
                 && plan_pays(
                     fact.billing_plane.as_ref(),
                     classes.class(fact, false).subscription,
@@ -107,7 +109,7 @@ impl Selection<'_> {
             !fact.named_only
                 // Most subscriptions serve only chat models. For a decision they
                 // count only with a model that could take this very request.
-                && (!classifier || self.statically_available.contains(&key))
+                && (!classifier || self.statically_available.contains(&fact.route_id() as &dyn RouteLookup))
                 && !fact.decommissioned
                 && !fact.is_deprecated_upstream()
                 && striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
@@ -116,7 +118,7 @@ impl Selection<'_> {
                     &key,
                     false,
                     self.cost(fact, &key),
-                    self.key_plan_covered.contains(&key),
+                    self.key_plan_covered.contains_exact(fact.route_id()),
                 )
                 && subscription(fact)
         });
@@ -132,7 +134,9 @@ impl Selection<'_> {
                 let of_plan = || self.facts.iter().filter(|fact| fact.provider_id == *plan);
                 !of_plan().any(subscription)
                     && of_plan().any(|fact| {
-                        !self.keyless_routes.contains(&fact_route_key(fact))
+                        !self
+                            .keyless_routes
+                            .contains(&fact.route_id() as &dyn RouteLookup)
                             && RouteBilling::from_priced_fact(fact, false)
                                 == RouteBilling::PayPerToken
                             && !classes.class(fact, false).rows.is_empty()
@@ -151,45 +155,50 @@ impl Selection<'_> {
         // those.
         let classifier = self.classifier_order.is_some();
         let ordered = (self.laddered() && !classifier).then(|| {
-            self.consumer_policy
-                .ladder
+            self.ladder
                 .iter()
                 .flatten()
                 .filter(|_| !self.consumer_policy.operator_ladder())
                 .filter_map(|entry| self.ladder_step(entry))
-                .flat_map(|step| step.routes)
-                .collect::<HashSet<String>>()
+                .flat_map(|step| step.routes.into_exact())
+                .collect::<HashSet<RouteId>>()
         });
         let free = |model: &str| {
-            self.facts.iter().any(|fact| {
-                format!("{}/{}", fact.provider_id, fact.model_id) == model
-                    && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
+            striatum_core::CapacityId::from_legacy_key(model).is_some_and(|capacity| {
+                self.facts.iter().any(|fact| {
+                    *fact.route_id().capacity() == capacity
+                        && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
+                })
             })
         };
-        let waiting: HashSet<String> = self
+        let waiting: RouteSet = self
             .facts
             .iter()
             .filter(|fact| !fact.named_only)
             .filter_map(|fact| {
                 let key = fact_route_key(fact);
-                if !self.available.contains(&key)
-                    || ordered
-                        .as_ref()
-                        .is_some_and(|routes| !routes.contains(&key))
-                    || self
-                        .consumer_policy
-                        .operator_order_names(&fact_route_keys(fact))
+                if !self.available.contains_exact(fact.route_id())
+                    || ordered.as_ref().is_some_and(|routes| {
+                        !routes.contains(&fact.route_id() as &dyn RouteLookup)
+                    })
+                    || (self.consumer_policy.operator_ladder()
+                        && self
+                            .ladder
+                            .iter()
+                            .flatten()
+                            .any(|entry| entry.target.names_route(fact.route_id())))
                 {
                     return None;
                 }
                 let billing = Billing {
                     plane: fact.billing_plane.clone(),
-                    key_plan_covered: self.key_plan_covered.contains(&key),
+                    key_plan_covered: self.key_plan_covered.contains_exact(fact.route_id()),
                     free: self.cost(fact, &key) == RouteCost::Free,
                     plan_class: None,
                 };
                 let config = self.sources.operator_config;
-                waits_for_answer(config, self.consumer, &key, &billing, &free).then_some(key)
+                waits_for_answer(config, self.consumer, &key, &billing, &free)
+                    .then(|| fact.route_id())
             })
             .collect();
         if waiting.is_empty() {
@@ -199,9 +208,9 @@ impl Selection<'_> {
         // capability or an exclusion the caller sent. The rule that a paid model
         // must be named is left out, as if this request named one; quota is no
         // reason either way.
-        let mut input = self
-            .pass()
-            .input_with_policy(&waiting, Default::default(), true);
+        let mut input =
+            self.pass()
+                .input_with_policy(&waiting, Default::default(), true, |_, _| {});
         let variants = self.catalog_scoring(&mut input, false, None, None, false);
         let rejections = self.eligible_rejections(&input.facts, &variants);
         let admission = striatum_core::model_router::admit_routes_with_score_policy(
@@ -209,6 +218,7 @@ impl Selection<'_> {
             None,
             striatum_core::provider_model_spec::ExclusionPolicy {
                 operator: &input.operator_exclude_keys,
+                computed_operator: &input.computed_operator_exclusions,
                 caller: &input.exclude_route_keys,
             },
             self.consumer_exclude,
@@ -219,35 +229,35 @@ impl Selection<'_> {
             &rejections,
             classifier,
         );
-        let admitted: HashSet<&str> = admission
+        let admitted: HashSet<_> = admission
             .admitted
             .iter()
-            .map(|entry| entry.route.route_key.as_str())
-            .filter(|key| waiting.contains(*key))
+            .map(|entry| entry.route.id().as_view())
+            .filter(|route| waiting.contains_exact(*route))
             .collect();
         let adequate: HashSet<_> = admission
             .admitted
             .iter()
             .filter(|entry| entry.adequacy.clears_adequacy_floor())
-            .map(|entry| entry.route.route_key.as_str())
+            .map(|entry| entry.route.id().as_view())
             .collect();
         let mut plans = BTreeSet::new();
         let mut otherwise_usable = BTreeSet::new();
         for fact in self
             .facts
             .iter()
-            .filter(|fact| admitted.contains(fact_route_key(fact).as_str()))
+            .filter(|fact| admitted.contains(&fact.route_id()))
         {
             plans.insert(fact.provider_id.as_str());
-            let key = fact_route_key(fact);
+            let key = fact.route_id();
             // The legacy prompt about paying ignores account blocks. Consent
             // is not the only remedy if this candidate has a known block.
             if self.causes_enabled()
-                && adequate.contains(key.as_str())
-                && self.usable.contains(&key)
-                && !self.account_blocks.contains_key(&key)
-                && !self.rejections.contains_key(&key)
-                && !self.concurrency.full_routes.contains_key(&key)
+                && adequate.contains(&key)
+                && self.usable.contains_exact(key)
+                && !self.account_blocks.contains_key(&key as &dyn RouteLookup)
+                && self.rejections.exact_reason(key).is_none()
+                && !self.concurrency.is_full(key.capacity())
             {
                 otherwise_usable.insert(fact.provider_id.as_str());
             }

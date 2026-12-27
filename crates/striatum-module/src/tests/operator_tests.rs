@@ -42,13 +42,40 @@ async fn clear_cooldown_accepts_stored_and_work_variant_keys_and_clears_base_var
             .iter()
             .any(|row| row["routeKey"] == variant && row["clearedCooldownUntil"] == until));
         let snapshot = store.build_snapshot(now_ms() as f64).unwrap();
-        assert_eq!(snapshot.by_route[&variant].cooldown_until, None);
+        assert_eq!(
+            snapshot.by_route[&striatum_core::RouteId::from_parts(
+                "alibaba-token-plan",
+                "qwen3.8-max-preview",
+                Some("xhigh")
+            )
+            .to_owned_id()]
+                .cooldown_until,
+            None
+        );
         if key == BASE {
             assert_eq!(rows.len(), 2);
-            assert_eq!(snapshot.by_route[BASE].cooldown_until, None);
+            assert_eq!(
+                snapshot.by_route[&striatum_core::RouteId::from_parts(
+                    "alibaba-token-plan",
+                    "qwen3.8-max-preview",
+                    None
+                )
+                .to_owned_id()]
+                    .cooldown_until,
+                None
+            );
         } else {
             assert_eq!(rows.len(), 1);
-            assert_eq!(snapshot.by_route[BASE].cooldown_until, Some(until));
+            assert_eq!(
+                snapshot.by_route[&striatum_core::RouteId::from_parts(
+                    "alibaba-token-plan",
+                    "qwen3.8-max-preview",
+                    None
+                )
+                .to_owned_id()]
+                    .cooldown_until,
+                Some(until)
+            );
         }
     }
 }

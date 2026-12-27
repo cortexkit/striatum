@@ -408,8 +408,10 @@ impl World {
                 .unwrap()
                 .route_state_snapshot(now)
                 .unwrap(),
-            route,
-            route,
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None,
+            ),
             now,
         )
     }

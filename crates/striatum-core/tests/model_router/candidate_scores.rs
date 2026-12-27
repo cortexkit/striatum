@@ -31,9 +31,9 @@ fn every_candidate_row_says_whether_its_exact_route_was_admitted() {
         now: 1_000.0,
         ..Default::default()
     };
-    for key in ["p/full", "p/twice/low"] {
+    for (model, variant) in [("full", None), ("twice", Some("low"))] {
         snapshot.by_route.insert(
-            key.into(),
+            striatum_core::RouteId::from_parts("p", model, variant).to_owned_id(),
             RouteRuntimeState {
                 quota_exhausted_until: Some(2_000.0),
                 ..Default::default()

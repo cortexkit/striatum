@@ -19,6 +19,14 @@ mod builtin_grades_delta;
 mod effort_delta;
 #[path = "replay_tests/fusiform_media_wave_tests.rs"]
 mod fusiform_media_wave;
+#[path = "replay_tests/legacy_decode_tests.rs"]
+mod legacy_decode;
+#[path = "replay_tests/raw_decision_tests.rs"]
+mod raw_decision;
+#[path = "replay_tests/selection_identity_tests.rs"]
+mod selection_identity;
+#[path = "replay_tests/unresolved_outcome_tests.rs"]
+mod unresolved_outcome;
 pub(super) use effort_delta::cleared_catalog_fingerprint;
 
 const NOW: i64 = 1_800_000_000_000;

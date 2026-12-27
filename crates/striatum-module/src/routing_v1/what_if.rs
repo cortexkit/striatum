@@ -10,52 +10,113 @@ use cortexkit_role_routing::panel::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use striatum_core::billing::RouteBilling;
+use striatum_core::model_identity::RouteLookup;
 use striatum_core::model_router::{
     RouteEvaluation, SelectedModelRoute, REASON_AFTER_PLANS, REASON_EXCLUDED_BY_OPERATOR,
 };
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
-use striatum_core::{make_route_key, ModelFact};
+use striatum_core::{ModelFact, RouteId, RouteSet};
 
 use super::{operator_config, select, store_refusal, Caller, Deps};
 use crate::config_overrides::{LiveConfig, RouteCost};
 
 #[path = "concurrency_snapshot.rs"]
 mod concurrency;
+#[cfg(test)]
+#[path = "what_if_identity_tests.rs"]
+mod identity_tests;
 #[path = "media_preview.rs"]
 mod media;
 
 #[derive(Default)]
 pub(super) struct SweepEvidence {
     pub scoring: RouteEvaluation,
-    settings: HashMap<String, String>,
+    settings: HashMap<RouteId, String>,
 }
 
 impl SweepEvidence {
+    fn minimum_unverified_count(&self, efforts: &super::efforts::Diagnostics) -> usize {
+        // The count describes candidates that reached the quality check,
+        // including candidates whose grade missed the current floor.
+        let blocked = self
+            .scoring
+            .excluded
+            .iter()
+            .filter(|rejected| rejected.reason != "below_floor")
+            .map(|rejected| &rejected.route_id)
+            .collect();
+        efforts.unverified_models(&blocked)
+    }
+
+    fn exclusion_rows(&self, operator: &LiveConfig, consumer: &str, pinned: bool) -> Vec<Value> {
+        self.scoring
+            .excluded
+            .iter()
+            .map(|rejected| {
+                // The catalog marked this model as an interruptible or regional
+                // variant, and no setting causes or lifts that. Only a rule
+                // that also refuses pins is worth naming instead of it.
+                let named_only = rejected.is_named_only();
+                let route = rejected.route_id.legacy_route_key();
+                let refusal = operator.route_policy_refusal_with_pin_and_setting(
+                    consumer,
+                    &route,
+                    pinned || named_only,
+                );
+                let reason = refusal
+                    .as_ref()
+                    .map(|(detail, _)| detail.as_str())
+                    .unwrap_or_else(|| {
+                        rejected
+                            .detail
+                            .as_deref()
+                            .filter(|_| named_only)
+                            .unwrap_or(&rejected.reason)
+                    });
+                // Preserve the wire reason, including its legacy prose, and
+                // expose the operator rule independently for clients. When the
+                // prose comes from a settings rule, the setting names that
+                // same rule; other reasons keep the scorer's own setting, if any.
+                let mut entry = json!({"route": route, "reason": reason});
+                if let Some((_, setting)) = refusal {
+                    entry["setting"] = json!(setting);
+                } else if let Some(setting) = self
+                    .settings
+                    .get(&rejected.route_id)
+                    .filter(|_| !named_only)
+                {
+                    entry["setting"] = json!(setting);
+                }
+                entry
+            })
+            .collect()
+    }
+
     pub fn annotate(
         &mut self,
         operator: &LiveConfig,
         consumer: &str,
         facts: &[ModelFact],
-        keyless: &HashSet<String>,
-        free: &HashSet<String>,
-        key_plan_covered: &HashSet<String>,
+        keyless: &HashSet<RouteId>,
+        free: &HashSet<RouteId>,
+        key_plan_covered: &RouteSet,
     ) {
         for route in &mut self.scoring.adequate {
-            if keyless.contains(&route.route) {
+            if keyless.contains(&route.route_id) {
                 route.billing = RouteBilling::Free;
             }
         }
         for entry in &self.scoring.excluded {
             if entry.reason == REASON_AFTER_PLANS {
                 self.settings
-                    .insert(entry.route_key.clone(), "/paid_keys".into());
+                    .insert(entry.route_id.clone(), "/paid_keys".into());
             }
         }
         if !self
             .scoring
             .excluded
             .iter()
-            .any(|entry| entry.reason == REASON_EXCLUDED_BY_OPERATOR)
+            .any(|entry| entry.reason == REASON_EXCLUDED_BY_OPERATOR && !entry.is_named_only())
         {
             return;
         }
@@ -63,36 +124,50 @@ impl SweepEvidence {
         // The live catalog alone cannot tell whether the metered rule applied.
         let by_route: HashMap<_, _> = facts
             .iter()
-            .enumerate()
-            .map(|(index, fact)| {
-                let key =
-                    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
-                let cost = RouteCost::of(fact, free.contains(&key));
-                (key, (index, cost))
+            .map(|fact| {
+                let route = fact.route_id();
+                let cost = RouteCost::of(fact, free.contains(&route as &dyn RouteLookup));
+                (route, (cost, key_plan_covered.contains_exact(route)))
             })
             .collect();
-        let source = |key| {
-            let (index, cost) = *by_route.get(key)?;
-            operator
-                .exclusion_setting(consumer, key, cost, key_plan_covered.contains(key))
-                .map(|setting| (index, setting))
+        let source = |route: RouteId<&str>| {
+            let (cost, covered) = *by_route.get(&route)?;
+            operator.exclusion_setting(consumer, &route.legacy_route_key(), cost, covered)
         };
+        let mut operator_prefixes = None;
         for rejected in &self.scoring.excluded {
-            if rejected.reason != REASON_EXCLUDED_BY_OPERATOR {
+            if rejected.reason != REASON_EXCLUDED_BY_OPERATOR || rejected.is_named_only() {
                 continue;
             }
-            let route = rejected.route_key.as_str();
-            let resolved = source(route).or_else(|| {
-                // The scorer also applies per-fact exclusions to descendants.
-                // When only an ancestor was denied, use the last matching denial,
-                // as the scorer does for its ordered list of model prefixes.
-                route
-                    .match_indices('/')
-                    .filter_map(|(end, _)| source(&route[..end]))
+            let route = &rejected.route_id;
+            let resolved = source(route.as_view()).or_else(|| {
+                // The scorer covers descendants of denied facts by their
+                // proper slash prefixes. Keep every identity under the same
+                // text so an allowed sibling cannot hide an actual denial.
+                let prefixes = operator_prefixes.get_or_insert_with(|| {
+                    let mut prefixes: HashMap<_, Vec<_>> = HashMap::new();
+                    for (index, fact) in facts.iter().enumerate() {
+                        let route = fact.route_id();
+                        prefixes
+                            .entry(route.legacy_route_key())
+                            .or_default()
+                            .push((index, route));
+                    }
+                    prefixes
+                });
+                let key = route.legacy_route_key();
+                key.match_indices('/')
+                    .filter_map(|(end, _)| prefixes.get(&key[..end]))
+                    .filter_map(|bucket| {
+                        bucket.iter().rev().find_map(|&(index, ancestor)| {
+                            source(ancestor).map(|setting| (index, setting))
+                        })
+                    })
                     .max_by_key(|(index, _)| *index)
+                    .map(|(_, setting)| setting)
             });
-            let setting = resolved.map_or_else(|| "unknown".into(), |(_, setting)| setting);
-            self.settings.insert(route.to_owned(), setting);
+            self.settings
+                .insert(route.clone(), resolved.unwrap_or_else(|| "unknown".into()));
         }
     }
 }
@@ -316,58 +391,8 @@ pub(super) async fn what_if_with_profile_lookup(
         let result = select::evaluate(&request, caller, &deps, &view, profile_lookup).await;
         let evidence = view.evidence.into_inner().unwrap();
         let effort_diagnostics = view.effort_diagnostics.into_inner().unwrap();
-        let minimum_unverified_count = {
-            // The count describes candidates that reached the quality check,
-            // including candidates whose grade missed the current floor.
-            let blocked = evidence
-                .scoring
-                .excluded
-                .iter()
-                .filter(|rejected| rejected.reason != "below_floor")
-                .map(|rejected| rejected.route_key.as_str())
-                .collect();
-            effort_diagnostics.unverified_models(&blocked)
-        };
-        let mut excluded: Vec<_> = evidence
-            .scoring
-            .excluded
-            .into_iter()
-            .map(|rejected| {
-                // The catalog marked this model as an interruptible or regional
-                // variant, and no setting causes or lifts that. Only a rule
-                // that also refuses pins is worth naming instead of it.
-                let named_only = rejected.is_named_only();
-                let refusal = operator.route_policy_refusal_with_pin_and_setting(
-                    &params.consumer,
-                    &rejected.route_key,
-                    pinned_ladder || named_only,
-                );
-                let reason = refusal
-                    .as_ref()
-                    .map(|(detail, _)| detail.clone())
-                    .unwrap_or_else(|| {
-                        rejected
-                            .detail
-                            .filter(|_| named_only)
-                            .unwrap_or(rejected.reason)
-                    });
-                // Preserve the wire reason, including its legacy prose, and
-                // expose the operator rule independently for clients. When the
-                // prose comes from a settings rule, the setting names that
-                // same rule; other reasons keep the scorer's own setting, if any.
-                let mut entry = json!({"route": rejected.route_key, "reason": reason});
-                if let Some((_, setting)) = refusal {
-                    entry["setting"] = json!(setting);
-                } else if let Some(setting) = evidence
-                    .settings
-                    .get(&rejected.route_key)
-                    .filter(|_| !named_only)
-                {
-                    entry["setting"] = json!(setting);
-                }
-                entry
-            })
-            .collect();
+        let minimum_unverified_count = evidence.minimum_unverified_count(&effort_diagnostics);
+        let mut excluded = evidence.exclusion_rows(&operator, &params.consumer, pinned_ladder);
         excluded.extend(effort_diagnostics.exclusions());
         let mut row = json!({"iq": iq, "bar": evidence.scoring.bar, "top_routable": evidence.scoring.top_routable,
             "adequate": evidence.scoring.adequate, "pick": null, "excluded": excluded});

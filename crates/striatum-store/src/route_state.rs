@@ -6,6 +6,7 @@ use super::*;
 use crate::block_storage::keyed_updates;
 use crate::catalog::row_to_fact;
 use striatum_core::blocks::{HealthList, Kind, LifetimeClass};
+use striatum_core::CapacityId;
 
 pub struct ClearedRouteCooldowns {
     pub route_key: String,
@@ -119,29 +120,32 @@ fn split_route_key(route_key: &str) -> (String, String, Option<String>) {
     }
 }
 
-/// The provider, model and variant behind `route_key`. A catalog route's stored
-/// fact is authoritative, since its model id may itself contain `/`. Without a
-/// fact, a caller that knows the provider and model (a decision records both)
-/// passes them as `known_model`, and the variant is whatever the key adds after
-/// them. With no catalog fact, and no `known_model` that the key starts with,
-/// the key falls back to `split_route_key`.
+/// The provider, model and variant behind a stored route key. A saved fact
+/// normally wins, but two identities can render to the same key. If the
+/// decision names another capacity and the key corroborates it, use that
+/// capacity and take the variant from the key. `selected_variant` records the
+/// effort sent at execution, which can differ from the selected route's variant.
+/// When neither source identifies the route, keep the legacy split fallback.
 fn route_identity(
     connection: &Connection,
     route_key: &str,
-    known_model: Option<(&str, &str)>,
+    decision_capacity: Option<CapacityId<&str>>,
 ) -> rusqlite::Result<(String, String, Option<String>)> {
-    if let Some(identity) = connection
+    let saved: Option<(String, String, Option<String>)> = connection
         .query_row(
             "SELECT provider_id, model_id, variant FROM model_facts WHERE route_key = ?1",
             [route_key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?
-    {
-        return Ok(identity);
-    }
-    if let Some((provider_id, model_id)) = known_model {
-        let capacity_key = striatum_core::make_capacity_key(provider_id, model_id);
+        .optional()?;
+    if let Some(capacity) = decision_capacity.filter(|capacity| {
+        saved.as_ref().is_none_or(|(provider, model, _)| {
+            *capacity != CapacityId::from_parts(provider.as_str(), model.as_str())
+        })
+    }) {
+        let capacity_key = capacity.legacy_capacity_key();
+        let provider_id = capacity.provider();
+        let model_id = capacity.model();
         if route_key == capacity_key {
             return Ok((provider_id.to_owned(), model_id.to_owned(), None));
         }
@@ -156,7 +160,7 @@ fn route_identity(
             ));
         }
     }
-    Ok(split_route_key(route_key))
+    Ok(saved.unwrap_or_else(|| split_route_key(route_key)))
 }
 
 impl SqliteRouteStateStore {
@@ -730,6 +734,8 @@ impl crate::AccountTx<'_> {
             let route_key = if known(requested)? {
                 requested.to_owned()
             } else if let Some((base, variant)) = requested.rsplit_once(':') {
+                // The fallback changes only the last colon. The text before it
+                // is opaque here; no provider/model identity has been resolved.
                 let key = format!("{base}/{variant}");
                 if !known(&key)? { return Ok(None); }
                 key
@@ -1441,9 +1447,10 @@ impl crate::AccountTx<'_> {
                 let (provider_id, model_id, variant) = route_identity(
                     &tx,
                     &route_key,
-                    selected_provider_id.as_deref().zip(selected_model_id.as_deref()),
+                    selected_provider_id.as_deref().zip(selected_model_id.as_deref())
+                        .map(|(provider, model)| CapacityId::from_parts(provider, model)),
                 )?;
-                let capacity_key = format!("{provider_id}/{model_id}");
+                let capacity_key = striatum_core::make_capacity_key(&provider_id, &model_id);
                 if let Some(retry_after_secs) = update.outcome.retry_after_secs() {
                     let quota_exhausted_until = update
                         .observed_at_ms
@@ -1645,8 +1652,13 @@ mod tests {
         store.store.with_conn(|conn|conn.execute("UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,updated_at=?2 WHERE route_key='anthropic/billing'",params![now+86_400_000,now-1_800_000])).unwrap();
         drop(store);
         let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        let snapshot = store.build_snapshot(now as f64).unwrap();
-        let scoped = &snapshot.by_route["anthropic/opus/medium"];
+        let mut snapshot = store.build_snapshot(now as f64).unwrap();
+        let scoped = &snapshot.by_route[&striatum_core::RouteId::from_parts(
+            "anthropic",
+            "opus",
+            Some("medium"),
+        )
+        .to_owned_id()];
         assert_eq!(scoped.cooldown_until, None);
         assert_eq!(scoped.quota_exhausted_until, None);
         assert!(scoped
@@ -1654,8 +1666,24 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("00000000-0000-4000-8000-0000000000a1"));
+        // The old fixture stores the billing route against the opus capacity.
+        // Even without catalog evidence, a lookup for `anthropic/billing`
+        // must still find the restriction on that exact route.
         assert_eq!(
-            snapshot.by_route["anthropic/billing"].quota_exhausted_until,
+            snapshot.legacy_routes["anthropic/billing"].capacity_key,
+            "anthropic/opus"
+        );
+        striatum_core::model_router::resolve_legacy_route_states(&mut snapshot, &[]);
+        assert!(snapshot.unresolved_routes.contains_key("anthropic/billing"));
+        assert_eq!(
+            snapshot
+                .route_state(striatum_core::RouteId::from_parts(
+                    "anthropic",
+                    "billing",
+                    None
+                ))
+                .unwrap()
+                .quota_exhausted_until,
             Some((now + 1_800_000) as f64)
         );
         store.store.with_conn(|conn| {
@@ -1680,7 +1708,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_capacity["anthropic/opus"]
+            store.build_snapshot(now as f64).unwrap().by_capacity
+                [&striatum_core::CapacityId::from_parts("anthropic".to_owned(), "opus".to_owned())]
                 .quota_exhausted_until,
             Some((now + 3_600_000) as f64)
         );
@@ -1699,7 +1728,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_route["anthropic/opus/medium"]
+            store.build_snapshot(now as f64).unwrap().by_route
+                [&striatum_core::RouteId::from_parts("anthropic", "opus", Some("medium"))
+                    .to_owned_id()]
                 .quota_exhausted_until,
             Some((now + 3_600_010) as f64)
         );

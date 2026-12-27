@@ -143,12 +143,11 @@ async fn billing_wall_state(kind: &str) {
                 target_agent: "mason".into(),
                 target_is_head: false,
                 requirements: ModelRequirements { iq: 30.0, eq: 0.0 },
-                available_models: [
-                    format!("{provider}/{model}"),
-                    "anthropic/claude-opus-4-8".into(),
-                ]
-                .into_iter()
-                .collect(),
+                available_models: striatum_core::RouteSet::from_capacities([
+                    striatum_core::CapacityId::from_parts(provider, model).to_owned_id(),
+                    striatum_core::CapacityId::from_parts("anthropic", "claude-opus-4-8")
+                        .to_owned_id(),
+                ]),
                 facts: harness.store().get_facts().unwrap(),
                 runtime_snapshot: Some(
                     harness
@@ -157,6 +156,7 @@ async fn billing_wall_state(kind: &str) {
                         .unwrap(),
                 ),
                 exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: None,
@@ -166,7 +166,8 @@ async fn billing_wall_state(kind: &str) {
                 providers_without_cache_write_reports: Default::default(),
             })
             .unwrap()
-            .route_key
+            .route_id
+            .legacy_route_key()
         };
         assert_eq!(json!(select()), case["expected"]["before"]);
         for request in case["input"]["requests"].as_array().unwrap() {

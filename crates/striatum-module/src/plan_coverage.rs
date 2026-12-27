@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use cortexkit_claustrum_client::{ChargeBasis, ListedCredential};
 use striatum_core::provider_model_spec::{CompiledSpecs, SpecResolver};
-use striatum_core::ModelFact;
+use striatum_core::{ModelFact, RouteId, RouteSet};
 
 use crate::broca_credentials::{credential_serves_fact, AuthCatalog, CredentialData};
 
@@ -62,16 +62,16 @@ pub(crate) fn route_plan_covered(setting: Option<bool>, key_plan_covered: bool) 
 /// marks pay-per-use. The result is the routes [`row_plan_covered`] would
 /// class as plan-covered for a key or gateway, for paths that class whole routes.
 pub(crate) fn extend_subscription_keys(
-    subscription_keys: &mut HashSet<String>,
+    subscription_keys: &mut RouteSet,
     specs: &(impl SpecResolver + ?Sized),
-    key_plan_covered: &HashSet<String>,
+    key_plan_covered: &RouteSet,
 ) {
-    subscription_keys.extend(
-        key_plan_covered
-            .iter()
-            .filter(|route| specs.resolve(route, true))
-            .cloned(),
-    );
+    for route in key_plan_covered
+        .exact()
+        .filter(|route| specs.resolve(&route.legacy_route_key(), true))
+    {
+        subscription_keys.insert_row(route.as_view());
+    }
 }
 
 /// Route keys served by an active, plan-covered key or gateway. With no `specs`, this
@@ -81,7 +81,7 @@ pub(crate) fn key_plan_covered_routes(
     facts: &[ModelFact],
     targets: &BTreeMap<String, String>,
     specs: Option<&CompiledSpecs>,
-) -> HashSet<String> {
+) -> RouteSet {
     let rows: Vec<_> = credentials
         .listed_credentials()
         .iter()
@@ -91,7 +91,7 @@ pub(crate) fn key_plan_covered_routes(
         })
         .collect();
     if rows.is_empty() {
-        return HashSet::new();
+        return RouteSet::default();
     }
     let mut catalog: AuthCatalog = facts.iter().collect();
     catalog
@@ -100,19 +100,21 @@ pub(crate) fn key_plan_covered_routes(
     facts
         .iter()
         .filter_map(|fact| {
-            let route = striatum_core::fact_route_keys(fact);
+            let route = fact.route_id();
+            let setting = specs.map(|specs| {
+                (
+                    specs,
+                    route.capacity().legacy_capacity_key(),
+                    targets.contains_key(&fact.provider_id),
+                )
+            });
             rows.iter()
                 .any(|row| {
-                    specs.is_none_or(|specs| {
-                        row_plan_covered(
-                            specs,
-                            &route.capacity_key,
-                            row,
-                            targets.contains_key(&fact.provider_id),
-                        )
+                    setting.as_ref().is_none_or(|(specs, key, borrowed)| {
+                        row_plan_covered(*specs, key, row, *borrowed)
                     }) && credential_serves_fact(row, fact, &catalog, credentials)
                 })
-                .then_some(route.route_key)
+                .then_some(route)
         })
         .collect()
 }
@@ -126,9 +128,9 @@ pub(crate) fn key_plan_covered_routes(
 /// states a price for another one.
 pub(crate) fn free_routes(
     facts: &[ModelFact],
-    keyless: &HashSet<String>,
+    keyless: &HashSet<RouteId>,
     plan_covered: impl Fn(&ModelFact) -> bool,
-) -> HashSet<String> {
+) -> HashSet<RouteId> {
     let priced = std::cell::OnceCell::<HashSet<&str>>::new();
     let provider_states_a_price = |provider: &str| {
         priced
@@ -147,7 +149,7 @@ pub(crate) fn free_routes(
             .iter()
             .filter(|fact| fact.states_free_rates())
             .filter(|fact| provider_states_a_price(&fact.provider_id) || !plan_covered(fact))
-            .map(|fact| striatum_core::fact_route_key(fact)),
+            .map(|fact| fact.route_id().to_owned_id()),
     );
     free
 }

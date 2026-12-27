@@ -21,6 +21,11 @@ pub mod key_pool;
 pub mod launch_policy;
 pub mod model_facts;
 pub mod model_facts_seed;
+pub mod model_identity;
+mod route_availability;
+pub use route_availability::{AvailabilityRejections, RouteSet};
+#[cfg(test)]
+mod model_identity_eligibility_tests;
 pub mod model_router;
 pub mod package_ceiling;
 pub mod panel;
@@ -58,6 +63,7 @@ pub use model_facts::{
     GRAND_FAMILY_NORMALIZATIONS, MODEL_METRICS,
 };
 pub use model_facts_seed::model_facts_seed;
+pub use model_identity::{make_pin, CapacityId, RouteId};
 pub use model_router::{
     admit_routes, select_model_route, select_model_route_with_config,
     select_model_route_with_slots, selection_cost, AdmissionResult, AdmittedRoute,
@@ -72,8 +78,8 @@ pub use panel::{
     select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, InvalidPanelRequest,
     PanelCause, PanelCauseReason, PanelClass, PanelExtraOrder, PanelMember, PanelOrder, PanelPhase,
     PanelPins, PanelPolicy, PanelRunnerUp, PanelSeat, PanelSelectionContext, PanelShortfall,
-    PanelShortfallCode, PanelSpec, PanelSynthesizerPin, SeatedSiblingVariant, SeatedVariant,
-    SelectPanelInput, SelectedPanel, SiblingCollapse,
+    PanelShortfallCode, PanelSpec, PanelSubject, PanelSynthesizerPin, SeatedSiblingVariant,
+    SeatedVariant, SelectPanelInput, SelectedPanel, SiblingCollapse, WirePanelRunnerUp,
 };
 pub use provider_model_spec::{
     filter_excluded_keys, parse_spec, parse_spec_list, resolve_spec, ExclusionPolicy,

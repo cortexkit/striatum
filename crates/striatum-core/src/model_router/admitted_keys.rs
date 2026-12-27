@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
+use crate::RouteId;
+
 /// The route keys of the admitted routes. A set, because a broad selection looks
 /// up hundreds of routes among as many admitted ones.
 #[derive(Default)]
@@ -10,7 +12,7 @@ pub(super) struct AdmittedKeys<'a>(HashSet<Key<'a>>);
 
 /// A type of its own, so that a test can count how often two keys are compared.
 #[derive(Eq)]
-struct Key<'a>(&'a str);
+struct Key<'a>(RouteId<&'a str>);
 
 impl PartialEq for Key<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -26,14 +28,14 @@ impl Hash for Key<'_> {
     }
 }
 
-impl<'a> FromIterator<&'a str> for AdmittedKeys<'a> {
-    fn from_iter<I: IntoIterator<Item = &'a str>>(keys: I) -> Self {
+impl<'a> FromIterator<RouteId<&'a str>> for AdmittedKeys<'a> {
+    fn from_iter<I: IntoIterator<Item = RouteId<&'a str>>>(keys: I) -> Self {
         Self(keys.into_iter().map(Key).collect())
     }
 }
 
 impl AdmittedKeys<'_> {
-    pub(super) fn contains(&self, route_key: &str) -> bool {
+    pub(super) fn contains(&self, route_key: RouteId<&str>) -> bool {
         self.0.contains(&Key(route_key))
     }
 }
@@ -42,7 +44,6 @@ impl AdmittedKeys<'_> {
 mod tests {
     use super::super::candidate_quality_scores;
     use super::*;
-    use crate::model_facts::fact_route_key;
     use crate::model_facts_seed::model_facts_seed;
 
     thread_local! {
@@ -60,8 +61,7 @@ mod tests {
                 fact
             })
             .collect();
-        let keys: Vec<_> = facts.iter().map(fact_route_key).collect();
-        let admitted: AdmittedKeys = keys.iter().map(String::as_str).collect();
+        let admitted: AdmittedKeys = facts.iter().map(crate::ModelFact::route_id).collect();
         KEYS_COMPARED.with(|keys| keys.set(0));
         let candidates = candidate_quality_scores(&facts, &admitted);
         assert!(candidates.iter().all(|candidate| candidate.eligible));

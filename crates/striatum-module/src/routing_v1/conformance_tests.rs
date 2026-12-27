@@ -1387,17 +1387,18 @@ impl RoutingRoute for KitRoute {
     async fn request(&self, method: &str, params: &Value) -> Result<Reply, RouteFailure> {
         let profiles = self.profiles.lock().unwrap().clone();
         if method == "route.select" && !profiles.is_empty() {
-            let lookup =
-                move |_: &str, _: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
+            let lookup = move |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
+                crate::select::TaskProfileLookup {
                     profiles: facts
                         .iter()
                         .filter_map(|fact| {
-                            let key = striatum_core::fact_to_route(fact).route_key;
+                            let key = fact.to_owned_id();
                             profiles.get(&key).cloned().map(|profile| (key, profile))
                         })
                         .collect(),
                     providers_without_cache_write_reports: Default::default(),
-                };
+                }
+            };
             return match self.route.select_with_profiles(params, &lookup).await {
                 Ok(answer) => Ok(Reply::Response(json!({"result":answer}).to_string())),
                 Err(refusal) => Ok(Reply::Error(
@@ -1499,6 +1500,7 @@ pub(super) fn selection_facts(
         .estimates
         .iter()
         .map(|(key, estimate)| {
+            let capacity = striatum_core::CapacityId::from_legacy_key(key).unwrap();
             let output = input.list_rates[key].output.as_f64().unwrap()
                 / input
                     .multipliers
@@ -1506,7 +1508,7 @@ pub(super) fn selection_facts(
                     .and_then(serde_json::Number::as_f64)
                     .unwrap_or(1.0);
             (
-                key.clone(),
+                striatum_core::RouteId::with_capacity(capacity.to_owned_id(), None),
                 TaskProfile {
                     tokens: TokenVector {
                         output_excluding_reasoning: estimate.as_f64().unwrap() * 1_000_000.0

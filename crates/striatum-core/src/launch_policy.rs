@@ -127,17 +127,12 @@ pub fn resolve_compiled_routing_policy(
     let subscription_keys = available_models
         .iter()
         .filter(|key| {
-            let provider = key.split('/').next().unwrap_or(key);
-            // A resolved provider borrows another provider's rows but bills its
-            // own credential (a metered API key). Treating it as covered would
-            // let a subscription meant for the target price it as quota.
-            if catalog_targets.contains_key(provider) {
-                return false;
-            }
-            let oauth = provider_auth_types
-                .get(provider)
-                .is_some_and(|kind| kind == "oauth");
-            subscription_specs.resolve(key, oauth)
+            settings_cover_subscription(
+                key,
+                subscription_specs,
+                provider_auth_types,
+                catalog_targets,
+            )
         })
         .cloned()
         .collect();
@@ -147,6 +142,46 @@ pub fn resolve_compiled_routing_policy(
         subscription_keys,
         connected_model_count,
     }
+}
+
+fn settings_cover_subscription(
+    key: &str,
+    subscription: &CompiledSpecs,
+    provider_auth_types: &HashMap<String, String>,
+    catalog_targets: &BTreeMap<String, String>,
+) -> bool {
+    let provider = key.split('/').next().unwrap_or(key);
+    // A provider that borrows catalog rows bills its own metered credential.
+    !catalog_targets.contains_key(provider)
+        && subscription.resolve(
+            key,
+            provider_auth_types
+                .get(provider)
+                .is_some_and(|kind| kind == "oauth"),
+        )
+}
+
+/// Apply standing settings to each catalog row's legacy spelling, retaining
+/// coverage under the identity of that row, not under its spelling.
+pub fn catalog_subscription_routes<'a>(
+    routes: impl IntoIterator<Item = crate::RouteId<&'a str>>,
+    policy: &CompiledRoutingPolicy,
+    provider_auth_types: &HashMap<String, String>,
+    catalog_targets: &BTreeMap<String, String>,
+) -> crate::RouteSet {
+    routes
+        .into_iter()
+        .filter(|route| {
+            let key = route.legacy_route_key();
+            !policy.exclusion.resolve(&key, false)
+                && settings_cover_subscription(
+                    &key,
+                    &policy.subscription,
+                    provider_auth_types,
+                    catalog_targets,
+                )
+        })
+        .collect()
 }
 
 #[cfg(test)]

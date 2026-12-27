@@ -74,9 +74,8 @@ fn assert_reference(context: &ClassContext, fact: &striatum_core::ModelFact) {
         assert_eq!(
             answer(context.class(fact, priced)),
             answer(reference(context, fact, priced)),
-            "{}/{} priced={priced}",
-            fact.provider_id,
-            fact.model_id
+            "{} priced={priced}",
+            make_capacity_key(&fact.provider_id, &fact.model_id)
         );
     }
 }
@@ -171,8 +170,8 @@ fn class_memo_revalidates_mutable_restrictions_and_clone_inputs() {
     assert!(baseline.0);
 
     let mut tier = context.clone();
-    tier.tier_accounts = Some(BTreeMap::from([(
-        format!("{}/{}", fact.provider_id, fact.model_id),
+    tier.tier_accounts = Some(HashMap::from([(
+        CapacityId::from_parts(fact.provider_id.clone(), fact.model_id.clone()),
         vec![api.id.clone()],
     )]));
     assert_reference(&tier, &fact);

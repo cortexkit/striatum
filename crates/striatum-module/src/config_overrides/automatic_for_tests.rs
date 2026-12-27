@@ -186,6 +186,7 @@ fn the_consumer_list_agrees_with_the_route_rule_and_the_shared_list_stays_strict
         let policy = config.routing_policy_for(consumer);
         let specs = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &policy.input.exclude,
+            computed_operator: &[],
             caller: &[],
         });
         for route in [

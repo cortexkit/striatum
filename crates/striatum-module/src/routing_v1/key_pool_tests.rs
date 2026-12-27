@@ -200,8 +200,11 @@ mod account_writer {
         // quota_exhausted_until null; provider blocking comes from the snapshot.
         let inherited = striatum_core::RouteStateStore::build_snapshot(store.as_ref(), now as f64)
             .unwrap()
-            .by_route
-            .get(&format!("{BORROWED}/writer-new-model"))
+            .route_state(striatum_core::RouteId::from_parts(
+                BORROWED,
+                "writer-new-model",
+                None,
+            ))
             .and_then(|row| row.cooldown_until)
             .is_some_and(|until| until > now as f64);
         assert!(

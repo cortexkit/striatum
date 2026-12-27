@@ -39,6 +39,7 @@ fn request(facts: Vec<ModelFact>, iq: f64, eq: f64) -> SelectModelRouteInput<'st
         facts,
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: None,
@@ -60,7 +61,7 @@ fn evaluate(
         &config(quality_at_100),
         None,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         &RouteTaskProfiles::new(),
         Some(&mut evaluation),
     );
@@ -127,7 +128,7 @@ fn a_lower_score_at_100_lowers_every_iq_bar_and_leaves_eq_alone() {
             .1
             .adequate
             .into_iter()
-            .map(|route| (route.route, route.adequacy))
+            .map(|route| (route.route_id.legacy_route_key(), route.adequacy))
             .collect::<Vec<_>>()
     };
     assert_eq!(routes(None), [("p/strongest".to_owned(), 1.0)]);
@@ -194,8 +195,13 @@ fn a_refusal_judges_blocked_routes_on_the_fixed_scale_and_records_it() {
         };
         input.runtime_snapshot = Some(ModelRouteStateSnapshot {
             now: 1_000.0,
-            by_route: ["p/strongest", "p/middle"]
-                .map(|route| (route.to_owned(), wall.clone()))
+            by_route: ["strongest", "middle"]
+                .map(|model| {
+                    (
+                        striatum_core::RouteId::from_parts("p", model, None).to_owned_id(),
+                        wall.clone(),
+                    )
+                })
                 .into(),
             ..Default::default()
         });
@@ -208,8 +214,15 @@ fn a_refusal_judges_blocked_routes_on_the_fixed_scale_and_records_it() {
         )
         .unwrap_err()
     };
-    let adequate =
-        |error: &NoRouteError| error.adequate_blockers.keys().cloned().collect::<Vec<_>>();
+    let adequate = |error: &NoRouteError| {
+        let mut keys = error
+            .adequate_blockers
+            .keys()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
     let today = refuse(None);
     assert_eq!(adequate(&today), ["p/strongest"]);
     assert_eq!(today.quality_scale, None);
@@ -244,7 +257,7 @@ fn a_panel_class_floor_uses_the_fixed_scale() {
         panel
             .members
             .iter()
-            .map(|member| member.route_key.clone())
+            .map(|member| member.legacy_route_key())
             .collect::<Vec<_>>()
     };
     // Floor 90 is 2216.7 against 2300 and 2024.0 against 2100.

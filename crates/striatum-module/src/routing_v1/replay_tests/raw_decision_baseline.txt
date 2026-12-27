@@ -1,0 +1,103 @@
+--- selected model ---
+{"model":{"providerID":"example-subscription","modelID":"model-c","variant":"large"},"routeKey":"example-subscription/model-c/large","capacityKey":"example-subscription/model-c","score":{"candidates":[{"routeKey":"example-subscription/model-c/large","model":"example-subscription/model-c","elo":1800.0,"eq":1800.0,"eloSource":"curated","eqSource":"curated","eligible":true}],"adequacy":1.0,"rawAdequacy":1.0,"selectionCost":0.1,"metrics":{},"objective":{"cost":0.1,"quota":0.0,"speedScore":0.26666666666666666,"selectionCost":0.1,"taskPricing":{"profile":null,"tokens":null,"priceUnit":"million output tokens","listCostUsd":3.0,"valueMultiplier":1.0,"valueSource":"cold-start effective rate","pressure":1.0,"finalCostUsd":3.0,"normalizedCost":0.1,"omittedDimensions":[],"unpricedDimensions":[]}},"alsoAdequate":[],"pricingMode":"output_only","pricingFallback":"example-subscription/model-c/large has no usable ephemeral vector of its own and no fleet ephemeral vector"},"promptParams":{"providerID":"example-subscription","modelID":"model-c","variant":"large"},"rejected":[],"explanation":["route example-subscription/model-c/large for agent worker","capability-only: no quality bar (differentiated by cost/speed objective)","clears bar: adequacy 1.00, selection cost 0.10","cost +0.10 (output $/Mtok: effective $3/Mtok, list $3/Mtok, metered)","speed 0.27 (tiebreak)","route example-subscription/model-c/large: task pricing (level=cold_start, tasks=0): {\"profile\":null,\"tokens\":null,\"priceUnit\":\"million output tokens\",\"listCostUsd\":3.0,\"valueMultiplier\":1.0,\"valueSource\":\"cold-start effective rate\",\"pressure\":1.0,\"finalCostUsd\":3.0,\"normalizedCost\":0.1,\"omittedDimensions\":[],\"unpricedDimensions\":[]}","pricing: output-only for the whole shortlist (example-subscription/model-c/large has no usable ephemeral vector of its own and no fleet ephemeral vector)"],"belowFloor":null,"pricedWithBasket":false}
+--- settings ---
+{
+  "concurrency": {
+    "enforcement_enabled": false
+  },
+  "consumers": {
+    "codemode": {
+      "owner": "example-consumer"
+    },
+    "example_summary": {
+      "owner": "example-consumer"
+    },
+    "flow": {
+      "owner": "example-consumer"
+    }
+  },
+  "head_agents": [
+    "alfonso",
+    "head",
+    "opencode",
+    "pi",
+    "claude-code"
+  ],
+  "models": {
+    "example-subscription/model-c": {
+      "subscription": true
+    },
+    "example-subscription/model-d": {
+      "subscription": true
+    }
+  },
+  "overqualification": {
+    "mode": "additive"
+  },
+  "paid_keys": "by_price",
+  "providers": {
+    "example-provider": {
+      "pin_only": false
+    },
+    "example-subscription": {
+      "pin_only": false
+    },
+    "ollama-cloud": {
+      "prompt_cache": false,
+      "subscription": true
+    },
+    "opencode-go": {
+      "subscription": true
+    }
+  },
+  "quota_model_pools": [
+    {
+      "model_prefix": "antigravity-gemini-4-argon",
+      "pool": "gemini-argon"
+    }
+  ],
+  "runners": [
+    {
+      "module": "runner-one",
+      "routes": [
+        "example-provider/model-a",
+        "example-provider/model-b",
+        "example-subscription/model-c",
+        "example-subscription/model-d"
+      ],
+      "tool_capabilities": [
+        "code.read/v1"
+      ]
+    },
+    {
+      "module": "runner-two",
+      "routes": [
+        "example-provider/model-a",
+        "example-provider/model-b",
+        "example-subscription/model-c",
+        "example-subscription/model-d"
+      ],
+      "tool_capabilities": [
+        "web.search/v1"
+      ]
+    }
+  ]
+}
+--- selection reply ---
+{"result":{"context_window":200000,"decision_id":"dec_000000000000","expires_at_ms":1800000600000,"explanation":"example-subscription/model-c on runner-one for consumer example_summary, chosen by the request's pin.","limits":{"context_tokens":200000,"output_tokens":64000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"max_output_tokens":64000,"pin_outcome":"pinned","route":{"model":"model-c","provider":"example-subscription"},"runner":{"harness":"alpha","model":{"model":"model-c","provider":"example-subscription"},"module":"runner-one"}}}
+--- ledger requirements ---
+{"effort_source":"none","eq":0.0,"grade":{"elo":1800.0,"elo_effort":"unrecorded","eq":1800.0,"eq_effort":"unrecorded"},"hold_wait_max_s":900,"iq":50.0,"model_chosen_by":"request","variant":null}
+--- ledger score ---
+{"candidates":[{"routeKey":"example-subscription/model-c","model":"example-subscription/model-c","elo":1800.0,"eq":1800.0,"eloSource":"curated","eqSource":"curated","eligible":true}],"adequacy":1.0,"rawAdequacy":1.0,"selectionCost":1.0,"metrics":{"elo":{"requirement":50.0,"fact":1800.0,"target":1412.2513762141514,"fit":1.0}},"objective":{"priceUnknown":true,"cost":1.0,"quota":0.0,"speedScore":0.26666666666666666,"selectionCost":1.0,"subscriptionCovered":true,"taskPricing":{"profile":null,"tokens":null,"priceUnit":"million output tokens","listCostUsd":null,"valueMultiplier":1.0,"valueSource":"cold-start effective rate","pressure":1.0,"finalCostUsd":null,"normalizedCost":1.0,"omittedDimensions":[],"unpricedDimensions":[]}},"alsoAdequate":[],"pricingMode":"output_only","pricingFallback":"example-subscription/model-c has no usable ephemeral vector of its own and no fleet ephemeral vector"}
+--- ledger quota signal ---
+{"available":false,"lastError":null,"reason":"quota signal: none (no cached readings)","refreshedAtMs":0,"signals":[],"state":"none"}
+--- historical explanation ---
+{"result":{"decision_id":"dec_000000000000","effort_source":"none","grade":{"elo":1800.0,"elo_effort":"unrecorded","eq":1800.0,"eq_effort":"unrecorded"},"policy_version":"routing/v1","reason_code":"selected","route":{"model":"model-c","provider":"example-subscription"},"runner":{"harness":"alpha","model":{"model":"model-c","provider":"example-subscription"},"module":"runner-one"},"serving":{"provider":"example-subscription"}}}
+--- admission fingerprint ---
+16137d0ed89be2d668df801236e74fcf0dea8379b2d00d635fcfecb2b20fe1ce
+--- stored admission decision ---
+{"account":{"account_id":"account-1","credential_id":"credential-1","method":"oauth","provider":"example-subscription","refresh_adapter":""},"admission":{"id":"raw-replay","state":"reserved"},"pin":{"admission_valid_until":"2027-01-15T08:01:00Z","affinity_expires_at":"2027-01-22T08:00:00Z","generation":1,"id":"pin_f5622ffb78ee799df2443cb7","lease_valid_until":"2027-01-15T08:02:00Z","mode":"conversation_lease"},"reason":{"code":"cold_scored","decision_id":"acd_d9bc61cd29eeb149e888574c","policy_version":2,"quota_age_band":"full","quota_fetched_at":"2027-01-15T07:59:30Z"}}
+--- first admission reply ---
+{"result":{"account":{"account_id":"account-1","credential_id":"credential-1","method":"oauth","provider":"example-subscription"},"admission":{"id":"raw-replay","state":"reserved"},"limits":{"context_tokens":200000,"output_tokens":64000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"pin":{"admission_valid_until_ms":1800000060000,"affinity_expires_at_ms":1800604800000,"generation":1,"id":"pin_f5622ffb78ee799df2443cb7","lease_valid_until_ms":1800000120000,"mode":"admit"},"reason":{"code":"cold_scored","decision_id":"dec_000000000000","policy_version":"2","quota_age_band":"full","quota_fetched_at_ms":1799999970000}}}
+--- replayed admission reply ---
+{"result":{"account":{"account_id":"account-1","credential_id":"credential-1","method":"oauth","provider":"example-subscription"},"admission":{"id":"raw-replay","state":"reserved"},"limits":{"context_tokens":200000,"output_tokens":64000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"pin":{"admission_valid_until_ms":1800000060000,"affinity_expires_at_ms":1800604800000,"generation":1,"id":"pin_f5622ffb78ee799df2443cb7","lease_valid_until_ms":1800000120000,"mode":"admit"},"reason":{"code":"cold_scored","decision_id":"dec_000000000000","policy_version":"2","quota_age_band":"full","quota_fetched_at_ms":1799999970000}}}

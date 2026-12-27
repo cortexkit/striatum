@@ -87,6 +87,8 @@ impl ProviderTelemetry {
 struct RouteTelemetry {
     route_key: String,
     capacity_key: String,
+    model_id: String,
+    variant: Option<String>,
     quota_pressure: Option<SqlReal>,
     latency_ema_ms: Option<SqlReal>,
     success_ema: Option<SqlReal>,
@@ -94,10 +96,13 @@ struct RouteTelemetry {
 }
 
 impl RouteTelemetry {
-    fn snapshot_row(&self) -> crate::route_snapshot::RouteStateRow {
+    fn snapshot_row(&self, provider: &str) -> crate::route_snapshot::RouteStateRow {
         crate::route_snapshot::RouteStateRow {
             route_key: self.route_key.clone(),
             capacity_key: self.capacity_key.clone(),
+            provider_id: provider.to_owned(),
+            model_id: self.model_id.clone(),
+            variant: self.variant.clone(),
             cooldown_until: None,
             quota_exhausted_until: None,
             quota_pressure: self.quota_pressure.map(SqlReal::as_f64),
@@ -1312,7 +1317,11 @@ impl BlockState {
     ) -> striatum_core::RouteStateResult<striatum_core::model_router::ModelRouteStateSnapshot> {
         let mut rows = Vec::new();
         for (rowid, record) in self.rows(6) {
-            let Record::Route { row: telemetry, .. } = record else {
+            let Record::Route {
+                provider,
+                row: telemetry,
+            } = record
+            else {
                 continue;
             };
             let key = serde_json::json!([telemetry.route_key]).to_string();
@@ -1339,7 +1348,7 @@ impl BlockState {
                     })
             });
             let failure = self.block("failure", &key).filter(|row| row.source_present);
-            let mut row = telemetry.snapshot_row();
+            let mut row = telemetry.snapshot_row(provider);
             if let Some(block) = wall {
                 row.cooldown_until = block.cooldown_until.map(SqlReal::as_f64);
                 row.quota_exhausted_until = block.quota_exhausted_until.map(SqlReal::as_f64);
@@ -1841,7 +1850,7 @@ fn select(table: usize) -> String {
         3 => "SELECT rowid,json_array(kind,origin_key,evidence) FROM retirement_tombstone".into(),
         4 => "SELECT rowid,json_array(provider,credential_id),provider,credential_id,last_used_at FROM pool_key_state".into(),
         5 => "SELECT rowid,json_array(provider_key),provider_key,NULL,NULL,quota_pressure,NULL,last_error FROM provider_cooldown_state".into(),
-        6 => "SELECT rowid,json_array(route_key),provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0 FROM model_route_state".into(),
+        6 => "SELECT rowid,json_array(route_key),provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0,model_id,variant FROM model_route_state".into(),
         7 => "SELECT rowid,json_array(provider,credential_id,model),provider,credential_id,model,listing_fingerprint,code,observed_at FROM account_eligibility".into(),
         MODEL_RETIRED_TABLE => "SELECT rowid,json_array(provider,model),provider,model,observed_at_ms,provider_code,status,replacement FROM model_retired_block".into(),
         MODEL_RETIRED_EVENT_TABLE => "SELECT rowid,json_array(principal,event_id),observation_id,bound FROM model_retired_event".into(),
@@ -1893,6 +1902,8 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
             row: RouteTelemetry {
                 route_key: row.get(3)?,
                 capacity_key: row.get(4)?,
+                model_id: row.get(15)?,
+                variant: row.get(16)?,
                 quota_pressure: row.get(7)?,
                 latency_ema_ms: row.get(8)?,
                 success_ema: row.get(9)?,

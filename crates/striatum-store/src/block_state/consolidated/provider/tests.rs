@@ -24,7 +24,7 @@ fn inherited_route_uses_claimed_provider_clock_but_provider_status_keeps_raw_dea
         assert_eq!(conn.execute("UPDATE fence_recheck SET last_claimed_at=?1,next_recheck_at=?2,claim_owner='owner',claim_generation=1 WHERE kind='provider'",rusqlite::params![deadline+1,deadline+60_000])?,1);
         let legacy = crate::block_state::legacy::BlockState::load(conn)?;
         let expected = legacy.route_state_snapshot(query as f64,query).unwrap();
-        assert!(expected.by_route["inherit/old"].cooldown_until.is_some_and(|at| at > query as f64));
+        assert!(expected.by_route[&striatum_core::RouteId::from_parts("inherit".to_owned(), "old".to_owned(), None)].cooldown_until.is_some_and(|at| at > query as f64));
         block_storage::install_migration_function(conn)?;
         conn.execute_batch(block_storage::MIGRATION)?;
         let state = BlockState::load(conn)?;
@@ -34,7 +34,7 @@ fn inherited_route_uses_claimed_provider_clock_but_provider_status_keeps_raw_dea
         let raw=crate::route_snapshot::read_provider_cooldown(conn,"inherit").unwrap();
         let snapshot=crate::route_snapshot::read_snapshot(conn,query as f64,query).unwrap();
         assert_eq!(snapshot,expected);
-        assert!(striatum_core::route_state_store::route_cooled(raw.as_ref(),&snapshot,"inherit/old","inherit/old",query as f64));
+        assert!(striatum_core::route_state_store::route_cooled(raw.as_ref(),&snapshot,striatum_core::RouteId::from_parts("inherit", "old", None),query as f64));
         conn.execute("INSERT INTO model_facts(route_key,capacity_key,provider_id,model_id,scores_json,confidence,updated_at) VALUES ('inherit/new','inherit/new','inherit','new','{}','curated',?1)",[now])?;
         assert_eq!(conn.query_row("SELECT cooldown_until,quota_exhausted_until,wall_class FROM model_route_state WHERE route_key='inherit/new'",[],|row| Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<String>>(2)?)))?,(None,None,None));
         let state = BlockState::load(conn)?;
@@ -65,7 +65,7 @@ fn quarantined_provider_future_deadline_does_not_survive_in_status() {
         assert!(legacy.provider_cooldown("quarantined").unwrap().unwrap().cooldown_until.is_some_and(|at| at > now as f64));
         let before=legacy.provider_cooldown("quarantined").unwrap();
         let before_snapshot=legacy.route_state_snapshot(now as f64,now).unwrap();
-        assert!(striatum_core::route_state_store::route_cooled(before.as_ref(),&before_snapshot,"quarantined/model","quarantined/model",now as f64));
+        assert!(striatum_core::route_state_store::route_cooled(before.as_ref(),&before_snapshot,striatum_core::RouteId::from_parts("quarantined", "model", None),now as f64));
         block_storage::install_migration_function(conn)?;
         conn.execute_batch(block_storage::MIGRATION)?;
         let state = BlockState::load(conn)?;
@@ -73,7 +73,7 @@ fn quarantined_provider_future_deadline_does_not_survive_in_status() {
         assert_eq!(status.cooldown_until,None);
         assert_eq!(status.quota_exhausted_until,None);
         let after_snapshot=state.route_state_snapshot(now as f64,now).unwrap();
-        assert!(!striatum_core::route_state_store::route_cooled(Some(&status),&after_snapshot,"quarantined/model","quarantined/model",now as f64));
+        assert!(!striatum_core::route_state_store::route_cooled(Some(&status),&after_snapshot,striatum_core::RouteId::from_parts("quarantined", "model", None),now as f64));
         assert_eq!(crate::route_snapshot::read_provider_cooldown(conn,"quarantined").unwrap(),Some(status));
         assert!(state.blocks(now).unwrap().blocks.is_empty());
         assert!(!state.block_rows().any(|row| row.block.kind == "route"));

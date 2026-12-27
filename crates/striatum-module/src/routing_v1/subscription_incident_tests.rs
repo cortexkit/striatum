@@ -404,12 +404,17 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
             target_agent: WORKER.into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 85.0, eq: 0.0 },
-            available_models: [MODEL.into()].into_iter().collect(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(MODEL)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             facts: vec![model_fact(false)],
             runtime_snapshot: Some(ModelRouteStateSnapshot {
                 now: fixture["now_ms"].as_f64().unwrap(),
                 by_capacity: HashMap::from([(
-                    MODEL.into(),
+                    striatum_core::CapacityId::from_parts("anthropic", "claude-opus-5-5")
+                        .to_owned_id(),
                     RouteRuntimeState {
                         subscription_pool: Some(Arc::new(pool)),
                         ..Default::default()
@@ -418,6 +423,7 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
                 ..Default::default()
             }),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|_| false)),
@@ -428,7 +434,7 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
         };
         let refusal = select_model_route(input).unwrap_err();
         assert_eq!(refusal.rejected.len(), 1);
-        assert_eq!(refusal.rejected[0].route_key, MODEL);
+        assert_eq!(refusal.rejected[0].route_id.legacy_route_key(), MODEL);
         assert_eq!(refusal.rejected[0].reason, "subscription_reserve");
         let detail: Value =
             serde_json::from_str(refusal.rejected[0].detail.as_deref().unwrap()).unwrap();

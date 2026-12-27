@@ -310,11 +310,11 @@ fn a_new_variant_row_inherits_its_models_canonical_id() {
     high.scores.eq = 1530.0;
     store.upsert_fact(&high, FactSource::Override).unwrap();
     let mut routes = store
-        .canonical_ids_by_route_key()
+        .canonical_ids_by_route()
         .unwrap()
         .into_iter()
         .filter(|(_, canonical_id)| canonical_id == MUSE)
-        .map(|(route_key, _)| route_key)
+        .map(|(route, _)| route.legacy_route_key())
         .collect::<Vec<_>>();
     routes.sort();
     assert_eq!(
@@ -326,6 +326,50 @@ fn a_new_variant_row_inherits_its_models_canonical_id() {
             "openrouter/meta/muse-spark-1.3",
         ]
     );
+}
+
+#[test]
+fn canonical_reader_attributes_equal_wire_keys_to_their_own_stored_row() {
+    use striatum_core::RouteId;
+
+    for (model, variant, other_model, other_variant) in [
+        ("team", Some("small"), "team/small", None),
+        ("team/small", None, "team", Some("small")),
+    ] {
+        let rig = Rig::new("canonical-route-parts");
+        let store = rig.open();
+        let route = RouteId::from_parts("p", model, variant);
+        store
+            .apply_fusiform_catalog_for_providers(
+                &[served(
+                    &route.capacity().legacy_capacity_key(),
+                    Some("example-id"),
+                )],
+                FusiformCatalogCursor {
+                    catalog_version: 1,
+                    resolved_at_ms: 100,
+                    trust_id: None,
+                },
+                &HashSet::from(["p".to_owned()]),
+            )
+            .unwrap();
+        if let Some(variant) = variant {
+            let mut fact = store
+                .get_fact_by_route_key(&route.capacity().legacy_capacity_key())
+                .unwrap()
+                .unwrap();
+            fact.variant = Some(variant.into());
+            store.upsert_fact(&fact, FactSource::Override).unwrap();
+        }
+        let ids = store.canonical_ids_by_route().unwrap();
+        assert_eq!(
+            ids.get(&route.to_owned_id()).map(String::as_str),
+            Some("example-id")
+        );
+        assert!(
+            !ids.contains_key(&RouteId::from_parts("p", other_model, other_variant).to_owned_id())
+        );
+    }
 }
 
 #[test]

@@ -437,7 +437,13 @@ async fn assert_placement(capture: &Capture) {
         for &(provider, model, _, _) in &placements {
             let route = format!("{provider}/{model}");
             assert!(
-                registry.runs(MODULE, &route, &route),
+                registry.runs(
+                    MODULE,
+                    striatum_core::RouteId::with_capacity(
+                        striatum_core::CapacityId::from_legacy_key(&route).unwrap(),
+                        None
+                    )
+                ),
                 "{} {} cannot run {route}",
                 capture.name,
                 capture.host

@@ -63,9 +63,13 @@ fn close(harness: &Harness, models: &str, class: RouteWallClass) {
     let mut closed = 0;
     for fact in store.get_facts().unwrap() {
         let route = striatum_core::fact_route_keys(&fact);
-        if route.route_key == models || fact.provider_id == models {
+        if route.id.legacy_route_key() == models || fact.provider_id == models {
             store
-                .update_route_state(&route.route_key, &route.capacity_key, &update)
+                .update_route_state(
+                    &route.id.legacy_route_key(),
+                    &route.id.capacity().legacy_capacity_key(),
+                    &update,
+                )
                 .unwrap();
             closed += 1;
         }

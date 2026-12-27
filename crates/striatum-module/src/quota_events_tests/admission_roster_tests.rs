@@ -160,7 +160,10 @@ async fn timestamps_agree_in_overlay_roster_and_reading_log() {
         assert_eq!(
             overlay
                 .by_capacity
-                .get("anthropic/synthetic-model")
+                .get(&striatum_core::CapacityId::from_parts(
+                    "anthropic".to_owned(),
+                    "synthetic-model".to_owned()
+                ))
                 .and_then(|state| state.quota_exhausted_until),
             expected_wall,
             "overlay: {timestamp:?}"
@@ -279,7 +282,10 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
     ingest_snapshot(&live, at, std::slice::from_ref(&busy), false).await;
     assert_eq!(live.cache.lock().unwrap().windows.len(), 3);
     assert_eq!(
-        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+        live_selection_overlay(&live, at).by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "synthetic-model".to_owned()
+        )]
             .quota_exhausted_until,
         None
     );
@@ -290,7 +296,10 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
         .iter()
         .all(|row| row.tombstoned_at.is_none()));
     assert_eq!(
-        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+        live_selection_overlay(&live, at).by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "synthetic-model".to_owned()
+        )]
             .quota_exhausted_until,
         None
     );
@@ -307,7 +316,10 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
     assert_eq!(removed.tombstoned_at, Some(at));
     assert_eq!(live.cache.lock().unwrap().windows.len(), 1);
     assert_eq!(
-        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+        live_selection_overlay(&live, at).by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "synthetic-model".to_owned()
+        )]
             .quota_exhausted_until,
         Some(reset as f64)
     );
@@ -317,7 +329,11 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
     ingest_snapshot(&fresh, at, &[busy], true).await;
     let expected = live_selection_overlay(&fresh, at);
     assert_eq!(
-        expected.by_capacity["anthropic/synthetic-model"].quota_exhausted_until,
+        expected.by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "synthetic-model".to_owned()
+        )]
+            .quota_exhausted_until,
         Some(reset as f64)
     );
     assert_eq!(live_selection_overlay(&live, at), expected);

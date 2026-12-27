@@ -244,7 +244,13 @@ async fn assert_placement(capture: &Capture) {
         for model in [GEMINI].into_iter().chain(capture.aliases.iter().copied()) {
             let route = format!("google/{model}");
             assert!(
-                registry.runs(MODULE, &route, &route),
+                registry.runs(
+                    MODULE,
+                    striatum_core::RouteId::with_capacity(
+                        striatum_core::CapacityId::from_legacy_key(&route).unwrap(),
+                        None
+                    )
+                ),
                 "{}: {HOST} cannot run {route}",
                 capture.name
             );

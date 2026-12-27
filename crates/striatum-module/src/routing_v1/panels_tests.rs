@@ -16,6 +16,102 @@ use super::conformance_tests::{
 #[path = "panels_tests/tests.rs"]
 mod shortfall_diagnostics;
 
+pub(super) fn in_memory_fact(
+    provider: &str,
+    model: &str,
+    variant: Option<&str>,
+) -> striatum_core::ModelFact {
+    let mut template = fixture::catalog().models.remove(0);
+    template.provider = provider.into();
+    template.model = model.into();
+    template.tool_calls = true;
+    let mut fact = super::conformance_tests::catalog_fact(&template, 0);
+    fact.variant = variant.map(str::to_owned);
+    fact.family = Some(model.into());
+    fact.context_window = Some(200_000.0);
+    fact.max_output_tokens = Some(32_000);
+    fact
+}
+
+pub(super) fn in_memory_panel_harness() -> Arc<Harness> {
+    let h = Harness::new("in-memory-panel");
+    let mut catalog = fixture::catalog();
+    catalog.models.clear();
+    catalog.accounts.clear();
+    catalog.runners.truncate(1);
+    let runner = &mut catalog.runners[0];
+    runner.route_keys.clear();
+    runner.harnesses = None;
+    runner.default_harness = None;
+    runner.starts_sessions = true;
+    install_catalog(&h, &catalog);
+    super::conformance_tests::publish_runner_serves(
+        &mut h.credentials().lock().unwrap(),
+        &catalog.runners[0].module,
+        &json!({"generation":"in-memory-panel","entries":[
+            {"provider":"p","models":["team", "team/small", "team:small"],"login":"none"}
+        ]}),
+    );
+    h.edit_config(|c| {
+        c["panels"]["audit"] = json!({"top_k":2,"by":"iq","extra":0,"floor":0});
+        c["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal"});
+        c["providers"]["p"]["pin_only"] = json!(false);
+    });
+    h
+}
+
+pub(super) fn mixed_login_panel_harness() -> Arc<Harness> {
+    let h = Harness::new("mixed-login-panel");
+    let mut catalog = fixture::catalog();
+    let mut base = catalog.models[0].clone();
+    base.provider = "p".into();
+    base.model = "team".into();
+    base.priced_per_token = true;
+    let mut path = base.clone();
+    path.model = "team/small".into();
+    catalog.models = vec![base, path];
+    catalog.accounts.truncate(1);
+    let key = &mut catalog.accounts[0];
+    key.provider = "p".into();
+    key.account_id = "panel-account".into();
+    key.credential_id = "panel-key".into();
+    key.method = "apikey".into();
+    key.serves = vec!["p".into()];
+    catalog.runners.truncate(2);
+    for (runner, (module, route)) in catalog
+        .runners
+        .iter_mut()
+        .zip([("panel-keyed", "p/team"), ("panel-keyless", "p/team/small")])
+    {
+        runner.module = module.into();
+        runner.route_keys = vec![route.into()];
+        runner.harnesses = None;
+        runner.default_harness = None;
+        runner.starts_sessions = true;
+    }
+    install_catalog(&h, &catalog);
+    let credentials = h.credentials();
+    credentials
+        .lock()
+        .unwrap()
+        .runner_declarations
+        .get_mut("panel-keyed")
+        .unwrap()
+        .follows_account_choice = true;
+    h.publish_runner_serves(
+        "panel-keyless",
+        &json!({"generation":"keyless-panel","entries":[
+            {"provider":"p","models":["team/small"],"login":"none"}
+        ]}),
+    );
+    h.edit_config(|c| {
+        c["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+        c["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal"});
+        c["providers"]["p"]["pin_only"] = json!(false);
+    });
+    h
+}
+
 async fn configured() -> (Arc<Harness>, Route, Value) {
     let h = Harness::new("public-panels");
     let mut catalog = fixture::catalog();

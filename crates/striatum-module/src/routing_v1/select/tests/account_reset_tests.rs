@@ -23,7 +23,7 @@ async fn recovery_fixture(accounts: &[&str]) -> (std::sync::Arc<Harness>, Route)
         config["consumers"][fixture::SUMMARY]["below_bar"] = json!("refuse");
     });
     for mut fact in harness.store().get_facts().unwrap() {
-        fact.scores.elo = if fact_to_route(&fact).route_key == ACCOUNT_ROUTE {
+        fact.scores.elo = if fact_route_key(&fact) == ACCOUNT_ROUTE {
             2000.0
         } else {
             400.0

@@ -199,12 +199,13 @@ fn catalog_grade_admits_only_the_regraded_former_seed_after_upgrade() {
     assert_eq!(graded.context_window, Some(96_000.0));
 
     let picked = select_model_route(route_input(vec![graded, ungraded.clone()])).unwrap();
-    assert_eq!(picked.route_key, GRADED);
+    assert_eq!(picked.route_id.legacy_route_key(), GRADED);
     assert!(
         picked
             .rejected
             .iter()
-            .any(|r| r.route_key == UNGRADED && r.reason == "unscored_awaiting_placement"),
+            .any(|r| r.route_id.legacy_route_key() == UNGRADED
+                && r.reason == "unscored_awaiting_placement"),
         "the catalog row without a human grade must not be admitted"
     );
     assert_eq!(ungraded.score_provenance, ScoreProvenance::Unscored);

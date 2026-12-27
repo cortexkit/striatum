@@ -55,7 +55,7 @@ pub(super) async fn decision_computer() -> (Arc<Harness>, Route, Route) {
     harness.install_facts(&facts);
     // As in the live catalog, decision models have no chat score.
     for fact in &mut facts[1..] {
-        let key = striatum_core::fact_to_route(fact).route_key;
+        let key = striatum_core::fact_route_key(fact);
         harness.store().delete_fact(&key).unwrap();
         fact.score_provenance = striatum_core::ScoreProvenance::Unscored;
         harness

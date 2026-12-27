@@ -2901,8 +2901,11 @@ mod transient_fence_tests {
         let snapshot = store.build_snapshot(1_000.0).unwrap();
         assert_eq!(
             snapshot
-                .by_route
-                .get("openai/gpt-6-astra/xhigh")
+                .route_state(striatum_core::RouteId::from_parts(
+                    "openai",
+                    "gpt-6-astra",
+                    Some("xhigh")
+                ))
                 .and_then(|state| state.failure_backoff_until),
             None
         );

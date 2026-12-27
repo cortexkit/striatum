@@ -366,9 +366,9 @@ fn a_login_serves_a_listed_model(
         providers: facts.iter().collect(),
     };
     facts.iter().any(|fact| {
-        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
-        runner.has_keyless_model(&capacity)
-            || (runner.reaches_picker_model(&capacity)
+        let capacity = *fact.route_id().capacity();
+        runner.has_keyless_model(capacity)
+            || (runner.reaches_picker_model(capacity)
                 && accounts
                     .reachable_credentials(runner, fact)
                     .iter()
@@ -430,7 +430,7 @@ pub(crate) fn page_models(
             if let (Some(provider), Some(model)) =
                 (model["provider"].as_str(), model["model"].as_str())
             {
-                models.insert(format!("{provider}/{model}"));
+                models.insert(striatum_core::make_capacity_key(provider, model));
             }
         }
     }
@@ -472,8 +472,8 @@ fn picker_models(
         if !pickable_fact(fact, false) {
             continue;
         }
-        let capacity = format!("{provider}/{model}");
-        let keyless = runner.has_keyless_model(&capacity);
+        let capacity = striatum_core::CapacityId::from_parts(provider, model);
+        let keyless = runner.has_keyless_model(capacity);
         let reachable_credentials = if keyless {
             Vec::new()
         } else {
@@ -518,11 +518,11 @@ fn picker_models(
         };
         let allowed = |variant: Option<&str>, pinned: bool| match mode {
             PickerMode::List => {
-                let route = striatum_core::make_route_key(provider, model, variant);
-                config.route_allowed_with_default("head", &route, pinned, cost)
-                    && registry.runs(module, &route, &capacity)
+                let route = striatum_core::RouteId::with_capacity(capacity, variant);
+                config.route_allowed_with_default("head", &route.legacy_route_key(), pinned, cost)
+                    && registry.runs(module, route)
             }
-            PickerMode::FindSettingsExclusion => runner.reaches_picker_model(&capacity),
+            PickerMode::FindSettingsExclusion => runner.reaches_picker_model(capacity),
         };
         let published = variant_policy::published(reasoning, &aliases, provider, model);
         let mut variants = supported_variants(published, &rows);

@@ -3,26 +3,45 @@ use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
 #[test]
-fn reserve_sources_skip_ambiguous_capacity_keys() {
+fn reserve_cause_uses_the_right_capacity_when_model_and_effort_print_alike() {
+    use striatum_core::subscription::{QuotaAccount, SubscriptionPlan, SubscriptionPool};
     let mut variant = crate::tests::fact("example", "multi");
     variant.variant = Some("fast".into());
     let slash_model = crate::tests::fact("example", "multi/fast");
-    let mut unambiguous = crate::tests::fact("example", "single");
-    unambiguous.variant = Some("fast".into());
-    let facts = [variant.clone(), slash_model, variant, unambiguous];
-    let sources = super::choose::reserve_sources(
-        &facts,
-        [
-            "example/multi/fast",
-            "example/single/fast",
-            "example/missing",
-        ]
-        .into_iter(),
-    );
-    assert!(matches!(sources.get("example/multi/fast"), Some(None)));
-    let source = sources["example/single/fast"].unwrap();
-    assert_eq!(source.model_id, "single");
-    assert!(!sources.contains_key("example/missing"));
+    let single = crate::tests::fact("example", "single");
+    let missing = crate::tests::fact("example", "missing");
+    let pool = std::sync::Arc::new(SubscriptionPool {
+        provider: "example".into(),
+        keep_free_percent: 15.0,
+        plans: vec![SubscriptionPlan {
+            tier: None,
+            plan: None,
+            measured: None,
+            fee_usd: 10.0,
+            accounts: vec![QuotaAccount {
+                weekly_used: 95.0,
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    });
+    for (held, other) in [(&variant, &slash_model), (&slash_model, &variant)] {
+        let mut snapshot = super::ModelRouteStateSnapshot::default();
+        for fact in [held, &single] {
+            snapshot
+                .by_capacity
+                .entry(fact.route_id().capacity().to_owned_id())
+                .or_default()
+                .subscription_pool = Some(pool.clone());
+        }
+        let reason = |fact: &striatum_core::ModelFact| {
+            super::choose::reserve_cause(&snapshot, fact.route_id(), Some("example"))
+        };
+        assert_eq!(reason(held).unwrap().code, "quota_reserved");
+        assert_eq!(reason(&single).unwrap().code, "quota_reserved");
+        assert!(reason(other).is_none());
+        assert!(reason(&missing).is_none());
+    }
 }
 
 use super::super::conformance_tests::reserved;

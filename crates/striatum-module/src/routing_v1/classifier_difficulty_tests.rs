@@ -2,7 +2,7 @@
 //! estimate, and never the choice of its model.
 
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
-use striatum_core::{fact_route_key, ModelFact, UsageObservation};
+use striatum_core::{RouteId, UsageObservation};
 
 use super::*;
 use crate::routing_v1::select::profiles_from;
@@ -82,7 +82,7 @@ fn profile(tokens: TokenVector) -> TaskProfile {
 }
 
 /// Finished tasks used mostly input below difficulty 10 and mostly output above.
-fn varied(_: &str, iq: f64, facts: &[ModelFact]) -> TaskProfileLookup {
+fn varied(_: &str, iq: f64, routes: &[RouteId<&str>]) -> TaskProfileLookup {
     let tokens = if iq < 10.0 {
         TokenVector {
             fresh_input: 1_000_000.0,
@@ -95,9 +95,9 @@ fn varied(_: &str, iq: f64, facts: &[ModelFact]) -> TaskProfileLookup {
         }
     };
     TaskProfileLookup {
-        profiles: facts
+        profiles: routes
             .iter()
-            .map(|fact| (fact_route_key(fact), profile(tokens)))
+            .map(|route| (route.to_owned_id(), profile(tokens)))
             .collect(),
         providers_without_cache_write_reports: Default::default(),
     }
@@ -211,8 +211,9 @@ async fn an_estimate_reads_finished_tasks_of_the_difficulty_asked_for() {
     };
     let estimates = async |iqs: &[u8]| {
         let snapshot = snapshot();
-        let lookup =
-            move |task: &str, iq, facts: &[ModelFact]| profiles_from(&snapshot, task, iq, facts);
+        let lookup = move |task: &str, iq, routes: &[RouteId<&str>]| {
+            profiles_from(&snapshot, task, iq, routes)
+        };
         let mut tokens = Vec::new();
         for iq in iqs {
             let params = request(json!({"iq": iq}));
@@ -253,7 +254,7 @@ async fn an_estimate_reads_finished_tasks_of_the_difficulty_asked_for() {
     // The preview of the same request prices it by the same tasks.
     let snapshot = snapshot();
     let lookup =
-        move |task: &str, iq, facts: &[ModelFact]| profiles_from(&snapshot, task, iq, facts);
+        move |task: &str, iq, routes: &[RouteId<&str>]| profiles_from(&snapshot, task, iq, routes);
     let operator = harness.bind(json!({"kind": "direct"}), None).await;
     let preview = operator
         .what_if_with_profiles(&json!({"consumer": CONSUMER, "iqs": [0, 45]}), &lookup)

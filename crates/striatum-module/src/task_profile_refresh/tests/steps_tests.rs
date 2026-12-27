@@ -116,7 +116,10 @@ async fn a_model_from_a_new_catalog_gets_its_figures_before_the_next_hourly_read
     let sol = crate::tests::fact("openai", "gpt-6-sol");
     let luna = crate::tests::fact("openai", "gpt-6-luna");
     let shortlist = [sol.clone(), luna];
-    assert_eq!(cache.snapshot().lookup("mason", 75.0, &[sol]).len(), 1);
+    assert_eq!(
+        cache.snapshot().lookup_facts("mason", 75.0, &[sol]).len(),
+        1
+    );
 
     apply_catalog(
         &rig,
@@ -127,7 +130,11 @@ async fn a_model_from_a_new_catalog_gets_its_figures_before_the_next_hourly_read
         }),
     );
     let priced = after(Duration::from_secs(10), || {
-        cache.snapshot().lookup("mason", 75.0, &shortlist).len() == 2
+        cache
+            .snapshot()
+            .lookup_facts("mason", 75.0, &shortlist)
+            .len()
+            == 2
     })
     .await;
     refresh.abort();
@@ -200,7 +207,10 @@ async fn only_a_change_that_profiles_depend_on_publishes_them_again() {
     );
     let borrowed = after(Duration::from_secs(10), || {
         let shortlist = std::slice::from_ref(&borrower);
-        !cache.snapshot().lookup("mason", 75.0, shortlist).is_empty()
+        !cache
+            .snapshot()
+            .lookup_facts("mason", 75.0, shortlist)
+            .is_empty()
     });
     assert!(
         borrowed.await,

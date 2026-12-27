@@ -4,8 +4,6 @@
 //! Live selections, `route.what_if` and the task preview all decide here, so a
 //! preview cannot rank or refuse by rules of its own.
 
-use std::cell::OnceCell;
-
 use super::*;
 use crate::causes::{local_cause, selection as facts};
 
@@ -52,7 +50,7 @@ pub(super) enum Undecided {
 pub(super) enum ScoreRefusal {
     HarnessUnavailable,
     LoginConditions(account_selection::class_context::LoginConditions),
-    AccountsBlocked(Option<String>),
+    AccountsBlocked(Option<RouteId>),
     NoRoute,
 }
 
@@ -123,14 +121,13 @@ pub(super) fn checked_pin_provider<'a>(provider: &'a str, code: &str) -> Option<
     (!matches!(code, "invalid_model_pin" | "unknown_model_provider")).then_some(provider)
 }
 
-fn reserve_cause(
+pub(super) fn reserve_cause(
     snapshot: &ModelRouteStateSnapshot,
-    capacity: &str,
+    route: RouteId<&str>,
     provider: Option<&str>,
 ) -> Option<cortexkit_causes::Cause> {
     let pool = snapshot
-        .by_capacity
-        .get(capacity)?
+        .capacity_state(*route.capacity())?
         .subscription_pool
         .as_ref()?;
     // The scorer uses the same rejection code for a fully used or unread pool.
@@ -147,39 +144,12 @@ fn reserve_cause(
     facts::for_provider(&facts::QUOTA_RESERVED, provider)
 }
 
-pub(super) fn reserve_sources<'fact, 'key>(
-    facts: &'fact [ModelFact],
-    pending: impl Iterator<Item = &'key str>,
-) -> HashMap<&'key str, Option<&'fact ModelFact>> {
-    let pending: HashSet<_> = pending.collect();
-    let mut matched = HashMap::new();
-    // A model ID can itself contain a slash. Match the exact route key once
-    // per fact and omit keys that match different provider or model IDs.
-    for fact in facts {
-        let key = fact_route_key(fact);
-        let Some(&key) = pending.get(key.as_str()) else {
-            continue;
-        };
-        matched
-            .entry(key)
-            .and_modify(|prior: &mut Option<&ModelFact>| {
-                if prior.is_some_and(|prior| {
-                    prior.provider_id != fact.provider_id || prior.model_id != fact.model_id
-                }) {
-                    *prior = None;
-                }
-            })
-            .or_insert(Some(fact));
-    }
-    matched
-}
-
 /// One entry of a consumer's ladder, resolved against the catalog.
-pub(super) struct LadderStep {
-    pub route_key: String,
-    pub variant: Option<String>,
+pub(super) struct LadderStep<'a> {
+    pub entry: &'a select_policy::LadderEntry,
+    pub target: &'a select_policy::RouteTarget,
     /// The entry's routes that a runner can reach and an account can serve.
-    pub routes: HashSet<String>,
+    pub routes: RouteSet,
 }
 
 impl Selection<'_> {
@@ -254,9 +224,9 @@ impl Selection<'_> {
         &self,
         reason: PinUnavailableReason,
         provider: Option<&str>,
-        key: &str,
+        key: RouteId<&str>,
         recovery: Option<&AccountBlock>,
-        reserve: Option<(&ModelRouteStateSnapshot, &str)>,
+        reserve: Option<&ModelRouteStateSnapshot>,
         quota_wall: bool,
         pause_until: Option<u64>,
     ) -> Option<cortexkit_causes::Cause> {
@@ -271,10 +241,12 @@ impl Selection<'_> {
                 facts::for_provider(&facts::EFFORT_UNAVAILABLE, provider)
             }
             PinUnavailableReason::QuotaExhausted => {
-                if let Some(block) = recovery.or_else(|| self.account_blocks.get(key)) {
+                if let Some(block) =
+                    recovery.or_else(|| self.account_blocks.get(&key as &dyn RouteLookup))
+                {
                     self.account_block_cause(block, provider)
-                } else if let Some((snapshot, capacity)) = reserve {
-                    reserve_cause(snapshot, capacity, provider)
+                } else if let Some(snapshot) = reserve {
+                    reserve_cause(snapshot, key, provider)
                 } else if quota_wall {
                     // The local quota restriction can expire at a recheck, not at a provider reset.
                     facts::quota_exhausted(provider, None, self.now as u64)
@@ -295,18 +267,15 @@ impl Selection<'_> {
         self.consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
     }
 
-    pub(super) fn ladder_step(&self, entry: &str) -> Option<LadderStep> {
-        let route = work_model_pin::parse_pin(entry, self.facts)?;
-        let operator = self.consumer_policy.operator_ladder();
-        let route_key = if operator {
-            format!("{}/{}", route.provider, route.model)
-        } else {
-            route.route_key()
-        };
+    pub(super) fn ladder_step<'a>(
+        &self,
+        entry: &'a select_policy::LadderEntry,
+    ) -> Option<LadderStep<'a>> {
+        let target = entry.prepass()?;
         Some(LadderStep {
-            routes: select_policy::routes_matching(self.available, self.facts, &route_key),
-            variant: operator.then_some(route.variant).flatten(),
-            route_key,
+            routes: select_policy::routes_matching(self.available, self.facts, target),
+            entry,
+            target,
         })
     }
 
@@ -323,12 +292,17 @@ impl Selection<'_> {
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
         let (usable, available) = (self.usable, self.available);
-        let (project_pin, continuing) = (self.project_pin, self.continuing.as_deref());
+        let (project_pin, continuing) = (self.project_pin, self.continuing.as_ref());
         let classifier = self.classifier_order.is_some();
         let mut request_pin_exempt = self.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
             || request.pin_origin == Some(PinOrigin::User)
-            || request_pin_is_keep_free_exempt(request.pin.as_deref(), consumer_policy, facts);
+            || request_pin_is_keep_free_exempt(
+                request.pin.as_deref().and_then(|pin| self.pin_parts(pin)),
+                consumer_policy,
+                facts,
+                self.ladder,
+            );
         let mut request_pin = request
             .pin
             .clone()
@@ -376,38 +350,37 @@ impl Selection<'_> {
             let mut result = None;
             let mut fallback_hold = None;
             let mut ledger_rejected = Vec::new();
-            for entry in consumer_policy.ladder.iter().flatten() {
+            for entry in self.ladder.iter().flatten() {
                 let Some(step) = self.ladder_step(entry) else {
                     continue;
                 };
-                let variant = step.variant;
-                let scored = self.score_ladder(
-                    &step.routes,
-                    consumer_policy,
-                    variant.as_deref(),
-                    Some(&step.route_key),
-                );
+                let variant = entry.variant();
+                let scored =
+                    self.score_ladder(&step.routes, consumer_policy, variant, Some(step.target));
                 if let Err(error) = &scored {
                     ledger_rejected.extend(
                         error
                             .rejected
                             .iter()
-                            .filter(|r| r.reason == "concurrency_full")
+                            .filter(|r| {
+                                r.reason == "concurrency_full"
+                                    && entry.owns_refusal(step.target, r.route_id.as_view())
+                            })
                             .cloned(),
                     );
                 }
                 if let Ok(mut selected) = scored {
                     selected.rejected.extend(ledger_rejected.clone());
-                    self.check_ladder_variant(&selected, variant.as_deref())?;
+                    self.check_ladder_variant(&selected, variant)?;
                     match self.account_check(&selected) {
                         Ok(()) => {
-                            ladder_variant = variant;
+                            ladder_variant = variant.map(str::to_owned);
                             result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
                             break;
                         }
                         Err(refusal) if refusal.code.as_str() == "account_hold" => {
                             if self.hold_ok {
-                                ladder_variant = variant;
+                                ladder_variant = variant.map(str::to_owned);
                                 result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
                                 break;
                             }
@@ -421,7 +394,8 @@ impl Selection<'_> {
                                         > refusal.detail.get("reset_at_ms").and_then(Value::as_i64)
                                 },
                             ) {
-                                fallback_hold = Some((selected, refusal, variant));
+                                fallback_hold =
+                                    Some((selected, refusal, variant.map(str::to_owned)));
                             }
                         }
                         Err(_) => {}
@@ -459,6 +433,7 @@ impl Selection<'_> {
                         usable,
                         consumer_policy,
                         facts,
+                        self.ladder,
                         |only, variant, key| {
                             let result = self.score_ladder(only, consumer_policy, variant, key);
                             if result.is_ok() {
@@ -559,7 +534,15 @@ impl Selection<'_> {
                 } else {
                     let routes = match &choice.ordered {
                         Err(select_policy::OrderFailure::Pin(refusal)) => {
-                            concurrency_rejected_routes(refusal)
+                            concurrency_rejected_routes(
+                                refusal,
+                                choice
+                                    .request_pin
+                                    .as_deref()
+                                    .or(self.project_pin)
+                                    .and_then(|pin| self.pin_parts(pin)),
+                                self.facts,
+                            )
                         }
                         _ => Vec::new(),
                     };
@@ -629,8 +612,8 @@ impl Selection<'_> {
                 let explicit = match order {
                     select_policy::OrderBasis::RequestPin => request_pin
                         .as_deref()
-                        .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
-                        .and_then(|pin| pin.variant),
+                        .and_then(|pin| self.pin_parts(pin))
+                        .and_then(|pin| pin.variant().map(str::to_owned)),
                     select_policy::OrderBasis::ProjectPin => self
                         .project_pin
                         .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
@@ -658,7 +641,14 @@ impl Selection<'_> {
                 if refusal.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
                 {
                     if let Some(provenance) = provenance {
-                        let routes = concurrency_rejected_routes(&refusal);
+                        let routes = concurrency_rejected_routes(
+                            &refusal,
+                            request_pin
+                                .as_deref()
+                                .or(self.project_pin)
+                                .and_then(|pin| self.pin_parts(pin)),
+                            self.facts,
+                        );
                         let error = self.concurrency.refusal(&routes);
                         let request = self.request;
                         if (request.pin.is_none() && request.pin_slot.is_none())
@@ -722,11 +712,10 @@ impl Selection<'_> {
         self.plans_come_first()
             && !choice.preferred
             && !selected.score.objective.subscription_covered
-            && !self.keyless_routes.contains(&selected.route_key)
-            && !self
-                .facts
-                .iter()
-                .any(|fact| fact.states_free_rates() && fact_route_key(fact) == selected.route_key)
+            && !self.keyless_routes.contains(&selected.route_id)
+            && !self.facts.iter().any(|fact| {
+                fact.states_free_rates() && fact.route_id() == selected.route_id.as_view()
+            })
             && self.has_plan_route()
     }
 
@@ -799,21 +788,15 @@ impl Selection<'_> {
         let find = || {
             let classes = self.classes.filter(|_| !self.available.is_empty())?;
             let mut conditions = account_selection::class_context::LoginConditions::default();
-            let all_marked = self.available.iter().all(|key| {
+            let all_marked = self.available.exact().all(|route| {
                 no_route
                     .rejected
                     .iter()
-                    .any(|row| row.route_key == *key && row.reason == "login_condition")
+                    .any(|row| row.route_id == *route && row.reason == "login_condition")
                     && self
                         .facts
                         .iter()
-                        .find(|fact| {
-                            striatum_core::make_route_key(
-                                &fact.provider_id,
-                                &fact.model_id,
-                                fact.variant.as_deref(),
-                            ) == *key
-                        })
+                        .find(|fact| fact.route_id() == route.as_view())
                         .and_then(|fact| {
                             classes.login_condition_detail(
                                 &fact.provider_id,
@@ -841,7 +824,11 @@ impl Selection<'_> {
     /// selected without that block. One such route is enough, and each check
     /// scores the catalog again, so stop at the first: checking every walled
     /// route cost seconds per refusal.
-    fn account_block_refused(&self, no_route: &NoRouteError, witness: &mut Option<String>) -> bool {
+    fn account_block_refused(
+        &self,
+        no_route: &NoRouteError,
+        witness: &mut Option<RouteId>,
+    ) -> bool {
         // The route whose recovery the refusal names, when what blocks it is not
         // quota, is named without checking that it would be selected.
         let named_non_quota = !matches!(
@@ -850,7 +837,7 @@ impl Selection<'_> {
         ) && no_route.earliest_reset_route.as_ref().is_some_and(|key| {
             self.account_blocks.get(key).is_some_and(|block| {
                 block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
-            }) && self.ladder_names(key)
+            }) && self.ladder_names(key.as_view())
         });
         if named_non_quota {
             #[cfg(test)]
@@ -869,24 +856,24 @@ impl Selection<'_> {
         let blocked = blocks.into_iter().map(|(key, _)| key).find(|key| {
             #[cfg(test)]
             self.count_account_block_check();
-            self.ladder_names(key) && self.available.contains(*key) && {
+            self.ladder_names(key.as_view()) && self.available.contains_exact(key.as_view()) && {
+                let only = std::iter::once(key.as_view()).collect();
                 let consumer_policy = self.consumer_policy;
-                let variant = consumer_policy
-                    .operator_ladder()
-                    .then(|| {
-                        consumer_policy.ladder.iter().flatten().find_map(|entry| {
-                            let route = work_model_pin::parse_pin(entry, self.facts)?;
-                            (format!("{}/{}", route.provider, route.model) == **key)
-                                .then_some(route.variant)
-                                .flatten()
-                        })
-                    })
-                    .flatten();
+                let matching = || {
+                    self.ladder
+                        .iter()
+                        .flatten()
+                        .filter(|entry| entry.permits_recovery(key.as_view()))
+                };
+                let entry = matching()
+                    .find(|entry| entry.variant().is_some())
+                    .or_else(|| matching().next());
+                let base = select_policy::RouteTarget::Automatic((*key).clone());
                 self.score_ladder(
-                    &HashSet::from([(*key).clone()]),
+                    &only,
                     consumer_policy,
-                    variant.as_deref(),
-                    Some(key),
+                    entry.and_then(select_policy::LadderEntry::variant),
+                    Some(entry.map_or(&base, |entry| &entry.target)),
                 )
                 .is_ok()
             }
@@ -897,12 +884,13 @@ impl Selection<'_> {
 
     /// Whether a ladder consumer lists this route. Every other consumer may use
     /// any route.
-    pub(super) fn ladder_names(&self, key: &str) -> bool {
+    pub(super) fn ladder_names(&self, route: RouteId<&str>) -> bool {
         !self.laddered()
-            || self.consumer_policy.ladder.iter().flatten().any(|entry| {
-                work_model_pin::parse_pin(entry, self.facts)
-                    .is_some_and(|route| route.route_key() == *key)
-            })
+            || self
+                .ladder
+                .iter()
+                .flatten()
+                .any(|entry| entry.permits_recovery(route))
     }
 
     #[cfg(test)]
@@ -929,10 +917,7 @@ impl Selection<'_> {
                 &conditions.detail(),
                 );
                 return self.with_cause(refusal, || {
-                    let mut providers = self
-                        .available
-                        .iter()
-                        .map(|key| crate::select::provider_of(key));
+                    let mut providers = self.available.exact().map(|key| key.capacity().provider());
                     let first = providers.next();
                     let provider = first.filter(|first| providers.all(|other| other == *first));
                     verification_cause(conditions, provider)
@@ -986,7 +971,7 @@ impl Selection<'_> {
             }
             ScoreRefusal::AccountsBlocked(key) => key.as_ref().and_then(|key| {
                 let block = self.account_blocks.get(key)?;
-                self.account_block_cause(block, Some(crate::select::provider_of(key)))
+                self.account_block_cause(block, Some(key.capacity().provider()))
             }),
             ScoreRefusal::NoRoute if no_route.reason == RouteFailureReason::ConcurrencyFull => {
                 facts::timed(
@@ -1002,39 +987,24 @@ impl Selection<'_> {
             return refusal;
         }
         let mut entries: Vec<_> = primary.into_iter().collect();
-        let reserves = OnceCell::new();
         let mut reserve_sent = false;
         // The rejected rows retain the scorer's order. Ignore unsuitable rows
         // and don't give multiple choices for the same remedy.
         for row in &no_route.rejected {
-            let Some(deadline) = no_route.adequate_blockers.get(&row.route_key) else {
+            let Some(deadline) = no_route.adequate_blockers.get(&row.route_id) else {
                 continue;
             };
-            let provider = crate::select::provider_of(&row.route_key);
+            let provider = row.route_id.capacity().provider();
             let entry = match row.reason.as_str() {
                 "subscription_reserve" if !reserve_sent => {
-                    let sources = reserves.get_or_init(|| {
-                        reserve_sources(
-                            self.facts,
-                            no_route.rejected.iter().filter_map(|row| {
-                                (row.reason == "subscription_reserve"
-                                    && no_route.adequate_blockers.contains_key(&row.route_key))
-                                .then_some(row.route_key.as_str())
-                            }),
-                        )
-                    });
-                    let entry = sources.get(row.route_key.as_str()).and_then(|fact| {
-                        let fact = (*fact)?;
-                        let capacity =
-                            striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
-                        reserve_cause(self.snapshot, &capacity, Some(&fact.provider_id))
-                    });
+                    let entry =
+                        reserve_cause(self.snapshot, row.route_id.as_view(), Some(provider));
                     reserve_sent = entry.is_some();
                     entry
                 }
                 "quota_exhausted" => self
                     .account_blocks
-                    .get(&row.route_key)
+                    .get(&row.route_id)
                     .and_then(|block| self.account_block_cause(block, Some(provider))),
                 "cooldown_active" | "backoff_active" => facts::timed(
                     &facts::MODEL_PAUSED,
@@ -1096,12 +1066,12 @@ impl Selection<'_> {
                 let fact = self
                     .facts
                     .iter()
-                    .find(|fact| fact_route_key(fact) == row.route_key)?;
-                let capacity = fact_route_keys(fact).capacity_key;
-                purchased_credit::is_withheld(self.snapshot, &capacity).then(|| {
+                    .find(|fact| fact.route_id() == row.route_id.as_view())?;
+                let capacity = *fact.route_id().capacity();
+                purchased_credit::is_withheld(self.snapshot, capacity).then(|| {
                     (
                         &fact.provider_id,
-                        purchased_credit::is_unread(self.snapshot, &capacity),
+                        purchased_credit::is_unread(self.snapshot, capacity),
                     )
                 })
             });
@@ -1120,7 +1090,7 @@ impl Selection<'_> {
             })
         } else if no_route.earliest_reset.is_none() {
             account_selection::limit_window::earliest(no_route.rejected.iter().filter_map(|row| {
-                let block = self.account_blocks.get(&row.route_key)?;
+                let block = self.account_blocks.get(&row.route_id)?;
                 block
                     .reset_at_ms
                     .is_none()

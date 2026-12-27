@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model_facts::{
-    fact_route_key, fact_route_keys, fact_to_route, BasketDimension, ModelFact, ModelMetric,
-    ModelRequirements, ModelRoute, ScoreProvenance, CLASSIFIER_SERVING_KINDS,
+    fact_to_route, BasketDimension, ModelFact, ModelMetric, ModelRequirements, ModelRoute,
+    ScoreProvenance, CLASSIFIER_SERVING_KINDS,
 };
 use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs, RequestEntry};
 use crate::route_scoring::{score_adequacy, AdequacyScore, MetricFit};
@@ -40,11 +40,16 @@ use crate::task_profile::{TaskProfile, TokenVector};
 
 mod admitted_keys;
 use admitted_keys::AdmittedKeys;
+mod runtime_state;
+pub use runtime_state::{
+    resolve_legacy_route_ids, resolve_legacy_route_states, LegacyRouteState,
+    ModelRouteStateSnapshot,
+};
 
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection
 /// never loads or recomputes task statistics.
-pub type RouteTaskProfiles = HashMap<String, TaskProfile>;
+pub type RouteTaskProfiles = HashMap<crate::RouteId, TaskProfile>;
 
 /// A route the operator's standing policy fences off. Distinct from [`REASON_EXCLUDED`]
 /// so a reader of a rejection can tell "the machine owner said never" from "this
@@ -131,20 +136,6 @@ pub struct RouteRuntimeState {
     pub latency_ema_ms: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ModelRouteStateSnapshot {
-    pub now: f64,
-    /// Keyed by routeKey for route-specific state.
-    pub by_route: HashMap<String, RouteRuntimeState>,
-    /// Keyed by capacityKey for shared provider/model state.
-    pub by_capacity: HashMap<String, RouteRuntimeState>,
-    /// Keyless routes sharing a capacity with a login-requiring sibling.
-    /// The shared account state remains available for those siblings only.
-    pub keyless_mixed_routes: HashSet<String>,
-    /// Every route that a runner serves without a login.
-    pub keyless_routes: HashSet<String>,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequiredCapabilities {
@@ -186,7 +177,7 @@ pub struct SelectModelRouteInput<'a> {
     pub target_is_head: bool,
     pub requirements: ModelRequirements,
     /// Set of available routeKeys AND/OR capacityKeys the caller is logged into.
-    pub available_models: HashSet<String>,
+    pub available_models: crate::RouteSet,
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
     /// Per-attempt exclusions supplied by the caller (a route that just failed).
@@ -195,6 +186,7 @@ pub struct SelectModelRouteInput<'a> {
     /// caller's. Union only: see [`ExclusionPolicy`]. Automatic selection passes
     /// the operator's list here; a selection that names its model passes none.
     pub operator_exclude_keys: Vec<String>,
+    pub computed_operator_exclusions: Vec<crate::RouteId>,
     pub required_capabilities: Option<RequiredCapabilities>,
     pub is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
     /// Sanity band for best-effort selection. When no route clears the adequacy
@@ -312,16 +304,32 @@ impl PricingMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RejectedRoute {
-    pub route_key: String,
+    pub route_id: crate::RouteId,
     pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// The refused credentials behind a `credential_unentitled` rejection.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub credential_ids: Vec<String>,
+}
+
+impl serde::Serialize for RejectedRoute {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut wire = serializer.serialize_struct(
+            "RejectedRoute",
+            2 + usize::from(self.detail.is_some()) + usize::from(!self.credential_ids.is_empty()),
+        )?;
+        wire.serialize_field("routeKey", &self.route_id.legacy_route_key())?;
+        wire.serialize_field("reason", &self.reason)?;
+        if let Some(detail) = &self.detail {
+            wire.serialize_field("detail", detail)?;
+        }
+        if !self.credential_ids.is_empty() {
+            wire.serialize_field("credentialIds", &self.credential_ids)?;
+        }
+        wire.end()
+    }
 }
 
 impl RejectedRoute {
@@ -395,14 +403,11 @@ pub struct CandidateQualityScore {
 
 impl CandidateQualityScore {
     pub fn from_fact(fact: &ModelFact, eligible: bool) -> Self {
+        let route = fact.route_id();
         Self {
-            model: format!("{}/{}", fact.provider_id, fact.model_id),
+            model: route.capacity().legacy_capacity_key(),
             eligible,
-            route_key: crate::model_facts::make_route_key(
-                &fact.provider_id,
-                &fact.model_id,
-                fact.variant.as_deref(),
-            ),
+            route_key: route.legacy_route_key(),
             elo: fact.scores.elo,
             eq: fact.scores.eq,
             elo_source: match fact.score_provenance {
@@ -429,27 +434,27 @@ fn candidate_quality_scores(
     let mut candidates = facts
         .iter()
         .filter(|fact| !fact.decommissioned)
-        .map(|fact| {
-            CandidateQualityScore::from_fact(fact, admitted.contains(&fact_route_key(fact)))
-        })
         .collect::<Vec<_>>();
-    candidates.sort_by(|a, b| a.route_key.cmp(&b.route_key));
+    candidates.sort_by(|a, b| {
+        crate::model_identity::compare_legacy_route_keys(&a.route_id(), &b.route_id())
+    });
     candidates
+        .into_iter()
+        .map(|fact| CandidateQualityScore::from_fact(fact, admitted.contains(fact.route_id())))
+        .collect()
 }
 
 fn admitted_keys(admitted: &[AdmittedRoute]) -> AdmittedKeys<'_> {
     admitted
         .iter()
-        .map(|entry| entry.route.route_key.as_str())
+        .map(|entry| entry.route.id().as_view())
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectedModelRoute {
     pub model: SelectedModel,
-    pub route_key: String,
-    pub capacity_key: String,
+    pub route_id: crate::RouteId,
     pub score: SelectedRouteScore,
     pub prompt_params: PromptParams,
     pub rejected: Vec<RejectedRoute>,
@@ -468,8 +473,34 @@ pub struct SelectedModelRoute {
     /// a full slot was passed over, or every adequate candidate was full and
     /// the normal winner will queue. Absent when no counts were sent or they
     /// changed nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_saturation: Option<SlotSaturation>,
+}
+
+impl serde::Serialize for SelectedModelRoute {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut wire = serializer.serialize_struct(
+            "SelectedModelRoute",
+            9 + usize::from(self.slot_saturation.is_some()),
+        )?;
+        wire.serialize_field("model", &self.model)?;
+        wire.serialize_field("routeKey", &self.route_id.legacy_route_key())?;
+        wire.serialize_field(
+            "capacityKey",
+            &self.route_id.capacity().legacy_capacity_key(),
+        )?;
+        wire.serialize_field("score", &self.score)?;
+        wire.serialize_field("promptParams", &self.prompt_params)?;
+        wire.serialize_field("rejected", &self.rejected)?;
+        wire.serialize_field("explanation", &self.explanation)?;
+        wire.serialize_field("belowFloor", &self.below_floor)?;
+        wire.serialize_field("pricedWithBasket", &self.priced_with_basket)?;
+        if let Some(saturation) = &self.slot_saturation {
+            wire.serialize_field("slotSaturation", saturation)?;
+        }
+        wire.end()
+    }
 }
 
 /// One shortlisted route priced in the selection it actually sat in.
@@ -552,10 +583,10 @@ pub struct NoRouteError {
     /// Earliest known recovery of a route that otherwise passes this request's
     /// admission and adequacy gates (millisecond epoch).
     pub earliest_reset: Option<f64>,
-    pub earliest_reset_route: Option<String>,
+    pub earliest_reset_route: Option<crate::RouteId>,
     /// Routes that clear the quality gate despite their admission fence, with
     /// the effective wall expiry when the fence is timed.
-    pub adequate_blockers: std::collections::BTreeMap<String, Option<f64>>,
+    pub adequate_blockers: BTreeMap<crate::RouteId, Option<f64>>,
     /// The scale the bars were drawn on, when `quality_at_100` is set and the
     /// refusal came after scoring.
     pub quality_scale: Option<QualityScaleRecord>,
@@ -596,9 +627,9 @@ impl NoRouteError {
                     .iter()
                     .filter_map(|route| {
                         self.adequate_blockers
-                            .get(&route.route_key)
+                            .get(&route.route_id)
                             .map(|reset| AdequateBlocker {
-                                route_key: route.route_key.clone(),
+                                route_key: route.route_id.legacy_route_key(),
                                 reset_at_ms: *reset,
                             })
                     })
@@ -653,11 +684,7 @@ impl NoRouteError {
             .map(|(label, routes)| {
                 let mut details = std::collections::BTreeSet::new();
                 for route in &routes {
-                    let provider = route
-                        .route_key
-                        .split('/')
-                        .next()
-                        .unwrap_or(&route.route_key);
+                    let provider = route.route_id.capacity().provider();
                     let mut detail = provider.to_string();
                     if let Some(raw) = &route.detail {
                         if let Some(until) = raw
@@ -665,7 +692,8 @@ impl NoRouteError {
                             .nth(1)
                             .and_then(|tail| tail.split([',', ')']).next())
                         {
-                            detail = format!("{}, until_ms={until}", route.route_key);
+                            detail =
+                                format!("{}, until_ms={until}", route.route_id.legacy_route_key());
                         }
                     }
                     details.insert(detail);
@@ -699,7 +727,7 @@ impl NoRouteError {
             .rejected
             .iter()
             .filter(|route| plan_is_unread(route))
-            .filter_map(|route| route.route_key.split('/').next())
+            .map(|route| route.route_id.capacity().provider())
             .collect();
         if plans.is_empty() {
             return;
@@ -713,6 +741,7 @@ impl NoRouteError {
 
     fn append_recovery(&self, message: &mut String) {
         if let (Some(until), Some(route)) = (self.earliest_reset, &self.earliest_reset_route) {
+            let route = route.legacy_route_key();
             if self.reason != RouteFailureReason::NoAdequateRoute || !message.ends_with('.') {
                 message.push('.');
             }
@@ -748,10 +777,6 @@ pub(crate) fn requirements_are_valid(req: &ModelRequirements) -> bool {
 
 pub(crate) fn all_zero(req: &ModelRequirements) -> bool {
     req.iq == 0.0 && req.eq == 0.0
-}
-
-fn is_route_available(route: &ModelRoute, available: &HashSet<String>) -> bool {
-    available.contains(&route.route_key) || available.contains(&route.capacity_key)
 }
 
 /// The subscription subsidy multiplier in effect for a route's fact: how much
@@ -807,11 +832,14 @@ fn wall_detail(until: f64, now: f64) -> String {
 }
 
 pub(crate) fn merged_runtime_state(
-    route: &ModelRoute,
+    route: crate::RouteId<&str>,
     snapshot: Option<&ModelRouteStateSnapshot>,
 ) -> RouteRuntimeState {
-    let by_route = snapshot.and_then(|s| s.by_route.get(&route.route_key));
-    let by_capacity = snapshot.and_then(|s| s.by_capacity.get(&route.capacity_key));
+    let Some(snapshot) = snapshot else {
+        return RouteRuntimeState::default();
+    };
+    let by_route = snapshot.route_state(route);
+    let by_capacity = snapshot.capacity_state(*route.capacity());
     let mut merged = by_capacity.cloned().unwrap_or_default();
     if let Some(route_state) = by_route {
         merged.statically_routable =
@@ -849,7 +877,10 @@ pub(crate) fn merged_runtime_state(
             merged.latency_ema_ms = route_state.latency_ema_ms;
         }
     }
-    if snapshot.is_some_and(|snapshot| snapshot.keyless_mixed_routes.contains(&route.route_key)) {
+    if snapshot
+        .keyless_mixed_routes
+        .contains(&route as &dyn crate::model_identity::RouteLookup)
+    {
         merged.clear_account_state();
     }
     merged
@@ -876,12 +907,13 @@ impl RouteRuntimeState {
 /// so nothing names a time the route recovers.
 pub fn route_wall_until(
     snapshot: &ModelRouteStateSnapshot,
-    route_key: &str,
-    capacity_key: &str,
+    route: crate::RouteId<&str>,
 ) -> Option<f64> {
-    let by_route = snapshot.by_route.get(route_key);
-    let by_capacity = snapshot.by_capacity.get(capacity_key);
-    let keyless = snapshot.keyless_mixed_routes.contains(route_key);
+    let by_route = snapshot.route_state(route);
+    let by_capacity = snapshot.capacity_state(*route.capacity());
+    let keyless = snapshot
+        .keyless_mixed_routes
+        .contains(&route as &dyn crate::model_identity::RouteLookup);
     if !keyless && by_capacity.is_some_and(|capacity| capacity.needs_purchased_credit) {
         return None;
     }
@@ -932,7 +964,7 @@ pub fn admit_routes(
     runtime_snapshot: Option<&ModelRouteStateSnapshot>,
     exclusions: ExclusionPolicy<'_>,
     required_capabilities: Option<RequiredCapabilities>,
-    available_models: &HashSet<String>,
+    available_models: &crate::RouteSet,
     requirements: &ModelRequirements,
     config: &RoutingConfig,
 ) -> AdmissionResult {
@@ -956,7 +988,7 @@ pub fn admit_routes_with_operator_group(
     exclusions: ExclusionPolicy<'_>,
     operator_group: &[String],
     required_capabilities: Option<RequiredCapabilities>,
-    available_models: &HashSet<String>,
+    available_models: &crate::RouteSet,
     requirements: &ModelRequirements,
     config: &RoutingConfig,
 ) -> AdmissionResult {
@@ -969,7 +1001,7 @@ pub fn admit_routes_with_operator_group(
         available_models,
         requirements,
         config,
-        &HashMap::new(),
+        &Default::default(),
     )
 }
 
@@ -984,10 +1016,10 @@ pub fn admit_routes_with_availability(
     exclusions: ExclusionPolicy<'_>,
     operator_group: &[String],
     required_capabilities: Option<RequiredCapabilities>,
-    available_models: &HashSet<String>,
+    available_models: &crate::RouteSet,
     requirements: &ModelRequirements,
     config: &RoutingConfig,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
 ) -> AdmissionResult {
     admit_routes_with_score_policy(
         facts,
@@ -1023,10 +1055,10 @@ pub fn admit_routes_with_score_policy(
     exclusions: ExclusionPolicy<'_>,
     operator_group: &[String],
     required_capabilities: Option<RequiredCapabilities>,
-    available_models: &HashSet<String>,
+    available_models: &crate::RouteSet,
     requirements: &ModelRequirements,
     config: &RoutingConfig,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     allow_unscored_decisions: bool,
 ) -> AdmissionResult {
     let HardAdmission {
@@ -1076,9 +1108,9 @@ pub(crate) fn admit_without_demand(
     exclusions: ExclusionPolicy<'_>,
     operator_group: &[String],
     required_capabilities: Option<RequiredCapabilities>,
-    available_models: &HashSet<String>,
+    available_models: &crate::RouteSet,
     config: &RoutingConfig,
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     allow_unscored_decisions: bool,
 ) -> HardAdmission {
     let now = runtime_snapshot.map(|s| s.now).unwrap_or_else(now_millis);
@@ -1092,12 +1124,13 @@ pub(crate) fn admit_without_demand(
             continue;
         }
         let route = fact_to_route(fact);
+        let id = route.id().as_view();
         // Operator withdrawal is a hard wall, before scores or availability:
         // neither a high grade nor an explicit pin can make it routable.
         if fact.decommissioned {
             rejected.push(RejectedRoute {
                 detail: None,
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: "decommissioned".into(),
                 credential_ids: Vec::new(),
             });
@@ -1107,9 +1140,9 @@ pub(crate) fn admit_without_demand(
             rejected.push(RejectedRoute {
                 detail: Some(format!(
                     "{} is marked deprecated upstream; the provider no longer serves it",
-                    route.route_key
+                    id.legacy_route_key()
                 )),
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: REASON_DEPRECATED_UPSTREAM.to_string(),
                 credential_ids: Vec::new(),
             });
@@ -1121,17 +1154,12 @@ pub(crate) fn admit_without_demand(
             crate::model_facts::llm_classification_rejection(fact, allow_unscored_decisions)
                 .or_else(|| {
                     availability_rejections
-                        .get(&route.route_key)
-                        .or_else(|| availability_rejections.get(&route.capacity_key))
-                        .filter(|reason| {
-                            reason.starts_with("not_chat_model:")
-                                || reason.starts_with("not_chat_kind:")
-                        })
-                        .cloned()
+                        .chat_classification(id)
+                        .map(str::to_owned)
                 })
         {
             rejected.push(RejectedRoute {
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason,
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1140,7 +1168,7 @@ pub(crate) fn admit_without_demand(
         }
         if unscored_requires_placement(fact, allow_unscored_decisions) {
             rejected.push(RejectedRoute {
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: "unscored_awaiting_placement".to_string(),
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1151,7 +1179,7 @@ pub(crate) fn admit_without_demand(
         // picked must not raise the bar for the models that can.
         if fact.named_only && !config.admit_named_only {
             rejected.push(RejectedRoute {
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: REASON_EXCLUDED_BY_OPERATOR.to_string(),
                 detail: Some(NAMED_ONLY_DETAIL.into()),
                 credential_ids: Vec::new(),
@@ -1161,9 +1189,9 @@ pub(crate) fn admit_without_demand(
         // Exclusion is checked BEFORE availability so an operator-fenced route
         // reports the fence as its reason. The fence also filters the caller's
         // available-model set upstream, and "not_available" there would hide why.
-        if let Some(source) = exclusion_specs.source_for(&route.route_key, &route.capacity_key) {
+        if let Some(source) = exclusion_specs.source_for(id) {
             rejected.push(RejectedRoute {
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: match source {
                     ExclusionSource::Operator => REASON_EXCLUDED_BY_OPERATOR.to_string(),
                     ExclusionSource::Caller => REASON_EXCLUDED.to_string(),
@@ -1173,9 +1201,9 @@ pub(crate) fn admit_without_demand(
             });
             continue;
         }
-        let runtime = merged_runtime_state(&route, runtime_snapshot);
-        let unavailable = availability_rejections.contains_key(&route.route_key)
-            || !is_route_available(&route, available_models);
+        let runtime = merged_runtime_state(route.id().as_view(), runtime_snapshot);
+        let availability_reason = availability_rejections.exact_reason(id);
+        let unavailable = availability_reason.is_some() || !available_models.contains(id);
         let capability_rejection = capability_rejection_reason(fact, required_capabilities);
         // Preserve availability's rejection precedence, while computing quality
         // against every statically routable model, even when its accounts cannot send.
@@ -1188,9 +1216,9 @@ pub(crate) fn admit_without_demand(
                 detail: if refusal.is_some() {
                     None
                 } else {
-                    availability_rejections.get(&route.route_key).cloned()
+                    availability_reason.map(str::to_owned)
                 },
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: refusal
                     .map_or(REASON_NOT_AVAILABLE, |mark| mark.reason)
                     .to_string(),
@@ -1200,7 +1228,7 @@ pub(crate) fn admit_without_demand(
         }
         if let Some(reason) = capability_rejection {
             rejected.push(RejectedRoute {
-                route_key: route.route_key,
+                route_id: id.to_owned_id(),
                 reason: reason.to_string(),
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1212,7 +1240,7 @@ pub(crate) fn admit_without_demand(
 
     let mut admitted = Vec::new();
     for (_, route) in static_candidates {
-        let runtime = merged_runtime_state(&route, runtime_snapshot);
+        let runtime = merged_runtime_state(route.id().as_view(), runtime_snapshot);
         match wall_rejection(&route, &runtime, now) {
             Some(wall) => rejected.push(wall),
             None => admitted.push((route, runtime)),
@@ -1237,7 +1265,7 @@ pub(crate) fn wall_rejection(
     // to the credential's vault listing can lift it, so it is checked first.
     if let Some(mark) = runtime.credential_refusal.as_ref() {
         return Some(RejectedRoute {
-            route_key: route.route_key.clone(),
+            route_id: route.id().clone(),
             reason: mark.reason.to_string(),
             detail: None,
             credential_ids: mark.credential_ids.clone(),
@@ -1249,7 +1277,7 @@ pub(crate) fn wall_rejection(
     // nothing explains why the usage page still shows free capacity.
     if let Some(until) = runtime.cooldown_until.filter(|until| *until > now) {
         return Some(RejectedRoute {
-            route_key: route.route_key.clone(),
+            route_id: route.id().clone(),
             reason: "cooldown_active".to_string(),
             detail: Some(wall_detail(until, now)),
             credential_ids: Vec::new(),
@@ -1258,7 +1286,7 @@ pub(crate) fn wall_rejection(
     let quota_until = latest_deadline(runtime.quota_exhausted_until, runtime.provider_reset_until);
     if let Some(until) = quota_until.filter(|until| *until > now) {
         return Some(RejectedRoute {
-            route_key: route.route_key.clone(),
+            route_id: route.id().clone(),
             reason: "quota_exhausted".to_string(),
             detail: Some(wall_detail(until, now)),
             credential_ids: Vec::new(),
@@ -1268,7 +1296,7 @@ pub(crate) fn wall_rejection(
         .failure_backoff_until
         .is_some_and(|until| until > now)
         .then(|| RejectedRoute {
-            route_key: route.route_key.clone(),
+            route_id: route.id().clone(),
             reason: "backoff_active".to_string(),
             detail: runtime.failure_backoff_reason.clone(),
             credential_ids: Vec::new(),
@@ -1284,7 +1312,7 @@ pub(crate) fn reserve_rejection(
     let covered = subscription_route_covered(route, input.is_subscription_route.as_deref());
     (covered && !subscription_budget_available(runtime, input.target_is_head)).then(|| {
         RejectedRoute {
-            route_key: route.route_key.clone(),
+            route_id: route.id().clone(),
             reason: "subscription_reserve".into(),
             detail: runtime
                 .subscription_pool
@@ -1304,7 +1332,7 @@ pub(crate) fn paid_rejection(
 ) -> Option<RejectedRoute> {
     let covered = subscription_route_covered(route, input.is_subscription_route.as_deref());
     (config.without_paid && route_is_paid(route, covered, input.runtime_snapshot.as_ref()))
-        .then(|| after_plans(route.route_key.clone()))
+        .then(|| after_plans(route.id().clone()))
 }
 
 /// Normalized speed 0..1 over the fixed tie-break range.
@@ -1962,9 +1990,9 @@ pub(crate) fn quality_gate(
 /// needed, because a plan covers it.
 pub const REASON_AFTER_PLANS: &str = "after_plans";
 
-fn after_plans(route_key: String) -> RejectedRoute {
+fn after_plans(route_id: crate::RouteId) -> RejectedRoute {
     RejectedRoute {
-        route_key,
+        route_id,
         reason: REASON_AFTER_PLANS.into(),
         detail: Some("a plan covers this job, and paid use comes after plans".into()),
         credential_ids: Vec::new(),
@@ -1980,7 +2008,7 @@ pub(crate) fn route_is_paid(
 ) -> bool {
     !covered
         && !route.fact.states_free_rates()
-        && !snapshot.is_some_and(|snapshot| snapshot.keyless_routes.contains(&route.route_key))
+        && !snapshot.is_some_and(|snapshot| snapshot.keyless_routes.contains(route.id()))
 }
 
 /// Take the pay-per-use routes out of a shortlist while a plan covers another
@@ -2022,7 +2050,8 @@ pub(crate) fn cost_basis<'v>(
     if let Some(profile) = profile {
         CostBasis::TaskProfile {
             profile,
-            omit_cache_write: providers_without_cache_write_reports.contains(&route.provider_id),
+            omit_cache_write: providers_without_cache_write_reports
+                .contains(route.id().capacity().provider()),
         }
     } else {
         CostBasis::OutputOnly
@@ -2073,7 +2102,8 @@ pub struct RouteEvaluation {
 pub struct EvaluatedRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_before_reset: Option<Box<ResetProjection>>,
-    pub route: String,
+    #[serde(rename = "route", serialize_with = "serialize_evaluated_route_id")]
+    pub route_id: crate::RouteId,
     pub billing: crate::billing::RouteBilling,
     pub fit: BTreeMap<ModelMetric, MetricFit>,
     pub adequacy: f64,
@@ -2090,11 +2120,18 @@ pub struct EvaluatedRoute {
     pub rates_per_mtok: BTreeMap<&'static str, Option<f64>>,
 }
 
+fn serialize_evaluated_route_id<S: serde::Serializer>(
+    route: &crate::RouteId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&route.legacy_route_key())
+}
+
 fn admit_and_price_shortlist(
     input: &SelectModelRouteInput<'_>,
     config: &RoutingConfig,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     profiles: &RouteTaskProfiles,
     mut evaluation: Option<&mut RouteEvaluation>,
     slots: Option<&ConcurrencySlots>,
@@ -2153,6 +2190,7 @@ fn admit_and_price_shortlist(
         input.runtime_snapshot.as_ref(),
         ExclusionPolicy {
             operator: &input.operator_exclude_keys,
+            computed_operator: &input.computed_operator_exclusions,
             caller: &input.exclude_route_keys,
         },
         operator_group,
@@ -2196,7 +2234,7 @@ fn admit_and_price_shortlist(
                 .iter()
                 .filter(|a| !a.adequacy.clears_adequacy_floor())
                 .map(|a| RejectedRoute {
-                    route_key: a.route.route_key.clone(),
+                    route_id: a.route.id().clone(),
                     reason: "below_floor".into(),
                     detail: None,
                     credential_ids: Vec::new(),
@@ -2249,16 +2287,17 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let full = concurrency.is_some_and(|c| c.is_full(&route.capacity_key))
-            || slots.is_some_and(|slots| slots.saturated(&route.capacity_key).is_some());
+        let capacity = route.id().capacity();
+        let full = concurrency.is_some_and(|c| c.is_full(capacity))
+            || slots.is_some_and(|slots| slots.saturated(capacity).is_some());
         (
             covered && !full,
             route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
         )
     });
-    let held_back: Vec<String> = held_back
+    let held_back: Vec<_> = held_back
         .into_iter()
-        .map(|idx| admissible[idx].route.route_key.clone())
+        .map(|idx| admissible[idx].route.id().clone())
         .collect();
     let QualityGate {
         shortlist,
@@ -2277,7 +2316,7 @@ fn admit_and_price_shortlist(
             .filter(|a| !a.adequacy.adequacy.is_nan())
             .max_by(|a, b| total_f64(a.adequacy.adequacy, b.adequacy.adequacy));
         let best_rejected = best_below_band.map(|a| RejectedCandidate {
-            route_key: a.route.route_key.clone(),
+            route_key: a.route.id().legacy_route_key(),
             adequacy: a.adequacy.adequacy,
         });
         let (earliest_reset, earliest_reset_route) = earliest_admissible_recovery(
@@ -2329,14 +2368,14 @@ fn admit_and_price_shortlist(
     }
 
     let use_basket = shortlist_has_task_profiles(&shortlist, |idx| {
-        profiles.contains_key(&admissible[idx].route.route_key)
+        profiles.contains_key(admissible[idx].route.id())
     });
     let degraded_by = if use_basket {
         None
     } else {
         shortlist
             .first()
-            .map(|&idx| admissible[idx].route.route_key.clone())
+            .map(|&idx| admissible[idx].route.id().legacy_route_key())
     };
     // Keep the existing output-price fallback text in selection explanations.
     let pricing_fallback = if use_basket {
@@ -2356,7 +2395,7 @@ fn admit_and_price_shortlist(
             let is_sub = covered(&a.route);
             let basis = cost_basis(
                 &a.route,
-                use_basket.then(|| &profiles[&a.route.route_key]),
+                use_basket.then(|| &profiles[a.route.id()]),
                 &input.providers_without_cache_write_reports,
             );
             let cached_read_term = if let CostBasis::TaskProfile { profile, .. } = basis {
@@ -2409,7 +2448,7 @@ fn admit_and_price_shortlist(
                             reset.window.is_some() || !reset.binding_short_windows.is_empty()
                         })
                         .cloned(),
-                    route: a.route.route_key.clone(),
+                    route_id: a.route.id().clone(),
                     billing: crate::billing::RouteBilling::from_priced_fact(
                         &a.route.fact,
                         s.objective.subscription_covered,
@@ -2466,7 +2505,7 @@ pub fn price_selection_shortlist_with_profiles(
         &input,
         config,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         profiles,
         None,
         None,
@@ -2483,7 +2522,7 @@ pub fn price_selection_shortlist_with_profiles(
             .map(|s| {
                 let admitted = &priced.admissible[s.idx];
                 PricedShortlistEntry {
-                    route_key: admitted.route.route_key.clone(),
+                    route_key: admitted.route.id().legacy_route_key(),
                     cost: s.objective.cost,
                     selection_cost: s.objective.selection_cost,
                     overqualification: s.objective.overqualification,
@@ -2522,7 +2561,7 @@ pub fn select_model_route_with_operator_group(
     slots: Option<&ConcurrencySlots>,
     operator_group: &[String],
 ) -> Result<SelectedModelRoute, NoRouteError> {
-    select_model_route_with_availability(input, config, slots, operator_group, &HashMap::new())
+    select_model_route_with_availability(input, config, slots, operator_group, &Default::default())
 }
 
 /// Select with per-route availability refusals while preserving the ordinary
@@ -2533,7 +2572,7 @@ pub fn select_model_route_with_availability(
     config: &RoutingConfig,
     slots: Option<&ConcurrencySlots>,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
 ) -> Result<SelectedModelRoute, NoRouteError> {
     select_model_route_with_profiles(
         input,
@@ -2555,7 +2594,7 @@ pub fn select_model_route_with_profiles(
     config: &RoutingConfig,
     slots: Option<&ConcurrencySlots>,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     profiles: &RouteTaskProfiles,
 ) -> Result<SelectedModelRoute, NoRouteError> {
     evaluate_model_route_with_profiles(
@@ -2575,7 +2614,7 @@ pub fn evaluate_model_route_with_profiles(
     config: &RoutingConfig,
     slots: Option<&ConcurrencySlots>,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     profiles: &RouteTaskProfiles,
     evaluation: Option<&mut RouteEvaluation>,
 ) -> Result<SelectedModelRoute, NoRouteError> {
@@ -2598,7 +2637,7 @@ pub fn evaluate_model_route_with_concurrency(
     config: &RoutingConfig,
     slots: Option<&ConcurrencySlots>,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
+    availability_rejections: &crate::AvailabilityRejections,
     profiles: &RouteTaskProfiles,
     evaluation: Option<&mut RouteEvaluation>,
     concurrency: Option<&crate::concurrency_availability::ConcurrencyAvailability>,
@@ -2652,9 +2691,9 @@ pub fn evaluate_model_route_with_concurrency(
         let without_winner = &candidates[without_term];
         format!(
             "overqualification guard: kept {} (adequacy {:.2}); the term would have picked {}, which fits the demand less well (adequacy {:.2})",
-            without_winner.route.route_key,
+            without_winner.route.id().legacy_route_key(),
             without_winner.adequacy,
-            with_winner.route.route_key,
+            with_winner.route.id().legacy_route_key(),
             with_winner.adequacy,
         )
     });
@@ -2666,11 +2705,11 @@ pub fn evaluate_model_route_with_concurrency(
         .collect();
 
     if let Some(concurrency) = concurrency {
-        let full = |s: &Scored| concurrency.is_full(&admissible[s.idx].route.capacity_key);
-        let removed: Vec<String> = scored
+        let full = |s: &Scored| concurrency.is_full(admissible[s.idx].route.id().capacity());
+        let removed: Vec<_> = scored
             .iter()
             .filter(|s| full(s))
-            .map(|s| admissible[s.idx].route.route_key.clone())
+            .map(|s| admissible[s.idx].route.id().clone())
             .collect();
         let mut refusal = concurrency.refusal(&removed);
         scored.retain(|s| !full(s));
@@ -2688,21 +2727,20 @@ pub fn evaluate_model_route_with_concurrency(
 
     // Saturation only chooses among the ordered shortlist, so it can pass over a
     // full route but never admit one the quality gate left out.
-    let ordered: Vec<(&str, &str)> = scored
-        .iter()
-        .map(|s| {
-            let route = &admissible[s.idx].route;
-            (route.route_key.as_str(), route.capacity_key.as_str())
-        })
-        .collect();
-    let (winner_position, slot_saturation) = pick_unsaturated(&ordered, slots);
+    let (winner_position, slot_saturation) = slots.map_or((0, None), |slots| {
+        pick_unsaturated(
+            scored.iter().map(|s| admissible[s.idx].route.id()),
+            Some(slots),
+        )
+    });
     let winner = &scored[winner_position];
     let winner_admissible = &admissible[winner.idx];
     let fact = &winner_admissible.route.fact;
     let mut explanation: Vec<String> = Vec::new();
     explanation.push(format!(
         "route {} for agent {}",
-        winner_admissible.route.route_key, input.target_agent
+        winner_admissible.route.id().legacy_route_key(),
+        input.target_agent
     ));
     explanation.extend(winner_admissible.adequacy.explanation.iter().cloned());
     explanation.push(format!(
@@ -2729,12 +2767,12 @@ pub fn evaluate_model_route_with_concurrency(
                 .map_or(0, |profile| profile.task_count);
             explanation.push(format!(
                 "route {}: task pricing (level={level}, tasks={tasks}): {}",
-                admissible[candidate.idx].route.route_key,
+                admissible[candidate.idx].route.id().legacy_route_key(),
                 pricing.explanation_json(),
             ));
         }
         if candidate.idx != winner.idx && candidate.objective.price_unknown {
-            let route_key = &admissible[candidate.idx].route.route_key;
+            let route_key = &admissible[candidate.idx].route.id().legacy_route_key();
             explanation.push(format!(
                 "route {route_key}: price_unknown (ranked after known prices)"
             ));
@@ -2756,7 +2794,7 @@ pub fn evaluate_model_route_with_concurrency(
             .map(|route| {
                 format!(
                     "route {} rejected: backoff_active{}",
-                    route.route_key,
+                    route.route_id.legacy_route_key(),
                     route
                         .detail
                         .as_deref()
@@ -2765,10 +2803,10 @@ pub fn evaluate_model_route_with_concurrency(
                 )
             }),
     );
-    let passed_over: Vec<&str> = rejected
+    let passed_over: Vec<_> = rejected
         .iter()
         .filter(|route| route.reason == REASON_AFTER_PLANS)
-        .map(|route| route.route_key.as_str())
+        .map(|route| route.route_id.legacy_route_key())
         .collect();
     if !passed_over.is_empty() {
         explanation.push(format!(
@@ -2779,7 +2817,7 @@ pub fn evaluate_model_route_with_concurrency(
     if let Some(saturation) = &slot_saturation {
         explanation.extend(saturation.explanation_lines());
         rejected.extend(saturation.skipped.iter().map(|skipped| RejectedRoute {
-            route_key: skipped.route_key.clone(),
+            route_id: skipped.route_id.clone(),
             reason: REASON_PROVIDER_SATURATED.to_string(),
             detail: Some(skipped.slot.describe()),
             credential_ids: Vec::new(),
@@ -2788,8 +2826,7 @@ pub fn evaluate_model_route_with_concurrency(
 
     Ok(SelectedModelRoute {
         model: selected_model(fact),
-        route_key: winner_admissible.route.route_key.clone(),
-        capacity_key: winner_admissible.route.capacity_key.clone(),
+        route_id: winner_admissible.route.id().clone(),
         score: SelectedRouteScore {
             candidates: candidate_quality_scores(&input.facts, &admitted_keys(&admissible)),
             adequacy: winner_admissible.adequacy.adequacy,
@@ -2805,17 +2842,13 @@ pub fn evaluate_model_route_with_concurrency(
                 .take(4)
                 .map(|candidate| {
                     let fact = &candidate.route.fact;
-                    let model = format!("{}/{}", fact.provider_id, fact.model_id);
-                    match fact
+                    let variant = fact
                         .prompt_defaults
                         .as_ref()
                         .and_then(|defaults| defaults.variant.as_deref())
                         .or(fact.variant.as_deref())
-                        .filter(|variant| !variant.is_empty())
-                    {
-                        Some(variant) => format!("{model}:{variant}"),
-                        None => model,
-                    }
+                        .filter(|variant| !variant.is_empty());
+                    crate::RouteId::with_capacity(*fact.route_id().capacity(), variant).legacy_pin()
                 })
                 .collect(),
             pricing_mode: if use_basket {
@@ -2874,12 +2907,12 @@ fn excluded_on_purpose(reason: &str) -> bool {
 fn append_below_bar_blockers(
     message: &mut String,
     rejected: &[RejectedRoute],
-    adequate_blockers: &BTreeMap<String, Option<f64>>,
+    adequate_blockers: &BTreeMap<crate::RouteId, Option<f64>>,
 ) {
     let mut adequate = Vec::new();
     let mut other_counts = HashMap::new();
     for route in rejected {
-        if adequate_blockers.contains_key(&route.route_key) {
+        if adequate_blockers.contains_key(&route.route_id) {
             adequate.push(route);
         } else {
             *other_counts.entry(route.reason.as_str()).or_insert(0) += 1;
@@ -2909,7 +2942,7 @@ fn append_below_bar_blockers(
 }
 
 fn adequate_blocker_label(route: &RejectedRoute) -> String {
-    let label = format!("{}: {}", route.route_key, route.reason);
+    let label = format!("{}: {}", route.route_id.legacy_route_key(), route.reason);
     let Some(detail) = &route.detail else {
         return label;
     };
@@ -2946,17 +2979,17 @@ fn adequate_blockers(
     quality_scale: QualityScale,
     rejected: &[RejectedRoute],
     allow_unscored_decisions: bool,
-) -> std::collections::BTreeMap<String, Option<f64>> {
+) -> BTreeMap<crate::RouteId, Option<f64>> {
     let reasons: HashMap<_, _> = rejected
         .iter()
-        .map(|route| (route.route_key.as_str(), route.reason.as_str()))
+        .map(|route| (route.route_id.as_view(), route.reason.as_str()))
         .collect();
     input
         .facts
         .iter()
         .filter_map(|fact| {
-            let route = fact_route_keys(fact);
-            let reason = reasons.get(route.route_key.as_str())?;
+            let route = fact.route_id();
+            let reason = reasons.get(&route)?;
             if fact.decommissioned
                 || fact.is_deprecated_upstream()
                 || unscored_requires_placement(fact, allow_unscored_decisions)
@@ -2971,12 +3004,13 @@ fn adequate_blockers(
                 "quota_exhausted" | "cooldown_active" | "backoff_active"
             )
             .then(|| {
-                input.runtime_snapshot.as_ref().and_then(|snapshot| {
-                    route_wall_until(snapshot, &route.route_key, &route.capacity_key)
-                })
+                input
+                    .runtime_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| route_wall_until(snapshot, route))
             })
             .flatten();
-            Some((route.route_key, reset))
+            Some((route.to_owned_id(), reset))
         })
         .collect()
 }
@@ -2989,10 +3023,10 @@ pub fn earliest_admissible_recovery(
     input: &SelectModelRouteInput<'_>,
     config: &RoutingConfig,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
-    account_resets: &HashMap<String, f64>,
+    availability_rejections: &crate::AvailabilityRejections,
+    account_resets: &HashMap<crate::RouteId, f64>,
     allow_unscored_decisions: bool,
-) -> (Option<f64>, Option<String>) {
+) -> (Option<f64>, Option<crate::RouteId>) {
     recovery_candidates(
         input,
         config,
@@ -3005,7 +3039,7 @@ pub fn earliest_admissible_recovery(
         match candidates.earliest(|fact, quality_scale| {
             score_adequacy(fact, &input.requirements, quality_scale, config).clears_adequacy_floor()
         }) {
-            Some((reset, route)) => (Some(reset), Some(route.to_owned())),
+            Some((reset, route)) => (Some(reset), Some(route)),
             None => (None, None),
         }
     })
@@ -3022,12 +3056,16 @@ impl RecoveryCandidates {
     pub(crate) fn earliest(
         &self,
         clears: impl Fn(&ModelFact, QualityScale) -> bool,
-    ) -> Option<(f64, &str)> {
+    ) -> Option<(f64, crate::RouteId)> {
         self.routes
             .iter()
             .filter(|(_, route)| clears(&route.fact, self.quality_scale))
-            .map(|(reset, route)| (*reset, route.route_key.as_str()))
-            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+            .min_by(|a, b| {
+                a.0.total_cmp(&b.0).then_with(|| {
+                    crate::model_identity::compare_legacy_route_keys(a.1.id(), b.1.id())
+                })
+            })
+            .map(|(reset, route)| (*reset, route.id().clone()))
     }
 }
 
@@ -3035,40 +3073,44 @@ pub fn recovery_candidates(
     input: &SelectModelRouteInput<'_>,
     config: &RoutingConfig,
     operator_group: &[String],
-    availability_rejections: &HashMap<String, String>,
-    account_resets: &HashMap<String, f64>,
+    availability_rejections: &crate::AvailabilityRejections,
+    account_resets: &HashMap<crate::RouteId, f64>,
     allow_unscored_decisions: bool,
 ) -> Option<RecoveryCandidates> {
     let snapshot = input.runtime_snapshot.as_ref()?;
     let mut recovered = snapshot.clone();
-    for state in recovered
-        .by_route
-        .values_mut()
-        .chain(recovered.by_capacity.values_mut())
-    {
+    let lift_timed_walls = |state: &mut RouteRuntimeState| {
         state.cooldown_until = None;
         state.quota_exhausted_until = None;
         state.provider_reset_until = None;
         state.failure_backoff_until = None;
+    };
+    for state in recovered.by_capacity.values_mut() {
+        lift_timed_walls(state);
     }
     let mut deadlines = HashMap::new();
     for fact in &input.facts {
-        let route = fact_route_keys(fact);
-        let account_reset = account_resets
-            .get(&route.route_key)
-            .copied()
-            .filter(|reset| reset.is_finite() && *reset > snapshot.now);
-        let wall = route_wall_until(snapshot, &route.route_key, &route.capacity_key);
+        let route = fact.route_id();
+        let account_reset = (!account_resets.is_empty())
+            .then(|| {
+                account_resets
+                    .get(&route as &dyn crate::model_identity::RouteLookup)
+                    .copied()
+                    .filter(|reset| reset.is_finite() && *reset > snapshot.now)
+            })
+            .flatten();
+        let wall = route_wall_until(snapshot, route);
         if let Some(reset) = latest_deadline(wall, account_reset) {
-            deadlines.insert(route.route_key.clone(), reset);
+            deadlines.insert(route, reset);
+        }
+        if let Some(state) = recovered.route_state_mut(route) {
+            lift_timed_walls(state);
         }
         if account_reset.is_some() {
-            for state in [
-                recovered.by_route.get_mut(&route.route_key),
-                recovered.by_capacity.get_mut(&route.capacity_key),
-            ]
-            .into_iter()
-            .flatten()
+            for state in recovered
+                .route_and_capacity_states_mut(route)
+                .into_iter()
+                .flatten()
             {
                 if state
                     .credential_refusal
@@ -3088,6 +3130,7 @@ pub fn recovery_candidates(
         Some(&recovered),
         ExclusionPolicy {
             operator: &input.operator_exclude_keys,
+            computed_operator: &input.computed_operator_exclusions,
             caller: &input.exclude_route_keys,
         },
         operator_group,
@@ -3105,7 +3148,10 @@ pub fn recovery_candidates(
                 || subscription_budget_available(runtime, input.target_is_head)
         })
         .filter(|(route, _)| paid_rejection(route, input, config).is_none())
-        .filter_map(|(route, _)| deadlines.get(&route.route_key).map(|reset| (*reset, route)))
+        .filter_map(|(route, _)| {
+            let reset = *deadlines.get(&route.id().as_view())?;
+            Some((reset, route))
+        })
         .collect();
     Some(RecoveryCandidates {
         routes,
@@ -3182,8 +3228,7 @@ pub(crate) fn rank_shortlist(
         let facts: Vec<RouteOrderFacts<'_>> = candidates
             .iter()
             .map(|c| RouteOrderFacts {
-                provider_id: &c.route.provider_id,
-                route_key: &c.route.route_key,
+                route_id: c.route.id().as_view(),
                 subscription_covered: c.objective.subscription_covered,
                 quota_priced: c.objective.subscription_pricing.is_some(),
                 profile_priced: c
@@ -3266,8 +3311,7 @@ pub(crate) fn rank_shortlist(
 #[derive(Debug, Clone)]
 pub(crate) struct RouteOrderFacts<'r> {
     pub price_unknown: bool,
-    pub provider_id: &'r str,
-    pub route_key: &'r str,
+    pub route_id: crate::RouteId<&'r str>,
     pub subscription_covered: bool,
     pub quota_priced: bool,
     pub profile_priced: bool,
@@ -3287,7 +3331,7 @@ pub(crate) struct RouteOrderFacts<'r> {
 #[derive(Debug, Clone)]
 pub(crate) struct RouteOrderKey<'r> {
     pub price_unknown: bool,
-    pub route_key: &'r str,
+    pub route_id: crate::RouteId<&'r str>,
     pub uncached: bool,
     /// The cost this route is compared on: 0 inside the effectively-free
     /// bucket; above it, the pool's cost for a subscription-covered route
@@ -3324,7 +3368,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
         r.subscription_covered && !r.quota_priced && !r.profile_priced && !r.price_unknown
     }) {
         pools
-            .entry(route.provider_id)
+            .entry(route.route_id.capacity().provider())
             .and_modify(|(min, members)| {
                 *min = min.min(route.selection_cost);
                 *members += 1;
@@ -3339,7 +3383,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
                 && !route.profile_priced
                 && !route.price_unknown
             {
-                let (min, members) = pools[route.provider_id];
+                let (min, members) = pools[route.route_id.capacity().provider()];
                 (min, members >= 2)
             } else {
                 (route.selection_cost, false)
@@ -3356,7 +3400,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
                 .unwrap_or(1.0);
             RouteOrderKey {
                 price_unknown: route.price_unknown,
-                route_key: route.route_key,
+                route_id: route.route_id,
                 uncached: route.uncached,
                 // Prices in one fixed 10% band share a cost key, letting quality
                 // break the tie. Fixed bands keep rankings consistent across
@@ -3440,7 +3484,7 @@ fn compare_route_order_keys_with(
         .then(total_f64(a.metered_cost, b.metered_cost))
         .then(total_f64(b.adequacy, a.adequacy))
         .then(total_f64(b.raw_adequacy, a.raw_adequacy))
-        .then(a.route_key.cmp(b.route_key))
+        .then_with(|| crate::model_identity::compare_legacy_route_keys(&a.route_id, &b.route_id))
 }
 
 /// Ascending total order on f64 for sort keys. `-0.0` and `0.0` compare equal
@@ -3494,7 +3538,7 @@ mod task_profile_pricing_tests {
         facts
             .iter()
             .zip(profiles)
-            .map(|(fact, profile)| (fact_route_key(fact), profile))
+            .map(|(fact, profile)| (fact.route_id().to_owned_id(), profile))
             .collect()
     }
 
@@ -3503,10 +3547,11 @@ mod task_profile_pricing_tests {
             target_agent: "mason".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 75.0, eq: 20.0 },
-            available_models: facts.iter().map(fact_route_key).collect(),
+            available_models: facts.iter().map(ModelFact::route_id).collect(),
             facts,
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: Some(Box::new(move |_| subscription)),
@@ -3526,7 +3571,7 @@ mod task_profile_pricing_tests {
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
             None,
             &[],
-            &HashMap::new(),
+            &Default::default(),
             profiles,
         )
         .unwrap()
@@ -3620,7 +3665,7 @@ mod task_profile_pricing_tests {
         b.cost_per_m_tok_out = Some(90.0);
         b.scores.speed = 1000.0;
         let selected = select(input(vec![a, b], false), &HashMap::new());
-        assert_eq!(selected.route_key, "metered/thirty");
+        assert_eq!(selected.route_id.legacy_route_key(), "metered/thirty");
     }
 
     #[test]
@@ -3878,12 +3923,11 @@ mod task_profile_pricing_tests {
 
     #[test]
     fn profile_ordering_has_neither_legacy_pool_minimum_nor_free_bucket() {
-        let routes: Vec<_> = [("plan/expensive", 0.002, 1.0), ("plan/cheap", 0.001, 0.99)]
+        let routes: Vec<_> = [("expensive", 0.002, 1.0), ("cheap", 0.001, 0.99)]
             .into_iter()
-            .map(|(route_key, selection_cost, adequacy)| RouteOrderFacts {
+            .map(|(model, selection_cost, adequacy)| RouteOrderFacts {
                 price_unknown: false,
-                provider_id: "plan",
-                route_key,
+                route_id: crate::RouteId::from_parts("plan", model, None),
                 subscription_covered: true,
                 quota_priced: false,
                 profile_priced: true,
@@ -3942,7 +3986,7 @@ mod task_profile_pricing_tests {
 #[cfg(test)]
 mod abundance_tests {
     use super::*;
-    use crate::model_facts::{make_capacity_key, Confidence, ModelScores};
+    use crate::model_facts::{Confidence, ModelScores};
 
     fn fact(provider: &str, model: &str, speed: f64) -> ModelFact {
         fact_with_cost_and_elo(provider, model, speed, Some(0.0), 1_800.0)
@@ -4009,15 +4053,14 @@ mod abundance_tests {
         states: &[(&str, Option<f64>, Option<&str>)],
         options: SelectOptions<'_>,
     ) -> SelectedModelRoute {
-        let available_models = facts
-            .iter()
-            .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
-            .collect();
+        let available_models = facts.iter().map(ModelFact::route_id).collect();
         let by_capacity = states
             .iter()
             .map(|(capacity, abundance, window)| {
                 (
-                    (*capacity).to_string(),
+                    crate::CapacityId::from_legacy_key(capacity)
+                        .unwrap()
+                        .to_owned_id(),
                     RouteRuntimeState {
                         quota_abundance: *abundance,
                         quota_abundance_window: window.map(|value| value.to_string()),
@@ -4045,6 +4088,7 @@ mod abundance_tests {
                     ..Default::default()
                 }),
                 exclude_route_keys: options.exclude_route_keys,
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
 
                 required_capabilities: None,
@@ -4057,7 +4101,7 @@ mod abundance_tests {
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
             None,
             &[],
-            &HashMap::new(),
+            &Default::default(),
         )
         .expect("fixture has an admissible route")
     }
@@ -4139,7 +4183,7 @@ mod abundance_tests {
 
         for perm in permutations {
             let first = select(perm.clone(), &states);
-            assert_eq!(first.route_key, "p/r3");
+            assert_eq!(first.route_id.legacy_route_key(), "p/r3");
 
             let second = select_with(
                 perm.clone(),
@@ -4149,7 +4193,7 @@ mod abundance_tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(second.route_key, "p/r2");
+            assert_eq!(second.route_id.legacy_route_key(), "p/r2");
 
             let third = select_with(
                 perm,
@@ -4159,7 +4203,7 @@ mod abundance_tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(third.route_key, "p/r1");
+            assert_eq!(third.route_id.legacy_route_key(), "p/r1");
         }
     }
 
@@ -4177,7 +4221,8 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "scarce/fast",
+            decision.route_id.legacy_route_key(),
+            "scarce/fast",
             "equal abundance within quantum must fall through to the speed tie-break"
         );
     }
@@ -4200,7 +4245,8 @@ mod abundance_tests {
             },
         );
         assert_eq!(
-            decision.route_key, "p/adequate",
+            decision.route_id.legacy_route_key(),
+            "p/adequate",
             "unequal blended adequacy must order by adequacy regardless of abundance"
         );
     }
@@ -4220,7 +4266,7 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "p/free_scarce",
+            decision.route_id.legacy_route_key(), "p/free_scarce",
             "routes on opposite sides of effectively-free must order by cost and never reach abundance"
         );
     }
@@ -4238,7 +4284,7 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "p/fast",
+            decision.route_id.legacy_route_key(), "p/fast",
             "non-free routes must order by speed tie-break and ignore abundance; removing a_free && b_free guard reddens this"
         );
     }
@@ -4260,7 +4306,7 @@ mod abundance_tests {
             },
         );
         assert_eq!(
-            decision.route_key, "metered/model",
+            decision.route_id.legacy_route_key(), "metered/model",
             "abundant metered route must outrank scarce subscription route in free bucket; restricting step to subscription routes reddens this"
         );
     }
@@ -4275,7 +4321,8 @@ mod abundance_tests {
             &[("abundant/slow", Some(1.0020), Some("w1"))],
         );
         assert_eq!(
-            abundant_over_neutral.route_key, "abundant/slow",
+            abundant_over_neutral.route_id.legacy_route_key(),
+            "abundant/slow",
             "route with at least one quantum more abundance must be preferred over neutral"
         );
 
@@ -4284,13 +4331,15 @@ mod abundance_tests {
             &[("scarce/fast", Some(0.9980), Some("w2"))],
         );
         assert_eq!(
-            neutral_over_scarce.route_key, "neutral/slow",
+            neutral_over_scarce.route_id.legacy_route_key(),
+            "neutral/slow",
             "neutral route must never be demoted below a route at least one quantum scarcer"
         );
 
         let all_neutral = select(vec![fact("p", "fast", 100.0), fact("p", "slow", 10.0)], &[]);
         assert_eq!(
-            all_neutral.route_key, "p/fast",
+            all_neutral.route_id.legacy_route_key(),
+            "p/fast",
             "bucket where every route is neutral orders by speed tie-break"
         );
     }
@@ -4318,7 +4367,7 @@ mod abundance_tests {
         );
 
         assert_eq!(
-            decision.route_key, "cached_provider/model",
+            decision.route_id.legacy_route_key(), "cached_provider/model",
             "prompt-cache preference must partition out uncached provider even if uncached has higher abundance"
         );
         assert_eq!(
@@ -4352,7 +4401,7 @@ mod route_order_tests {
 
     fn route<'r>(
         provider_id: &'r str,
-        route_key: &'r str,
+        model_id: &'r str,
         subscription_covered: bool,
         selection_cost: f64,
         adequacy: f64,
@@ -4361,8 +4410,7 @@ mod route_order_tests {
             price_unknown: false,
             quota_priced: false,
             profile_priced: false,
-            provider_id,
-            route_key,
+            route_id: crate::RouteId::from_parts(provider_id, model_id, None),
             subscription_covered,
             selection_cost,
             uncached: false,
@@ -4374,10 +4422,12 @@ mod route_order_tests {
         }
     }
 
-    fn sorted_keys<'r>(routes: &[RouteOrderFacts<'r>], best_effort: bool) -> Vec<&'r str> {
+    fn sorted_keys(routes: &[RouteOrderFacts<'_>], best_effort: bool) -> Vec<String> {
         let mut keys = route_order_keys(routes);
         keys.sort_by(|a, b| compare_route_order_keys(a, b, best_effort));
-        keys.into_iter().map(|k| k.route_key).collect()
+        keys.into_iter()
+            .map(|k| k.route_id.legacy_route_key())
+            .collect()
     }
 
     // A and B are subscription routes on one provider; C is metered elsewhere.
@@ -4391,9 +4441,9 @@ mod route_order_tests {
     // whatever order the routes arrive in.
     #[test]
     fn same_pool_cycle_sorts_to_one_order() {
-        let a = route("plan", "plan/a", true, 0.40, 1.00);
-        let b = route("plan", "plan/b", true, 0.10, 0.90);
-        let c = route("metered", "metered/c", false, 0.20, 0.95);
+        let a = route("plan", "a", true, 0.40, 1.00);
+        let b = route("plan", "b", true, 0.10, 0.90);
+        let c = route("metered", "c", false, 0.20, 0.95);
         let arrivals = [
             vec![a.clone(), b.clone(), c.clone()],
             vec![a.clone(), c.clone(), b.clone()],
@@ -4418,9 +4468,9 @@ mod route_order_tests {
     #[test]
     fn pool_members_carry_the_pool_minimum_cost() {
         let routes = vec![
-            route("plan", "plan/strong", true, 0.40, 1.00),
-            route("plan", "plan/cheap", true, 0.10, 0.90),
-            route("metered", "metered/mid", false, 0.20, 1.00),
+            route("plan", "strong", true, 0.40, 1.00),
+            route("plan", "cheap", true, 0.10, 0.90),
+            route("metered", "mid", false, 0.20, 1.00),
         ];
         assert_eq!(sorted_keys(&routes, false)[0], "plan/strong");
     }
@@ -4483,8 +4533,8 @@ mod route_order_tests {
                         forward,
                         std::cmp::Ordering::Greater,
                         "trial {trial}: {} sorted before {} but compares after it",
-                        keys[i].route_key,
-                        keys[j].route_key
+                        keys[i].route_id.legacy_route_key(),
+                        keys[j].route_id.legacy_route_key()
                     );
                     assert_eq!(
                         forward,
@@ -4517,13 +4567,13 @@ mod availability_credential_tests {
             target_agent: "fixture-consumer".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 20.0, eq: 20.0 },
-            available_models: HashSet::new(),
+            available_models: Default::default(),
             facts,
             runtime_snapshot: Some(ModelRouteStateSnapshot {
                 now: 1_000.0,
                 by_route: HashMap::new(),
                 by_capacity: HashMap::from([(
-                    "vendor/accountless".into(),
+                    crate::CapacityId::from_parts("vendor".to_owned(), "accountless".to_owned()),
                     RouteRuntimeState {
                         credential_refusal: Some(CredentialRefusalMark {
                             reason: "no_eligible_account".into(),
@@ -4535,6 +4585,7 @@ mod availability_credential_tests {
                 ..Default::default()
             }),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: None,
@@ -4547,14 +4598,14 @@ mod availability_credential_tests {
         let accountless = result
             .rejected
             .iter()
-            .find(|route| route.route_key == "vendor/accountless")
+            .find(|route| route.route_id.legacy_route_key() == "vendor/accountless")
             .unwrap();
         assert_eq!(accountless.reason, "no_eligible_account");
         assert_eq!(accountless.credential_ids, ["credential-a"]);
         let unavailable = result
             .rejected
             .iter()
-            .find(|route| route.route_key == "vendor/unavailable")
+            .find(|route| route.route_id.legacy_route_key() == "vendor/unavailable")
             .unwrap();
         assert_eq!(unavailable.reason, "not_available");
         assert!(unavailable.credential_ids.is_empty());
