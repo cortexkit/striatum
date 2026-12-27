@@ -3,6 +3,7 @@ use crate::connection_store::StoreStageTiming;
 use crate::{dev_descriptor, RouteStateStore};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use striatum_core::route_state_store::{FactSource, RouteStateUpdate};
 
 fn rig(label: &str) -> (cortexkit_test_support::ScratchDir, SqliteRouteStateStore) {
     let scratch = cortexkit_test_support::ScratchDir::new(label);
@@ -151,6 +152,100 @@ fn prune_rechecks_selections_and_catalog_changes_after_reader_snapshot() {
     }).unwrap();
     assert!(store.get_fact_by_route_key("p/unpicked").unwrap().is_some());
     assert!(store.get_fact_by_route_key("p/old").unwrap().is_some());
+}
+
+const COLLIDING_ROUTE: &str = "p/team/small";
+
+fn seed_absent_literal_model(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO model_facts(route_key,capacity_key,provider_id,model_id,scores_json,
+             confidence,updated_at,source,fusiform_present)
+         VALUES (?1,?1,'p','team/small','{}','curated',0,'seed',0)",
+        [COLLIDING_ROUTE],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn prune_does_not_delete_a_replacement_with_the_same_spelling() {
+    let (_scratch, store) = rig("prune-replacement-identity");
+    store.store.with_conn(seed_absent_literal_model).unwrap();
+    let displaced = store
+        .get_fact_by_route_key(COLLIDING_ROUTE)
+        .unwrap()
+        .unwrap();
+    let mut replacement = displaced.clone();
+    replacement.model_id = "team".into();
+    replacement.variant = Some("small".into());
+    let [old, new] = [displaced.route_id(), replacement.route_id()];
+    assert_ne!(old, new);
+    assert_eq!(old.legacy_route_key(), new.legacy_route_key());
+
+    let now = crate::now_ms();
+    let old_until = (now + 10_000) as f64;
+    let new_until = (now + 20_000) as f64;
+    let cool = |capacity, until| {
+        store
+            .update_route_state(
+                COLLIDING_ROUTE,
+                capacity,
+                &RouteStateUpdate {
+                    cooldown_until: Some(until),
+                    observed_at_ms: Some(now),
+                    unscoped_wall: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    let saved_and_cooled = || {
+        let fact = store
+            .get_fact_by_route_key(COLLIDING_ROUTE)
+            .unwrap()
+            .map(|fact| fact.route_id().to_owned_id());
+        let snapshot = store.build_snapshot_at_for_test(now as f64, now).unwrap();
+        let cooldowns = [old, new].map(|id| {
+            snapshot
+                .route_state(id)
+                .and_then(|state| state.cooldown_until)
+        });
+        (fact, cooldowns)
+    };
+    let expected = (Some(new.to_owned_id()), [Some(old_until), Some(new_until)]);
+    cool(COLLIDING_ROUTE, old_until);
+    assert_eq!(
+        store
+            .prune_unserved_after_plan(|| {
+                store.upsert_fact(&replacement, FactSource::Seed).unwrap();
+                store
+                    .store
+                    .with_conn(|connection| {
+                        // Catalog refresh can also mark the new identity absent
+                        // before the writer starts pruning the old one.
+                        connection.execute(
+                            "UPDATE model_facts SET fusiform_present=0 WHERE route_key=?1",
+                            [COLLIDING_ROUTE],
+                        )?;
+                        let (present, source): (i64, String) = connection.query_row(
+                            "SELECT fusiform_present, source FROM model_facts WHERE route_key=?1",
+                            [COLLIDING_ROUTE],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        assert_eq!((present, source.as_str()), (0, "seed"));
+                        Ok(())
+                    })
+                    .unwrap();
+                cool("p/team", new_until);
+                assert_eq!(saved_and_cooled(), expected);
+            })
+            .unwrap(),
+        [COLLIDING_ROUTE]
+    );
+    assert_eq!(
+        saved_and_cooled(),
+        expected,
+        "the replacement fact and both typed cooldowns must survive the stale plan"
+    );
 }
 
 #[test]
@@ -490,4 +585,53 @@ fn prune_ends_route_and_failure_sources_atomically_like_the_old_schema() {
             .all(|row| !matches!(row.kind.as_str(), "route" | "failure")),
         "rediscovery cannot restore the deleted route's refusal"
     );
+}
+
+#[test]
+fn prune_retains_an_absent_fact_after_recent_or_queued_same_spelling_sibling_picks() {
+    for (label, recent, queued) in [
+        ("prune-sibling-control", false, false),
+        ("prune-recent-sibling", true, false),
+        ("prune-queued-sibling", false, true),
+    ] {
+        let (_scratch, store) = rig(label);
+        store.store.with_conn(seed_absent_literal_model).unwrap();
+        let now = crate::now_ms();
+        // A pick of the small variant of team shares the absent literal
+        // model's spelling, but its recorded provider/model pair is different.
+        let record_pick = || {
+            store
+                .store
+                .with_conn(|connection| {
+                    connection.execute(
+                        "INSERT INTO model_route_decisions(id,target_agent,requirements_json,
+                        selected_route_key,selected_provider_id,selected_model_id,selected_variant,
+                        score_json,rejected_json,anchor_version,created_at)
+                     VALUES ('sibling','mason','{}',?1,'p','team','small','{}','[]',1,?2)",
+                        params![COLLIDING_ROUTE, now - 60_000],
+                    )
+                })
+                .unwrap();
+        };
+        if recent {
+            record_pick();
+        }
+        assert_eq!(
+            store
+                .prune_unserved_after_plan(|| {
+                    if queued {
+                        record_pick();
+                    }
+                })
+                .unwrap(),
+            [COLLIDING_ROUTE],
+            "{label}"
+        );
+        let literal = RouteId::from_parts("p", "team/small", None).to_owned_id();
+        let stored = store
+            .get_fact_by_route_key(COLLIDING_ROUTE)
+            .unwrap()
+            .map(|fact| fact.route_id().to_owned_id());
+        assert_eq!(stored, (recent || queued).then_some(literal), "{label}");
+    }
 }

@@ -1455,6 +1455,14 @@ impl crate::AccountTx<'_> {
                 // The store connection mutex serializes this with provider fanout,
                 // so a new route resolves either before fanout or after inheritance.
                 let tx = c;
+                // A score edit keeps the catalog's login rules and provenance. A
+                // different model with the same spelling must start with its own
+                // metadata. Leave both models' separately keyed limits alone.
+                tx.execute(
+                    "DELETE FROM model_facts WHERE route_key=?1
+                      AND (provider_id<>?2 OR model_id<>?3 OR variant IS NOT ?4)",
+                    params![route.legacy_route_key(), fact.provider_id, fact.model_id, fact.variant],
+                )?;
                  // Score placement and new variants cannot replace catalog lineage,
                  // including an explicitly absent lineage.
                  let lineage: Option<Option<String>> = tx.query_row(

@@ -720,8 +720,13 @@ impl crate::AccountTx<'_> {
             let route_key = if !candidates.is_empty() || exact {
                 requested.to_owned()
             } else if let Some((base, variant)) = requested.rsplit_once(':') {
-                let key = format!("{base}/{variant}");
+                let Some(capacity) = CapacityId::from_legacy_key(base) else { return Ok(None); };
+                let target = RouteId::with_capacity(capacity, Some(variant));
+                let key = target.legacy_route_key();
                 candidates = clear_route_candidates(tx, &key, has_retirements)?;
+                // A model name may contain a slash. Match the parsed model
+                // and variant, not another route with the same spelling.
+                candidates.retain(|id| id.as_view() == target);
                 if candidates.is_empty() { return Ok(None); }
                 key
             } else { return Ok(None); };
