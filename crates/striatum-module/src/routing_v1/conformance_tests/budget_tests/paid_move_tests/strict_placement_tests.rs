@@ -530,6 +530,97 @@ async fn a_mismatch_ends_an_admission_and_leaves_the_earlier_placement_alone() {
 }
 
 #[tokio::test]
+async fn an_open_dispute_requires_final_refusal_support_on_an_opted_in_binding() {
+    use super::super::wait_answer_tests::{capable, opted_in, tracked};
+
+    for form in FORMS {
+        let (subject, _) = setup(true, false).await;
+        let strict = opted_in(&subject, true).await;
+        let wait_only = opted_in(&subject, false).await;
+        let legacy = bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await;
+        let modules = capable();
+        let mut replies = Vec::new();
+        if form == Continue {
+            replies.extend([Reply::Now(no_hold()), Reply::Now(no_hold())]);
+        }
+        replies.extend([Reply::Now(mismatch()), SILENT]);
+        if form == Continue {
+            replies.extend([SILENT, Reply::Now(no_hold())]);
+        }
+        let owner =
+            Provider::script_tracking_bindings(&subject.harness(), modules.clone(), replies).await;
+        let id = "fixture-outage-dispute";
+        let params = if form == Continue {
+            start_continuation(&strict, id).await.1
+        } else {
+            admission(id, form)
+        };
+        let recorded = strict.call("route.account_for", &params).await;
+        stops_for_good(form, &recorded);
+        let asked = calls(&owner).len();
+        let answer = wait_only
+            .call("route.account_for", &again(form, &params, 1))
+            .await;
+        waits_for(OLD_RUNNER, form, &answer);
+        assert_eq!(
+            calls(&owner).len(),
+            asked,
+            "{form:?}: cannot settle a dispute on this binding"
+        );
+
+        stops_for_good(
+            form,
+            &strict
+                .call("route.account_for", &again(form, &params, 2))
+                .await,
+        );
+        let answer = legacy
+            .call("route.account_for", &again(form, &params, 3))
+            .await;
+        let expected_calls = if form == Continue {
+            // Legacy continuations first look for the hold. A silent lookup
+            // repeats the mismatch, but an answered lookup can require an update.
+            stops_for_good(form, &answer);
+            let no_hold = legacy
+                .call("route.account_for", &again(form, &params, 4))
+                .await;
+            waits_for(OLD_RUNNER, form, &no_hold);
+            asked + 3
+        } else {
+            waits_for(OLD_RUNNER, form, &answer);
+            asked + 1
+        };
+        assert_eq!(calls(&owner).len(), expected_calls);
+
+        let mut disabled = modules;
+        disabled[0]["state"] = json!("stopped");
+        disabled[0]["configured_enabled"] = json!(false);
+        for (i, catalog) in [disabled, json!([])].into_iter().enumerate() {
+            let budget = tracked(&subject);
+            budget.observe_catalog(&catalog, Some(true), &owner.consumer);
+            assert!(budget.may_go_on_without_verdict());
+            let retry = again(form, &params, 5 + i * 3);
+            waits_for(
+                OLD_RUNNER,
+                form,
+                &wait_only.call("route.account_for", &retry).await,
+            );
+            let retry = again(form, &params, 6 + i * 3);
+            stops_for_good(form, &legacy.call("route.account_for", &retry).await);
+            let retry = again(form, &params, 7 + i * 3);
+            stops_for_good(form, &strict.call("route.account_for", &retry).await);
+        }
+        if form == Continue {
+            assert_eq!(strict.call("route.account_for", &params).await, recorded);
+        } else {
+            no_admission(&subject, id);
+        }
+        assert_eq!(calls(&owner).len(), expected_calls);
+        took_nothing_back(&owner);
+    }
+}
+
+#[tokio::test]
 async fn a_mismatch_on_an_open_card_doesnt_withdraw_it() {
     for form in [Reassign, CallerBearing] {
         let (subject, _) = setup(true, true).await;
