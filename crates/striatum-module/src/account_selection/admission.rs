@@ -3035,6 +3035,11 @@ pub(super) fn serve_with_details(
             if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
                 detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
             }
+            if !params.moves_a_run() {
+                use crate::causes::accounts;
+                let delay = u64::try_from(hold.reset_at_ms.saturating_sub(now)).ok();
+                detail = accounts::detail(detail, accounts::wait(&accounts::ACCOUNT_PAUSED, delay));
+            }
             Ok(OpReply::typed(
                 "account_hold",
                 format!(
@@ -3081,14 +3086,21 @@ pub(super) fn serve_with_details(
                     "auth_required"
                 };
             }
-            let reset = pool_recovery_reset(
+            let timed = matches!(
+                code,
+                "account_pool_exhausted" | "account_pool_reserve_limited"
+            );
+            let explain_quota = timed && !params.moves_a_run();
+            let recovery = pool_recovery(
                 &decision,
                 state.roster.as_ref(),
                 &state.fences,
                 &ctx.policy,
                 &params.model,
                 now,
+                explain_quota,
             );
+            let reset = recovery.retry_at;
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
@@ -3099,10 +3111,6 @@ pub(super) fn serve_with_details(
                     json!(exclusions()),
                 ));
             }
-            let timed = matches!(
-                code,
-                "account_pool_exhausted" | "account_pool_reserve_limited"
-            );
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
@@ -3138,6 +3146,23 @@ pub(super) fn serve_with_details(
                     reset,
                 ) {
                     detail["limit_window"] = json!(window);
+                }
+            }
+            if explain_quota {
+                use crate::causes::{accounts, local_cause, selection};
+                if limit_window::detail_window(&detail) == Some("credit") {
+                    detail = accounts::detail(
+                        detail,
+                        selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider)),
+                    );
+                } else {
+                    let entries = recovery.blocks.into_iter().filter_map(|block| match block {
+                        QuotaBlock::Reserved => local_cause(&selection::QUOTA_RESERVED, []),
+                        QuotaBlock::Exhausted(when) => {
+                            selection::quota_exhausted(Some(provider), when, now.max(0) as u64)
+                        }
+                    });
+                    detail = accounts::detail(detail, entries);
                 }
             }
             Ok(OpReply::typed(
