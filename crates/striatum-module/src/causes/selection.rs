@@ -100,11 +100,20 @@ pub(crate) const MODEL_PAUSED: Definition = Definition::new(
     "The model is paused after earlier failures. Wait or choose another one.",
 )
 .with_values(&[PROVIDER, DELAY]);
+const MEDIA_KINDS: &[&str] = &[
+    "transcribe",
+    "stream_transcribe",
+    "synthesize",
+    "image",
+    "video",
+    "realtime",
+];
 pub(crate) const ENGINE_UNAVAILABLE: Definition = Definition::new(
     "engine_unavailable",
     "other",
     "No eligible engine can handle this request.",
-);
+)
+.with_values(&[StaticValueSpec::choice("kind", MEDIA_KINDS).optional()]);
 const TASK_MISSING: Definition = Definition::new(
     "task_missing",
     "not_found",
@@ -137,6 +146,15 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     TASK_MISSING,
     TASK_NOT_ALLOWED,
 ];
+
+pub(crate) fn engine_unavailable(kind: &str) -> Option<Cause> {
+    // The engine protocol also accepts future kinds. Only names known to
+    // the translation list can be used as choices in a sentence.
+    let value = MEDIA_KINDS
+        .contains(&kind)
+        .then(|| ("kind", Value::choice(kind)));
+    local_cause(&ENGINE_UNAVAILABLE, value)
+}
 
 pub(crate) fn task_admission(refusal: Refusal) -> Refusal {
     let definition = match refusal.code.as_str() {

@@ -101,7 +101,7 @@ async fn a_task_of_a_module_with_engines_never_gets_another_modules_engine() {
                 "no_engine",
                 refused.1,
                 json!([
-                    {"code":"engine_unavailable","group":"other"}
+                    {"code":"engine_unavailable","group":"other","values":{"kind":"transcribe"}}
                 ]),
                 false,
             );

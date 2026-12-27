@@ -986,7 +986,7 @@ fn select_request(
             // The request is already parsed; the shared selector's stable code
             // distinguishes an empty engine selection from bad input.
             if refusal.code.as_str() == "no_engine" {
-                facts::attach(refusal, local_cause(&facts::ENGINE_UNAVAILABLE, []))
+                facts::attach(refusal, facts::engine_unavailable(request.kind.as_str()))
             } else {
                 refusal
             }

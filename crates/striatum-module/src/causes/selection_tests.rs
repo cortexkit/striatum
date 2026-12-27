@@ -69,10 +69,10 @@ async fn selection_compatibility() {
             Some(json!([{"code":"prompt_too_large","group":"limit"}])),
         ),
         (
-            "feature",
+            "runner_tool_missing",
             json!({"requirements":{"iq":50,"tool_capabilities":["test:absent/v1"]}}),
             json!({"code":"no_route","detail":{"reason":"missing_capability"},"message":"no route meets the request: missing_capability"}),
-            Some(json!([{"code":"required_feature_missing","group":"input"}])),
+            Some(json!([{"code":"runner_unavailable","group":"settings"}])),
         ),
         (
             "task_missing",
@@ -126,6 +126,26 @@ fn old_context() -> Value {
         "reason":"context_too_small", "rejected":routes,
         "blockingCauses":[{"adequateRoutes":[],"count":4,"reason":"context_too_small","routes":routes}],
     },"message":"no route meets the request: context_too_small: no admissible model route for requirements"})
+}
+
+#[test]
+fn media_cause_names_only_translatable_kinds() {
+    for kind in [
+        "transcribe",
+        "stream_transcribe",
+        "synthesize",
+        "image",
+        "video",
+        "realtime",
+    ] {
+        let cause = crate::causes::selection::engine_unavailable(kind).unwrap();
+        assert_eq!(json!(cause)["values"], json!({"kind":kind}));
+    }
+    let unknown = crate::causes::selection::engine_unavailable("future_kind").unwrap();
+    assert_eq!(
+        json!(unknown),
+        json!({"code":"engine_unavailable","group":"other"})
+    );
 }
 
 #[test]

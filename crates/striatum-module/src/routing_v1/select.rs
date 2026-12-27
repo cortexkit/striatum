@@ -1492,7 +1492,7 @@ async fn prepare_selection(
         return Err(choose::with_live_cause(
             live_reply,
             refusal,
-            &crate::causes::selection::REQUIRED_FEATURE,
+            &crate::causes::selection::RUNNER_UNAVAILABLE,
         ));
     }
     if let Some(classes) = start

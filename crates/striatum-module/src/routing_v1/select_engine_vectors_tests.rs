@@ -230,10 +230,14 @@ impl Samples {
             let actual: Value = serde_json::from_slice(bytes).unwrap();
             let old_bytes;
             let added = if actual["reply"]["code"] == "no_engine" {
-                Some((
-                    json!([{"code":"engine_unavailable","group":"other"}]),
-                    false,
-                ))
+                let mut expected = json!({"code":"engine_unavailable","group":"other"});
+                let kind = actual["request"]["params"]["kind"].as_str().unwrap();
+                if KINDS.contains(&kind) {
+                    expected["values"] = json!({"kind":kind});
+                } else {
+                    assert_eq!(kind, "future_kind");
+                }
+                Some((json!([expected]), false))
             } else if name == "store-error.json" {
                 Some((
                     json!([{"code":"database_unavailable","group":"disk","module":"cortexkit-store",
