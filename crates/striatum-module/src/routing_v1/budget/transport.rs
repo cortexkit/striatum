@@ -89,8 +89,35 @@ pub(super) struct Endpoint {
 /// Kept separately from the request verdict: learning a limits value doesn't grant a hold.
 #[derive(Default)]
 pub(super) struct Observation {
-    pub(super) question: Option<Question>,
+    pub(super) question: Option<SentQuestion>,
     pub(super) learning: Learning,
+    pub(super) superseded_before_send: bool,
+    expected_generation: Option<u64>,
+}
+
+/// A question may have reached the owner even when Routing has no readable answer.
+pub(super) struct SentQuestion {
+    pub(super) stamp: Question,
+    #[allow(
+        dead_code,
+        reason = "kept questions use the exact form and owner sent to"
+    )]
+    pub(super) ask: VerdictAsk,
+    #[allow(
+        dead_code,
+        reason = "kept questions use the exact form and owner sent to"
+    )]
+    pub(super) endpoint: Endpoint,
+}
+
+impl Observation {
+    pub(super) async fn wait_for_final_save(&mut self, deadline: Instant) {
+        if self.learning.tightening {
+            if let Some(save) = self.learning.save.take() {
+                let _ = timeout_at(deadline, save.settled()).await;
+            }
+        }
+    }
 }
 
 /// Why there is no verdict.
@@ -170,19 +197,25 @@ impl Endpoint {
         transport: &Transport,
         method: &str,
         params: impl serde::Serialize,
-        deadline: Duration,
-        question: Option<&mut Option<Question>>,
+        timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
-        let body = json!({"method":method,"params":params})
-            .to_string()
-            .into_bytes();
+        let body = call_body(method, params);
+        self.send(body, timeout, transport.limits_known(self)).await
+    }
+
+    async fn send(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        declares_limits: bool,
+    ) -> Result<Vec<u8>, CallError> {
         let mut options = CallOptions {
-            timeout: deadline,
+            timeout,
             ..Default::default()
         }
         .with_consumer_capability(OPEN_SPEND_LIMIT_CONSUMER)
         .expect("the spending contract declares a valid capability");
-        if transport.binding_capability(self, question) {
+        if declares_limits {
             options = options
                 .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
                 .expect("the spending contract declares a valid capability");
@@ -256,21 +289,38 @@ impl Endpoint {
         deadline: Instant,
         observation: &mut Observation,
     ) -> Result<VerdictReply, Refused> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let question = Some(&mut observation.question);
-        let reply = if unpriced {
-            self.call(
-                transport,
-                "budget.verdict",
-                without_estimate(request),
-                left,
-                question,
+        // A fallback for a rejected estimate is a new send. An unsent fallback
+        // must not inherit evidence from the form the owner already rejected.
+        observation.question = None;
+        let (body, ask) = if unpriced {
+            let params = without_estimate(request);
+            (
+                call_body("budget.verdict", &params),
+                VerdictAsk::Unpriced(params),
             )
-            .await
         } else {
-            self.call(transport, "budget.verdict", request, left, question)
-                .await
+            (
+                call_body("budget.verdict", request),
+                VerdictAsk::Priced(request.clone()),
+            )
         };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Refused::new("timed_out"));
+        }
+        let Some(stamp) = transport.send_context(self, observation.expected_generation) else {
+            observation.superseded_before_send = true;
+            return Err(Refused::new("owner_generation_changed"));
+        };
+        observation.question = Some(SentQuestion {
+            stamp,
+            ask,
+            endpoint: self.clone(),
+        });
+        let reply = self.send(body, left, stamp.declares_limits).await;
+        if reply.as_ref().is_err_and(never_forwarded) {
+            observation.question = None;
+        }
         let reply = reply.map_err(|error| match error {
             CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
             error => Refused::new(call_failure_reason(&error)),
@@ -281,21 +331,43 @@ impl Endpoint {
             }
             _ => Refused::new("unreadable_answer"),
         })?;
-        let question = observation.question.expect("a reply has a question stamp");
+        let stamp = observation
+            .question
+            .as_ref()
+            .expect("a reply has a send stamp")
+            .stamp;
         // A bad limits member is not a bad verdict. Only the approval decoder
         // decides whether there is a readable verdict to use or learn from.
-        let limits = if question.declares_limits && matches!(decoded.verdict, Verdict::Allow { .. })
-        {
+        let limits = if stamp.declares_limits && matches!(decoded.verdict, Verdict::Allow { .. }) {
             decode_verdict_reply_with_limits(&reply)
                 .ok()
                 .and_then(|(_, limits)| limits)
         } else {
             None
         };
-        let spend = transport.0.lock().unwrap().model_spend.clone();
-        observation.learning = spend.learn(self.module(), question, &decoded.verdict, limits);
+        let state = transport.0.lock().unwrap();
+        observation.learning =
+            state
+                .model_spend
+                .learn(self.module(), stamp, &decoded.verdict, limits);
         Ok(decoded)
     }
+}
+
+fn call_body(method: &str, params: impl serde::Serialize) -> Vec<u8> {
+    json!({"method":method,"params":params})
+        .to_string()
+        .into_bytes()
+}
+
+fn never_forwarded(error: &CallError) -> bool {
+    // NotSent describes the final SDK attempt, which may have followed an
+    // earlier attempt whose result was lost. Use the whole call's evidence.
+    error.never_forwarded() == Some(true)
+        || matches!(
+            error,
+            CallError::DaemonTooOld { .. } | CallError::StaleRouteHandle(_)
+        )
 }
 
 fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
@@ -357,27 +429,40 @@ impl Transport {
         self.0.lock().unwrap().endpoint()
     }
 
-    fn binding_capability(
+    pub(super) fn verdict_endpoint(
         &self,
-        endpoint: &Endpoint,
-        question: Option<&mut Option<Question>>,
-    ) -> bool {
-        // A catalog refresh can land between a hold lookup and an extension.
-        // Renegotiate the binding for the next call without changing its terms
-        // or borrowing a capability from a different owner or connection.
+        spend_check_wait: bool,
+    ) -> (Result<Endpoint, &'static str>, Option<u64>) {
         let state = self.0.lock().unwrap();
-        let current = state.still_routes_to(endpoint);
-        let limits_known = if current {
+        (
+            state.endpoint(),
+            spend_check_wait.then(|| state.model_spend.generation()),
+        )
+    }
+
+    fn limits_known(&self, endpoint: &Endpoint) -> bool {
+        let state = self.0.lock().unwrap();
+        if state.still_routes_to(endpoint) {
             state.owner.as_ref().is_some_and(|owner| owner.limits_known)
         } else {
-            question.is_none() && endpoint.owner.limits_known
-        };
-        if let Some(question) = question {
-            // Stamp each SDK call, including an alternate estimate form, at
-            // the same point where its binding declaration is decided.
-            *question = Some(state.model_spend.question(limits_known));
+            endpoint.owner.limits_known
         }
-        limits_known
+    }
+
+    fn send_context(
+        &self,
+        endpoint: &Endpoint,
+        expected_generation: Option<u64>,
+    ) -> Option<Question> {
+        // A catalog refresh can land between a hold lookup and an extension.
+        // Check the attempt generation at the same point as the binding
+        // declaration and the send stamp, not in an earlier preflight.
+        let state = self.0.lock().unwrap();
+        let limits_known = state.still_routes_to(endpoint)
+            && state.owner.as_ref().is_some_and(|owner| owner.limits_known);
+        state
+            .model_spend
+            .question_for(expected_generation, limits_known)
     }
 
     pub(super) fn replace_catalog(
@@ -440,13 +525,7 @@ impl Transport {
                 // Open the same cached route as the verdict without asking for a hold.
                 let _ = timeout(
                     WARM_DEADLINE,
-                    endpoint.call(
-                        &transport,
-                        "spend.limits.status",
-                        json!({}),
-                        WARM_DEADLINE,
-                        None,
-                    ),
+                    endpoint.call(&transport, "spend.limits.status", json!({}), WARM_DEADLINE),
                 )
                 .await;
             }
@@ -464,6 +543,7 @@ impl Transport {
     /// without a Spending Tracker, it wasn't. `deadline` comes from
     /// [`verdict_deadline`], once for all questions that one request asks.
     /// `unchanged` repeats an earlier question exactly as it was sent.
+    /// `expected_generation` is the opted-in attempt's owner generation.
     pub(super) async fn verdict(
         &self,
         endpoint: Result<Endpoint, &'static str>,
@@ -471,10 +551,14 @@ impl Transport {
         unpriced: &mut bool,
         deadline: Instant,
         unchanged: bool,
+        expected_generation: Option<u64>,
     ) -> (Option<Endpoint>, Option<VerdictReply>, Observation) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
-        let mut observation = Observation::default();
+        let mut observation = Observation {
+            expected_generation,
+            ..Observation::default()
+        };
         let answered = match &endpoint {
             Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
             Ok(endpoint) => timeout_at(
@@ -552,7 +636,6 @@ impl Transport {
                 "budget.release",
                 ReleaseRequest::new(hold_id),
                 DEADLINE,
-                None,
             ),
         )
         .await
@@ -589,7 +672,7 @@ impl Transport {
             };
             match timeout(
                 DEADLINE,
-                endpoint.call(self, "budget.withdraw", &request, DEADLINE, None),
+                endpoint.call(self, "budget.withdraw", &request, DEADLINE),
             )
             .await
             {
@@ -609,6 +692,10 @@ impl Transport {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod send_tests;
 
 #[cfg(test)]
 mod tests {

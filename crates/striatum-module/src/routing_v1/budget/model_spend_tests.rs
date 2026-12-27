@@ -423,3 +423,117 @@ async fn readable_reply_retries_a_failed_save_of_the_same_word() {
         [ModelSpendLimits::Set, ModelSpendLimits::Set]
     );
 }
+
+#[test]
+fn repeated_set_after_a_real_checkpoint_failure_is_restrictive_after_reopen() {
+    let scratch = ScratchDir::new("model-spend-failed-checkpoint");
+    let path = scratch.path().join("store.db");
+    let descriptor = striatum_store::dev_descriptor("striatum", path.to_string_lossy());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
+    store.put_model_spend_state(&confirmed_none()).unwrap();
+    let fault = rusqlite::Connection::open(path).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_spend_checkpoint BEFORE UPDATE ON model_spend_state
+             BEGIN SELECT RAISE(ABORT, 'fixture checkpoint failure'); END;",
+        )
+        .unwrap();
+    let spend = ModelSpend::restored(store.model_spend_state().unwrap(), Arc::clone(&store));
+    runtime.block_on(async {
+        allow(&spend, A, spend.question(true), Limits::Set)
+            .save
+            .unwrap()
+            .settled()
+            .await;
+    });
+    assert_eq!(store.model_spend_state().unwrap(), confirmed_none());
+    assert!(!spend.may_go_on());
+    fault
+        .execute_batch("DROP TRIGGER fail_spend_checkpoint")
+        .unwrap();
+    runtime.block_on(async {
+        allow(&spend, A, spend.question(true), Limits::Set)
+            .save
+            .unwrap()
+            .settled()
+            .await;
+    });
+    drop(runtime);
+    drop(fault);
+    drop(spend);
+    drop(store);
+
+    let store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
+    let record = store.model_spend_state().unwrap();
+    assert_eq!(record.limits, ModelSpendLimits::Set);
+    assert!(!ModelSpend::restored(record, store).may_go_on());
+}
+
+#[test]
+fn cancelled_relaxation_is_overwritten_on_disk_without_another_request() {
+    let scratch = ScratchDir::new("model-spend-cancelled-relaxation");
+    let descriptor = striatum_store::dev_descriptor(
+        "striatum",
+        scratch.path().join("store.db").to_string_lossy(),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
+    let mut initial = confirmed_none();
+    initial.limits = ModelSpendLimits::Set;
+    store.put_model_spend_state(&initial).unwrap();
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    let parked = Mutex::new(Some(stalled));
+    let announced = Arc::new(tokio::sync::Notify::new());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let spend = ModelSpend::new(
+        initial,
+        Some(Arc::new({
+            let (store, announced, writes) = (store.clone(), announced.clone(), writes.clone());
+            move |record| {
+                if let Some(stalled) = parked.lock().unwrap().take() {
+                    announced.notify_one();
+                    let _ = stalled.blocking_recv();
+                }
+                store.put_model_spend_state(record).unwrap();
+                writes.lock().unwrap().push(record.limits);
+                true
+            }
+        })),
+    );
+    runtime.block_on(async {
+        let older = tokio::spawn({
+            let spend = spend.clone();
+            async move {
+                let _reply = allow(&spend, A, spend.question(true), Limits::None);
+                std::future::pending::<()>().await;
+            }
+        });
+        announced.notified().await;
+        assert!(!spend.may_go_on());
+        let tightening = allow(&spend, A, spend.question(true), Limits::Set);
+        older.abort();
+        assert!(older.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        tightening.save.unwrap().settled().await;
+        assert!(!spend.may_go_on());
+    });
+    // Both values really reached SQLite in order, even after the first requester left.
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [ModelSpendLimits::None, ModelSpendLimits::Set]
+    );
+    drop(runtime);
+    drop(spend);
+    drop(store);
+    let store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
+    let record = store.model_spend_state().unwrap();
+    assert_eq!(record.limits, ModelSpendLimits::Set);
+    assert!(!ModelSpend::restored(record, store).may_go_on());
+}

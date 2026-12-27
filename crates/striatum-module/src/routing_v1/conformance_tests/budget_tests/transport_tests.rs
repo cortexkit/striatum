@@ -216,6 +216,130 @@ async fn approval_readability_and_limits_decoding_are_independent() {
     assert!(!budget.may_go_on_without_verdict());
 }
 
+fn stall_first_tightening(
+    subject: &KitSubject,
+) -> (
+    crate::routing_v1::budget::Budget,
+    Arc<tokio::sync::Notify>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
+
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    let stalled = Mutex::new(Some(stalled));
+    let saving = Arc::new(tokio::sync::Notify::new());
+    let budget = crate::routing_v1::budget::Budget::with_checkpoint_for_test(
+        ModelSpendState {
+            catalog: Some(ModelSpendCatalog::LimitsKnown),
+            owner_module_id: Some(BUDGET_MODULE.into()),
+            limits: ModelSpendLimits::None,
+            multiple_owners: false,
+        },
+        {
+            let saving = saving.clone();
+            move |record| {
+                let Some(stalled) = stalled.lock().unwrap().take() else {
+                    return true;
+                };
+                assert_eq!(record.limits, ModelSpendLimits::Set);
+                saving.notify_one();
+                let _ = stalled.blocking_recv();
+                false
+            }
+        },
+    );
+    subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker = budget.clone();
+    (budget, saving, release)
+}
+
+#[tokio::test]
+async fn a_stalled_then_failed_checkpoint_does_not_discard_a_final_held_allow() {
+    let (subject, runner) = setup(true, true).await;
+    let (budget, saving, release) = stall_first_tightening(&subject);
+    let owner = Provider::script_with_binding_trace(
+        &subject.harness(),
+        unpriced_tests::owner_with(&["budget-limits-known/v1"]),
+        vec![Reply::Now(allow())],
+        Some(BindingTrace::default()),
+    )
+    .await;
+    wait_for_warm_ups(&owner, 1).await;
+    assert!(budget.may_go_on_without_verdict());
+
+    let params = request("fixture-final-checkpoint-deadline");
+    let checking = runner.call("route.account_for", &params);
+    tokio::pin!(checking);
+    tokio::select! {
+        response = &mut checking => panic!("the final tightening hasn't saved: {response:?}"),
+        _ = saving.notified() => {}
+    }
+    // An independent check that gets no verdict must see the limit before SQLite does.
+    assert!(!budget.may_go_on_without_verdict());
+    release.send(()).unwrap();
+    let (ty, response) = checking.await;
+    assert_eq!(ty, FrameType::Response, "{response}");
+    assert_eq!(response["result"]["budget_hold"]["hold_id"], HOLD);
+}
+
+#[tokio::test]
+async fn recovery_lookup_sends_the_extension_while_its_checkpoint_is_stalled() {
+    let (subject, runner) = setup(true, false).await;
+    let (budget, saving, release) = stall_first_tightening(&subject);
+    let mut none = allow();
+    none["limits"] = json!("none");
+    let (answer_extension, extension_answer) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_with_binding_trace(
+        &subject.harness(),
+        unpriced_tests::owner_with(&[
+            "budget-limits-known/v1",
+            cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY,
+            cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY,
+        ]),
+        vec![
+            Reply::Now(none),
+            Reply::Now(allow()),
+            Reply::Wait(extension_answer),
+        ],
+        Some(BindingTrace::default()),
+    )
+    .await;
+    wait_for_warm_ups(&owner, 1).await;
+    let first = account_change_tests::started(&runner).await;
+    owner.received.notified().await;
+    account_change_tests::key_refused(&runner, &first).await;
+    budget.forget_holds_for_test();
+    let moved = account_change_tests::under_pin("fixture-moved", "reassign", &first);
+    let checking = runner.call("route.account_for", &moved);
+    tokio::pin!(checking);
+    tokio::select! {
+        response = &mut checking => panic!("the extension hasn't answered: {response:?}"),
+        _ = async {
+            saving.notified().await;
+            loop {
+                let received = owner.received.notified();
+                if owner.calls.lock().unwrap().len() == 3 {
+                    break;
+                }
+                received.await;
+            }
+        } => {}
+    }
+    assert!(!budget.may_go_on_without_verdict());
+    assert_eq!(owner.calls.lock().unwrap()[2]["params"]["hold_id"], HOLD);
+    release.send(()).unwrap();
+    answer_extension
+        .send(json!({"decision":"refuse", "limit":limit()}))
+        .unwrap();
+    let (ty, response) = checking.await;
+    assert_eq!(ty, FrameType::Error, "{response}");
+    assert_eq!(response["code"], "spend_limit_reached");
+}
+
 #[tokio::test]
 async fn timed_out_verdict_warns_with_reason_and_warms_again() {
     let (subject, runner) = setup(true, true).await;

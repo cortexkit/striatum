@@ -82,19 +82,11 @@ pub(super) struct Question {
 
 /// A final tightening can wait for its checkpoint attempt, not for indefinite retries.
 /// A different, newer fact may satisfy the same wait.
-#[allow(
-    dead_code,
-    reason = "the request path consumes the save ticket when it opts in"
-)]
 pub(super) struct Save {
     completed: watch::Receiver<u64>,
     event: u64,
 }
 
-#[allow(
-    dead_code,
-    reason = "the request path bounds this wait by its common deadline"
-)]
 impl Save {
     pub(super) async fn settled(mut self) {
         let _ = self.completed.wait_for(|done| *done >= self.event).await;
@@ -262,6 +254,14 @@ impl ModelSpend {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_checkpoint_for_test(
+        confirmed: ModelSpendState,
+        write: impl Fn(&ModelSpendState) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(confirmed, Some(Arc::new(write)))
+    }
+
     pub(super) fn restored(record: ModelSpendState, store: Arc<SqliteRouteStateStore>) -> Self {
         // The store records SQLite write failures for its health checks.
         Self::new(
@@ -283,10 +283,6 @@ impl ModelSpend {
         self.save(&mut self.facts.lock().unwrap());
     }
 
-    #[allow(
-        dead_code,
-        reason = "the request path checks the generation between questions"
-    )]
     pub(super) fn generation(&self) -> u64 {
         self.facts.lock().unwrap().generation
     }
@@ -299,13 +295,25 @@ impl ModelSpend {
         self.facts.lock().unwrap().proceed
     }
 
+    #[cfg(test)]
     pub(super) fn question(&self, declares_limits: bool) -> Question {
+        self.question_for(None, declares_limits).unwrap()
+    }
+
+    pub(super) fn question_for(
+        &self,
+        expected_generation: Option<u64>,
+        declares_limits: bool,
+    ) -> Option<Question> {
         let mut facts = self.facts.lock().unwrap();
-        Question {
+        if expected_generation.is_some_and(|generation| generation != facts.generation) {
+            return None;
+        }
+        Some(Question {
             generation: facts.generation,
             asked_at: facts.next_position(),
             declares_limits,
-        }
+        })
     }
 
     pub(super) fn learn(

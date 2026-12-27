@@ -1030,6 +1030,19 @@ impl Budget {
         self.1.model_spend().may_go_on()
     }
 
+    #[cfg(test)]
+    pub(super) fn with_checkpoint_for_test(
+        confirmed: striatum_store::ModelSpendState,
+        write: impl Fn(&striatum_store::ModelSpendState) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self(
+            Default::default(),
+            transport::Transport::with_model_spend(
+                model_spend::ModelSpend::with_checkpoint_for_test(confirmed, write),
+            ),
+        )
+    }
+
     pub(super) fn clear_consumer(&self) {
         self.1.clear_consumer();
     }
@@ -1526,7 +1539,7 @@ impl Budget {
                 .filter(|_| moving.is_some() && run_hold.is_none())
                 .map(|run| self.0.lock().unwrap().watch_end(run))
         });
-        let endpoint = self.1.endpoint();
+        let (endpoint, mut attempt_generation) = self.1.verdict_endpoint(caller.spend_check_wait);
         let deadline = transport::verdict_deadline();
         // A known hold is extended, unless the answer that is already here asked
         // under the run's own id.
@@ -1731,8 +1744,10 @@ impl Budget {
                     &mut unpriced_question,
                     deadline,
                     question.strict_placement.is_some(),
+                    attempt_generation,
                 )
                 .await;
+            let accepted_generation = observation.learning.accepted_generation;
             let found = match reply.as_ref().map(|reply| &reply.verdict) {
                 Some(Verdict::Allow {
                     hold_id,
@@ -1745,6 +1760,11 @@ impl Budget {
             };
             match found {
                 Ok(hold) => {
+                    if attempt_generation.is_some() {
+                        // A readable reply from one of several owners can itself select
+                        // the tracked owner. The next send still checks this generation.
+                        attempt_generation = accepted_generation.or(attempt_generation);
+                    }
                     recovering = false;
                     self.note_allowed(
                         &original.0,
@@ -1820,7 +1840,7 @@ impl Budget {
         }
         let quoted_estimate = estimate;
         let asked_unpriced = unpriced;
-        let (endpoint, reply, _observation) = match (allowed, recovered) {
+        let (endpoint, reply, mut observation) = match (allowed, recovered) {
             (Some(mut allowed), _) => {
                 let refusal = allowed.mismatch(&proposal, &request, unpriced);
                 if let Some(refusal) = refusal {
@@ -1852,10 +1872,12 @@ impl Budget {
                         deadline,
                         extension_replay.is_some()
                             || replay.is_some_and(|prior| prior.request.strict_placement.is_some()),
+                        attempt_generation,
                     )
                     .await
             }
         };
+        observation.wait_for_final_save(deadline).await;
         let placement = (original.0.clone(), request.request_id.clone());
         let mismatch = match reply.as_ref().map(|reply| &reply.verdict) {
             Some(Verdict::PlacementMismatch) => true,
