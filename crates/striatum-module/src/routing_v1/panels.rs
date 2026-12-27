@@ -2248,9 +2248,21 @@ mod in_memory_tests {
             )
             .unwrap();
 
-        // SQLite retains one row for p/team/small. Storing that as both the
-        // route and the capacity now blocks the path model instead of the effort.
+        // The two walls share a spelling but close separate model capacities.
         block("p/team/small");
+        let shared = inputs(&deps, &facts);
+        let blocked = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
+            .await
+            .unwrap();
+        assert!(
+            blocked.seats.is_empty(),
+            "both routes still have active walls"
+        );
+
+        // Clear the effort's unambiguous capacity, not the shared spelling.
+        crate::account_writer::clear_route_cooldowns(deps.store, "p/team")
+            .unwrap()
+            .expect("the effort capacity has a cooldown to clear");
         let shared = inputs(&deps, &facts);
         let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
         let dry = DryRun {
