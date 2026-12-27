@@ -734,6 +734,8 @@ impl crate::AccountTx<'_> {
             let route_key = if known(requested)? {
                 requested.to_owned()
             } else if let Some((base, variant)) = requested.rsplit_once(':') {
+                // The fallback changes only the last colon. The text before it
+                // is opaque here; no provider/model identity has been resolved.
                 let key = format!("{base}/{variant}");
                 if !known(&key)? { return Ok(None); }
                 key
