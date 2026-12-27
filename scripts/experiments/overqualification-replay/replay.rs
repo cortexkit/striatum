@@ -28,15 +28,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 
-use striatum_core::model_facts::{
-    make_route_key, ModelFact, ModelRequirements, ModelRoute, RoutePricing,
-};
+use striatum_core::model_facts::{ModelFact, ModelRequirements, ModelRoute, RoutePricing};
 use striatum_core::model_router::price_selection_shortlist;
 use striatum_core::provider_model_spec::ExclusionPolicy;
 use striatum_core::route_state_store::RouteStateStore;
 use striatum_core::{
     admit_routes, select_model_route_with_config, CapacityId, ModelRouteStateSnapshot, RouteRuntimeState,
-    SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
+    RouteSet, SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
     OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
 };
 use striatum_store::SqliteRouteStateStore;
@@ -338,17 +336,23 @@ fn main() {
 
         // Availability: the mason's recorded host list when joinable, else every
         // catalog route minus what the decision recorded as not available.
-        let available: HashSet<String> = match d.get("available").and_then(Value::as_array) {
-            Some(list) if !list.is_empty() => strs(&d["available"]).into_iter().collect(),
-            _ => {
-                let na: HashSet<String> = strs(&d["not_available"]).into_iter().collect();
-                facts
-                    .iter()
-                    .map(|f| make_route_key(&f.provider_id, &f.model_id, f.variant.as_deref()))
-                    .filter(|k| !na.contains(k))
-                    .collect()
-            }
-        };
+        // Old host lists matched both spellings: p/team/small could mean the
+        // model team/small or the model team at reasoning effort small.
+        let recorded = d["available"].as_array().is_some_and(|list| !list.is_empty());
+        let host: HashSet<_> = strs(&d["available"]).into_iter().collect();
+        let unavailable: HashSet<_> = strs(&d["not_available"]).into_iter().collect();
+        let available: RouteSet = facts
+            .iter()
+            .map(ModelFact::route_id)
+            .filter(|id| {
+                if !recorded {
+                    !unavailable.contains(&id.legacy_route_key())
+                } else {
+                    host.contains(&id.legacy_route_key())
+                        || host.contains(&id.capacity().legacy_capacity_key())
+                }
+            })
+            .collect();
         // Operator fence: today's list, re-admitting routes that won a decision
         // under the same recorded policy revision, adding the routes
         // calibrate.py inferred were fenced in that revision, then re-excluding

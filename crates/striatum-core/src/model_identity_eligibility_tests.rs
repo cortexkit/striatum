@@ -70,30 +70,36 @@ fn assert_separate_eligibility(candidates: &[CandidateQualityScore]) {
 
 #[test]
 fn core_eligibility_does_not_follow_a_colliding_route_key() {
-    let chosen = select_model_route(SelectModelRouteInput {
-        target_agent: "worker".into(),
-        target_is_head: false,
-        requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
-        available_models: crate::RouteSet::from_capacities([crate::CapacityId::from_parts(
-            "p",
-            "team/small",
-        )
-        .to_owned_id()]),
-        facts: colliding_facts(),
-        runtime_snapshot: None,
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
-        required_capabilities: Some(RequiredCapabilities {
-            min_context: Some(0.0),
-            ..Default::default()
-        }),
-        is_subscription_route: None,
-        min_best_effort_adequacy: None,
-        prefer_prompt_cache: false,
-        providers_without_prompt_cache: HashSet::new(),
-        providers_without_cache_write_reports: HashSet::new(),
-    })
-    .expect("the effort route is available");
+    let facts = colliding_facts();
+    let choose = |available_models| {
+        select_model_route(SelectModelRouteInput {
+            target_agent: "worker".into(),
+            target_is_head: false,
+            requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
+            available_models,
+            facts: facts.clone(),
+            runtime_snapshot: None,
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: Vec::new(),
+            required_capabilities: Some(RequiredCapabilities {
+                min_context: Some(0.0),
+                ..Default::default()
+            }),
+            is_subscription_route: None,
+            min_best_effort_adequacy: None,
+            prefer_prompt_cache: false,
+            providers_without_prompt_cache: HashSet::new(),
+            providers_without_cache_write_reports: HashSet::new(),
+        })
+    };
+    // Offering only team/small must not make team at effort small available.
+    let refused = choose([facts[1].route_id()].into_iter().collect()).unwrap_err();
+    assert_eq!(
+        refused.reason,
+        crate::model_router::RouteFailureReason::NoAvailableModel
+    );
+    let chosen = choose(facts.iter().map(ModelFact::route_id).collect())
+        .expect("the effort route is available");
     assert_eq!(chosen.model.model_id, "team");
     assert_separate_eligibility(&chosen.score.candidates);
 }
@@ -101,35 +107,33 @@ fn core_eligibility_does_not_follow_a_colliding_route_key() {
 #[test]
 fn panel_eligibility_does_not_follow_a_colliding_route_key() {
     let class = PanelClass::Audit;
-    let panel =
-        select_panel_with_availability(
-            SelectPanelInput {
-                package_tokens: None,
-                panel_spec: PanelSpec {
-                    class,
-                    temperature_spread: None,
-                },
-                facts: colliding_facts(),
-                runtime_snapshot: None,
-                available_models: crate::RouteSet::from_capacities([
-                    crate::CapacityId::from_parts("p", "team/small").to_owned_id(),
-                ]),
-                exclude_route_keys: Vec::new(),
-                operator_exclude_keys: Vec::new(),
-                required_capabilities: None,
-                availability_substrate: AvailabilitySubstrate::Host,
-                availability_label: "host".into(),
-                is_subscription_route: None,
+    let facts = colliding_facts();
+    let panel = select_panel_with_availability(
+        SelectPanelInput {
+            package_tokens: None,
+            panel_spec: PanelSpec {
+                class,
+                temperature_spread: None,
             },
-            &DEFAULT_ROUTING_CONFIG,
-            &ClassPanelPolicy {
-                floor: None,
-                ..ClassPanelPolicy::default_for_class(class)
-            },
-            &PanelSelectionContext::default(),
-            &Default::default(),
-        )
-        .expect("the effort route can sit");
+            available_models: facts.iter().map(ModelFact::route_id).collect(),
+            facts,
+            runtime_snapshot: None,
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: Vec::new(),
+            required_capabilities: None,
+            availability_substrate: AvailabilitySubstrate::Host,
+            availability_label: "host".into(),
+            is_subscription_route: None,
+        },
+        &DEFAULT_ROUTING_CONFIG,
+        &ClassPanelPolicy {
+            floor: None,
+            ..ClassPanelPolicy::default_for_class(class)
+        },
+        &PanelSelectionContext::default(),
+        &Default::default(),
+    )
+    .expect("the effort route can sit");
     assert_eq!(panel.members.len(), 1);
     assert_separate_eligibility(&panel.candidates);
 }
