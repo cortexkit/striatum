@@ -363,6 +363,8 @@ fn concurrent_causes() -> Value {
 async fn account_for_refusal_preserves_allocator_reset_without_is_wait() {
     let sample = capture("account-for").await;
     let body = refusal(&sample);
+    let body =
+        crate::causes::common::tests::paired("account-for", body, concurrent_causes(), false);
     assert_eq!(
         body["detail"],
         json!({"reason":"concurrency_full","reset_at_ms":RESET})
@@ -425,7 +427,7 @@ async fn handler_samples_regenerate_byte_for_byte() {
     for stem in ["select", "account-for", "basal-flow-select"] {
         let mut sample = capture(stem).await;
         let body = refusal(&sample);
-        if stem != "account-for" {
+        {
             let expected = concurrent_causes();
             crate::causes::common::tests::paired(stem, body, expected.clone(), false);
             // Remove exactly the additive member, leaving every original byte

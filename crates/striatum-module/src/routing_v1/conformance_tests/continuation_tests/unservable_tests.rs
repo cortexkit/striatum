@@ -15,7 +15,7 @@ async fn continuation_declared_unservable_preparation_refuses_for_every_reason()
         request["selection_id"] = json!(id);
         let refusal =
             Refusal::account_unservable(reason, vec!["offered".into()], vec!["eligible".into()]);
-        let detail = json!(refusal.detail);
+        let mut detail = json!(refusal.detail);
         account_selection::inject_continuation_preparation_failure(
             &id,
             account_selection::OpReply::typed(
@@ -25,6 +25,15 @@ async fn continuation_declared_unservable_preparation_refuses_for_every_reason()
             ),
         );
         let answer = result(runner.call("route.account_for", &request).await);
+        let cause = match detail["reason"].as_str().unwrap() {
+            "candidates_disjoint" => Some(("account_lists_differ", "settings")),
+            "bound_tier_unavailable" => Some(("current_speed_unavailable", "limit")),
+            "no_eligible_account" => Some(("account_unavailable", "other")),
+            _ => None,
+        };
+        if let Some((code, group)) = cause {
+            detail["causes"] = json!([{"code":code,"group":group}]);
+        }
         assert_eq!(
             answer,
             json!({"kind":"refuse", "routing_code":"account_unservable", "detail":detail})

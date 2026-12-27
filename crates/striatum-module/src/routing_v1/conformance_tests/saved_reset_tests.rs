@@ -310,8 +310,14 @@ fn given(reply: &(FrameType, Value), account: &str) {
 fn waits(reply: &(FrameType, Value)) {
     assert_eq!(reply.0, FrameType::Error, "{reply:?}");
     assert_eq!(reply.1["code"], "no_route", "{reply:?}");
+    let legacy = crate::causes::common::tests::paired(
+        "account-saved-reset",
+        reply.1.clone(),
+        json!([{"code":"reset_in_progress","group":"wait"}]),
+        false,
+    );
     assert_eq!(
-        reply.1["detail"],
+        legacy["detail"],
         json!({"reason":"concurrency_full", "reset_at_ms":crate::now_ms() + 5_000,
             "waiting_for":"saved_reset"}),
         "{reply:?}"

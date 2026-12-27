@@ -369,6 +369,15 @@ async fn failed_describe_fast_admission_is_timed_transient_without_tier_downgrad
                 .unwrap();
                 assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
                 assert_eq!(refused.1["code"], "account_selection_unavailable");
+                let refused = (
+                    refused.0,
+                    crate::causes::common::tests::paired(
+                        "tier-input-pending",
+                        refused.1,
+                        json!([{"code":"account_check_pending","group":"wait","values":{"delay":3_000}}]),
+                        false,
+                    ),
+                );
                 assert_eq!(
                     refused.1["detail"]["retry_after_ms"], 3_000,
                     "{}",
@@ -523,10 +532,13 @@ async fn current_positive_withdrawal_refuses_bound_fast_without_a_retry_or_step_
         let refused = runner.call("route.account_for", &request).await;
         assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
         assert_eq!(refused.1["code"], "account_unservable");
-        assert_eq!(
-            refused.1["detail"],
-            json!({"reason":"bound_tier_unavailable"})
+        let legacy = crate::causes::common::tests::paired(
+            "bound_tier_unavailable",
+            refused.1.clone(),
+            json!([{"code":"current_speed_unavailable","group":"limit"}]),
+            false,
         );
+        assert_eq!(legacy["detail"], json!({"reason":"bound_tier_unavailable"}));
         assert!(
             refused.1["detail"].get("retry_after_ms").is_none(),
             "{}",

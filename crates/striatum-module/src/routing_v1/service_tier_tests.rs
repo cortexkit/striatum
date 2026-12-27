@@ -312,6 +312,12 @@ async fn project_pin_recognizes_speed_twin_and_uses_its_tier() {
         )
         .await;
     assert_eq!(ty, FrameType::Error, "{fallback}");
+    let fallback = crate::causes::common::tests::paired(
+        "project-speed-twin",
+        fallback,
+        json!([{"code":"model_missing","group":"not_found","values":{"provider":{"id":"openai"}}}]),
+        false,
+    );
     assert_eq!(
         serde_json::to_vec(&fallback).unwrap(),
         serde_json::to_vec(&json!({
@@ -458,10 +464,13 @@ async fn an_older_decision_without_its_ledger_row_still_has_its_service_tier() {
     let refused = runner.call("route.account_for", &fast).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_unservable", "{}", refused.1);
-    assert_eq!(
-        refused.1["detail"],
-        json!({"reason":"bound_tier_unavailable"})
+    let legacy = crate::causes::common::tests::paired(
+        "bound_tier_unavailable",
+        refused.1.clone(),
+        json!([{"code":"current_speed_unavailable","group":"limit"}]),
+        false,
     );
+    assert_eq!(legacy["detail"], json!({"reason":"bound_tier_unavailable"}));
     fast["service_tier"] = json!("standard");
     let changed = runner.call("route.account_for", &fast).await;
     assert_eq!(changed.0, FrameType::Error, "{}", changed.1);
@@ -583,10 +592,13 @@ async fn bound_fast_resume_is_admitted_after_a_missed_describe_poll() {
     let refused = runner.call("route.account_for", &request).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_unservable");
-    assert_eq!(
-        refused.1["detail"],
-        json!({"reason":"bound_tier_unavailable"})
+    let legacy = crate::causes::common::tests::paired(
+        "bound_tier_unavailable",
+        refused.1.clone(),
+        json!([{"code":"current_speed_unavailable","group":"limit"}]),
+        false,
     );
+    assert_eq!(legacy["detail"], json!({"reason":"bound_tier_unavailable"}));
 }
 
 #[tokio::test]
@@ -931,10 +943,13 @@ async fn account_service_tier_legacy_bound_decision_moves_only_when_a_sibling_su
             refused.1
         );
         assert_eq!(refused.1["code"], "account_unservable");
-        assert_eq!(
-            refused.1["detail"],
-            json!({"reason":"bound_tier_unavailable"})
+        let legacy = crate::causes::common::tests::paired(
+            "bound_tier_unavailable",
+            refused.1.clone(),
+            json!([{"code":"current_speed_unavailable","group":"limit"}]),
+            false,
         );
+        assert_eq!(legacy["detail"], json!({"reason":"bound_tier_unavailable"}));
         assert_eq!(
             refused.1["message"],
             "No account can serve this routing decision's service tier any more, and a bound decision never steps down to a lower tier. Ask routing for a new decision."

@@ -50,8 +50,12 @@ fn stable_refusal_malformed_allocator_answer_is_unservable() {
 
 #[test]
 fn stable_refusal_legacy_no_eligible_account_is_unservable() {
-    let refusal = account_refusal("no_eligible_account", "no eligible account".into(), None);
+    let mut refusal = account_refusal("no_eligible_account", "no eligible account".into(), None);
     assert_eq!(refusal.code, RefusalCode::AccountUnservable);
+    assert_eq!(
+        refusal.detail.remove("causes"),
+        Some(json!([{"code":"account_unavailable","group":"other"}]))
+    );
     assert_eq!(
         json!(refusal.detail),
         json!({"reason":"no_eligible_account"})

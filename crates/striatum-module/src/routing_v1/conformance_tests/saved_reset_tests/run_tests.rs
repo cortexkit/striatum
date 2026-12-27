@@ -38,8 +38,24 @@ fn result(reply: (FrameType, Value)) -> Value {
 }
 
 fn holds_for_a_reset(answer: &Value) {
+    let mut legacy = answer.clone();
+    let entries = legacy["detail"]
+        .as_object_mut()
+        .unwrap()
+        .remove("causes")
+        .unwrap();
     assert_eq!(
-        *answer,
+        entries,
+        json!([{"code":"reset_in_progress","group":"wait"}])
+    );
+    let parsed: cortexkit_causes::Causes = serde_json::from_value(entries).unwrap();
+    parsed.first().check().unwrap();
+    crate::causes::registered_list()
+        .allows(parsed.first())
+        .unwrap();
+    assert!(parsed.first().started.is_none());
+    assert_eq!(
+        legacy,
         json!({"kind":"hold", "routing_code":"account_pool_exhausted",
             "detail":{"waiting_for":"saved_reset"}, "until_ms":crate::now_ms() + 5_000})
     );

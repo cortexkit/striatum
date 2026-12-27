@@ -155,6 +155,15 @@ async fn known_account_provider_without_credentials_or_model_keeps_auth_required
         let reply = runner.call("route.account_for", &request).await;
         assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
         assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
+        let reply = (
+            reply.0,
+            crate::causes::common::tests::paired(
+                "no-account-login",
+                reply.1,
+                json!([{"code":"login_needed","group":"sign_in"}]),
+                false,
+            ),
+        );
         assert_eq!(reply.1["detail"], json!({}), "{}", reply.1);
         assert_eq!(
             legacy_provider_reply(&harness, credentials.clone(), "google", model).code(),
@@ -322,6 +331,15 @@ async fn admission_conflict_is_untimed() {
     let refused = runner.call("route.account_for", &second).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "admission_conflict", "{}", refused.1);
+    let refused = (
+        refused.0,
+        crate::causes::common::tests::paired(
+            "admission-conflict",
+            refused.1,
+            json!([{"code":"admission_conflict","group":"defect"}]),
+            false,
+        ),
+    );
     assert_eq!(refused.1["detail"], json!({}), "{}", refused.1);
 }
 
@@ -345,6 +363,15 @@ async fn pin_generation_conflict_is_untimed_on_both_entrypoints() {
         refused.1["code"], "pin_generation_conflict",
         "{}",
         refused.1
+    );
+    let refused = (
+        refused.0,
+        crate::causes::common::tests::paired(
+            "pin-conflict",
+            refused.1,
+            json!([{"code":"account_choice_changed","group":"wait"}]),
+            false,
+        ),
     );
     assert_eq!(refused.1["detail"], json!({}), "{}", refused.1);
 }
@@ -410,6 +437,15 @@ async fn unscoped_caller_is_not_authorized() {
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     // The contract answers any non-runner caller as `account_not_authorized`.
     assert_eq!(refused.1["code"], "account_not_authorized", "{}", refused.1);
+    let refused = (
+        refused.0,
+        crate::causes::common::tests::paired(
+            "non-runner",
+            refused.1,
+            json!([{"code":"caller_not_allowed","group":"permission"}]),
+            false,
+        ),
+    );
     assert_eq!(refused.1["detail"], json!({}), "{}", refused.1);
 }
 
@@ -435,6 +471,12 @@ async fn fenced_class_is_exhausted_until_its_probe_window_on_both_entrypoints() 
     let refused = runner
         .call("route.account_for", &v1_request("synthetic", "fenced"))
         .await;
+    crate::causes::common::tests::paired(
+        "explicit-entitlement-refusal",
+        refused.1.clone(),
+        json!([{"code":"model_not_in_plan","group":"provider","values":{"provider":{"id":"synthetic"}}}]),
+        false,
+    );
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_pool_exhausted", "{}", refused.1);
     assert_eq!(
@@ -487,6 +529,15 @@ async fn missing_payment_class_needs_auth_on_both_entrypoints() {
         let reply = runner.call("route.account_for", &request).await;
         if reply.0 == FrameType::Error {
             assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
+            let reply = (
+                reply.0,
+                crate::causes::common::tests::paired(
+                    "missing-paid-class",
+                    reply.1,
+                    json!([{"code":"login_needed","group":"sign_in"}]),
+                    false,
+                ),
+            );
             assert_eq!(reply.1["detail"], json!({}), "{}", reply.1);
         }
     }
@@ -896,7 +947,7 @@ fn contract_codes_map_with_contract_detail() {
     );
     assert_eq!(reserve.detail["reset_at_ms"], json!(NOW + 2));
     // `invalid_request` names its field. With no allocator detail supplied,
-    // the remaining codes below still have no detail or wait.
+    // only the added cause can accompany these untimed refusals.
     let invalid = super::accounts::account_refusal_for_test("invalid_request");
     assert!(invalid.wait_until_ms().is_none());
     assert_eq!(
@@ -914,8 +965,20 @@ fn contract_codes_map_with_contract_detail() {
         "admission_conflict",
         "pin_generation_conflict",
     ] {
-        let refusal = super::accounts::account_refusal_for_test(code);
+        let mut refusal = super::accounts::account_refusal_for_test(code);
         assert!(refusal.wait_until_ms().is_none(), "{code}");
+        let cause = match code {
+            "account_not_authorized" => Some(("caller_not_allowed", "permission")),
+            "auth_required" => Some(("login_needed", "sign_in")),
+            "account_quota_unknown" => Some(("quota_unknown", "connection")),
+            "admission_conflict" => Some(("admission_conflict", "defect")),
+            "pin_generation_conflict" => Some(("account_choice_changed", "wait")),
+            _ => None,
+        };
+        assert_eq!(
+            refusal.detail.remove("causes"),
+            cause.map(|(code, group)| json!([{"code":code,"group":group}]))
+        );
         assert!(refusal.detail.is_empty(), "{code}");
     }
 }
@@ -937,8 +1000,13 @@ fn undeclared_legacy_codes_become_unavailable() {
         );
         assert!(refusal.detail.is_empty(), "{code}");
     }
-    let unsupported = super::accounts::account_refusal_for_test("account_selection_unsupported");
+    let mut unsupported =
+        super::accounts::account_refusal_for_test("account_selection_unsupported");
     assert_eq!(unsupported.code, RefusalCode::AuthRequired);
+    assert_eq!(
+        unsupported.detail.remove("causes"),
+        Some(json!([{"code":"login_needed","group":"sign_in"}]))
+    );
     assert!(unsupported.detail.is_empty());
     assert_eq!(unsupported.wait_until_ms(), None);
 }
@@ -1075,6 +1143,15 @@ async fn policy_excluded_is_not_authorized_on_both_entrypoints() {
     let refused = runner.call("route.account_for", &large).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_not_authorized", "{}", refused.1);
+    let refused = (
+        refused.0,
+        crate::causes::common::tests::paired(
+            "account-policy",
+            refused.1,
+            json!([{"code":"caller_not_allowed","group":"permission"}]),
+            false,
+        ),
+    );
     assert_eq!(refused.1["detail"], json!({}), "{}", refused.1);
     let policy = harness.operator_config().allocator_policy("synthetic");
     let config = harness.operator_config();

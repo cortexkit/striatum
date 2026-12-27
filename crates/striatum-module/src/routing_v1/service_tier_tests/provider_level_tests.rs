@@ -280,6 +280,15 @@ async fn provider_level_admission_refuses_unavailable_exact_tiers_without_downgr
             .await;
         assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
         assert_eq!(refused.1["code"], "account_unservable");
+        let refused = (
+            refused.0,
+            crate::causes::common::tests::paired(
+                "requested-speed-absent",
+                refused.1,
+                json!([{"code":"requested_speed_unavailable","group":"input"}]),
+                false,
+            ),
+        );
         assert_eq!(
             refused.1["detail"],
             json!({"reason":"requested_tier_unavailable"})

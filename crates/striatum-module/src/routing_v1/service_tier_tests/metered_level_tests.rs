@@ -227,8 +227,14 @@ async fn assert_level_refused(harness: &Arc<Harness>, provider: &str, level: &st
         .await;
     assert_eq!(kind, FrameType::Error, "{level}: {refused}");
     assert_eq!(refused["code"], "account_unservable", "{level}");
+    let legacy = crate::causes::common::tests::paired(
+        "requested_tier_unavailable",
+        refused.clone(),
+        json!([{"code":"requested_speed_unavailable","group":"input"}]),
+        false,
+    );
     assert_eq!(
-        refused["detail"],
+        legacy["detail"],
         json!({"reason":"requested_tier_unavailable"}),
         "{level}"
     );

@@ -103,6 +103,18 @@ async fn capture(
     let reply = harness.handle(request).await;
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(reply.header.ty, expected_frame, "{stem}: {body}");
+    if stem == "account-for-level-refused" {
+        let expected = json!([{"code":"requested_speed_unavailable","group":"input"}]);
+        let legacy = crate::causes::common::tests::paired(stem, body, expected.clone(), false);
+        let raw = String::from_utf8(reply.body).unwrap();
+        let extension = format!("\"causes\":{expected},");
+        assert_eq!(raw.matches(&extension).count(), 1, "{raw}");
+        samples.insert(
+            format!("{stem}.reply.json"),
+            raw.replacen(&extension, "", 1).into_bytes(),
+        );
+        return legacy;
+    }
     samples.insert(format!("{stem}.reply.json"), reply.body);
     body
 }

@@ -59,7 +59,11 @@ async fn stable_refusal_live_disjoint_candidates_name_actual_eligible_keys() {
         .rev()
         .map(|n| format!("apikey:anthropic:fixture-{n}"))
         .collect::<Vec<_>>();
-    let detail = disjoint(&offered, &eligible).await;
+    let mut detail = disjoint(&offered, &eligible).await;
+    assert_eq!(
+        detail.as_object_mut().unwrap().remove("causes"),
+        Some(json!([{"code":"account_lists_differ","group":"settings"}]))
+    );
     assert_eq!(
         detail,
         json!({"reason":"candidates_disjoint",
@@ -81,7 +85,11 @@ async fn stable_refusal_disjoint_seventy_credentials_are_sorted_and_capped() {
         .rev()
         .map(|n| format!("apikey:anthropic:eligible-{n:02}"))
         .collect::<Vec<_>>();
-    let detail = disjoint(&offered, &eligible).await;
+    let mut detail = disjoint(&offered, &eligible).await;
+    assert_eq!(
+        detail.as_object_mut().unwrap().remove("causes"),
+        Some(json!([{"code":"account_lists_differ","group":"settings"}]))
+    );
     assert_eq!(
         detail,
         json!({"reason":"candidates_disjoint",
