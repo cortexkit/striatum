@@ -2109,15 +2109,35 @@ fn catalog_page(model: &str, quality_scores: Option<Value>) -> CatalogPage {
 fn catalog_release_matches_the_narrow_decision_index() {
     let before_rig = Rig::new("catalog-narrow-decision-index");
     let after_rig = Rig::new("catalog-covering-decision-index");
-    let before = SqliteRouteStateStore::open_at_version_for_test(
-        &striatum_store::dev_descriptor(
-            "fusiform-catalog-test",
-            before_rig.dir.join("route.db").to_string_lossy(),
-        ),
-        105,
-    )
-    .unwrap();
+    let descriptor = striatum_store::dev_descriptor(
+        "fusiform-catalog-test",
+        before_rig.dir.join("route.db").to_string_lossy(),
+    );
+    let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 105).unwrap();
+    let index_sql = |store: &SqliteRouteStateStore| {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='model_route_decisions_created_at_idx'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+    };
+    let narrow_index = index_sql(&old);
+    drop(old);
+    // Both releases need the current schema. Restore only the historical
+    // index so the replay compares the two index shapes, not two schemas.
+    let before = SqliteRouteStateStore::open(&descriptor).unwrap();
+    before
+        .with_writer_for_test(|conn| {
+            conn.execute_batch("DROP INDEX model_route_decisions_created_at_idx;")?;
+            conn.execute_batch(&narrow_index)
+        })
+        .unwrap();
     let after = after_rig.store();
+    assert_ne!(index_sql(&before), index_sql(&after));
 
     let snapshot = |released| {
         let mut models = serde_json::Map::new();

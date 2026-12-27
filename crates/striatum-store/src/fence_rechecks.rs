@@ -3524,12 +3524,10 @@ mod tests {
             .unwrap());
     }
 
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_model_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("route");
     }
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_provider_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("provider");
@@ -3588,7 +3586,6 @@ mod tests {
         let clocks = store.fence_rechecks().unwrap();
         assert!(clocks.iter().any(|f|f.kind=="route" && f.model.as_deref()==Some("other") && f.evidence_at==now+1 && f.next_recheck_at==now+10_000),"provider fanout must not replace an independent model's refusal generation: {clocks:?}");
     }
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_failure_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("failure");
@@ -3619,9 +3616,39 @@ mod tests {
             Ok(())
         }).unwrap();
         drop(old);
-        let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
+        let unsplit = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
+        let (evidence, evidence_at, next_recheck_at): (String, i64, i64) = unsplit
+            .with_writer_for_test(|conn| {
+                // Migration 96 copies the live clock into block. The split
+                // refuses nonempty legacy archive tables, so save that duplicate
+                // in a separate scratch database before reopening the same state.
+                let clock = conn.query_row(
+                    "SELECT r.evidence, r.evidence_at, r.next_recheck_at
+                     FROM fence_recheck r JOIN block b USING (kind, origin_key)
+                     WHERE r.kind=?1 AND b.managed=1 AND b.source_present=1
+                       AND b.evidence=r.evidence AND b.evidence_at=r.evidence_at
+                       AND b.next_recheck_at=r.next_recheck_at",
+                    [kind],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let archive = scratch.path().join("pre-split-clocks.db");
+                conn.execute("ATTACH DATABASE ?1 AS legacy", [archive.to_str().unwrap()])?;
+                conn.execute_batch(
+                    "CREATE TABLE legacy.fence_recheck AS SELECT * FROM main.fence_recheck;",
+                )?;
+                assert_eq!(conn.execute("DELETE FROM main.fence_recheck", [])?, 1);
+                conn.execute_batch("DETACH DATABASE legacy")?;
+                Ok(clock)
+            })
+            .unwrap();
+        drop(unsplit);
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
         let origins = store.fence_rechecks().unwrap();
         assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].kind, kind);
+        assert_eq!(origins[0].evidence, evidence);
+        assert_eq!(origins[0].evidence_at, evidence_at);
+        assert_eq!(origins[0].next_recheck_at, next_recheck_at);
         let at = origins[0].due_at() + 1;
         assert!(store
             .account_transaction(|tx| tx.grant_fence_rechecks(&origins, at - 1, Some(&decision)))

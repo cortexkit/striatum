@@ -357,6 +357,10 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
         .into_iter()
         .filter(|migration| migration.version <= 112)
         .collect();
+    let reversible: Vec<_> = crate::route_state_migrations()
+        .into_iter()
+        .filter(|migration| migration.version <= 116)
+        .collect();
     let columns = |table: &str| -> Vec<String> {
         let raw = rusqlite::Connection::open(scratch.path().join("store.db")).unwrap();
         let mut statement = raw
@@ -371,7 +375,7 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
     let tables = ["routing_v1_decision", "model_route_decisions"];
     let old_columns = tables.map(columns);
 
-    let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let store = SqliteRouteStateStore::open_with_migrations(&descriptor, &reversible).unwrap();
     assert_eq!(
         store.bound_decision("before").unwrap().unwrap().binding,
         binding("before")
@@ -393,9 +397,9 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
     bindings.push("facts_json".into());
     assert_eq!(tables.map(columns), [bindings, ledger]);
 
-    // The way back: take the column and the records of this migration and of
-    // every later one away, and the version before opens the store with every
-    // binding in it. The later ones only add or drop indexes.
+    // Take away the column and the records of migrations 113 through 116;
+    // version 112 can still open the store with every binding. Migrations 114
+    // through 116 only change indexes, but 117 also changes table layout.
     let raw = rusqlite::Connection::open(scratch.path().join("store.db")).unwrap();
     raw.execute_batch("ALTER TABLE routing_v1_decision DROP COLUMN facts_json")
         .unwrap();
