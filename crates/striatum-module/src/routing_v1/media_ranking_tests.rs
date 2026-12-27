@@ -409,17 +409,15 @@ fn media_ranking_join_is_reused_and_invalidated_by_either_catalog() {
     catalog(&h, &[("a", "transcription", Some(80.0), None)]);
     let join = || super::super::super::consumers::media_routes(&h.credentials().lock().unwrap());
     let joined = join();
-    assert_eq!(joined.by_kind["transcribe"].grades["media-vendor/a"], 80.0);
+    let capacity = striatum_core::CapacityId::from_parts("media-vendor".to_owned(), "a".to_owned());
+    assert_eq!(joined.by_kind["transcribe"].grades[&capacity], 80.0);
     assert!(Arc::ptr_eq(&joined, &join()));
     declare("transcribe", &engines);
     assert!(Arc::ptr_eq(&joined, &join()));
     catalog(&h, &[("a", "transcription", Some(90.0), None)]);
     let regraded = join();
     assert!(!Arc::ptr_eq(&joined, &regraded));
-    assert_eq!(
-        regraded.by_kind["transcribe"].grades["media-vendor/a"],
-        90.0
-    );
+    assert_eq!(regraded.by_kind["transcribe"].grades[&capacity], 90.0);
     declare("transcribe", &[engine("b", false)]);
     let redeclared = join();
     assert!(!Arc::ptr_eq(&regraded, &redeclared));
