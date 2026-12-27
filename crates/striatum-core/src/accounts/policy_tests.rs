@@ -215,16 +215,102 @@ fn strategies_order_within_the_supplied_account_class() {
 }
 
 #[test]
-fn fixed_order_reconsiders_an_existing_chats_account_on_its_next_run() {
+fn fixed_order_keeps_an_existing_chat_after_the_first_account_recovers() {
     let mut state = state(&["a", "b"]);
-    state.affinity = Some(affinity());
-    state.policy.account_order = vec!["b".into(), "a".into()];
-    state.policy.strategy = AccountStrategy::Sticky;
-    assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
     state.policy.strategy = AccountStrategy::Ordered;
-    assert_eq!(chosen(decide(&request(), &state, NOW)), "b");
-    state.policy.fallback_first = true;
+    state.policy.account_order = vec!["a".into(), "b".into()];
+    state.affinity = Some(affinity());
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(100.0));
+    state.fences.push(fence("a", ResetTime::At(NOW + 60_000)));
+    let first = decide(&request(), &state, NOW);
+    let admission = first.admission().unwrap();
+    assert_eq!(admission.account_id, "b");
+    assert!(matches!(
+        admission.affinity,
+        AffinityOutcome::New {
+            pin_generation: 2,
+            ..
+        }
+    ));
+    let pin = ConversationAffinity {
+        account_id: admission.account_id.clone(),
+        credential_id: admission.credential_id.clone(),
+        pin_generation: 2,
+        ..affinity()
+    };
+
+    state.affinity = None;
+    state.fences.clear();
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(10.0));
+    let mut new_chat = request();
+    new_chat.conversation_key = "new-chat".into();
+    assert_eq!(chosen(decide(&new_chat, &state, NOW)), "a");
+
+    state.affinity = Some(pin);
+    let next = decide(&request(), &state, NOW);
+    let admission = next.admission().unwrap();
+    assert_eq!(
+        admission.account_id, "b",
+        "recovery alone must not move the chat"
+    );
+    assert_eq!(
+        admission.affinity,
+        AffinityOutcome::Retained {
+            pin_id: "pin".into(),
+            pin_generation: 2,
+        }
+    );
+
+    let backoff = AllocationContext {
+        route_fenced: ["b".into()].into(),
+        pinned_backoff_until_ms: Some(NOW + 3_000),
+        ..Default::default()
+    };
+    let waiting = decide_with_context(&request(), &state, NOW, &backoff);
+    let hold = waiting.hold().unwrap();
+    assert_eq!(hold.account_id, "b");
+    assert_eq!(hold.basis, HoldBasis::TransientBackoff);
+
+    state.fences.push(fence("b", ResetTime::At(NOW + 60_000)));
+    let moved = decide(&request(), &state, NOW);
+    assert_eq!(moved.admission().unwrap().account_id, "a");
+    assert!(matches!(
+        moved.explanation.affinity,
+        AffinityNote::Invalidated {
+            reason: InvalidationReason::ConfirmedExhaustion { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fixed_order_reordering_keeps_the_pin_but_explicit_choice_and_round_robin_can_move_it() {
+    let mut state = state(&["a", "b"]);
+    state.policy.strategy = AccountStrategy::Ordered;
+    state.policy.account_order = vec!["b".into(), "a".into()];
+    state.affinity = Some(affinity());
     assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
+
+    state.policy.account_order.reverse();
+    state
+        .policy
+        .account_request_principals
+        .push("runner".into());
+    let mut explicit = request();
+    explicit.requested_account = Some(AccountRef::AccountId("b".into()));
+    let decision = decide(&explicit, &state, NOW);
+    let admission = decision.admission().unwrap();
+    assert_eq!(admission.account_id, "b");
+    assert_eq!(admission.reason, AdmitReason::RequestedAccount);
+
+    state.policy.strategy = AccountStrategy::RoundRobin;
+    state.admissions.push(AdmissionDemand {
+        account_id: "a".into(),
+        state: AdmissionState::Reserved,
+        request_bytes: 4096,
+        committed_at_ms: NOW,
+    });
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "b");
 }
 
 #[test]
@@ -1197,10 +1283,9 @@ fn the_kept_share_never_brings_in_bought_credit() {
 fn a_conversation_stays_on_its_account_inside_the_kept_share() {
     let (mut state, mut context) = kept_share(&[91.0, 40.0]);
     state.affinity = Some(affinity());
-    // This strategy places every run anew, but not one in progress.
     let ordered =
         |context: &AllocationContext| chosen(decide_with_context(&request(), &state, NOW, context));
-    assert_eq!(ordered(&context), "b");
+    assert_eq!(ordered(&context), "a");
     context.mid_run = true;
     assert_eq!(ordered(&context), "a");
     context.mid_run = false;

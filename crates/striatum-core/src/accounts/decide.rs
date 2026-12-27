@@ -317,8 +317,11 @@ impl<'a> Allocator<'a> {
         let mut previous = None;
         let mut skipped_probe_account = None;
         if let Some(affinity) = &self.state.affinity {
-            if self.policy.strategy == AccountStrategy::Ordered
-                || self.policy.strategy == AccountStrategy::RoundRobin
+            // In fixed order, check an explicit choice as for a new chat. It
+            // needs permission, a usable login, and a score close to the best.
+            if self.policy.strategy == AccountStrategy::RoundRobin
+                || (self.policy.strategy == AccountStrategy::Ordered
+                    && self.request.requested_account.is_some())
             {
                 return self.cold(Some(previous_pin(affinity)), None);
             }
@@ -457,14 +460,10 @@ impl<'a> Allocator<'a> {
         refuse(self.explanation, RefusalCode::AccountReauthRequired, None)
     }
 
-    /// Nothing runs on the pin any more, so a renewal gets no more than a new
-    /// request would: the same rules decide, about the pin's own login only.
+    /// Once the run ends, account limits apply again. A renewal can still
+    /// neither switch accounts nor change the login on the pin.
     fn renew_without_run(mut self, affinity: &ConversationAffinity) -> Decision {
-        // These strategies place every run anew and never look at the pin.
-        if !matches!(
-            self.policy.strategy,
-            AccountStrategy::Ordered | AccountStrategy::RoundRobin
-        ) {
+        if self.policy.strategy != AccountStrategy::RoundRobin {
             match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
                     return self.sticky_hit(affinity, degraded);
