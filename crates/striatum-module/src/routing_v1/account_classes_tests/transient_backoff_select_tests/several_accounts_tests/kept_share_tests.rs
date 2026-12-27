@@ -101,6 +101,36 @@ async fn new_work_passes_over_an_account_inside_the_share() {
 }
 
 #[tokio::test]
+async fn automatic_selection_waits_when_the_only_unreserved_account_is_busy() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    let route = format!("openai/{}", MODELS[0]);
+    let mut body = select();
+    body["available_routes"] = json!([route]);
+    body["hold_wait_max_s"] = json!(0);
+    fixture.harness.edit_config(|config| {
+        config["concurrency"] =
+            json!({"enforcement_enabled":true,"providers":{"openai":{"limit":1}}});
+    });
+    keep(&fixture.harness, 15);
+    let _pools = fixture.weeks(&[40.0, 91.0]);
+    let (ty, selected) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let selected = &selected["result"];
+    assert_eq!(fixture.served(selected, "holder").await, LOGINS[0].0);
+    fixture.start("holder").await;
+
+    let (ty, admission) = fixture.ask(selected, "next").await;
+    assert_eq!(ty, FrameType::Error, "{admission}");
+    assert_eq!(admission["detail"]["reason"], "concurrency_full", "{admission}");
+
+    let (ty, refused) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"]["reason"], "concurrency_full", "{refused}");
+    assert_eq!(refused["detail"]["reset_at_ms"], NOW + 30_000);
+}
+
+#[tokio::test]
 async fn fixed_order_keeps_only_weekly_quota_without_lifting_the_short_limit() {
     let _clock = crate::InjectedClock::set(NOW);
     let fixture = ordered(2).await;
