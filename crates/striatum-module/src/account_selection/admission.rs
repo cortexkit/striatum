@@ -2206,10 +2206,25 @@ pub(super) fn serve_with_details(
                 now,
             )
     };
+    // A direct chat has no selecting decision to reserve its recovery test.
+    // Only the catalog's sole base route can corroborate that cooldown.
+    // A previous decision or a run already in progress may have selected
+    // a different variant before the catalog changed.
+    let direct_cooldown = |origin: &striatum_store::FenceRecheck| {
+        origin.kind == "route"
+            && params.model_decision_id.is_none()
+            && params.mode == RequestMode::Admit
+            && params.fork_of.is_none()
+            && ctx.classes.as_ref().is_some_and(|classes| {
+                classes.engine_fact.is_none() && classes.catalog.only_base(provider, &params.model)
+            })
+            && origin.is_base_cooldown(provider, &params.model)
+    };
     origins.retain(|origin| {
         origin.applies_to_probe_route(None)
             || owns_route_probe(origin)
             || passive_capacity_quota(origin)
+            || direct_cooldown(origin)
     });
     let fork_retry = fork_parent.as_mut().and_then(|parent| {
         // The decision's own exact claim permits the fork to test its source.

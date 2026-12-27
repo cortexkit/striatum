@@ -9,8 +9,14 @@ use super::*;
 
 /// Fact positions by provider, then model. Only the first fact for a
 /// provider and model is kept, matching the scan this index replaces.
+#[derive(Clone, Debug)]
+pub(super) struct FactPosition {
+    pub(super) first: usize,
+    pub(super) only_base: bool,
+}
+
 pub(super) type FactIndex =
-    std::collections::HashMap<String, std::collections::HashMap<String, usize>>;
+    std::collections::HashMap<String, std::collections::HashMap<String, FactPosition>>;
 
 pub(super) fn index(facts: &[striatum_core::ModelFact]) -> FactIndex {
     let mut index = FactIndex::default();
@@ -19,7 +25,11 @@ pub(super) fn index(facts: &[striatum_core::ModelFact]) -> FactIndex {
             .entry(fact.provider_id.clone())
             .or_default()
             .entry(fact.model_id.clone())
-            .or_insert(position);
+            .and_modify(|entry| entry.only_base = false)
+            .or_insert(FactPosition {
+                first: position,
+                only_base: fact.route_id().variant().is_none(),
+            });
     }
     index
 }

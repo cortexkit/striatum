@@ -19,6 +19,19 @@ const MEDIA: &str = "cpu-media";
 /// Its only catalog row was withdrawn, so its key borrows rows again.
 const WITHDRAWN: &str = "cpu-withdrawn";
 
+#[test]
+fn a_direct_chat_needs_exactly_one_base_fact_to_claim_a_cooldown() {
+    let base = crate::tests::fact("p", "team");
+    let mut effort = base.clone();
+    effort.variant = Some("small".into());
+    let literal = crate::tests::fact("p", "team/small");
+    let only = |facts: &[ModelFact]| fact_index::index(facts)["p"]["team"].only_base;
+    assert!(only(&[base.clone(), literal]));
+    assert!(!only(std::slice::from_ref(&effort)));
+    assert!(!only(&[base.clone(), effort.clone()]));
+    assert!(!only(&[effort, base]));
+}
+
 fn login(id: &str, provider: &str, serves: &str, category: &str) -> ListedCredential {
     ListedCredential {
         id: id.into(),
