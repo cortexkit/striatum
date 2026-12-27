@@ -20,6 +20,7 @@ mod tests;
 const DOMAINS: &[&[StaticCauseDefinition]] = &[
     accounts::DEFINITIONS,
     common::DEFINITIONS,
+    spending::PLACEMENT_DEFINITIONS,
     selection::DEFINITIONS,
     spending::DEFINITIONS,
 ];

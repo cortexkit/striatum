@@ -135,6 +135,10 @@ fn record_answer(
 fn project_account_cause(answer: &mut Value, quota: Option<QuotaReplay>, now: u64) {
     use crate::causes::{accounts, local_cause, selection};
     let cause = match (answer["kind"].as_str(), answer["routing_code"].as_str()) {
+        (Some("hold"), Some("account_selection_unavailable")) => answer["detail"]
+            .get("cause")
+            .and_then(Value::as_str)
+            .and_then(crate::causes::spending::update_cause),
         (Some("hold"), Some("account_pool_exhausted"))
             if answer["detail"]["waiting_for"] == crate::saved_resets::WAITING_FOR =>
         {

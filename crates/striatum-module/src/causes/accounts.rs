@@ -102,6 +102,7 @@ pub(crate) fn unservable(reason: &AccountUnservableReason) -> Option<Cause> {
         AccountUnservableReason::BoundTierUnavailable => &CURRENT_SPEED_UNAVAILABLE,
         AccountUnservableReason::RequestedTierUnavailable => &REQUESTED_SPEED_UNAVAILABLE,
         AccountUnservableReason::NoEligibleAccount => &ACCOUNT_UNAVAILABLE,
+        AccountUnservableReason::SpendingPlacementChanged => &super::spending::PLACEMENT_CHANGED,
         _ => return None,
     };
     local_cause(definition, [])
