@@ -9,6 +9,8 @@ use striatum_core::RouteStateStore;
 use subc_protocol::config::{ConfigGetReply, ConfigStatus};
 use subc_protocol::FrameType;
 
+mod project_panel_tests;
+
 const A: &str = "example-cloud";
 const B: &str = "example-cloud-special";
 const MODEL_A: &str = "example-cloud/large";

@@ -64,6 +64,7 @@ mod eligible_routes;
 mod eligible_routes_tests;
 pub(super) mod keyless;
 mod paid_choice;
+pub(super) mod panel;
 pub(super) mod prepared;
 pub(super) mod preview;
 mod price_answer;
@@ -237,6 +238,7 @@ pub(super) async fn select(
     select_kind(params, caller, deps).await
 }
 
+#[cfg(test)]
 pub(super) async fn panel_seat(
     params: &Value,
     panel_pin: RouteId<&str>,
@@ -308,90 +310,7 @@ pub(super) struct Evaluation<'a> {
     pub task: Option<&'a preview::TaskQuery<'a>>,
 }
 
-pub(super) async fn evaluate(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    view: &Evaluation<'_>,
-    profile_lookup: &ProfileLookup,
-) -> Result<Value, Refusal> {
-    let shared = RequestInputs::read(deps, Some(view))?;
-    evaluate_with_inputs(params, caller, deps, view, profile_lookup, &shared, None).await
-}
-
-pub(super) async fn evaluate_with_inputs(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    view: &Evaluation<'_>,
-    profile_lookup: &ProfileLookup,
-    shared: &RequestInputs,
-    panel_pin: Option<RouteId<&str>>,
-) -> Result<Value, Refusal> {
-    let request = if panel_pin.is_some() {
-        let consumers = shared.consumers();
-        Some(parse_admitted_request(params, caller, &consumers, true)?)
-    } else {
-        None
-    };
-    let (layers, status) = super::scoped_settings(
-        request
-            .as_ref()
-            .and_then(|request| request.settings.as_ref()),
-        caller,
-        deps,
-        &shared.operator_config,
-        Some(&shared.project_views),
-    )
-    .await?;
-    let mut inputs = prepare_selection(
-        params,
-        caller,
-        deps,
-        shared,
-        &layers,
-        Some(view),
-        panel_pin,
-        None,
-    )
-    .await?;
-    if panel_pin.is_some() {
-        let request = inputs.request.clone();
-        return select_with_tier_fallback(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            &request,
-            &layers,
-            status,
-            true,
-            shared,
-            &mut inputs,
-            Run::preview(view),
-        )
-        .await
-        .map(Answer::wire);
-    }
-    let mut preview_layers = crate::tier_settings::Layers::default();
-    preview_layers.model_limits = layers.model_limits;
-    select_at_tier(
-        params,
-        caller,
-        deps,
-        profile_lookup,
-        None,
-        OwnLogin::None,
-        &mut TierTrace::default(),
-        &preview_layers,
-        false,
-        Run::preview(view),
-        shared,
-        &mut inputs,
-    )
-    .await
-    .map(Answer::wire)
-}
+pub(super) use preview::evaluate;
 
 #[cfg(test)]
 pub(super) async fn select_with_profile_lookup(
@@ -502,6 +421,7 @@ async fn select_with_profile_lookup_kind(
             None,
             panel_pin,
             delegated.as_ref(),
+            false,
         )
         .await?;
         effective_request = inputs.request.clone();
@@ -1006,6 +926,7 @@ async fn prepare_selection(
     evaluation: Option<&Evaluation<'_>>,
     panel_pin: Option<RouteId<&str>>,
     delegated: Option<&crate::managed_settings::projects::DelegatedProject>,
+    ignore_named_credit: bool,
 ) -> Result<SelectionInputs, Refusal> {
     let live_reply = panel_pin.is_none() && evaluation.is_none();
     let operator_config = &shared.operator_config;
@@ -1148,7 +1069,9 @@ async fn prepare_selection(
                 .map(|(provider, _)| provider)
         })
         .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
-    let purchased_credit_provider = purchased_credit_provider.map(str::to_owned);
+    let purchased_credit_provider = purchased_credit_provider
+        .filter(|_| !ignore_named_credit)
+        .map(str::to_owned);
     let start = shared.priced(
         deps,
         evaluation.map(|view| view.accounts),
@@ -1511,6 +1434,7 @@ async fn select_at_tier_attempt(
     };
     let shares_attempt = panel_seat
         && evaluation.is_some()
+        && !run.panel_payment.tracked()
         && providers.unrestricted()
         && service_tier.is_none()
         && unpriceable.is_empty();
@@ -2025,7 +1949,8 @@ async fn select_at_tier_attempt(
         return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
     }
 
-    if run.is_comparison() {
+    let mut panel_payable = false;
+    if run.is_comparison() || run.panel_payment.tracked() {
         let payment = project::payment(
             keyless,
             registry
@@ -2037,13 +1962,24 @@ async fn select_at_tier_attempt(
             priced_per_token,
             selection.conversation_key,
         );
-        return Ok(SelectionAttempt::Selected(Answer::Compared(
-            run::Compared {
-                route: selected.route_id,
-                basis,
-                payment,
-            },
-        )));
+        if run.is_comparison() {
+            return Ok(SelectionAttempt::Selected(Answer::Compared(
+                run::Compared {
+                    route: selected.route_id,
+                    basis,
+                    payment,
+                },
+            )));
+        }
+        panel_payable = panel::seat_payment(
+            run,
+            payment,
+            keyless,
+            registry
+                .get(runner)
+                .is_some_and(|runner| runner.follows_account_choice),
+            live_config.account_flags().enabled,
+        )?;
     }
     if evaluation.is_some() {
         let mut preview = json!({
@@ -2117,9 +2053,13 @@ async fn select_at_tier_attempt(
             selection.project_settings = tier_trace.project_settings.clone();
             preview["selection"] = serde_json::to_value(selection).map_err(store_refusal)?;
         }
-        return Ok(SelectionAttempt::Selected(Answer::Wire(preview)));
+        return Ok(SelectionAttempt::Selected(
+            run.panel_payment.answer(preview, panel_payable),
+        ));
     }
 
+    let project_nonpayable = run.blocks_payment(selected.route_id.as_view())
+        || (run.panel_payment.restricted() && !panel_payable);
     // Record the decision in the ledger every selection writes, then bind it.
     let mut decision = crate::decision_input_for(
         &consumer,
@@ -2195,7 +2135,20 @@ async fn select_at_tier_attempt(
     }
     let decision_id = striatum_store::new_decision_id();
     decision.decision_id = Some(decision_id.clone());
-    let probe_identity = if let Some(classes) = priced.classes.as_ref().filter(|_| !keyless) {
+    let panel_guard =
+        (run.panel_payment.restricted() && project_nonpayable && !run.limits_payment())
+            .then(|| {
+                priced.classes.clone().map(|mut classes| {
+                    classes.select_without_payment();
+                    classes
+                })
+            })
+            .flatten();
+    let probe_identity = if let Some(classes) = panel_guard
+        .as_ref()
+        .or(priced.classes.as_ref())
+        .filter(|_| !keyless)
+    {
         match classes
             .bind_selected_route_probe(
                 deps.store,
@@ -2233,10 +2186,14 @@ async fn select_at_tier_attempt(
         principal: caller.principal.clone(),
         consumer: consumer.clone(),
         allowed_account_class: decision.allowed_account_class,
-        project_id: caller
-            .scope
-            .as_ref()
-            .and_then(|scope| scope.project_id.clone()),
+        project_id: if panel_seat {
+            caller.stamped_project().map(str::to_owned)
+        } else {
+            caller
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.project_id.clone())
+        },
         provider: route.provider.clone(),
         model: route.model.clone(),
         variant: route.variant.clone(),
@@ -2288,7 +2245,7 @@ async fn select_at_tier_attempt(
         // The account admission owns the lease of a runner that admits keys
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
-        if !runner_admits_keys && !run.blocks_payment(selected.route_id.as_view()) {
+        if !runner_admits_keys && !project_nonpayable {
             let allowed_credentials = priced
                 .classes
                 .as_ref()
@@ -2389,7 +2346,7 @@ async fn select_at_tier_attempt(
         }),
         login_not_required: keyless,
         respects_keep_free,
-        project_nonpayable: run.blocks_payment(selected.route_id.as_view()),
+        project_nonpayable,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()
@@ -2461,7 +2418,9 @@ async fn select_at_tier_attempt(
         },
     )
     .map_err(store_refusal)?;
-    Ok(SelectionAttempt::Selected(Answer::Wire(value)))
+    Ok(SelectionAttempt::Selected(
+        run.panel_payment.answer(value, panel_payable),
+    ))
 }
 
 /// The consumer whose tier settings apply to a request.
