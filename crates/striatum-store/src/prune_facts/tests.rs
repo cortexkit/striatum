@@ -586,3 +586,52 @@ fn prune_ends_route_and_failure_sources_atomically_like_the_old_schema() {
         "rediscovery cannot restore the deleted route's refusal"
     );
 }
+
+#[test]
+fn prune_retains_an_absent_fact_after_recent_or_queued_same_spelling_sibling_picks() {
+    for (label, recent, queued) in [
+        ("prune-sibling-control", false, false),
+        ("prune-recent-sibling", true, false),
+        ("prune-queued-sibling", false, true),
+    ] {
+        let (_scratch, store) = rig(label);
+        store.store.with_conn(seed_absent_literal_model).unwrap();
+        let now = crate::now_ms();
+        // A pick of the small variant of team shares the absent literal
+        // model's spelling, but its recorded provider/model pair is different.
+        let record_pick = || {
+            store
+                .store
+                .with_conn(|connection| {
+                    connection.execute(
+                        "INSERT INTO model_route_decisions(id,target_agent,requirements_json,
+                        selected_route_key,selected_provider_id,selected_model_id,selected_variant,
+                        score_json,rejected_json,anchor_version,created_at)
+                     VALUES ('sibling','mason','{}',?1,'p','team','small','{}','[]',1,?2)",
+                        params![COLLIDING_ROUTE, now - 60_000],
+                    )
+                })
+                .unwrap();
+        };
+        if recent {
+            record_pick();
+        }
+        assert_eq!(
+            store
+                .prune_unserved_after_plan(|| {
+                    if queued {
+                        record_pick();
+                    }
+                })
+                .unwrap(),
+            [COLLIDING_ROUTE],
+            "{label}"
+        );
+        let literal = RouteId::from_parts("p", "team/small", None).to_owned_id();
+        let stored = store
+            .get_fact_by_route_key(COLLIDING_ROUTE)
+            .unwrap()
+            .map(|fact| fact.route_id().to_owned_id());
+        assert_eq!(stored, (recent || queued).then_some(literal), "{label}");
+    }
+}
