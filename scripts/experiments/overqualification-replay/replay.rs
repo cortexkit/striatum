@@ -447,7 +447,8 @@ fn main() {
             writeln!(out, "{rec}").unwrap();
             continue;
         };
-        rec["baseline"] = json!(baseline.route_key);
+        let baseline_key = baseline.route_id.legacy_route_key();
+        rec["baseline"] = json!(baseline_key);
         rec["baseline_cost"] = json!(baseline.score.selection_cost);
         if baseline_only {
             writeln!(out, "{rec}").unwrap();
@@ -536,7 +537,7 @@ fn main() {
             })
             .collect();
         let reimpl_base = reimpl_winner(&cands, best_effort, false);
-        rec["reimpl_baseline_ok"] = json!(reimpl_base.as_deref() == Some(baseline.route_key.as_str()));
+        rec["reimpl_baseline_ok"] = json!(reimpl_base.as_deref() == Some(baseline_key.as_str()));
 
         let mut variants = serde_json::Map::new();
         let mut mismatches = 0;
@@ -567,7 +568,7 @@ fn main() {
                 }
             }
             let pre = select_model_route_with_config(make_input(snap), &routing_config)
-                .map(|s| s.route_key)
+                .map(|s| s.route_id.legacy_route_key())
                 .ok();
             let pre_reimpl = reimpl_winner(&cands, best_effort, false);
             if pre != pre_reimpl {
@@ -582,10 +583,10 @@ fn main() {
                 cands.iter().find(|c| c.key == k).map(|c| c.adequacy).unwrap_or(0.0)
             };
             let guard = match &pre_reimpl {
-                Some(w) if adequacy_of(w) >= adequacy_of(&baseline.route_key) - 1e-12 => {
+                Some(w) if adequacy_of(w) >= adequacy_of(&baseline_key) - 1e-12 => {
                     pre_reimpl.clone()
                 }
-                _ => Some(baseline.route_key.clone()),
+                _ => Some(baseline_key.clone()),
             };
             variants.insert(
                 format!("{}|{}|{}", g.x, g.h, g.base),
