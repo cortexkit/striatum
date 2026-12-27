@@ -154,6 +154,84 @@ async fn report(runner: &Route, kind: &str, id: &str) {
     assert_eq!(ty, FrameType::Response, "{answer}");
 }
 
+#[tokio::test]
+async fn a_bound_fast_conversation_uses_its_new_local_login_on_the_next_idle_turn() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup(&["pro_200", "pro_200"], true, true);
+    let mut rows = credentials.listed_credentials().to_vec();
+    for row in &mut rows {
+        row.refresh_adapter = Some("codex".into());
+    }
+    let mut shared = rows.remove(0);
+    shared.shared_copy = Some(true);
+    let mut local = shared.clone();
+    local.id = "oauth:local".into();
+    local.shared_copy = Some(false);
+    let mut unpriced = local.clone();
+    unpriced.id = "oauth:unpriced-local".into();
+    unpriced.plan_tier = None;
+    let other_account = rows.remove(0);
+
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let mut select = select_sol("fast");
+    select["affinity"] = json!("chat");
+    let mut decisions = Vec::new();
+    for (id, view, credentials_in_view, expected) in [
+        ("first", "shared-only", vec![shared.clone()], &shared.id),
+        (
+            "second",
+            "local-added",
+            vec![shared.clone(), local.clone(), unpriced, other_account],
+            &local.id,
+        ),
+    ] {
+        let listing = ScopedCredentialListing {
+            view: view.into(),
+            credentials: credentials_in_view,
+            ..Default::default()
+        };
+        assert!(credentials.apply_listing(&listing, NOW));
+        harness.set_credentials(credentials.clone());
+        crate::account_quota::apply_roster_listing(
+            &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+            &listing,
+            NOW as i64,
+        );
+        publish([(10.0, false), (1.0, false)]);
+
+        let (ty, selected) = owner.call("route.select", &select).await;
+        assert_eq!(ty, FrameType::Response, "{id}: {selected}");
+        assert_eq!(selected["result"]["service_tier_chosen"], "fast");
+        let decision = selected["result"]["decision_id"].as_str().unwrap();
+        let mut request = account_request(id, None);
+        request["conversation_key"] = json!("chat");
+        request["decision_id"] = json!(decision);
+        let (ty, served) = runner.call("route.account_for", &request).await;
+        assert_eq!(ty, FrameType::Response, "{id}: {served}");
+        assert_eq!(served["result"]["service_tier_chosen"], "fast");
+        assert_eq!(served["result"]["account"]["account_id"], "account-0");
+        assert_eq!(
+            served["result"]["account"]["credential_id"],
+            json!(expected),
+            "{id}: {served}"
+        );
+        report(&runner, "admission_started", id).await;
+        report(&runner, "run_finished", id).await;
+        decisions.push(decision.to_owned());
+    }
+
+    let store = harness.store();
+    assert_eq!(
+        store.decision_service_tier(&decisions[0]).unwrap(),
+        Some(("fast".into(), vec![shared.id.clone()]))
+    );
+    let (tier, mut logins) = store.decision_service_tier(&decisions[1]).unwrap().unwrap();
+    logins.sort_unstable();
+    assert_eq!(tier, "fast");
+    assert_eq!(logins, [shared.id, local.id]);
+}
+
 /// Moving costs the conversation its cache once, credit costs money at every
 /// step. So it leaves credit, but not while a run is in progress.
 #[tokio::test]

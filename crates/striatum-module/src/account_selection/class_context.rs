@@ -1107,10 +1107,25 @@ impl ClassContext {
             let key = capacity.legacy_capacity_key();
             let class = self.class(fact, priced);
             let mut candidates = Vec::new();
-            let own_on_credits = matches!(own, OwnLogin::LastRun(own)
-            if class.rows.iter().find(|row| row.id == own).is_some_and(|row| {
-                self.admitted_on_credits(row, fact, true) == Some(true)
-            }));
+            let last_run = match own {
+                OwnLogin::LastRun(id) => class.rows.iter().copied().find(|row| row.id == id),
+                _ => None,
+            };
+            let last_run_credits =
+                last_run.and_then(|row| self.admitted_on_credits(row, fact, true));
+            let own_on_credits = last_run_credits == Some(true);
+            let is_probe = |id: &str| self.probe_eligible(&fact.provider_id, &fact.model_id, id);
+            // Let the allocator prefer a local login after it has chosen the
+            // account. Admission only sees the logins saved with the selected tier.
+            let shared_account = last_run
+                .filter(|row| {
+                    class.subscription
+                        && last_run_credits == Some(false)
+                        && row.shared_copy == Some(true)
+                        && !is_probe(&row.id)
+                })
+                .and_then(|row| self.joined_account_id(&row.id));
+            let shared_tier_credits = std::cell::OnceCell::new();
             let reject =
                 |check: &str, row: Option<&cortexkit_claustrum_client::ListedCredential>| {
                     json!({
@@ -1142,11 +1157,22 @@ impl ClassContext {
                         rejections.push(reject("model", Some(row)));
                         continue;
                     }
-                    let on_credits = self.admitted_on_credits(row, fact, true);
+                    let on_credits = if last_run.is_some_and(|last| last.id == row.id) {
+                        last_run_credits
+                    } else {
+                        self.admitted_on_credits(row, fact, true)
+                    };
                     let only_own = match own {
                         OwnLogin::Only(own) => own != row.id,
-                        OwnLogin::LastRun(own) => !own_on_credits && own != row.id,
-                        OwnLogin::Running(_) | OwnLogin::None => false,
+                        OwnLogin::LastRun(own) if !own_on_credits && own != row.id => {
+                            !shared_account.is_some_and(|account| {
+                                on_credits == Some(false)
+                                    && row.shared_copy != Some(true)
+                                    && self.joined_account_id(&row.id) == Some(account)
+                                    && !is_probe(&row.id)
+                            })
+                        }
+                        _ => false,
                     };
                     if only_own || !(keep_used_up || on_credits.is_some()) {
                         rejections.push(reject("account", Some(row)));
@@ -1167,7 +1193,21 @@ impl ClassContext {
                         rejections.push(reject("runner", Some(row)));
                         continue;
                     }
-                    if let Ok(charge) = self.tier_charge(fact, row, covered, tier) {
+                    let account = self.account_id(row);
+                    let credits = if shared_account == Some(account) {
+                        *shared_tier_credits.get_or_init(|| self.tier_draws_credits(account))
+                    } else {
+                        self.tier_draws_credits(account)
+                    };
+                    if let Some(charge) = crate::service_tiers::level_price(
+                        &self.credentials,
+                        fact,
+                        row,
+                        covered,
+                        tier,
+                        credits,
+                        self.now_ms.max(0) as u64,
+                    ) {
                         candidates.push((row.id.clone(), charge.draw(), on_credits));
                     } else {
                         rejections.push(reject("plan", Some(row)));
@@ -1187,6 +1227,13 @@ impl ClassContext {
                 // It's gone when another login has quota. Then nobody is left
                 // here, and the caller chooses anew without the last run.
                 candidates.retain(|(id, _, _)| id == own);
+            } else if let (OwnLogin::LastRun(own), Some(_)) = (own, shared_account) {
+                // A local login must support the same draw as the shared one,
+                // so it can't change the price or displace the shared fallback.
+                let own_draw = candidates
+                    .iter()
+                    .find_map(|(id, draw, _)| (id == own).then_some(*draw));
+                candidates.retain(|(id, draw, _)| id == own || own_draw == Some(*draw));
             }
             // Accounts on one route share its standard prices. Keep only the
             // least expensive eligible draw, so later allocation cannot silently
@@ -1238,24 +1285,25 @@ impl ClassContext {
         covered: bool,
         tier: &str,
     ) -> Result<crate::service_tiers::LevelCharge, crate::service_tiers::LevelGap> {
-        let account = self.account_id(row);
-        let credits = self
-            .quota
-            .readings
-            .readings
-            .values()
-            .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
-            .max_by_key(|reading| reading.received_at_ms)
-            .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry));
         crate::service_tiers::level_charge(
             &self.credentials,
             fact,
             row,
             covered,
             tier,
-            credits,
+            self.tier_draws_credits(self.account_id(row)),
             self.now_ms.max(0) as u64,
         )
+    }
+
+    fn tier_draws_credits(&self, account: &str) -> bool {
+        self.quota
+            .readings
+            .readings
+            .values()
+            .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
+            .max_by_key(|reading| reading.received_at_ms)
+            .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry))
     }
 
     pub(crate) fn service_tier_accounts(&self, provider: &str, model: &str) -> Vec<String> {
