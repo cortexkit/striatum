@@ -29,7 +29,7 @@ impl Adapter for Routing {
     }
 }
 
-struct DoctorChecks {
+pub(super) struct DoctorChecks {
     home: ScratchDir,
     program: PathBuf,
 }
@@ -77,7 +77,7 @@ fn doctor_document(settings: &str, store: &str) -> String {
 }
 
 impl DoctorChecks {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = ScratchDir::new("striatum-it-doctor-reads");
         let program = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
         Routing(program.clone())
@@ -92,12 +92,12 @@ impl DoctorChecks {
         Self { home, program }
     }
 
-    fn running_store(&self) -> SqliteRouteStateStore {
+    pub(super) fn running_store(&self) -> SqliteRouteStateStore {
         let path = self.home.join("data/cortexkit/striatum/store.db");
         SqliteRouteStateStore::open(&dev_descriptor("striatum", path.to_str().unwrap())).unwrap()
     }
 
-    fn check(&self, full: bool, reads: Option<&str>) -> Vec<u8> {
+    pub(super) fn check(&self, full: bool, reads: Option<&str>) -> Vec<u8> {
         let mut command = fenced_command(&self.program, &self.home);
         command
             .args(["doctor", "check"])
@@ -113,6 +113,16 @@ impl DoctorChecks {
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    pub(super) fn cause_list_bytes(&self) -> Vec<u8> {
+        let output = fenced_command(&self.program, &self.home)
+            .arg("--causes")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
         output.stdout
     }
 

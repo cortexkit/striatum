@@ -1,4 +1,5 @@
 mod both_modules_e2e;
+mod causes_tests;
 mod clean_shutdown;
 mod connection_file;
 mod doctor_tests;

@@ -504,6 +504,7 @@ impl Harness {
         let mut replies = self.dispatch(frame).await;
         let reply = replies.recv().await.expect("every request gets a reply");
         assert_no_pending_refusal(&reply, || self.enforced());
+        crate::causes::coverage_tests::record_reply(&reply.body);
         reply
     }
 
