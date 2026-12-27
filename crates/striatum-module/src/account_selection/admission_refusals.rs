@@ -1062,15 +1062,20 @@ pub(super) struct PoolRecovery {
 
 impl PoolRecovery {
     fn add_block(&mut self, block: QuotaBlock) {
-        // The first witness establishes the remedy. A later account cannot
-        // supply a date for that witness, even if its own date is known.
-        if !self
-            .blocks
-            .iter()
-            .any(|first| std::mem::discriminant(first) == std::mem::discriminant(&block))
-        {
-            self.blocks.push(block);
+        for first in &mut self.blocks {
+            match (first, block) {
+                (QuotaBlock::Reserved, QuotaBlock::Reserved) => return,
+                (QuotaBlock::Exhausted(earliest), QuotaBlock::Exhausted(reset)) => {
+                    // The explanation names the provider, not an account. If
+                    // any exhausted account has no date, we cannot say which
+                    // account's exhausted windows will reset first.
+                    *earliest = earliest.zip(reset).map(|(a, b)| a.min(b));
+                    return;
+                }
+                _ => {}
+            }
         }
+        self.blocks.push(block);
     }
 }
 
@@ -1107,7 +1112,7 @@ pub(super) fn pool_recovery(
             let ask = ask_again_at(reset, now, policy);
             recovery.retry_at = Some(recovery.retry_at.map_or(ask, |at| at.min(ask)));
         }
-        if explain_quota && recovery.blocks.len() < 2 {
+        if explain_quota {
             if let Some(block) = quota_block(note, account, applicable, model, now) {
                 recovery.add_block(block);
             }
@@ -1289,17 +1294,24 @@ mod quota_cause_tests {
                     source: ConfirmationSource::BrocaAccountLimit,
                 })
                 .collect();
-            let recovering = pool_recovery(
-                &decision,
-                Some(&roster),
-                &fences,
-                &policy,
-                "model",
-                now,
-                true,
-            );
-            assert_eq!(recovering.retry_at, Some(expected_retry));
-            assert_eq!(recovering.blocks, [QuotaBlock::Exhausted(None)]);
+            for unknown_first in [true, false] {
+                let recovering = pool_recovery(
+                    &decision,
+                    Some(&roster),
+                    &fences,
+                    &policy,
+                    "model",
+                    now,
+                    true,
+                );
+                assert_eq!(recovering.retry_at, Some(expected_retry));
+                assert_eq!(
+                    recovering.blocks,
+                    [QuotaBlock::Exhausted(None)],
+                    "{first_reset:?} with unknown first: {unknown_first}"
+                );
+                decision.explanation.accounts.reverse();
+            }
         }
     }
 }
