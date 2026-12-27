@@ -19,6 +19,69 @@ async fn account(runner: &Route, request: &Value, frame: FrameType) -> Value {
     reply.1
 }
 
+// Old Voice and Media versions copy each detail value into a length-limited
+// failure report. Check the actual account reply, not just the array helper.
+#[tokio::test]
+async fn long_account_advice_respects_the_reader_on_each_binding() {
+    let _clock = crate::InjectedClock::set(NOW);
+    // Both reasons name the provider. Adding one letter takes the compact
+    // array from 255 to 257 bytes without exceeding the provider name limit.
+    for (width, size) in [(49, 255), (50, 257)] {
+        let provider = "v".repeat(width);
+        let (harness, credentials) = setup(&provider, false);
+        harness.edit_config(|config| config["providers"][&provider]["subscription"] = json!(true));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(credentials));
+        for (id, code) in [
+            ("oauth:test", "ENTITLEMENT_ERROR"),
+            ("apikey:test", "billing_exhausted"),
+        ] {
+            crate::credential_fences::record(
+                harness.store(),
+                &shared,
+                &striatum_core::route_state_store::CredentialRefusal {
+                    provider_id: provider.clone(),
+                    credential_id: id.into(),
+                    code: code.into(),
+                },
+                NOW as i64,
+            )
+            .unwrap();
+        }
+        let legacy = harness.bind(reserved(RUNNER), None).await;
+        let channel = harness.reserve_channel();
+        let reader = harness
+            .bind_frame(
+                json!({
+                    "op":"route.bind", "route_channel":channel, "epoch":1,
+                    "target":{"kind":"management_surface","module_id":crate::DEFAULT_MODULE_ID},
+                    "identity":{"project_root":cortexkit_test_support::scratch_root(),
+                        "harness":"account-advice","session":format!("session-{channel}")},
+                    "principal":reserved(RUNNER), "consumer_capabilities":["causes/v1"]
+                }),
+                channel,
+                1,
+            )
+            .await;
+        let mut params = request("length-limit");
+        params["provider"] = json!(provider);
+        let values = json!({"provider":{"id":provider}});
+        let expected = json!([{"code":"model_not_in_plan","group":"provider","values":values},
+            {"code":"credit_exhausted","group":"limit","values":values}]);
+        assert_eq!(expected.to_string().len(), size);
+        for (binding, route) in [("new", &reader), ("old", &legacy)] {
+            let mut answer = account(route, &params, FrameType::Error).await;
+            assert_eq!(answer["code"], "account_pool_exhausted", "{answer}");
+            assert_eq!(answer["detail"]["reset_at_ms"], NOW + 3_600_000);
+            println!("account-length {size} {binding} {answer}");
+            let added = answer["detail"].as_object_mut().unwrap().remove("causes");
+            assert_eq!(
+                added.as_ref(),
+                (binding == "new" || size <= 256).then_some(&expected)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn conflicts_keep_the_legacy_error_and_admission_replays() {
     let _clock = crate::InjectedClock::set(NOW);
