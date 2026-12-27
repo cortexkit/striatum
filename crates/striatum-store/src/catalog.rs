@@ -1545,9 +1545,8 @@ impl crate::AccountTx<'_> {
                         named_only,
                     ],
                 )?;
-                // A fresh INSERT fires the model_facts insert trigger, which creates
-                // the route's state row with any live provider wall and its cause.
-                // An update leaves the existing state row alone.
+                // Inheritance creates state for a new identity on insert or
+                // replacement without touching an already recorded route.
                 Ok(())
             })
             .map_err(err)

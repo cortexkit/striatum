@@ -126,7 +126,7 @@ impl World {
                 conn.query_row(
                     "SELECT s.consecutive_terminal_failures,
                         (SELECT deadline FROM block WHERE kind='failure' AND is_origin=1
-                            AND source_present=1 AND origin_key=json_array(s.route_key))
+                            AND source_present=1 AND origin_key=s.identity_key)
                      FROM model_route_state s WHERE s.route_key=?1",
                     [&route],
                     |row| Ok((row.get(0)?, row.get(1)?)),

@@ -1,5 +1,5 @@
 use crate::SqliteRouteStateStore;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 
 /// A refusal can change after its clock was claimed. Prepare that split
 /// source/clock state before migration so tests can inspect the resulting block record.
@@ -37,16 +37,21 @@ pub(super) fn failure_state(
     conn: &Connection,
     route: &str,
 ) -> rusqlite::Result<(i64, Option<f64>)> {
-    conn.query_row("SELECT m.consecutive_terminal_failures,b.deadline FROM model_route_state m
-        LEFT JOIN block b ON b.kind='failure' AND b.origin_key=json_array(m.route_key) AND b.source_present=1
-        WHERE m.route_key=?1", [route], |row| Ok((row.get(0)?,row.get(1)?)))
+    let key = crate::route_identity::RouteIdentity::from_pair(route, route).key();
+    conn.query_row(
+        "SELECT m.consecutive_terminal_failures,b.deadline FROM model_route_state m
+        LEFT JOIN block b ON b.kind='failure' AND b.origin_key=m.identity_key AND b.source_present=1
+        WHERE m.identity_key=?1",
+        [key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 pub(super) fn route_unscoped(conn: &Connection, route: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT wall_unscoped FROM block WHERE kind='route' AND source_present=1
-        AND origin_key=json_array(?1)",
-        params![route],
+         AND origin_key=?1",
+        [crate::route_identity::RouteIdentity::from_pair(route, route).key()],
         |row| row.get(0),
     )
 }
@@ -157,13 +162,13 @@ pub(super) fn cap_inputs(store: &SqliteRouteStateStore, now: i64, until: i64) {
             conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,updated_at,failure_observed_at)
                 VALUES ('failure/m','failure/m','failure','m',?1,?1)", [now])?;
             let row = crate::block_storage::failure_source(conn, crate::block_storage::FailureSource {
-                key: "failure/m", provider: "failure", model: "m", deadline: Some(until as f64),
+                key: "failure/m", provider: "failure", model: Some("m"), deadline: Some(until as f64),
                 reason: Some("failure"), observed_at: now, error: None, class: None, unscoped: false,
             })?.expect("the fixture supplies a failure deadline");
             crate::block_storage::write_source(conn,&row)?;
             Ok(())
         })?;
-        super::register_on(tx,"failure",&serde_json::json!(["failure/m"]).to_string()).map_err(crate::err)
+        super::register_on(tx,"failure",&serde_json::json!(["failure","m",null]).to_string()).map_err(crate::err)
     }).unwrap();
 }
 

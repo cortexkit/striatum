@@ -135,7 +135,7 @@ fn failure_only_wall_keeps_the_original_billing_class_and_all_diagnostic_fields(
         insert_fact(conn,"failure")?;
         conn.execute("UPDATE model_route_state SET last_error='send error',last_error_at=?1 WHERE route_key='projection-p/failure'",[now])?;
         let row=crate::block_storage::failure_source(conn,crate::block_storage::FailureSource {
-            key:"projection-p/failure",provider:"projection-p",model:"failure",deadline:Some((now+60000) as f64),reason:Some("send failure"),
+            key:"projection-p/failure",provider:"projection-p",model:Some("failure"),deadline:Some((now+60000) as f64),reason:Some("send failure"),
             observed_at:now,error:Some("send error"),class:Some("billing"),unscoped:true,
         })?.unwrap();
         crate::block_storage::write_source(conn,&row)?;

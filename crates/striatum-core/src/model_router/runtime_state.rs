@@ -40,10 +40,15 @@ fn unresolved_route_key(route: RouteId<&str>, has_unresolved: bool) -> Option<St
 
 impl ModelRouteStateSnapshot {
     pub fn route_state(&self, route: RouteId<&str>) -> Option<&RouteRuntimeState> {
-        self.by_route.get(&route as &dyn RouteLookup).or_else(|| {
-            let key = unresolved_route_key(route, !self.unresolved_routes.is_empty())?;
-            self.unresolved_routes.get(&key).map(|row| &row.state)
-        })
+        self.by_route
+            .get(&route as &dyn RouteLookup)
+            .or_else(|| self.unresolved_route_state(route))
+    }
+
+    /// An exact-spelling restriction is independent of the typed route's state.
+    pub fn unresolved_route_state(&self, route: RouteId<&str>) -> Option<&RouteRuntimeState> {
+        let key = unresolved_route_key(route, !self.unresolved_routes.is_empty())?;
+        self.unresolved_routes.get(&key).map(|row| &row.state)
     }
 
     pub fn route_state_mut(&mut self, route: RouteId<&str>) -> Option<&mut RouteRuntimeState> {

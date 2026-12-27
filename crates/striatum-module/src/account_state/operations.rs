@@ -172,6 +172,7 @@ through_sql! {
         model: &str,
         recovered: &[RecoveredOrigin],
         accounts: &BTreeMap<String, String>,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> RouteStateResult<PoolAcquireOutcome>;
     fn repair_pool_billing_listing(
         wall: &PoolBillingWall,

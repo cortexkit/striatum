@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use striatum_core::RouteStateResult;
 
 #[cfg(test)]
@@ -109,29 +109,45 @@ impl crate::AccountTx<'_> {
                 // a queued selection may predate the reader snapshot.
                 // Rowids are assigned at insertion; retention removes old
                 // rows, not the recent high-water mark. Scan only the tail.
-                let eligible = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM model_facts
-                         WHERE route_key=?1 AND fusiform_present=0 AND source<>'override')
+                let eligible = tx
+                    .query_row(
+                        "SELECT provider_id,model_id,variant FROM model_facts
+                         WHERE route_key=?1 AND fusiform_present=0 AND source<>'override'
                          AND NOT EXISTS(SELECT 1 FROM model_route_decisions
                           WHERE rowid > ?2 AND selected_route_key=?1)",
-                    params![route, watermark],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if eligible {
+                        params![route, watermark],
+                        |row| {
+                            Ok(striatum_core::RouteId::<String>::from_parts(
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some(id) = eligible {
                     // Mark the route's `route` and `failure` blocks absent before
                     // deleting `model_route_state` so rediscovery cannot revive
                     // the refusals. `block_clock_drop` resets their claim state.
-                    let key = serde_json::json!([route]).to_string();
-                    for kind in ["route", "failure"] {
-                        crate::block_storage::remove_source(
-                            tx,
-                            kind,
-                            &key,
-                            crate::now_ms(),
-                            "catalogue prune",
+                    use crate::route_identity::RouteIdentity;
+                    for key in [
+                        RouteIdentity::Typed(id).key(),
+                        RouteIdentity::Spelling(route).key(),
+                    ] {
+                        for kind in ["route", "failure"] {
+                            crate::block_storage::remove_source(
+                                tx,
+                                kind,
+                                &key,
+                                crate::now_ms(),
+                                "catalogue prune",
+                            )?;
+                        }
+                        tx.execute(
+                            "DELETE FROM model_route_state WHERE identity_key=?1",
+                            [&key],
                         )?;
                     }
-                    tx.execute("DELETE FROM model_route_state WHERE route_key=?1", [route])?;
                     tx.execute("DELETE FROM model_facts WHERE route_key=?1", [route])?;
                 }
             }

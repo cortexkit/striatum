@@ -89,6 +89,7 @@ mod future_times;
 pub use catalog_efforts::{CatalogEfforts, CatalogWorkload, FusiformFactUpdate};
 pub use future_times::{FutureTimes, CLOCK_SKEW_MS};
 mod history;
+mod route_identity;
 mod route_snapshot;
 mod sql_integer;
 mod sql_real;
@@ -349,7 +350,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 115] {
+fn route_state_migrations() -> [Migration; 116] {
     [
         Migration {
             version: 1,
@@ -808,14 +809,24 @@ fn route_state_migrations() -> [Migration; 115] {
             version: 116,
             statements: include_str!("../migrations/116_selection_admission_explain_index.sql"),
         },
+        Migration {
+            version: 117,
+            statements: include_str!("../migrations/117_route_identity.sql"),
+        },
     ]
 }
 
 fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteStateResult<()> {
     let block_storage = migrations.iter().any(|migration| migration.version == 96);
+    let route_identity = migrations.iter().any(|migration| migration.version == 117);
     if block_storage {
         store
             .with_conn_mut(|conn| block_storage::install_migration_function(conn))
+            .map_err(err)?;
+    }
+    if route_identity {
+        store
+            .with_conn_mut(|conn| route_identity::install_migration_function(conn))
             .map_err(err)?;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -839,17 +850,23 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
             .migrate(ROUTE_STATE_NAMESPACE, migrations)
             .map_err(err)
     })();
-    // Attempt both cleanups even if migration or the other cleanup failed.
+    // Restore the connection even if migration failed.
     store
         .with_conn_mut(|conn| {
             let foreign_keys = conn.pragma_update(None, "foreign_keys", "ON");
-            let function = if block_storage {
+            let block_function = if block_storage {
                 conn.remove_function("block_migration_quarantined", 3)
             } else {
                 Ok(())
             };
+            let route_function = if route_identity {
+                conn.remove_function("route_migration_spelling", 1)
+            } else {
+                Ok(())
+            };
             foreign_keys?;
-            function?;
+            block_function?;
+            route_function?;
             let enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
             if enabled == 1 {
                 Ok(())

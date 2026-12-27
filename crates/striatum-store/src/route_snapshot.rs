@@ -21,6 +21,7 @@ use striatum_core::{
 };
 
 use crate::fence_rechecks::{self, FenceRecheck};
+use crate::route_identity::RouteIdentity;
 
 /// The `model_route_state` columns the snapshot reads, in [`route_row_at`]'s
 /// order, before the `wall_unscoped` flag. A macro so the block state's
@@ -51,6 +52,7 @@ pub(crate) use provider_cooldown_columns;
 /// write that changed it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RouteStateRow {
+    pub(crate) identity: Option<RouteIdentity>,
     pub(crate) route_key: String,
     pub(crate) capacity_key: String,
     pub(crate) provider_id: String,
@@ -71,6 +73,7 @@ pub(crate) struct RouteStateRow {
 /// Decode [`route_state_columns`] and then `wall_unscoped`, from column `at`.
 pub(crate) fn route_row_at(r: &Row<'_>, at: usize) -> rusqlite::Result<RouteStateRow> {
     Ok(RouteStateRow {
+        identity: None,
         route_key: r.get(at)?,
         capacity_key: r.get(at + 1)?,
         cooldown_until: r.get(at + 2)?,
@@ -222,6 +225,7 @@ pub(crate) fn overlay(
     };
     for row in rows {
         let row = row.borrow();
+        let spelling_only = matches!(row.identity, Some(RouteIdentity::Spelling(_)));
         let scope_error = row.last_error.as_deref();
         let mut state = RouteRuntimeState {
             cooldown_until: row.cooldown_until,
@@ -234,14 +238,33 @@ pub(crate) fn overlay(
             failure_backoff_reason: row.failure_backoff_reason.clone(),
             ..Default::default()
         };
-        let provider = derive_provider_key(&row.route_key).unwrap_or("");
-        let model = row
-            .capacity_key
-            .strip_prefix(provider)
-            .and_then(|key| key.strip_prefix('/'))
+        let typed = row.identity.as_ref().and_then(RouteIdentity::typed);
+        let provider = row
+            .identity
+            .as_ref()
+            .and_then(RouteIdentity::provider)
+            .or_else(|| derive_provider_key(&row.route_key))
             .unwrap_or("");
-        let route_origin = serde_json::json!([row.route_key]).to_string();
+        let model = if let Some(route) = &typed {
+            route.capacity().model()
+        } else if spelling_only {
+            ""
+        } else {
+            row.capacity_key
+                .strip_prefix(provider)
+                .and_then(|key| key.strip_prefix('/'))
+                .unwrap_or("")
+        };
+        let route_origin = row.identity.as_ref().map_or_else(
+            || RouteIdentity::Spelling(&row.route_key).key(),
+            RouteIdentity::key,
+        );
         let schedule = |kinds: &[&str], raw: f64| {
+            if spelling_only {
+                // No provider or capacity owns a spelling-only restriction.
+                // A recovery probe's later horizon cannot extend its deadline.
+                return (raw > now).then_some(raw);
+            }
             rechecks
                 .iter()
                 .filter(|origin| {
@@ -304,11 +327,27 @@ pub(crate) fn overlay(
                 state.failure_backoff_reason = None;
             }
         }
+        if spelling_only {
+            snapshot.unresolved_routes.insert(
+                row.route_key.clone(),
+                LegacyRouteState {
+                    capacity_key: row.capacity_key.clone(),
+                    provider_id: row.provider_id.clone(),
+                    model_id: row.model_id.clone(),
+                    variant: row.variant.clone(),
+                    state,
+                },
+            );
+            continue;
+        }
         // Capacity-shared signals propagate across variants of the same
         // provider/model. Soft pressure lives ONLY on the capacity key so a
         // fresh quota reading can replace a stale stored value for every
         // sibling route at once.
-        let capacity = CapacityId::from_legacy_key(&row.capacity_key);
+        let capacity = typed
+            .as_ref()
+            .map(|route| *route.capacity())
+            .or_else(|| CapacityId::from_legacy_key(&row.capacity_key));
         let cap = match capacity {
             Some(capacity) => snapshot
                 .by_capacity
@@ -337,9 +376,11 @@ pub(crate) fn overlay(
                 None => pressure,
             });
         }
-        let route = capacity.and_then(|capacity| {
-            let effort = legacy_variant_after_capacity(&row.route_key, &row.capacity_key)?;
-            Some(RouteId::with_capacity(capacity, effort))
+        let route = typed.or_else(|| {
+            capacity.and_then(|capacity| {
+                let effort = legacy_variant_after_capacity(&row.route_key, &row.capacity_key)?;
+                Some(RouteId::with_capacity(capacity, effort))
+            })
         });
         if let Some(route) = route {
             snapshot.by_route.insert(route.to_owned_id(), state);
@@ -392,25 +433,61 @@ pub(crate) fn read_snapshot(
     // Preserve route rowid order and match provider blocks by the provider in
     // `route_key`, not the reported `provider_id`.
     let (mut rows, providers) = (|| -> rusqlite::Result<_> {
-        let mut statement = conn.prepare_cached("SELECT 0 AS record_kind,m.rowid,m.route_key,m.capacity_key,b.cooldown_until,b.quota_exhausted_until,
+        let statement = conn.prepare_cached("SELECT 0 AS record_kind,m.rowid,m.route_key,m.capacity_key,b.cooldown_until,b.quota_exhausted_until,
             m.quota_pressure,m.latency_ema_ms,m.success_ema,f.deadline,f.reason,m.last_error,
             CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,
              m.provider_id,m.model_id,m.variant,
             CASE WHEN b.kind IS NOT NULL THEN b.wall_unscoped ELSE COALESCE(f.wall_unscoped,0) END,
-            b.kind IS NOT NULL,NULL
-            FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1
-            LEFT JOIN block f ON f.kind='failure' AND f.origin_key=json_array(m.route_key) AND f.is_origin=1 AND f.source_present=1
+             b.kind IS NOT NULL,NULL,m.identity_key
+             FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key AND b.is_origin=1 AND b.source_present=1 AND (m.spelling_only=0 OR b.cleared_at IS NULL)
+             LEFT JOIN block f ON f.kind='failure' AND f.origin_key=m.identity_key AND f.is_origin=1 AND f.source_present=1 AND (m.spelling_only=0 OR f.cleared_at IS NULL)
+             UNION ALL
+             SELECT 2,COALESCE(b.rowid,f.rowid),'','',b.cooldown_until,b.quota_exhausted_until,
+              NULL,NULL,NULL,f.deadline,f.reason,COALESCE(b.scope_error,f.scope_error),
+              CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,
+              COALESCE(b.provider,f.provider),COALESCE(b.model,f.model,''),NULL,
+              COALESCE(b.wall_unscoped,f.wall_unscoped,0),b.kind IS NOT NULL,NULL,k.origin_key
+             FROM (SELECT DISTINCT origin_key FROM block WHERE kind IN ('route','failure') AND is_origin=1 AND source_present=1 AND cleared_at IS NULL AND json_array_length(origin_key)=1) k
+             LEFT JOIN block b ON b.kind='route' AND b.origin_key=k.origin_key AND b.is_origin=1 AND b.source_present=1 AND b.cleared_at IS NULL
+             LEFT JOIN block f ON f.kind='failure' AND f.origin_key=k.origin_key AND f.is_origin=1 AND f.source_present=1 AND f.cleared_at IS NULL
+             WHERE NOT EXISTS (SELECT 1 FROM model_route_state m WHERE m.identity_key=k.origin_key)
             UNION ALL
             SELECT 1,p.rowid,p.origin_key,NULL,p.cooldown_until,p.quota_exhausted_until,
-             NULL,NULL,NULL,NULL,NULL,NULL,p.wall_class,NULL,NULL,NULL,p.wall_unscoped,0,p.cleared_models
+              NULL,NULL,NULL,NULL,NULL,NULL,p.wall_class,NULL,NULL,NULL,p.wall_unscoped,0,p.cleared_models,NULL
             FROM block p WHERE p.kind='provider' AND p.is_origin=1 AND p.source_present=1
-            ORDER BY record_kind,2")?;
+             ORDER BY record_kind,2");
+        #[cfg(any(test, feature = "test-support"))]
+        let statement = match statement {
+            Err(error) if error.to_string().contains("no such column: m.identity_key") => conn.prepare_cached(
+                "SELECT 0 AS record_kind,m.rowid,m.route_key,m.capacity_key,b.cooldown_until,b.quota_exhausted_until,
+                 m.quota_pressure,m.latency_ema_ms,m.success_ema,f.deadline,f.reason,m.last_error,
+                 CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,
+                 m.provider_id,m.model_id,m.variant,
+                 CASE WHEN b.kind IS NOT NULL THEN b.wall_unscoped ELSE COALESCE(f.wall_unscoped,0) END,
+                 b.kind IS NOT NULL,NULL,NULL
+                 FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1
+                 LEFT JOIN block f ON f.kind='failure' AND f.origin_key=json_array(m.route_key) AND f.is_origin=1 AND f.source_present=1
+                 UNION ALL
+                 SELECT 1,p.rowid,p.origin_key,NULL,p.cooldown_until,p.quota_exhausted_until,
+                  NULL,NULL,NULL,NULL,NULL,NULL,p.wall_class,NULL,NULL,NULL,p.wall_unscoped,0,p.cleared_models,NULL
+                 FROM block p WHERE p.kind='provider' AND p.is_origin=1 AND p.source_present=1
+                 ORDER BY record_kind,2"),
+            other => other,
+        };
+        let mut statement = statement?;
         let mut cursor = statement.query([])?;
         let mut rows = Vec::new();
         let mut providers = HashMap::<String, ProviderFields>::new();
         while let Some(row) = cursor.next()? {
-            if row.get::<_, i64>(0)? == 0 {
-                rows.push((route_row_at(row, 2)?, row.get::<_, bool>(17)?));
+            let kind: i64 = row.get(0)?;
+            if kind != 1 {
+                let mut route = route_row_at(row, 2)?;
+                let identity = row.get::<_, Option<String>>(19)?.as_deref().map(RouteIdentity::decode).transpose()?;
+                if kind == 2 {
+                    route.route_key = identity.as_ref().map(RouteIdentity::route_key).unwrap_or_default();
+                }
+                route.identity = identity;
+                rows.push((route, row.get::<_, bool>(17)?));
             } else {
                 let cleared: String = row.get(18)?;
                 let cleared_models = serde_json::from_str(&cleared).map_err(|error| {
@@ -428,18 +505,27 @@ pub(crate) fn read_snapshot(
         if *own_wall {
             continue;
         }
-        let Some(provider) = derive_provider_key(&row.route_key) else {
+        let typed = row.identity.as_ref().and_then(RouteIdentity::typed);
+        let (provider, model) = if let Some(route) = &typed {
+            (route.capacity().provider(), route.capacity().model())
+        } else if row.identity.is_none() {
+            let Some(provider) = derive_provider_key(&row.route_key) else {
+                continue;
+            };
+            (
+                provider,
+                row.capacity_key
+                    .strip_prefix(provider)
+                    .and_then(|key| key.strip_prefix('/'))
+                    .unwrap_or(""),
+            )
+        } else {
             continue;
         };
         let key = serde_json::json!([provider]).to_string();
         let Some(source) = providers.get(&key) else {
             continue;
         };
-        let model = row
-            .capacity_key
-            .strip_prefix(provider)
-            .and_then(|key| key.strip_prefix('/'))
-            .unwrap_or("");
         if source
             .cleared_models
             .iter()
