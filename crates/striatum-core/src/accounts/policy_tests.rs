@@ -286,12 +286,17 @@ fn fixed_order_keeps_an_existing_chat_after_the_first_account_recovers() {
 #[test]
 fn fixed_order_reordering_keeps_the_pin_but_explicit_choice_and_round_robin_can_move_it() {
     let mut state = state(&["a", "b"]);
-    state.policy.strategy = AccountStrategy::Ordered;
     state.policy.account_order = vec!["b".into(), "a".into()];
     state.affinity = Some(affinity());
+    state.policy.strategy = AccountStrategy::Sticky;
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
+    state.policy.strategy = AccountStrategy::Ordered;
     assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
 
     state.policy.account_order.reverse();
+    state.policy.fallback_first = true;
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
+    state.policy.fallback_first = false;
     state
         .policy
         .account_request_principals
