@@ -366,6 +366,112 @@ async fn reserved_quota_keeps_the_capped_retry() {
 }
 
 #[tokio::test]
+async fn mixed_quota_advice_uses_the_earliest_complete_exhausted_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup(PROVIDER, false);
+    let ids = ["account-a", "account-b", "account-c"];
+    let template = credentials
+        .listed_credentials()
+        .iter()
+        .find(|row| row.id == "oauth:test")
+        .unwrap()
+        .clone();
+    let listing = ScopedCredentialListing {
+        view: "mixed-quota".into(),
+        credentials: ids
+            .map(|id| {
+                let mut row = template.clone();
+                row.id = format!("oauth:{id}");
+                row.account_id = Some(id.into());
+                row.refresh_adapter = Some("test-limits".into());
+                row
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    credentials.apply_listing(&listing, NOW);
+    harness.set_credentials(credentials);
+    crate::account_quota::apply_roster_listing(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &listing,
+        NOW as i64,
+    );
+    let runner = harness.bind(reserved(RUNNER), None).await;
+
+    let rfc = |ms| crate::account_selection::rfc3339(ms as i64);
+    let reserve_reset = NOW + 600_000;
+    let earliest = NOW + 2_400_000;
+    let early = (100.0, earliest, 100.0);
+    let late = (100.0, NOW + 3_000_000, 10.0);
+    let held = (99.7, reserve_reset, 10.0);
+    let exhausted = json!({"code":"quota_exhausted","group":"limit",
+        "values":{"provider":{"id":PROVIDER},"when":earliest}});
+    let reserved = entry("quota_reserved", "settings");
+    for (name, profiles, causes) in [
+        (
+            "late-first",
+            [late, held, early],
+            json!([exhausted, reserved]),
+        ),
+        (
+            "early-first",
+            [early, held, late],
+            json!([exhausted, reserved]),
+        ),
+        (
+            "reserved-first",
+            [held, late, early],
+            json!([reserved, exhausted]),
+        ),
+    ] {
+        let readings: Vec<_> = ids
+            .into_iter()
+            .zip(profiles)
+            .map(|(id, (week_used, week_reset, short_used))| {
+                json!({"provider":"test-limits","apiProvider":PROVIDER,"account":id,
+                    "credentialRef":format!("oauth:{id}"),"source":"vault","fetchedAt":rfc(NOW),
+                    "usage":{
+                        "primary":{"usedPercent":short_used,"windowMinutes":300,"resetsAt":rfc(NOW + 1_200_000)},
+                        "secondary":{"usedPercent":week_used,"windowMinutes":10080,"resetsAt":rfc(week_reset)}
+                    }})
+            })
+            .collect();
+        crate::account_quota::apply_provider_reply(
+            &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+            "test-limits",
+            &serde_json::to_vec(&json!({"result":readings,"completeProviders":["test-limits"]}))
+                .unwrap(),
+            NOW as i64,
+        )
+        .unwrap();
+        let mut asked = request(name);
+        asked["hold_wait_max_s"] = json!(0);
+        let reply = paired(
+            name,
+            account(&runner, &asked, FrameType::Error).await,
+            causes,
+            false,
+        );
+        let decision = reply["detail"]["decision_id"].as_str().unwrap();
+        let mut exclusions = Vec::new();
+        for (id, (_, _, short_used)) in ids.into_iter().zip(profiles) {
+            if short_used == 100.0 {
+                exclusions
+                    .push(json!({"account_id":id,"reason":"below_reserve","window":"five_hour"}));
+            }
+            exclusions.push(json!({"account_id":id,"reason":"below_reserve","window":"seven_day"}));
+        }
+        assert_eq!(
+            reply,
+            json!({"code":"account_pool_reserve_limited",
+            "message":"no account admitted: account_pool_reserve_limited",
+            "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
+                "exclusions":exclusions,"reset_at_ms":reserve_reset,"retry_after_s":660}})
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_week_and_family_keep_the_old_reserve_limited_reply() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, credentials) = setup(PROVIDER, false);
