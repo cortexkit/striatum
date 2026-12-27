@@ -196,7 +196,9 @@ fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: &Value) -> Fr
 }
 
 fn body(frame: &Frame) -> Value {
-    serde_json::from_slice(&frame.body).unwrap()
+    let reply = serde_json::from_slice(&frame.body).unwrap();
+    crate::causes::coverage_tests::record_document(&reply);
+    reply
 }
 
 fn account_for() -> Value {

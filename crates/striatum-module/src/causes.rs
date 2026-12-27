@@ -12,6 +12,8 @@ use crate::DEFAULT_MODULE_ID;
 
 pub(crate) mod accounts;
 pub(crate) mod common;
+#[cfg(test)]
+pub(crate) mod coverage_tests;
 pub(crate) mod doctor;
 pub(crate) mod health;
 pub(crate) mod picker;

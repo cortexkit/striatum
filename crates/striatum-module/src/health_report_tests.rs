@@ -316,6 +316,7 @@ async fn old_health_reader_keeps_the_entire_mixed_fault_report() {
 
 #[track_caller]
 pub(crate) fn assert_paired(label: &str, reply: &Value, expected: &str) {
+    crate::causes::coverage_tests::record_document(reply);
     let mut before = reply.clone();
     let array = before
         .as_object_mut()

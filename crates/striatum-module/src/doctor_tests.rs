@@ -139,6 +139,10 @@ const NEWER_DATABASE: &str = r#"{"code":"database_newer","group":"update","modul
 const HISTORY_REPAIR: &str = r#"{"code":"history_repair_pending","group":"disk"}"#;
 
 fn assert_causes(finding: &Finding, expected: &[&str]) {
+    if crate::causes::coverage_tests::capturing() {
+        let output = cortexkit_doctor::CheckOutput::new(vec![finding.clone()]).unwrap();
+        crate::causes::coverage_tests::record_document(&serde_json::to_value(output).unwrap());
+    }
     let bytes: Vec<_> = finding
         .causes()
         .iter()
