@@ -779,6 +779,10 @@ impl AccountTx<'_> {
         error: Option<&str>,
         at: i64,
     ) -> RouteStateResult<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::record_first_routing_completion",
+        );
         self.conn
             .execute(
                 &format!("{ROUTING_OUTCOME_AUDIT_SQL} AND outcome IS NULL"),
