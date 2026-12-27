@@ -1057,7 +1057,7 @@ async fn unknown_project_is_a_no_layer_result_and_can_be_retried() {
     assert_eq!(daemon.gets(ID), 1);
     let log = warnings.0.lock().unwrap().join("\n");
     assert_eq!(
-        log.matches("unknown_project: using user routing settings")
+        log.matches("unknown_project: the service did not list the requested project")
             .count(),
         1,
         "{log}"

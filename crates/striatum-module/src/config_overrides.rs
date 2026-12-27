@@ -1718,7 +1718,7 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Consumers")]
     consumers: BTreeMap<String, ConsumerPolicy>,
-    /// Limit delegated language-model work to these exact serving provider IDs. Only a project file can set this. Omit the list for no provider restriction; an empty list permits nobody.
+    /// Limit delegated work to these providers for this project; an empty list blocks all providers.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Providers for delegated work")]
     delegated_providers: Option<Vec<String>>,

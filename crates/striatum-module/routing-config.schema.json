@@ -2183,7 +2183,7 @@
       "x-ck-level": "advanced"
     },
     "delegated_providers": {
-      "description": "Limit delegated language-model work to these exact serving provider IDs. Only a project file can set this. Omit the list for no provider restriction; an empty list permits nobody.",
+      "description": "Limit delegated work to these providers for this project; an empty list blocks all providers.",
       "items": {
         "description": "Exact serving provider ID, with no slash or whitespace.",
         "pattern": "^[^/\\s]+$",

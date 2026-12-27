@@ -333,7 +333,7 @@ impl Slot {
                 if !std::mem::replace(&mut warnings.unknown_project, true) {
                     tracing::warn!(
                         project_id = project,
-                        "unknown_project: using user routing settings"
+                        "unknown_project: the service did not list the requested project"
                     );
                 }
             }
