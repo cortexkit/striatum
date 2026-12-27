@@ -331,6 +331,39 @@ async fn media_cost_local_and_caller_offers_never_emit_catalog_price() {
 }
 
 #[tokio::test]
+async fn media_cost_slash_model_keeps_live_price_with_declared_engine() {
+    advertised_media(async {
+        let h = setup(vec![offer("team/small", "transcribe", false)]);
+        install(&h, &[("team/small", audio())]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let mut params = job("transcribe");
+        params["caller_local"] = json!([offer("team/small", "transcribe", true)]);
+        params["pin"] = json!("media-vendor/team/small");
+
+        let declared = select(&route, &params).await;
+        assert_eq!(declared["engine"]["provider"], "media-vendor");
+        assert_eq!(declared["engine"]["model"], "team/small");
+        assert_eq!(declared["engine"]["caller_local"], false);
+        assert!(declared["price"]["estimated_task_usd"].as_f64().unwrap() > 0.0);
+
+        params["privacy"] = json!("local_only");
+        let refusal = refuse(&route, &params, "pin_unavailable", None).await;
+        assert_eq!(refusal["detail"]["pin"], "media-vendor/team/small");
+
+        params.as_object_mut().unwrap().remove("pin");
+        let caller = select(&route, &params).await;
+        assert_eq!(caller["engine"]["provider"], "media-vendor");
+        assert_eq!(caller["engine"]["model"], "team/small");
+        assert_eq!(caller["engine"]["caller_local"], true);
+        assert!(caller.get("price").is_none());
+        let score = score(&h, &caller);
+        assert_eq!(score["cost"], 0.0);
+        assert!(score.get("objective").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn media_cost_transcription_unit_price_normalizes_and_ignores_extra_rates_and_rules() {
     super::super::super::describe::with_candidate_capabilities(
         &["select_kind", "select_media"],
