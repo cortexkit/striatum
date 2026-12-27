@@ -234,6 +234,144 @@ async fn a_lost_placement_releases_the_old_hold_before_asking_with_a_new_login_o
     }
 }
 
+async fn obsolete_hold_does_not_authorize_changed_terms(changed_login: bool, released: bool) {
+    let (subject, _) = setup(true, !changed_login).await;
+    let runner = opted_in(&subject, false).await;
+    price(&subject, 2.0);
+    let mut fresh_hold = allow();
+    fresh_hold["hold_id"] = json!("fixture-fresh-after-release");
+    let (answer_fifth, fifth) = tokio::sync::oneshot::channel();
+    let owner = tracker(
+        &subject,
+        vec![
+            Reply::Never,
+            Reply::Now(allow()),
+            Reply::Now(json!({"released":released})),
+            Reply::Now(allow()),
+            Reply::Wait(fifth),
+            Reply::Now(fresh_hold.clone()),
+        ],
+    )
+    .await;
+    let id = "fixture-obsolete-placement";
+    let params = request(id);
+    let (first, ()) = tokio::join!(
+        runner.call("route.account_for", &params),
+        owner.expire_verdict()
+    );
+    assert_wait(first);
+    let original = owner.calls.lock().unwrap()[0].clone();
+    assert!(original["params"].get("strict_placement").is_none());
+    if changed_login {
+        withdraw_credential(
+            &subject,
+            original["params"]["credential_id"].as_str().unwrap(),
+        );
+    } else {
+        price(&subject, 3.0);
+    }
+    let release = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
+    let (ty, moved) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{moved}");
+    assert_eq!(moved["code"], "account_selection_unavailable", "{moved}");
+    assert_eq!(
+        *owner.calls.lock().unwrap(),
+        [original.clone(), original.clone(), release.clone()]
+    );
+    no_admission(&subject, id);
+
+    let changed_terms = |question: &Value| {
+        assert_eq!(question["method"], "budget.verdict");
+        assert_eq!(question["params"]["request_id"], id);
+        if changed_login {
+            assert_ne!(
+                question["params"]["credential_id"],
+                original["params"]["credential_id"]
+            );
+        } else {
+            assert!(
+                question["params"]["est_cost_nanos"].as_u64().unwrap()
+                    > original["params"]["est_cost_nanos"].as_u64().unwrap()
+            );
+        }
+    };
+
+    tokio::join!(
+        async {
+            let (ty, stale) = runner.call("route.account_for", &params).await;
+            let repeated = owner.calls.lock().unwrap()[3].clone();
+            assert_eq!(
+            ty, FrameType::Error,
+            "obsolete hold was attached after released={released}, changed_login={changed_login}: {stale}; original question: {original}; retry: {repeated}"
+        );
+            no_admission(&subject, id);
+            if released {
+                changed_terms(&repeated);
+            } else {
+                assert_eq!(
+                    repeated, original,
+                    "fresh terms sent before release was confirmed"
+                );
+                assert_eq!(owner.calls.lock().unwrap()[4], release);
+            }
+
+            let (ty, answer) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Response, "{answer}");
+            assert_eq!(
+                answer["result"]["budget_hold"]["hold_id"],
+                fresh_hold["hold_id"]
+            );
+            let last = owner.calls.lock().unwrap().last().unwrap().clone();
+            changed_terms(&last);
+            if changed_login {
+                assert_eq!(
+                    answer["result"]["account"]["credential_id"],
+                    last["params"]["credential_id"]
+                );
+            }
+        },
+        async {
+            // A second release is required after an unconfirmed one. After the
+            // owner claimed success it may instead be asked directly for a new hold.
+            let next = loop {
+                if let Some(call) = owner.calls.lock().unwrap().get(4).cloned() {
+                    break call;
+                }
+                owner.received.notified().await;
+            };
+            let reply = if next["method"] == "budget.release" {
+                assert_eq!(next, release);
+                json!({"released":true})
+            } else if released {
+                fresh_hold.clone()
+            } else {
+                allow()
+            };
+            answer_fifth.send(reply).unwrap();
+        }
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_release_does_not_let_another_login_take_the_obsolete_hold() {
+    obsolete_hold_does_not_authorize_changed_terms(true, false).await;
+}
+
+#[tokio::test]
+async fn unconfirmed_release_does_not_let_a_higher_price_take_the_obsolete_hold() {
+    obsolete_hold_does_not_authorize_changed_terms(false, false).await;
+}
+
+#[tokio::test]
+async fn release_claiming_success_does_not_let_another_login_take_the_obsolete_hold() {
+    obsolete_hold_does_not_authorize_changed_terms(true, true).await;
+}
+
+#[tokio::test]
+async fn release_claiming_success_does_not_let_a_higher_price_take_the_obsolete_hold() {
+    obsolete_hold_does_not_authorize_changed_terms(false, true).await;
+}
+
 #[tokio::test]
 async fn a_legacy_binding_does_not_inherit_the_unanswered_strict_question() {
     let (subject, legacy) = setup(true, true).await;
