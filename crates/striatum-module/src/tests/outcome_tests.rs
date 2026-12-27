@@ -338,6 +338,7 @@ fn identity_ranking_pin_outcome_blocks_the_synthesized_route_not_its_sibling_eff
                 facts: vec![base.clone()],
                 runtime_snapshot: Some(store.build_snapshot(now_ms() as f64).unwrap()),
                 exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: None,

@@ -423,6 +423,7 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
                 ..Default::default()
             }),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|_| false)),

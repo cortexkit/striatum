@@ -22,6 +22,7 @@ fn decommissioned_select(facts: Vec<ModelFact>) -> Result<striatum_core::Selecte
         target_agent:"withdrawal-test".into(), target_is_head:false,
         requirements:striatum_core::ModelRequirements {iq:1.0,eq:1.0},
         available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
+        computed_operator_exclusions: Vec::new(),
         facts, runtime_snapshot:None, exclude_route_keys:Vec::new(), operator_exclude_keys:Vec::new(),
         required_capabilities:None, is_subscription_route:None, min_best_effort_adequacy:None,
         prefer_prompt_cache:false, providers_without_prompt_cache:Default::default(),
@@ -77,15 +78,16 @@ fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring() {
         package_tokens:None,
         panel_spec:PanelSpec {class:PanelClass::Audit,temperature_spread:None},
         available_models:facts.iter().map(striatum_core::ModelFact::route_id).collect(),
+        computed_operator_exclusions: Vec::new(),
         facts,runtime_snapshot:None,exclude_route_keys:Vec::new(),operator_exclude_keys:Vec::new(),
         required_capabilities:None,availability_substrate:AvailabilitySubstrate::Broca,
         availability_label:"test".into(),is_subscription_route:None,
     }, &striatum_core::RoutingConfig::default(), &ClassPanelPolicy {top_k:3,by:PanelOrder::Iq,extra:0,extra_by:None,floor:None},
         &PanelSelectionContext::default(), &Default::default()).unwrap();
     assert_eq!(panel.members.len(),1);
-    assert!(panel.members.iter().all(|m|!m.route_key.contains("retired")));
+    assert!(panel.members.iter().all(|m|!m.legacy_route_key().contains("retired")));
     assert!(panel.candidates.iter().all(|c|!c.model.contains("retired")));
-    assert!(panel.rejected_causes.iter().any(|c|c.model=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
+    assert!(panel.rejected_causes.iter().any(|c|c.subject.legacy_model()=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
     assert!(!serde_json::to_string(&panel.shortfall).unwrap().contains("retired"));
     let funnel=&panel.policy.funnel;
     assert_eq!((funnel.catalog,funnel.scored),(3,1));
@@ -227,6 +229,7 @@ fn quality_precedence_for_mapping(catalog_provider: &str, mapped_provider: &str)
             target_agent: "quality-test".into(), target_is_head: false, requirements,
             available_models: facts.iter().map(striatum_core::ModelFact::route_id).collect(),
             facts, runtime_snapshot: None, exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(), required_capabilities: None,
             is_subscription_route: None, min_best_effort_adequacy: None,
             prefer_prompt_cache: false, providers_without_prompt_cache: Default::default(),

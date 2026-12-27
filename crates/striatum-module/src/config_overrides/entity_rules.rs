@@ -146,8 +146,8 @@ struct ExclusionMemoEntry {
     // Only entity-policy inputs belong here, never account or availability
     // data. Each route carries what it costs and whether an API key serving it
     // is plan-covered by its cost setting.
-    routes: Vec<(String, RouteCost, bool)>,
-    exclusions: Vec<String>,
+    routes: Vec<(striatum_core::RouteId, RouteCost, bool)>,
+    exclusions: Vec<striatum_core::RouteId>,
 }
 
 impl SelectionPolicyMemo {
@@ -159,7 +159,7 @@ impl SelectionPolicyMemo {
         pinned: bool,
         key_plan_covered: &striatum_core::RouteSet,
         free: &std::collections::HashSet<striatum_core::RouteId>,
-    ) -> Vec<String> {
+    ) -> Vec<striatum_core::RouteId> {
         let routes: Vec<_> = facts
             .iter()
             .map(|fact| {
@@ -169,7 +169,7 @@ impl SelectionPolicyMemo {
                     fact,
                     free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
                 );
-                (route.legacy_route_key(), cost, covered)
+                (route.to_owned_id(), cost, covered)
             })
             .collect();
         let mut entries = self.0.lock().unwrap();
@@ -844,13 +844,19 @@ impl LiveConfig {
     fn selection_exclusions(
         &self,
         consumer: &str,
-        routes: &[(String, RouteCost, bool)],
+        routes: &[(striatum_core::RouteId, RouteCost, bool)],
         pinned: bool,
-    ) -> Vec<String> {
+    ) -> Vec<striatum_core::RouteId> {
         routes
             .iter()
             .filter(|(route, cost, covered)| {
-                !self.route_allowed_on_plane(consumer, route, pinned, *cost, *covered)
+                !self.route_allowed_on_plane(
+                    consumer,
+                    &route.legacy_route_key(),
+                    pinned,
+                    *cost,
+                    *covered,
+                )
             })
             .map(|(route, ..)| route.clone())
             .collect()

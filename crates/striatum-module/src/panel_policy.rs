@@ -2,7 +2,7 @@
 
 use crate::config_policy::{ExtraRanking, PanelPolicies, Ranking};
 use striatum_core::panel::{ClassPanelPolicy, PanelClass, PanelExtraOrder, PanelOrder};
-use striatum_core::{fact_route_key, ExclusionPolicy, ExclusionSpecs, ModelFact};
+use striatum_core::{ExclusionPolicy, ExclusionSpecs, ModelFact, RouteId};
 
 /// The operator's own policy for a class, when settings name one; otherwise the
 /// class runs on `ClassPanelPolicy::default_for_class`.
@@ -44,15 +44,13 @@ pub(crate) fn class_policy(policies: &PanelPolicies, class: PanelClass) -> Class
     }
 }
 
-/// Panel admission accepts one operator list. Resolve `exclude.all` and the
-/// class's group separately, then pass their matching route keys as that list.
-/// This prevents `-` exceptions in a group from canceling an `all` exclusion and
-/// preserves operator-exclusion rejection reasons instead of hiding candidates.
+/// Resolve `exclude.all` and the class's group independently. The matching
+/// rows are positive operator exclusions, not another list of settings specs.
 pub(crate) fn operator_exclusions(
     facts: &[ModelFact],
     all: &[String],
     group: &[String],
-) -> Vec<String> {
+) -> Vec<RouteId> {
     let specs = ExclusionSpecs::parse(ExclusionPolicy {
         operator: all,
         ..ExclusionPolicy::default()
@@ -60,7 +58,8 @@ pub(crate) fn operator_exclusions(
     .with_operator_group(group);
     facts
         .iter()
-        .map(|fact| fact_route_key(fact))
-        .filter(|key| specs.operator_excludes(key))
+        .map(ModelFact::route_id)
+        .filter(|route| specs.operator_excludes(&route.legacy_route_key()))
+        .map(|route| route.to_owned_id())
         .collect()
 }

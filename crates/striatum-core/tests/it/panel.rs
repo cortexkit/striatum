@@ -74,6 +74,7 @@ fn panel_input(facts: Vec<ModelFact>) -> SelectPanelInput<'static> {
         facts,
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: None,
@@ -170,11 +171,11 @@ fn seats_and_runner_ups_fit_the_package() {
     assert!(panel
         .members
         .iter()
-        .all(|member| member.route_key != "p/small"));
+        .all(|member| member.legacy_route_key() != "p/small"));
     assert!(panel
         .runner_up
         .iter()
-        .all(|member| member.route_key != "p/small"));
+        .all(|member| member.legacy_route_key() != "p/small"));
 }
 
 #[test]
@@ -196,7 +197,7 @@ fn operator_exclusion_fences_seats_and_names_its_own_cause() {
         panel
             .members
             .iter()
-            .map(|member| member.route_key.as_str())
+            .map(|member| member.legacy_route_key())
             .collect::<Vec<_>>(),
         vec!["p/kept"]
     );
@@ -207,7 +208,7 @@ fn operator_exclusion_fences_seats_and_names_its_own_cause() {
     let cause_for = |model: &str| {
         causes
             .iter()
-            .find(|cause| cause.model == model)
+            .find(|cause| cause.subject.legacy_model() == model)
             .map(|cause| cause.reason)
     };
     assert_eq!(
@@ -241,9 +242,12 @@ fn iq_floor_uses_the_request_elo_frontier() {
     let routes: HashSet<_> = selected
         .members
         .iter()
-        .map(|member| member.route_key.as_str())
+        .map(|member| member.legacy_route_key())
         .collect();
-    assert_eq!(routes, HashSet::from(["p/frontier", "p/at-boundary"]));
+    assert_eq!(
+        routes,
+        HashSet::from(["p/frontier".to_owned(), "p/at-boundary".to_owned()])
+    );
     assert_eq!(
         selected.shortfall.unwrap().code,
         PanelShortfallCode::IqFloorUnmeetable
@@ -265,7 +269,7 @@ fn iq_floor_uses_the_request_elo_frontier() {
     )
     .unwrap();
     assert_eq!(selected.members.len(), 1);
-    assert_eq!(selected.members[0].route_key, "p/frontier");
+    assert_eq!(selected.members[0].legacy_route_key(), "p/frontier");
 
     let no_floor = select_panel_with_policy(
         panel_input(vec![
@@ -276,7 +280,7 @@ fn iq_floor_uses_the_request_elo_frontier() {
         &best(2),
     )
     .unwrap();
-    assert_eq!(no_floor.members[1].route_key, "p/low-elo");
+    assert_eq!(no_floor.members[1].legacy_route_key(), "p/low-elo");
     assert!(no_floor.shortfall.is_none());
 }
 
@@ -317,6 +321,7 @@ fn admission_is_shared_not_reimplemented() {
         facts: facts.clone(),
         runtime_snapshot: Some(snapshot.clone()),
         exclude_route_keys: vec!["p/excluded".into()],
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: capabilities,
         is_subscription_route: None,
@@ -349,7 +354,7 @@ fn admission_is_shared_not_reimplemented() {
     input.required_capabilities = capabilities;
     let panel = select_panel(input).unwrap();
     assert_eq!(panel.members.len(), 1);
-    assert_eq!(panel.members[0].route_key, "p/winner");
+    assert_eq!(panel.members[0].legacy_route_key(), "p/winner");
     let causes = &panel.shortfall.unwrap().causes;
     for (model, reason) in [
         ("p/excluded", PanelCauseReason::Excluded),
@@ -359,7 +364,7 @@ fn admission_is_shared_not_reimplemented() {
     ] {
         assert!(causes
             .iter()
-            .any(|cause| cause.model == model && cause.reason == reason));
+            .any(|cause| cause.subject.legacy_model() == model && cause.reason == reason));
     }
 
     let mut input = panel_input(vec![fact("quota", 60.0, Some("a"))]);
@@ -395,9 +400,12 @@ fn availability_identity_panel_does_not_attribute_a_veto_to_a_colliding_row() {
         &refusals,
     )
     .unwrap();
-    assert_eq!(panel.members[0].route_key, "p/open");
+    assert_eq!(panel.members[0].legacy_route_key(), "p/open");
     assert_eq!(panel.availability_rejections.len(), 1);
-    assert_eq!(panel.availability_rejections[0].model, "p/team/small");
+    assert_eq!(
+        panel.availability_rejections[0].subject.legacy_model(),
+        "p/team/small"
+    );
     assert_eq!(
         panel.availability_rejections[0].detail.as_deref(),
         Some("fixture exact veto")
@@ -424,7 +432,7 @@ fn an_availability_rejection_names_the_substrate_whose_list_was_consulted() {
             .causes;
         let cause = causes
             .into_iter()
-            .find(|cause| cause.model == "p/absent")
+            .find(|cause| cause.subject.legacy_model() == "p/absent")
             .expect("the unavailable model is reported");
         assert_eq!(cause.reason, PanelCauseReason::Unavailable);
         cause.detail
@@ -491,7 +499,7 @@ fn a_seat_walled_by_quota_reads_as_quota_with_its_reset() {
                 .expect("the walled model leaves the panel short")
                 .causes
                 .into_iter()
-                .find(|cause| cause.model == "p/walled")
+                .find(|cause| cause.subject.legacy_model() == "p/walled")
                 .expect("the walled model is reported");
             assert_eq!(
                 cause.reason,
@@ -553,13 +561,13 @@ fn reserved_headroom_panel_cause_publishes_structured_reset_without_prose_timest
         });
         let panel = select_panel(input).unwrap();
         assert_eq!(panel.members.len(), 1);
-        assert_eq!(panel.members[0].route_key, "p/plain");
+        assert_eq!(panel.members[0].legacy_route_key(), "p/plain");
         let cause = panel
             .shortfall
             .unwrap()
             .causes
             .into_iter()
-            .find(|cause| cause.model == "p/sub")
+            .find(|cause| cause.subject.legacy_model() == "p/sub")
             .unwrap();
         assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
         cause
@@ -592,7 +600,7 @@ fn family_diversity_groups_absent_lineage_with_other() {
     ];
     let family = select_panel(panel_input(facts)).unwrap();
     assert_eq!(family.members.len(), 2);
-    assert_eq!(family.members[1].route_key, "p/unlabeled");
+    assert_eq!(family.members[1].legacy_route_key(), "p/unlabeled");
     assert_eq!(family.members[1].family.as_deref(), Some("other"));
     let shortfall = family.shortfall.unwrap();
     assert_eq!(shortfall.code, PanelShortfallCode::DiversityUnmeetable);
@@ -649,14 +657,18 @@ fn ordering_temperature_and_promotion() {
         route.id().capacity().model().ends_with("sub")
     }));
     let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &best(2)).unwrap();
-    assert_eq!(panel.members[0].route_key, "p/high", "iq orders first");
-    assert_eq!(panel.members[1].route_key, "p/fast-sub");
+    assert_eq!(
+        panel.members[0].legacy_route_key(),
+        "p/high",
+        "iq orders first"
+    );
+    assert_eq!(panel.members[1].legacy_route_key(), "p/fast-sub");
     assert_eq!(panel.members[0].temperature, Some(0.2));
     assert_eq!(
         panel.members[1].temperature, None,
         "short spreads right-pad absence"
     );
-    assert_eq!(panel.runner_up[0].route_key, "p/slow-sub");
+    assert_eq!(panel.runner_up[0].legacy_route_key(), "p/slow-sub");
 
     let failed_temperature = panel.members[0].temperature;
     let surviving_families: HashSet<_> = panel.members[1..]
@@ -673,7 +685,7 @@ fn ordering_temperature_and_promotion() {
                 .is_some_and(|family| !surviving_families.contains(family))
         })
         .unwrap();
-    assert_eq!(promoted.route_key, "p/slow-sub");
+    assert_eq!(promoted.legacy_route_key(), "p/slow-sub");
     assert_eq!(
         failed_temperature,
         Some(0.2),
@@ -779,7 +791,7 @@ fn policy_eq_reuses_elo_floor_and_fact_prompt_defaults() {
     let boundary = selected
         .members
         .iter()
-        .find(|member| member.route_key == "p/at-boundary")
+        .find(|member| member.legacy_route_key() == "p/at-boundary")
         .unwrap();
     assert_eq!(boundary.prompt_params["variant"], "high");
     assert_eq!(boundary.prompt_params["temperature"], 0.4);
@@ -800,7 +812,7 @@ fn routes_with_the_same_capacity_key_collapse_without_static_metadata() {
     let selected = select_panel(input).unwrap();
 
     assert_eq!(selected.members.len(), 1);
-    assert_eq!(selected.members[0].route_key, "p/shared");
+    assert_eq!(selected.members[0].legacy_route_key(), "p/shared");
     assert_eq!(selected.policy.sibling_collapses.len(), 1);
 }
 

@@ -205,6 +205,7 @@ impl Selection<'_> {
             None,
             striatum_core::provider_model_spec::ExclusionPolicy {
                 operator: &input.operator_exclude_keys,
+                computed_operator: &input.computed_operator_exclusions,
                 caller: &input.exclude_route_keys,
             },
             self.consumer_exclude,

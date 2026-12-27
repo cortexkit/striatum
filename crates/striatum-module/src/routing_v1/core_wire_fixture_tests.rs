@@ -156,6 +156,7 @@ async fn billing_wall_state(kind: &str) {
                         .unwrap(),
                 ),
                 exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: None,

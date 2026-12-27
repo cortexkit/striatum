@@ -239,6 +239,7 @@ pub(crate) fn select_with_availability(
     // refusal. Per-attempt caller exclusions, availability, credentials,
     // capability and quota walls still apply.
     input.operator_exclude_keys.clear();
+    input.computed_operator_exclusions.clear();
     // The same goes for the catalog's variant mark: it only blocks choices
     // nobody made by name.
     let config = &RoutingConfig {
@@ -498,6 +499,7 @@ mod tests {
                 facts: vec![fact],
                 runtime_snapshot: None,
                 exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: if operator {
                     vec!["openai".into()]
                 } else {
@@ -547,6 +549,7 @@ mod tests {
             facts: vec![crate::tests::fact(provider, model)],
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: None,
@@ -554,6 +557,28 @@ mod tests {
             prefer_prompt_cache: false,
             providers_without_prompt_cache: HashSet::new(),
             providers_without_cache_write_reports: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn computed_base_exclusion_does_not_apply_to_either_spelling_of_a_pin() {
+        for (pin, effort) in [("p/m", None), ("p/m:high", Some("high"))] {
+            let mut input = pin_input("p", "m");
+            input.computed_operator_exclusions =
+                vec![RouteId::from_parts("p", "m", None).to_owned_id()];
+            let selected = select(
+                pin,
+                input,
+                &striatum_core::DEFAULT_ROUTING_CONFIG,
+                None,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap_or_else(|refused| panic!("{pin}: {}", refused.message));
+            assert_eq!(
+                selected.route_id.as_view(),
+                RouteId::from_parts("p", "m", effort)
+            );
         }
     }
 

@@ -159,23 +159,26 @@ pub fn compare_legacy_route_keys<A: AsRef<str>, B: AsRef<str>>(
     a: &RouteId<A>,
     b: &RouteId<B>,
 ) -> Ordering {
-    fn bytes<S: AsRef<str>>(route: &RouteId<S>) -> impl Iterator<Item = u8> + '_ {
-        let capacity = route.capacity();
-        capacity
-            .provider()
-            .bytes()
-            .chain(std::iter::once(b'/'))
-            .chain(capacity.model().bytes())
-            .chain(
-                route
-                    .variant()
-                    .into_iter()
-                    .flat_map(|variant| std::iter::once(b'/').chain(variant.bytes())),
-            )
-    }
-    bytes(a)
-        .cmp(bytes(b))
+    legacy_route_key_bytes(a)
+        .cmp(legacy_route_key_bytes(b))
         .then_with(|| a.as_view().cmp(&b.as_view()))
+}
+
+pub(crate) fn legacy_route_key_bytes<S: AsRef<str>>(
+    route: &RouteId<S>,
+) -> impl Iterator<Item = u8> + '_ {
+    let capacity = route.capacity();
+    capacity
+        .provider()
+        .bytes()
+        .chain(std::iter::once(b'/'))
+        .chain(capacity.model().bytes())
+        .chain(
+            route
+                .variant()
+                .into_iter()
+                .flat_map(|variant| std::iter::once(b'/').chain(variant.bytes())),
+        )
 }
 
 /// Preserve the order of rendered capacity keys, even when a model contains slashes.

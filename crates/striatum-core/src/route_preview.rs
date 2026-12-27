@@ -200,6 +200,7 @@ impl<'a> RoutePreview<'a> {
             input.runtime_snapshot.as_ref(),
             ExclusionPolicy {
                 operator: &input.operator_exclude_keys,
+                computed_operator: &input.computed_operator_exclusions,
                 caller: &input.exclude_route_keys,
             },
             operator_group,
@@ -487,6 +488,7 @@ impl<'a> RoutePreview<'a> {
                 self.input.runtime_snapshot.as_ref(),
                 ExclusionPolicy {
                     operator: &self.input.operator_exclude_keys,
+                    computed_operator: &self.input.computed_operator_exclusions,
                     caller: &self.input.exclude_route_keys,
                 },
                 &self.operator_group,

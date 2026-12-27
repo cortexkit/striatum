@@ -79,6 +79,7 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         facts,
         runtime_snapshot: Some(snapshot(economics, now, 20.0)),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: Some(Box::new(|route| route.id().capacity().provider() == "acme")),

@@ -16,11 +16,11 @@ fn choose(facts: Vec<ModelFact>, class: PanelClass, policy: ClassPanelPolicy) ->
     select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &policy).unwrap()
 }
 
-fn keys(panel: &SelectedPanel) -> Vec<&str> {
+fn keys(panel: &SelectedPanel) -> Vec<String> {
     panel
         .members
         .iter()
-        .map(|member| member.route_key.as_str())
+        .map(|member| member.legacy_route_key())
         .collect()
 }
 
@@ -190,7 +190,11 @@ fn audit_override_is_whole_and_seats_exactly_one() {
     );
     assert_eq!(keys(&panel), ["p/top"]);
     assert!(panel.shortfall.is_none());
-    assert_eq!(panel.runner_up[0].route_key, "p/low", "no inherited floor");
+    assert_eq!(
+        panel.runner_up[0].legacy_route_key(),
+        "p/low",
+        "no inherited floor"
+    );
 }
 
 #[test]
@@ -216,7 +220,7 @@ fn explain_cost_seat_clears_inclusive_demand_bar() {
         panel
             .runner_up
             .iter()
-            .map(|spare| spare.route_key.as_str())
+            .map(|spare| spare.legacy_route_key())
             .collect::<Vec<_>>(),
         ["p/frontier"]
     );
@@ -249,7 +253,8 @@ fn athena_defaults_gate_iq_before_ordering_by_eq_or_cost() {
             let shortfall = panel.shortfall.unwrap();
             assert_eq!(shortfall.code, PanelShortfallCode::IqFloorUnmeetable);
             assert!(shortfall.causes.iter().any(|cause| {
-                cause.model == "p/below" && cause.reason == PanelCauseReason::BelowIqFloor
+                cause.subject.legacy_model() == "p/below"
+                    && cause.reason == PanelCauseReason::BelowIqFloor
             }));
         }
     }
@@ -270,7 +275,7 @@ fn iq_order_uses_economics_then_lineage_and_skips_duplicate_families() {
         policy(3, PanelOrder::Iq, None),
     );
     assert_eq!(keys(&panel), ["p/z-name", "p/a-name", "p/lower"]);
-    assert_eq!(panel.runner_up[0].route_key, "p/expensive");
+    assert_eq!(panel.runner_up[0].legacy_route_key(), "p/expensive");
 }
 
 #[test]
@@ -345,7 +350,8 @@ fn iq_ranked_top_seats_obey_the_class_floor() {
     let shortfall = panel.shortfall.unwrap();
     assert_eq!(shortfall.code, PanelShortfallCode::IqFloorUnmeetable);
     assert!(shortfall.causes.iter().any(|cause| {
-        cause.model == "p/just-below" && cause.reason == PanelCauseReason::BelowIqFloor
+        cause.subject.legacy_model() == "p/just-below"
+            && cause.reason == PanelCauseReason::BelowIqFloor
     }));
 }
 
@@ -397,11 +403,15 @@ fn walled_strong_family_leaves_a_top_seat_empty_instead_of_seating_a_weak_model(
         )
         .unwrap();
         assert_eq!(keys(&panel), ["p/frontier"], "{wall}");
-        assert!(panel.runner_up.iter().all(|row| row.route_key != "p/weak"));
+        assert!(panel
+            .runner_up
+            .iter()
+            .all(|row| row.legacy_route_key() != "p/weak"));
         let shortfall = panel.shortfall.unwrap();
         assert!(
             shortfall.causes.iter().any(|cause| {
-                cause.model == "p/weak" && cause.reason == PanelCauseReason::BelowIqFloor
+                cause.subject.legacy_model() == "p/weak"
+                    && cause.reason == PanelCauseReason::BelowIqFloor
             }),
             "{wall}: {shortfall:?}"
         );
@@ -439,6 +449,45 @@ fn sibling_pro_preference_requires_class_and_policy_floor() {
             policy(1, PanelOrder::Iq, floor),
         );
         assert_eq!(keys(&panel), ["p/base"]);
+    }
+}
+
+#[test]
+fn sibling_group_keeps_base_or_pro_even_with_an_unmarked_fast_row() {
+    for (class, retained, variant, collapsed) in [
+        (
+            PanelClass::Audit,
+            "p/base-pro",
+            "pro",
+            ["p/base", "p/base-fast"],
+        ),
+        (
+            PanelClass::Evaluate,
+            "p/base",
+            "base",
+            ["p/base-pro", "p/base-fast"],
+        ),
+    ] {
+        let panel = choose(
+            vec![
+                fact("base", 1900.0, Some("a")),
+                fact("base-pro", 1900.0, Some("a")),
+                fact("base-fast", 1910.0, Some("a")),
+            ],
+            class,
+            policy(1, PanelOrder::Iq, Some(80)),
+        );
+        assert_eq!(keys(&panel), [retained]);
+        let record = serde_json::to_value(panel.policy).unwrap();
+        assert_eq!(record["seatedVariants"][0]["variant"], variant);
+        assert_eq!(
+            record["siblingCollapses"],
+            serde_json::json!([{
+                "model": "p/base",
+                "retainedRouteKey": retained,
+                "collapsedRouteKeys": collapsed,
+            }])
+        );
     }
 }
 
@@ -491,15 +540,13 @@ fn extra_floor_applies_to_retained_pro_not_its_base() {
         p,
     );
     assert_eq!(keys(&panel), ["p/frontier"]);
-    assert!(
-        panel
-            .shortfall
-            .unwrap()
-            .causes
-            .iter()
-            .any(|cause| cause.model == "p/base-pro"
-                && cause.reason == PanelCauseReason::BelowIqFloor)
-    );
+    assert!(panel
+        .shortfall
+        .unwrap()
+        .causes
+        .iter()
+        .any(|cause| cause.subject.legacy_model() == "p/base-pro"
+            && cause.reason == PanelCauseReason::BelowIqFloor));
 }
 
 #[test]

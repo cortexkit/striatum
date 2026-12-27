@@ -324,6 +324,8 @@ impl RequestEntry {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExclusionPolicy<'a> {
     pub operator: &'a [String],
+    /// Positive matches computed from catalog rows, not settings specs.
+    pub computed_operator: &'a [crate::RouteId],
     pub caller: &'a [RequestEntry],
 }
 
@@ -335,6 +337,7 @@ impl<'a> ExclusionPolicy<'a> {
     pub fn caller_only(caller: &'a [RequestEntry]) -> Self {
         Self {
             operator: &[],
+            computed_operator: &[],
             caller,
         }
     }
@@ -343,6 +346,7 @@ impl<'a> ExclusionPolicy<'a> {
     pub fn none() -> ExclusionPolicy<'static> {
         ExclusionPolicy {
             operator: &[],
+            computed_operator: &[],
             caller: &[],
         }
     }
@@ -359,19 +363,24 @@ pub enum ExclusionSource {
 
 /// Both exclusion lists parsed once for a selection pass.
 #[derive(Debug, Clone, Default)]
-pub struct ExclusionSpecs {
+pub struct ExclusionSpecs<'a> {
     operator: CompiledSpecs,
     operator_group: CompiledSpecs,
+    computed_operator: Vec<&'a crate::RouteId>,
     caller_providers: std::collections::HashSet<String>,
     caller_capacities: std::collections::HashSet<crate::CapacityId>,
 }
 
-impl ExclusionSpecs {
-    pub fn parse(policy: ExclusionPolicy<'_>) -> Self {
+impl<'a> ExclusionSpecs<'a> {
+    pub fn parse(policy: ExclusionPolicy<'a>) -> Self {
         let mut specs = Self {
             operator: CompiledSpecs::compile(policy.operator),
+            computed_operator: policy.computed_operator.iter().collect(),
             ..Self::default()
         };
+        specs
+            .computed_operator
+            .sort_unstable_by(|a, b| crate::model_identity::compare_legacy_route_keys(*a, *b));
         for entry in policy.caller {
             match entry {
                 RequestEntry::Provider(provider) => specs.caller_providers.insert(provider.clone()),
@@ -397,7 +406,10 @@ impl ExclusionSpecs {
     /// Settings match the historical spelling, while a caller names a whole
     /// model or provider. The caller must not exclude model `a/b` by naming `a`.
     pub fn source_for(&self, route: crate::RouteId<&str>) -> Option<ExclusionSource> {
-        if self.operator_excludes(&route.legacy_route_key()) {
+        let key = route.legacy_route_key();
+        if self.operator_excludes(&key)
+            || legacy_computed_exclusion_matches(&self.computed_operator, route, &key)
+        {
             return Some(ExclusionSource::Operator);
         }
         if self
@@ -414,6 +426,34 @@ impl ExclusionSpecs {
     pub fn operator_excludes(&self, route_key: &str) -> bool {
         self.operator.resolve(route_key, false) || self.operator_group.resolve(route_key, false)
     }
+}
+
+/// Row-derived panel exclusions historically cover longer slash paths. Only
+/// the same identity can exclude a candidate with an identical rendering.
+fn legacy_computed_exclusion_matches(
+    excluded: &[&crate::RouteId],
+    candidate: crate::RouteId<&str>,
+    candidate_key: &str,
+) -> bool {
+    use crate::model_identity::{compare_legacy_route_keys, legacy_route_key_bytes};
+    if excluded.is_empty() {
+        return false;
+    }
+    if excluded
+        .binary_search_by(|route| compare_legacy_route_keys(*route, &candidate))
+        .is_ok()
+    {
+        return true;
+    }
+    // Search only proper prefixes so equal wire text can't turn a different
+    // route into an exact match. The ordered view avoids scanning every row.
+    candidate_key.match_indices('/').any(|(end, _)| {
+        excluded
+            .binary_search_by(|route| {
+                legacy_route_key_bytes(*route).cmp(candidate_key[..end].bytes())
+            })
+            .is_ok()
+    })
 }
 
 /// Remove keys matching an exclude spec list from an available-model set. base =
@@ -449,6 +489,7 @@ mod tests {
         ];
         let policy = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &all,
+            computed_operator: &[],
             caller: &[],
         })
         .with_operator_group(&group);
@@ -481,6 +522,7 @@ mod tests {
         let group = vec!["openai/pin/high".into()];
         let policy = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &all,
+            computed_operator: &[],
             caller: &[],
         })
         .with_operator_group(&group);
@@ -539,6 +581,7 @@ mod tests {
         let caller: Vec<RequestEntry> = vec!["-anthropic".into()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &operator,
+            computed_operator: &[],
             caller: &caller,
         });
         assert_eq!(
@@ -567,6 +610,7 @@ mod tests {
         let operator = vec!["openai".to_string(), "-openai/gpt-5.5".to_string()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &operator,
+            computed_operator: &[],
             caller: &[],
         });
         assert_eq!(
@@ -584,11 +628,13 @@ mod tests {
         let setting = vec!["synthetic/team".to_string()];
         let setting = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &setting,
+            computed_operator: &[],
             caller: &[],
         });
         let entry = RequestEntry::from("synthetic/team");
         let request = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &[],
+            computed_operator: &[],
             caller: std::slice::from_ref(&entry),
         });
         for (variant, model, by_setting, by_request) in [
@@ -621,6 +667,7 @@ mod tests {
         let operator = vec!["anthropic-platform".to_string()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &operator,
+            computed_operator: &[],
             ..ExclusionPolicy::default()
         });
         assert_eq!(

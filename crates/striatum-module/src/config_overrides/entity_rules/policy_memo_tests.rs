@@ -46,7 +46,7 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                                 PinOnlyScope::ProviderAndModel,
                             )
                             .is_some()
-                            .then_some(route)
+                            .then(|| fact.route_id().to_owned_id())
                     })
                     .collect();
                 assert_eq!(

@@ -2629,6 +2629,7 @@ impl<'a> Selection<'a> {
             None,
             striatum_core::provider_model_spec::ExclusionPolicy {
                 operator: &input.operator_exclude_keys,
+                computed_operator: &input.computed_operator_exclusions,
                 caller: &input.exclude_route_keys,
             },
             self.consumer_exclude,
@@ -3316,8 +3317,6 @@ impl<'a> Selection<'a> {
         let available = &input.available_models;
         input.facts.retain_mut(|fact| {
             let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             let pinned = pinned
                 && !self.panel_seat
                 && pinned_route.is_none_or(|key| key.capacity() == Some(*route.id.capacity()));
@@ -3329,8 +3328,7 @@ impl<'a> Selection<'a> {
                             if choice.minimum_unverified.is_some()
                                 && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
                             {
-                                diag.minimum_unverified
-                                    .insert(legacy_route.clone(), legacy_capacity);
+                                diag.minimum_unverified.insert(route.id.to_owned_id());
                             }
                         }
                         variants.insert(route.id.to_owned_id(), choice.variant.clone());
@@ -3340,7 +3338,7 @@ impl<'a> Selection<'a> {
                 }
                 Err(reason) => {
                     if let Some(diag) = &mut diagnostics {
-                        diag.rejected.insert(legacy_route, reason);
+                        diag.rejected.insert(route.id.to_owned_id(), reason);
                     }
                     false
                 }
@@ -3569,6 +3567,7 @@ impl<'a> Selection<'a> {
         }
         .input(available, snapshot.clone());
         input.operator_exclude_keys.clear();
+        input.computed_operator_exclusions.clear();
         input.requirements = ModelRequirements { iq: 0.0, eq: 0.0 };
         input
             .required_capabilities
@@ -3703,6 +3702,7 @@ impl<'a> Selection<'a> {
         input.facts = vec![fact];
         input.available_models.insert_row(pin_id);
         input.operator_exclude_keys.clear();
+        input.computed_operator_exclusions.clear();
         // A pin bypasses quality ranking, but its recovery must still pass hard
         // admission. Narrowing to the pinned fact prevents an unrelated route's
         // earlier reset from becoming a promise that this pin can be served.

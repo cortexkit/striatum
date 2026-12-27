@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -147,6 +147,7 @@ pub struct SelectPanelInput<'a> {
     pub exclude_route_keys: Vec<RequestEntry>,
     /// The operator's standing exclude list.
     pub operator_exclude_keys: Vec<String>,
+    pub computed_operator_exclusions: Vec<RouteId>,
     pub required_capabilities: Option<RequiredCapabilities>,
     /// The routes the sending substrate can reach. Which substrate that is comes
     /// from `availability_substrate`; `availability_label` labels every
@@ -165,7 +166,8 @@ pub struct SelectPanelInput<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelMember {
-    pub route_key: String,
+    #[serde(rename = "routeKey", serialize_with = "serialize_panel_key")]
+    pub route_id: RouteId,
     pub prompt_params: Map<String, Value>,
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,10 +181,17 @@ pub struct PanelMember {
     pub context_window: Option<u64>,
 }
 
+impl PanelMember {
+    pub fn legacy_route_key(&self) -> String {
+        self.route_id.legacy_route_key()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PanelRunnerUp {
-    pub route_key: String,
+#[serde(rename_all = "camelCase", bound(serialize = "K: PanelKey"))]
+pub struct PanelRunnerUp<K = RouteId> {
+    #[serde(rename = "routeKey", serialize_with = "serialize_panel_key")]
+    pub route: K,
     pub prompt_params: Map<String, Value>,
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,6 +200,38 @@ pub struct PanelRunnerUp {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub phase: PanelPhase,
+}
+
+impl PanelRunnerUp {
+    pub fn legacy_route_key(&self) -> String {
+        self.route.legacy_route_key()
+    }
+}
+
+/// A runner-up read from legacy JSON carries wire text, not a ranked route ID.
+pub type WirePanelRunnerUp = PanelRunnerUp<String>;
+
+trait PanelKey {
+    fn serialize_key<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+}
+
+impl PanelKey for RouteId {
+    fn serialize_key<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.legacy_route_key())
+    }
+}
+
+impl PanelKey for String {
+    fn serialize_key<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
+}
+
+fn serialize_panel_key<K: PanelKey, S: Serializer>(
+    key: &K,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    key.serialize_key(serializer)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,7 +247,8 @@ pub enum PanelPhase {
 #[serde(rename_all = "camelCase")]
 pub struct PanelSeat {
     pub slot: usize,
-    pub route_key: String,
+    #[serde(rename = "routeKey", serialize_with = "serialize_panel_key")]
+    pub route_id: RouteId,
     pub reason: PanelPhase,
     pub rank: Option<usize>,
 }
@@ -233,7 +275,7 @@ pub struct PanelSelectionContext {
     /// serve the same weights, so a panel seats at most one of them
     /// even when their `family` labels differ. Routes absent from the map have
     /// no stated identity and are governed by the family rule alone.
-    pub canonical_ids: HashMap<String, String>,
+    pub canonical_ids: HashMap<RouteId, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -264,13 +306,37 @@ pub enum PanelCauseReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PanelCause {
-    pub model: String,
+    #[serde(rename = "model", serialize_with = "serialize_panel_key")]
+    pub subject: PanelSubject,
     pub reason: PanelCauseReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Known quota/cooldown reset in epoch milliseconds, independent of display text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PanelSubject {
+    Route(RouteId),
+    Capacity(CapacityId),
+    None,
+}
+
+impl PanelSubject {
+    pub fn legacy_model(&self) -> String {
+        match self {
+            Self::Route(route) => route.legacy_route_key(),
+            Self::Capacity(capacity) => capacity.legacy_capacity_key(),
+            Self::None => "<unfilled-slot>".into(),
+        }
+    }
+}
+
+impl PanelKey for PanelSubject {
+    fn serialize_key<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.legacy_model())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -341,9 +407,28 @@ pub struct SeatedVariant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiblingCollapse {
-    pub model: String,
-    pub retained_route_key: String,
-    pub collapsed_route_keys: Vec<String>,
+    #[serde(rename = "model", serialize_with = "serialize_panel_key")]
+    pub capacity: CapacityId,
+    #[serde(rename = "retainedRouteKey", serialize_with = "serialize_panel_key")]
+    pub retained_route: RouteId,
+    #[serde(
+        rename = "collapsedRouteKeys",
+        serialize_with = "serialize_collapsed_routes"
+    )]
+    pub collapsed_routes: Vec<RouteId>,
+}
+
+impl PanelKey for CapacityId {
+    fn serialize_key<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.legacy_capacity_key())
+    }
+}
+
+fn serialize_collapsed_routes<S: Serializer>(
+    routes: &[RouteId],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(routes.iter().map(RouteId::legacy_route_key))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -525,6 +610,7 @@ fn select_panel_admitted(
         input.runtime_snapshot.as_ref(),
         ExclusionPolicy {
             operator: &input.operator_exclude_keys,
+            computed_operator: &input.computed_operator_exclusions,
             caller: &input.exclude_route_keys,
         },
         &[],
@@ -622,7 +708,7 @@ fn select_panel_admitted(
             } else {
                 rejected.detail
             },
-            model: route.legacy_route_key(),
+            subject: PanelSubject::Route(route.clone()),
             reset_at_ms,
         };
         if cause.reason == PanelCauseReason::Unavailable
@@ -658,7 +744,7 @@ fn select_panel_admitted(
                     .as_ref()
                     .is_some_and(|pool| pool.quota_is_unknown());
                 causes.push(PanelCause {
-                    model: route.id().capacity().legacy_capacity_key(),
+                    subject: PanelSubject::Capacity(route.id().capacity().clone()),
                     reason: PanelCauseReason::QuotaExhausted,
                     detail: Some(if unread {
                         crate::subscription::QUOTA_UNKNOWN.into()
@@ -701,7 +787,7 @@ fn select_panel_admitted(
                     package_limits.push((ceiling.route_key.clone(), ceiling.tokens));
                 }
                 causes.push(PanelCause {
-                    model: route.id().capacity().legacy_capacity_key(),
+                    subject: PanelSubject::Capacity(route.id().capacity().clone()),
                     reason: PanelCauseReason::PackageTooLarge,
                     reset_at_ms: None,
                     detail: Some(package_cause_detail(
@@ -775,7 +861,7 @@ fn select_panel_admitted(
     let canonical_of = |candidate: &Candidate| {
         context
             .canonical_ids
-            .get(&candidate.route.id().legacy_route_key())
+            .get(candidate.route.id())
             .map(String::as_str)
             .filter(|id| !id.trim().is_empty())
     };
@@ -806,7 +892,7 @@ fn select_panel_admitted(
             selected_models.extend(canonical_of(candidate));
             seats.push(PanelSeat {
                 slot: selected.len(),
-                route_key: candidate.route.id().legacy_route_key(),
+                route_id: candidate.route.id().clone(),
                 reason: PanelPhase::TopK,
                 rank: Some(rank + 1),
             });
@@ -845,7 +931,7 @@ fn select_panel_admitted(
                 selected_models.extend(canonical_of(&candidates[index]));
                 seats.push(PanelSeat {
                     slot: selected.len(),
-                    route_key: candidates[index].route.id().legacy_route_key(),
+                    route_id: candidates[index].route.id().clone(),
                     reason: PanelPhase::Extra,
                     rank: (!random).then_some(rank + 1),
                 });
@@ -863,14 +949,14 @@ fn select_panel_admitted(
         }
         if selected_families.contains(candidate.route.fact.family.as_ref().unwrap()) {
             causes.push(PanelCause {
-                model: candidate.route.id().capacity().legacy_capacity_key(),
+                subject: PanelSubject::Capacity(candidate.route.id().capacity().clone()),
                 reason: PanelCauseReason::FamilyDuplicate,
                 reset_at_ms: None,
                 detail: None,
             });
         } else if let Some(id) = canonical_of(candidate).filter(|id| selected_models.contains(id)) {
             causes.push(PanelCause {
-                model: candidate.route.id().capacity().legacy_capacity_key(),
+                subject: PanelSubject::Capacity(candidate.route.id().capacity().clone()),
                 reason: PanelCauseReason::FamilyDuplicate,
                 reset_at_ms: None,
                 detail: Some(format!("same model as a seated route (canonical id {id})")),
@@ -880,7 +966,7 @@ fn select_panel_admitted(
             && selected.iter().any(|&index| !candidates[index].paid)
         {
             causes.push(PanelCause {
-                model: candidate.route.id().capacity().legacy_capacity_key(),
+                subject: PanelSubject::Capacity(candidate.route.id().capacity().clone()),
                 reason: PanelCauseReason::AfterPlans,
                 reset_at_ms: None,
                 detail: Some("plans filled the seats, and paid use comes after plans".into()),
@@ -908,7 +994,7 @@ fn select_panel_admitted(
         .map(|&index| {
             let candidate = &candidates[index];
             PanelMember {
-                route_key: candidate.route.id().legacy_route_key(),
+                route_id: candidate.route.id().clone(),
                 prompt_params: candidate.prompt_params.clone(),
                 family: candidate.route.fact.family.clone(),
                 temperature: None,
@@ -929,7 +1015,7 @@ fn select_panel_admitted(
         .map(|(index, phase)| {
             let candidate = &candidates[index];
             PanelRunnerUp {
-                route_key: candidate.route.id().legacy_route_key(),
+                route: candidate.route.id().clone(),
                 prompt_params: candidate.prompt_params.clone(),
                 family: candidate.route.fact.family.clone(),
                 max_output_tokens: candidate.route.fact.max_output_tokens,
@@ -1033,7 +1119,7 @@ fn select_panel_admitted(
             .saturating_sub(causes.len());
         for _ in 0..missing_causes {
             causes.push(PanelCause {
-                model: "<unfilled-slot>".into(),
+                subject: PanelSubject::None,
                 reset_at_ms: None,
                 reason: PanelCauseReason::Unavailable,
                 detail: None,
@@ -1054,20 +1140,15 @@ fn select_panel_admitted(
     });
 
     for collapse in &sibling_collapses {
-        causes.extend(
-            collapse
-                .collapsed_route_keys
-                .iter()
-                .map(|route| PanelCause {
-                    model: route.clone(),
-                    reason: PanelCauseReason::FamilyDuplicate,
-                    reset_at_ms: None,
-                    detail: Some(format!(
-                        "same model as retained sibling {}",
-                        collapse.retained_route_key
-                    )),
-                }),
-        );
+        causes.extend(collapse.collapsed_routes.iter().map(|route| PanelCause {
+            subject: PanelSubject::Route(route.clone()),
+            reason: PanelCauseReason::FamilyDuplicate,
+            reset_at_ms: None,
+            detail: Some(format!(
+                "same model as retained sibling {}",
+                collapse.retained_route.legacy_route_key()
+            )),
+        }));
     }
 
     let policy = PanelPolicy {
@@ -1099,7 +1180,7 @@ fn select_panel_admitted(
             .enumerate()
             .map(|(slot, &index)| SeatedVariant {
                 slot,
-                route_key: members[slot].route_key.clone(),
+                route_key: members[slot].legacy_route_key(),
                 variant: sibling_variant(candidates[index].route.id()),
                 reasoning_variant: None,
                 reasoning_variant_source: None,
@@ -1201,6 +1282,7 @@ mod reset_tests {
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: Vec::new(),
             operator_exclude_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             required_capabilities: None,
             availability_substrate: AvailabilitySubstrate::Host,
             availability_label: "host".into(),
@@ -1218,7 +1300,7 @@ mod reset_tests {
         assert!(panel
             .rejected_causes
             .iter()
-            .any(|cause| cause.model == "p/model-0999"
+            .any(|cause| cause.subject.legacy_model() == "p/model-0999"
                 && cause.reset_at_ms == Some(now as i64 + 1_000)));
         let digest = format!(
             "{:x}",
@@ -1267,7 +1349,9 @@ mod reset_tests {
             ..Default::default()
         };
         let cause = PanelCause {
-            model: "anthropic/claude-opus-5-5".into(),
+            subject: PanelSubject::Capacity(
+                CapacityId::from_parts("anthropic", "claude-opus-5-5").to_owned_id(),
+            ),
             reason: PanelCauseReason::QuotaExhausted,
             detail: Some("no live account has weekly quota above its keep-free margin".into()),
             reset_at_ms: reserved_headroom_reset_at_ms(&runtime),
@@ -1308,7 +1392,7 @@ fn fact_prompt_params(fact: &ModelFact) -> Map<String, Value> {
 
 fn below_bar_cause(candidate: &Candidate) -> PanelCause {
     PanelCause {
-        model: candidate.route.id().capacity().legacy_capacity_key(),
+        subject: PanelSubject::Capacity(candidate.route.id().capacity().clone()),
         reason: PanelCauseReason::BelowIqFloor,
         reset_at_ms: None,
         detail: None,
@@ -1482,16 +1566,14 @@ fn collapse_siblings(
             continue;
         };
         let retained = group.remove(selected_index);
-        let retained_route_key = retained.route.id().legacy_route_key();
-        let collapsed_route_keys: Vec<String> = group
-            .iter()
-            .map(|candidate| candidate.route.id().legacy_route_key())
-            .collect();
-        if !collapsed_route_keys.is_empty() {
+        if !group.is_empty() {
             collapses.push(SiblingCollapse {
-                model: base_key.legacy_capacity_key(),
-                retained_route_key,
-                collapsed_route_keys,
+                capacity: base_key,
+                retained_route: retained.route.id().clone(),
+                collapsed_routes: group
+                    .iter()
+                    .map(|candidate| candidate.route.id().clone())
+                    .collect(),
             });
         }
         collapsed_candidates.push(retained);

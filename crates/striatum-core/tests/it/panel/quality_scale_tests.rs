@@ -39,6 +39,7 @@ fn request(facts: Vec<ModelFact>, iq: f64, eq: f64) -> SelectModelRouteInput<'st
         facts,
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: None,
@@ -256,7 +257,7 @@ fn a_panel_class_floor_uses_the_fixed_scale() {
         panel
             .members
             .iter()
-            .map(|member| member.route_key.clone())
+            .map(|member| member.legacy_route_key())
             .collect::<Vec<_>>()
     };
     // Floor 90 is 2216.7 against 2300 and 2024.0 against 2100.

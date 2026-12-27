@@ -9,11 +9,11 @@ fn named_only_models_never_join_a_panel() {
     let facts = vec![marked, fact("plain", 1500.0, Some("plain-lineage"))];
     let panel = select_panel(panel_input(facts)).unwrap();
     assert_eq!(panel.members.len(), 1);
-    assert_eq!(panel.members[0].route_key, "p/plain");
+    assert_eq!(panel.members[0].legacy_route_key(), "p/plain");
     let cause = panel
         .rejected_causes
         .iter()
-        .find(|cause| cause.model.ends_with("/marked"))
+        .find(|cause| cause.subject.legacy_model().ends_with("/marked"))
         .unwrap();
     assert_eq!(cause.reason, PanelCauseReason::ExcludedByOperator);
     assert_eq!(cause.detail.as_deref(), Some(NAMED_ONLY_DETAIL));

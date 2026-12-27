@@ -78,8 +78,8 @@ pub use panel::{
     select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, InvalidPanelRequest,
     PanelCause, PanelCauseReason, PanelClass, PanelExtraOrder, PanelMember, PanelOrder, PanelPhase,
     PanelPins, PanelPolicy, PanelRunnerUp, PanelSeat, PanelSelectionContext, PanelShortfall,
-    PanelShortfallCode, PanelSpec, PanelSynthesizerPin, SeatedSiblingVariant, SeatedVariant,
-    SelectPanelInput, SelectedPanel, SiblingCollapse,
+    PanelShortfallCode, PanelSpec, PanelSubject, PanelSynthesizerPin, SeatedSiblingVariant,
+    SeatedVariant, SelectPanelInput, SelectedPanel, SiblingCollapse, WirePanelRunnerUp,
 };
 pub use provider_model_spec::{
     filter_excluded_keys, parse_spec, parse_spec_list, resolve_spec, ExclusionPolicy,

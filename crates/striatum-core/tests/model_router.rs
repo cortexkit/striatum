@@ -146,6 +146,7 @@ fn input<'a>(
         facts,
         runtime_snapshot: extra.runtime_snapshot,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: extra.required_capabilities,
         is_subscription_route: extra.is_subscription_route,
@@ -769,6 +770,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         None,
         ExclusionPolicy {
             operator: &operator,
+            computed_operator: &[],
             caller: &[],
         },
         &[],
@@ -828,6 +830,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
             Some(&snapshot),
             ExclusionPolicy {
                 operator: &operator,
+                computed_operator: &[],
                 caller: &[],
             },
             &[],
@@ -3330,6 +3333,7 @@ fn subscription_panel(
         availability_substrate: AvailabilitySubstrate::Host,
         availability_label: "host".to_string(),
         exclude_route_keys: input.exclude_route_keys,
+        computed_operator_exclusions: input.computed_operator_exclusions,
         operator_exclude_keys: input.operator_exclude_keys,
         required_capabilities: input.required_capabilities,
         is_subscription_route: input.is_subscription_route,
@@ -3376,7 +3380,7 @@ fn all_reserved_panel_reports_each_reserve_before_iq_package_and_diversity() {
                 .iter()
                 .zip(["anthropic/claude-opus", "openai/gpt-6.1-sol"])
             {
-                assert_eq!(cause.model, model);
+                assert_eq!(cause.subject.legacy_model(), model);
                 assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
                 assert_eq!(
                     cause.detail.as_deref(),

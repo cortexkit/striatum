@@ -1,11 +1,12 @@
 //! Resolve reasoning effort and its matching grade from the catalog snapshot.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use striatum_core::{make_route_key, ModelFact};
+use striatum_core::model_identity::compare_legacy_route_keys;
+use striatum_core::{make_route_key, ModelFact, RouteId};
 use striatum_store::CatalogEfforts;
 
 use crate::config_overrides::LiveConfig;
@@ -306,8 +307,8 @@ impl Rejection {
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
-    pub rejected: BTreeMap<String, Rejection>,
-    pub minimum_unverified: BTreeMap<String, String>,
+    pub rejected: HashMap<RouteId, Rejection>,
+    pub minimum_unverified: HashSet<RouteId>,
 }
 
 impl Diagnostics {
@@ -318,16 +319,18 @@ impl Diagnostics {
     pub fn unverified_models(&self, blocked: &BTreeSet<&str>) -> usize {
         self.minimum_unverified
             .iter()
-            .filter(|(route, _)| !blocked.contains(route.as_str()))
-            .map(|(_, model)| model)
-            .collect::<BTreeSet<_>>()
+            .filter(|route| !blocked.contains(route.legacy_route_key().as_str()))
+            .map(RouteId::capacity)
+            .collect::<HashSet<_>>()
             .len()
     }
 
     pub fn exclusions(&self) -> impl Iterator<Item = Value> + '_ {
-        self.rejected.iter().map(|(route, reason)| {
+        let mut rejected: Vec<_> = self.rejected.iter().collect();
+        rejected.sort_by(|(a, _), (b, _)| compare_legacy_route_keys(a, b));
+        rejected.into_iter().map(|(route, reason)| {
             let mut value = json!(reason);
-            value["route"] = json!(route);
+            value["route"] = json!(route.legacy_route_key());
             value
         })
     }

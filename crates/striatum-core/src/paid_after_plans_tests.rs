@@ -69,6 +69,7 @@ fn pick(
             ..Default::default()
         }),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
@@ -163,6 +164,7 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
             facts: facts.to_vec(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
@@ -225,6 +227,7 @@ fn panel(
         facts: facts.to_vec(),
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: Some(Box::new(|route| {
@@ -243,7 +246,7 @@ fn members(panel: &SelectedPanel) -> Vec<String> {
     panel
         .members
         .iter()
-        .map(|member| member.route_key.clone())
+        .map(|member| member.legacy_route_key())
         .collect()
 }
 
@@ -347,7 +350,7 @@ fn the_random_order_draws_plans_first_and_then_the_families_without_one() {
         .runner_up
         .iter()
         .filter(|spare| spare.phase == PanelPhase::Extra)
-        .map(|spare| spare.route_key.as_str())
+        .map(|spare| spare.legacy_route_key())
         .collect();
     assert_eq!(spares, ["plan/a", "paid/d", "paid/c", "paid/e"]);
 }

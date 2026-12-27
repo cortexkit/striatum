@@ -183,6 +183,7 @@ pub struct SelectModelRouteInput<'a> {
     /// caller's. Union only: see [`ExclusionPolicy`]. Automatic selection passes
     /// the operator's list here; a selection that names its model passes none.
     pub operator_exclude_keys: Vec<String>,
+    pub computed_operator_exclusions: Vec<crate::RouteId>,
     pub required_capabilities: Option<RequiredCapabilities>,
     pub is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
     /// Sanity band for best-effort selection. When no route clears the adequacy
@@ -2178,6 +2179,7 @@ fn admit_and_price_shortlist(
         input.runtime_snapshot.as_ref(),
         ExclusionPolicy {
             operator: &input.operator_exclude_keys,
+            computed_operator: &input.computed_operator_exclusions,
             caller: &input.exclude_route_keys,
         },
         operator_group,
@@ -3117,6 +3119,7 @@ pub fn recovery_candidates(
         Some(&recovered),
         ExclusionPolicy {
             operator: &input.operator_exclude_keys,
+            computed_operator: &input.computed_operator_exclusions,
             caller: &input.exclude_route_keys,
         },
         operator_group,
@@ -3537,6 +3540,7 @@ mod task_profile_pricing_tests {
             facts,
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: Some(Box::new(move |_| subscription)),
@@ -4073,6 +4077,7 @@ mod abundance_tests {
                     ..Default::default()
                 }),
                 exclude_route_keys: options.exclude_route_keys,
+                computed_operator_exclusions: Vec::new(),
                 operator_exclude_keys: Vec::new(),
 
                 required_capabilities: None,
@@ -4569,6 +4574,7 @@ mod availability_credential_tests {
                 ..Default::default()
             }),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: None,

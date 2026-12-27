@@ -1188,6 +1188,7 @@ fn antigravity_task_objective(
                 ..Default::default()
             }),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|_| true)),

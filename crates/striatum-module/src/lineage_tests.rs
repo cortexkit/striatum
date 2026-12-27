@@ -49,6 +49,7 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
             facts: facts.clone(),
             runtime_snapshot: None,
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: None,

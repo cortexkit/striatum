@@ -58,6 +58,7 @@ fn run_order(
             facts: facts.to_vec(),
             runtime_snapshot: Some(snapshot.clone()),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: None,

@@ -7,7 +7,9 @@ use cortexkit_role_routing::errors::{NoRouteDetail, NoRouteReason, Refusal, Refu
 use cortexkit_role_routing::{panel::*, select::SelectAnswer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use striatum_core::{fact_route_key, fact_route_keys, make_capacity_key, panel as scoring};
+use striatum_core::model_identity::{CapacityLookup, RouteLookup};
+use striatum_core::panel::PanelSubject;
+use striatum_core::{panel as scoring, CapacityId, RouteId};
 
 use super::select::readiness::{not_ready, not_ready_instead};
 use super::{operator_config, store_refusal, Caller, Deps};
@@ -361,10 +363,11 @@ async fn seat_panel_once(
     let mut attempted = HashSet::new();
     let mut vacancies = Vec::new();
     for member in &panel.members {
-        attempted.insert(member.route_key.clone());
+        attempted.insert(&member.route_id);
         let family = family(member.family.as_deref());
         if families.contains(&family) {
-            let mut cause = PanelRejectedCandidate::new(&member.route_key, "family_duplicate");
+            let mut cause =
+                PanelRejectedCandidate::new(member.legacy_route_key(), "family_duplicate");
             cause.detail = Some(json!(format!(
                 "a seated route already represents family {family}"
             )));
@@ -375,10 +378,10 @@ async fn seat_panel_once(
             .policy
             .seats
             .iter()
-            .find(|seat| seat.route_key == member.route_key);
+            .find(|seat| seat.route_id == member.route_id);
         let slot = scored.map_or(seats.len() as u64, |seat| seat.slot as u64);
         let top = policy.top_k as u64;
-        let seat = seat_select(request, member, &catalog)?;
+        let seat = seat_select(request, member)?;
         let admission = match dry {
             None => admit_seat(seat, request, member, slot, top, caller, deps, shared)
                 .await?
@@ -395,7 +398,7 @@ async fn seat_panel_once(
                     deps,
                     dry,
                     shared,
-                    catalog.choices.get(&member.route_key),
+                    catalog.choices.get(&member.route_id),
                 )
                 .await?
                 .map(Seat::Evaluated)
@@ -406,7 +409,7 @@ async fn seat_panel_once(
                 families.insert(family);
                 models.extend(
                     canonical_ids
-                        .get(&member.route_key)
+                        .get(&member.route_id)
                         .filter(|id| !id.trim().is_empty())
                         .cloned(),
                 );
@@ -433,23 +436,23 @@ async fn seat_panel_once(
                 } else {
                     scoring::PanelPhase::Extra
                 }
-                || !attempted.insert(spare.route_key.clone())
+                || !attempted.insert(&spare.route)
                 || families.contains(&family(spare.family.as_deref()))
                 || canonical_ids
-                    .get(&spare.route_key)
+                    .get(&spare.route)
                     .is_some_and(|id| !id.trim().is_empty() && models.contains(id))
             {
                 continue;
             }
             let member = scoring::PanelMember {
-                route_key: spare.route_key.clone(),
+                route_id: spare.route.clone(),
                 prompt_params: spare.prompt_params.clone(),
                 family: spare.family.clone(),
                 temperature: None,
                 max_output_tokens: spare.max_output_tokens,
                 context_window: spare.context_window,
             };
-            let seat = seat_select(request, &member, &catalog)?;
+            let seat = seat_select(request, &member)?;
             let admission = match dry {
                 None => admit_seat(
                     seat,
@@ -473,7 +476,7 @@ async fn seat_panel_once(
                     deps,
                     dry,
                     shared,
-                    catalog.choices.get(&member.route_key),
+                    catalog.choices.get(&member.route_id),
                 )
                 .await?
                 .map(Seat::Evaluated),
@@ -483,7 +486,7 @@ async fn seat_panel_once(
                     families.insert(family(member.family.as_deref()));
                     models.extend(
                         canonical_ids
-                            .get(&member.route_key)
+                            .get(&member.route_id)
                             .filter(|id| !id.trim().is_empty())
                             .cloned(),
                     );
@@ -569,19 +572,12 @@ impl<S> SeatAdmission<S> {
 fn seat_select(
     request: &SelectPanelRequest,
     member: &scoring::PanelMember,
-    catalog: &CatalogSeats,
 ) -> Result<(Value, cortexkit_role_routing::select::RouteRef), Refusal> {
     let mut select = serde_json::to_value(request.seat_request(&[])).map_err(store_refusal)?;
-    // A scorer key uses slash-separated variants, not pin syntax. Recover the
-    // catalog model before adding the seat's variant.
-    let (provider, model) = catalog
-        .capacities
-        .get(&member.route_key)
-        .and_then(|capacity| capacity.split_once('/'))
-        .ok_or_else(|| store_refusal("scorer returned an invalid route"))?;
+    let capacity = member.route_id.capacity();
     let route = cortexkit_role_routing::select::RouteRef {
-        provider: provider.into(),
-        model: model.into(),
+        provider: capacity.provider().into(),
+        model: capacity.model().into(),
         variant: member
             .prompt_params
             .get("variant")
@@ -801,7 +797,7 @@ async fn replace(
         );
         for member in &panel.members {
             match admit_seat(
-                seat_select(&state.request, member, &catalog)?,
+                seat_select(&state.request, member)?,
                 &state.request,
                 member,
                 slot,
@@ -864,8 +860,7 @@ fn panel_inputs(
 
 #[derive(Default)]
 struct CatalogSeats {
-    capacities: HashMap<String, String>,
-    choices: HashMap<String, super::efforts::Choice>,
+    choices: HashMap<RouteId, super::efforts::Choice>,
     diagnostics: super::efforts::Diagnostics,
 }
 
@@ -877,10 +872,19 @@ pub(super) struct Field {
     rejected: Vec<PanelRejectedCandidate>,
     /// Models, by capacity key, whose logins are only paused or being tested. The
     /// snapshot shows them as out of quota.
-    pausing: HashSet<String>,
-    stored_ids: HashMap<String, String>,
+    pausing: HashSet<CapacityId>,
+    stored_ids: HashMap<RouteId, String>,
     /// Routes that cost nothing.
     free: HashSet<striatum_core::RouteId>,
+}
+
+fn canonical_id<'a>(
+    stored: &'a HashMap<RouteId, String>,
+    aliases: &std::collections::BTreeMap<String, String>,
+    route: RouteId<&str>,
+) -> Option<&'a String> {
+    let catalog_route = striatum_core::score_alias::catalog_route_id(aliases, &route);
+    stored.get(&catalog_route as &dyn RouteLookup)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,7 +892,7 @@ fn field(
     request: &SelectPanelRequest,
     standing: &[&PanelSeat],
     prepared: super::select::PricedInputs,
-    read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
+    read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
     policy: &crate::config_policy::ConsumerPolicy,
     metered: bool,
     layers: &crate::tier_settings::Layers,
@@ -994,8 +998,6 @@ fn field(
     }
     let required = request.requirements.as_ref();
     let stored_ids = read_canonical_ids()?;
-    let canonical_id =
-        |key: &str| stored_ids.get(&striatum_core::score_alias::catalog_key(aliases, key));
     let standing_families: HashSet<_> = standing
         .iter()
         .map(|seat| family(seat.family.as_deref()))
@@ -1004,7 +1006,20 @@ fn field(
         .iter()
         .filter_map(|seat| {
             let route = &seat.answer.route;
-            canonical_id(&route.pin()).or_else(|| canonical_id(&route.route_key()))
+            // A stored pin can name a literal colon model. Otherwise the seat
+            // inherits the base row's ID, even when its served effort has no row.
+            let pin = route.pin();
+            CapacityId::from_legacy_key(&pin)
+                .and_then(|literal| {
+                    canonical_id(&stored_ids, aliases, RouteId::with_capacity(literal, None))
+                })
+                .or_else(|| {
+                    canonical_id(
+                        &stored_ids,
+                        aliases,
+                        RouteId::from_parts(route.provider.as_str(), route.model.as_str(), None),
+                    )
+                })
         })
         .filter(|id| !id.trim().is_empty())
         .collect();
@@ -1019,11 +1034,13 @@ fn field(
         if fact.decommissioned {
             return true;
         }
-        let route = fact_route_keys(fact);
-        let legacy_route = route.id.legacy_route_key();
+        let route = fact.route_id();
         if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
         {
-            rejected.push(PanelRejectedCandidate::new(legacy_route, reason));
+            rejected.push(PanelRejectedCandidate::new(
+                route.legacy_route_key(),
+                reason,
+            ));
             return false;
         }
         let window_fits = required.and_then(|r| r.context_window).is_none_or(|min| {
@@ -1063,20 +1080,22 @@ fn field(
                 "family_duplicate",
                 "family is already represented by a standing seat",
             ))
-        } else if canonical_id(&legacy_route).is_some_and(|id| standing_models.contains(id)) {
+        } else if canonical_id(&stored_ids, aliases, route)
+            .is_some_and(|id| standing_models.contains(id))
+        {
             Some((
                 "model_duplicate",
                 "the canonical model is already represented by a standing seat",
             ))
         } else if !available_capacities
             .as_ref()
-            .is_none_or(|routes| routes.contains(route.id.capacity()))
+            .is_none_or(|routes| routes.contains(route.capacity()))
         {
             Some((
                 "unavailable",
                 "route is not in the request's available_routes",
             ))
-        } else if !runners.iter().any(|r| registry.runs(r, route.id)) {
+        } else if !runners.iter().any(|r| registry.runs(r, route)) {
             Some((
                 "unavailable",
                 "no eligible requested runner serves this route",
@@ -1085,7 +1104,7 @@ fn field(
             None
         };
         if let Some((reason, detail)) = cause {
-            let mut cause = PanelRejectedCandidate::new(legacy_route, reason);
+            let mut cause = PanelRejectedCandidate::new(route.legacy_route_key(), reason);
             cause.detail = Some(json!(detail));
             rejected.push(cause);
             false
@@ -1139,7 +1158,7 @@ async fn candidates(
         scoring::SelectedPanel,
         bool,
         Vec<Rejected>,
-        HashMap<String, String>,
+        HashMap<RouteId, String>,
         CatalogSeats,
     ),
     Refusal,
@@ -1183,11 +1202,7 @@ async fn candidates(
         &policy,
         metered,
         prepared,
-        || {
-            deps.store
-                .canonical_ids_by_route_key()
-                .map_err(store_refusal)
-        },
+        || deps.store.canonical_ids_by_route().map_err(store_refusal),
     )
 }
 
@@ -1205,13 +1220,13 @@ fn candidates_with_inputs(
     policy: &crate::config_policy::ConsumerPolicy,
     metered: bool,
     prepared: super::select::PricedInputs,
-    read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
+    read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
 ) -> Result<
     (
         scoring::SelectedPanel,
         bool,
         Vec<Rejected>,
-        HashMap<String, String>,
+        HashMap<RouteId, String>,
         CatalogSeats,
     ),
     Refusal,
@@ -1248,8 +1263,6 @@ fn candidates_with_inputs(
         stored_ids,
         free,
     } = Arc::unwrap_or_clone(field);
-    let canonical_id =
-        |key: &str| stored_ids.get(&striatum_core::score_alias::catalog_key(aliases, key));
     let class = class(request)?;
     let panel_policy = crate::panel_policy::class_policy(config.panels(), class);
     let class_consumer = if class == scoring::PanelClass::Lab {
@@ -1288,7 +1301,7 @@ fn candidates_with_inputs(
                     key_covered,
                 )
             })
-            .map(|f| fact_route_key(f)),
+            .map(|f| f.route_id().to_owned_id()),
     );
     let available = facts
         .iter()
@@ -1318,12 +1331,9 @@ fn candidates_with_inputs(
         canonical_ids: facts
             .iter()
             .filter_map(|fact| {
-                let key = striatum_core::make_route_key(
-                    &fact.provider_id,
-                    &fact.model_id,
-                    fact.variant.as_deref(),
-                );
-                canonical_id(&key).map(|id| (key, id.clone()))
+                let route = fact.route_id();
+                canonical_id(&stored_ids, aliases, route)
+                    .map(|id| (route.to_owned_id(), id.clone()))
             })
             .collect(),
     };
@@ -1331,13 +1341,13 @@ fn candidates_with_inputs(
         .iter()
         .map(|fact| {
             (
-                make_capacity_key(&fact.provider_id, &fact.model_id),
+                fact.route_id().capacity().to_owned_id(),
                 fact.family.clone(),
             )
         })
         .collect();
     let outcome = live.apply(&mut facts);
-    let mut catalog = {
+    let catalog = {
         let preview = &shared.efforts;
         let declared = consumers.defaults_for(&request.consumer);
         let workload = preview.workload(
@@ -1351,9 +1361,7 @@ fn candidates_with_inputs(
             if fact.decommissioned {
                 return true;
             }
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            let route = fact.route_id();
             match preview.resolve(fact, aliases, workload, false, None) {
                 Ok(choice) => {
                     if !served_history.is_empty() {
@@ -1363,56 +1371,62 @@ fn candidates_with_inputs(
                             variant: choice.variant.clone(),
                         };
                         if served_history.contains(&served.pin()) {
-                            rejected.push(PanelRejectedCandidate::new(&legacy_route, "excluded"));
+                            rejected.push(PanelRejectedCandidate::new(
+                                route.legacy_route_key(),
+                                "excluded",
+                            ));
                             return false;
                         }
                     }
-                    choice.apply_scores(fact);
                     if choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
                         && !fact.named_only
-                        && !operator_exclude.contains(&legacy_route)
+                        && !operator_exclude
+                            .iter()
+                            .any(|excluded| excluded.as_view() == route)
                     {
                         catalog
                             .diagnostics
                             .minimum_unverified
-                            .insert(legacy_route.clone(), legacy_capacity);
+                            .insert(route.to_owned_id());
                     }
-                    catalog.choices.insert(legacy_route, choice);
+                    let route = route.to_owned_id();
+                    choice.apply_scores(fact);
+                    catalog.choices.insert(route, choice);
                     true
                 }
                 Err(reason) => {
-                    let mut candidate = PanelRejectedCandidate::new(&legacy_route, reason.code());
+                    let mut candidate =
+                        PanelRejectedCandidate::new(route.legacy_route_key(), reason.code());
                     candidate.detail = Some(json!(reason));
                     rejected.push(candidate);
-                    catalog.diagnostics.rejected.insert(legacy_route, reason);
+                    catalog
+                        .diagnostics
+                        .rejected
+                        .insert(route.to_owned_id(), reason);
                     false
                 }
             }
         });
         catalog
     };
-    let mut evidence = HashMap::new();
-    // By the names a rejected model can have, those that a used-up quota doesn't
-    // keep away for long.
+    let mut route_evidence = HashMap::new();
+    let mut capacity_evidence = HashMap::new();
+    // Both reasons can be reported for a specific route or a whole capacity.
     let mut soon = HashSet::new();
-    // By the names a rejected model can have, what to say when only bought
-    // credit is left on its key and the settings keep it from this task.
     let mut withheld = HashMap::new();
     for fact in &facts {
-        let route = fact_route_keys(fact);
-        let legacy_route = route.id.legacy_route_key();
-        let legacy_capacity = route.id.capacity().legacy_capacity_key();
-        if super::select::purchased_credit::is_withheld(&snapshot, *route.id.capacity()) {
-            let unread =
-                super::select::purchased_credit::is_unread(&snapshot, *route.id.capacity());
+        let route = fact.route_id();
+        let capacity = route.capacity();
+        if super::select::purchased_credit::is_withheld(&snapshot, *capacity) {
+            let unread = super::select::purchased_credit::is_unread(&snapshot, *capacity);
             let sentence = super::withheld_credit_sentence(&fact.provider_id, unread);
-            withheld.insert(legacy_route.clone(), sentence.clone());
-            withheld.insert(legacy_capacity.clone(), sentence);
+            withheld.insert(PanelSubject::Route(route.to_owned_id()), sentence.clone());
+            withheld.insert(PanelSubject::Capacity(capacity.to_owned_id()), sentence);
         }
         let cooling = [
-            snapshot.route_state(route.id),
-            snapshot.capacity_state(*route.id.capacity()),
+            snapshot.route_state(route),
+            snapshot.capacity_state(*capacity),
         ]
         .into_iter()
         .flatten()
@@ -1421,23 +1435,26 @@ fn candidates_with_inputs(
                 .cooldown_until
                 .is_some_and(|until| until > snapshot.now)
         });
-        if cooling || pausing.contains(&legacy_capacity) {
-            soon.insert(legacy_route.clone());
-            soon.insert(legacy_capacity.clone());
+        if cooling || pausing.contains(capacity as &dyn CapacityLookup) {
+            soon.insert(PanelSubject::Route(route.to_owned_id()));
+            soon.insert(PanelSubject::Capacity(capacity.to_owned_id()));
         }
-        catalog
-            .capacities
-            .insert(legacy_route.clone(), legacy_capacity.clone());
         let fit = request
             .package_tokens
             .map(|tokens| package_fit(tokens, fact));
-        let reset = striatum_core::model_router::route_wall_until(&snapshot, route.id)
+        let reset = striatum_core::model_router::route_wall_until(&snapshot, route)
             .filter(|until| until.is_finite() && *until > 0.0)
             .map(|until| until.ceil() as u64);
-        evidence
-            .entry(legacy_capacity)
-            .or_insert_with(|| (fit.clone(), reset));
-        evidence.insert(legacy_route, (fit, reset));
+        // A no-effort row supplied the capacity spelling itself. Otherwise
+        // the first fact for that capacity supplied its evidence.
+        if route.variant().is_none() {
+            capacity_evidence.insert(capacity.to_owned_id(), (fit.clone(), reset));
+        } else {
+            capacity_evidence
+                .entry(capacity.to_owned_id())
+                .or_insert_with(|| (fit.clone(), reset));
+        }
+        route_evidence.insert(route.to_owned_id(), (fit, reset));
     }
     let mut panel = scoring::select_panel_with_availability(
         scoring::SelectPanelInput {
@@ -1455,7 +1472,8 @@ fn candidates_with_inputs(
                 .chain(extra_exclude)
                 .map(|entry| entry.as_str().into())
                 .collect(),
-            operator_exclude_keys: operator_exclude,
+            operator_exclude_keys: Vec::new(),
+            computed_operator_exclusions: operator_exclude,
             required_capabilities: None,
             available_models: available,
             availability_substrate: scoring::AvailabilitySubstrate::Broca,
@@ -1476,12 +1494,7 @@ fn candidates_with_inputs(
     // The scorer groups unlabeled lineages as `other`; the public answer keeps
     // the catalog's absence rather than inventing a family label for it.
     for member in &mut panel.members {
-        member.family = catalog
-            .capacities
-            .get(&member.route_key)
-            .and_then(|capacity| families.get(capacity))
-            .cloned()
-            .flatten();
+        member.family = families.get(member.route_id.capacity()).cloned().flatten();
     }
     let package_blocked = panel
         .shortfall
@@ -1489,16 +1502,16 @@ fn candidates_with_inputs(
         .is_some_and(|s| s.code == scoring::PanelShortfallCode::PackageUnmeetable);
     // Admission pins the exact served effort, while the route key still
     // identifies the catalog row used for ranking and capacity.
-    let apply = |key: &str, params: &mut serde_json::Map<String, Value>| {
+    let apply = |key: &RouteId, params: &mut serde_json::Map<String, Value>| {
         if let Some(choice) = catalog.choices.get(key) {
             choice.apply_prompt_map(params);
         }
     };
     for member in &mut panel.members {
-        apply(&member.route_key, &mut member.prompt_params);
+        apply(&member.route_id, &mut member.prompt_params);
     }
     for spare in &mut panel.runner_up {
-        apply(&spare.route_key, &mut spare.prompt_params);
+        apply(&spare.route, &mut spare.prompt_params);
     }
     let mut rejected: Vec<_> = rejected.into_iter().map(Rejected::for_good).collect();
     // An answer doesn't name decommissioned models.
@@ -1509,19 +1522,19 @@ fn candidates_with_inputs(
     rejected.extend(scored_out.map(|cause| {
         let reason = serde_json::to_value(cause.reason).expect("panel reason is JSON");
         let mut candidate = PanelRejectedCandidate::new(
-            &cause.model,
+            cause.subject.legacy_model(),
             reason.as_str().expect("panel reason is a string"),
         );
         candidate.detail = cause.detail.as_ref().map(|detail| json!(detail));
         candidate.reset_at_ms = cause
             .reset_at_ms
             .and_then(|reset| u64::try_from(reset).ok());
-        if let Some((fit, reset)) = evidence.get(&cause.model).or_else(|| {
-            catalog
-                .capacities
-                .get(&cause.model)
-                .and_then(|key| evidence.get(key))
-        }) {
+        let evidence = match &cause.subject {
+            PanelSubject::Route(route) => route_evidence.get(route).or_else(|| capacity_evidence.get(route.capacity())),
+            PanelSubject::Capacity(capacity) => capacity_evidence.get(capacity),
+            PanelSubject::None => None,
+        };
+        if let Some((fit, reset)) = evidence {
             if cause.reason == scoring::PanelCauseReason::PackageTooLarge {
                 if let Some(fit) = fit {
                     candidate = candidate.with_typed_detail(fit.clone());
@@ -1536,7 +1549,7 @@ fn candidates_with_inputs(
             }
         }
         if let Some(sentence) = withheld
-            .get(&cause.model)
+            .get(&cause.subject)
             .filter(|_| matches!(cause.reason, scoring::PanelCauseReason::QuotaExhausted))
         {
             // Waiting doesn't open such a key, so no time is named.
@@ -1545,7 +1558,12 @@ fn candidates_with_inputs(
         }
         let (returns_soon, out_of_quota) = match cause.reason {
             scoring::PanelCauseReason::BackoffActive => (true, true),
-            scoring::PanelCauseReason::QuotaExhausted => (soon.contains(&cause.model), true),
+            scoring::PanelCauseReason::QuotaExhausted => {
+                let briefly = soon.contains(&cause.subject)
+                    || matches!(&cause.subject, PanelSubject::Route(route)
+                        if route.variant().is_none() && soon.contains(&PanelSubject::Capacity(route.capacity().clone())));
+                (briefly, true)
+            }
             _ => (false, false),
         };
         Rejected {
@@ -1589,19 +1607,23 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
 }
 
 #[cfg(test)]
+#[path = "panel_identity_tests.rs"]
+mod panel_identity_tests;
+
+#[cfg(test)]
 mod in_memory_tests {
     use super::super::{efforts, panels_tests, select};
     use super::*;
     use cortexkit_role_routing_conformance::fixture;
     use striatum_core::ModelFact;
 
-    struct Fixture {
-        harness: Arc<super::super::conformance_tests::Harness>,
-        credentials: crate::SharedBrocaCredentials,
+    pub(super) struct Fixture {
+        pub(super) harness: Arc<super::super::conformance_tests::Harness>,
+        pub(super) credentials: crate::SharedBrocaCredentials,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let harness = panels_tests::in_memory_panel_harness();
             let credentials = harness.credentials();
             Self {
@@ -1610,7 +1632,7 @@ mod in_memory_tests {
             }
         }
 
-        fn deps(&self) -> Deps<'_> {
+        pub(super) fn deps(&self) -> Deps<'_> {
             Deps {
                 quota_cache: self.harness.quota_cache_for_test(),
                 store: self.harness.store(),
@@ -1622,14 +1644,14 @@ mod in_memory_tests {
         }
     }
 
-    fn colliding_facts() -> [ModelFact; 2] {
+    pub(super) fn colliding_facts() -> [ModelFact; 2] {
         [
             panels_tests::in_memory_fact("p", "team", Some("small")),
             panels_tests::in_memory_fact("p", "team/small", None),
         ]
     }
 
-    fn request() -> SelectPanelRequest {
+    pub(super) fn request() -> SelectPanelRequest {
         parse_select_panel_request_serving(
             &json!({"consumer":fixture::SUMMARY,"class":"audit","seed":"fixed"}),
             super::super::describe::CAPABILITIES,
@@ -1637,7 +1659,7 @@ mod in_memory_tests {
         .unwrap()
     }
 
-    fn inputs(deps: &Deps<'_>, facts: &[ModelFact]) -> select::RequestInputs {
+    pub(super) fn inputs(deps: &Deps<'_>, facts: &[ModelFact]) -> select::RequestInputs {
         let config = operator_config(deps);
         let mut inputs = select::RequestInputs::for_page(
             deps,
@@ -1651,13 +1673,33 @@ mod in_memory_tests {
         inputs
     }
 
-    fn rank(
+    pub(super) fn rank(
         request: &SelectPanelRequest,
         served_history: &BTreeSet<String>,
         deps: &Deps<'_>,
         dry: &DryRun<'_>,
         facts: &[ModelFact],
-        read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
+        read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
+    ) -> (scoring::SelectedPanel, Vec<Rejected>, CatalogSeats) {
+        rank_with_standing(
+            request,
+            served_history,
+            &[],
+            deps,
+            dry,
+            facts,
+            read_canonical_ids,
+        )
+    }
+
+    pub(super) fn rank_with_standing(
+        request: &SelectPanelRequest,
+        served_history: &BTreeSet<String>,
+        standing: &[&PanelSeat],
+        deps: &Deps<'_>,
+        dry: &DryRun<'_>,
+        facts: &[ModelFact],
+        read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
     ) -> (scoring::SelectedPanel, Vec<Rejected>, CatalogSeats) {
         let shared = dry.inputs;
         let consumers = shared.consumers();
@@ -1680,7 +1722,7 @@ mod in_memory_tests {
             request,
             &[],
             served_history,
-            &[],
+            standing,
             deps,
             Some(dry),
             shared,
@@ -1724,6 +1766,7 @@ mod in_memory_tests {
             facts: facts.to_vec(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: Some(RequiredCapabilities {
                 min_context: Some(0.0),
@@ -1815,11 +1858,11 @@ mod in_memory_tests {
             ("p/team/small", "team", Some("small")),
         ] {
             let history = BTreeSet::from([history_pin.to_owned()]);
-            let (panel, rejected, catalog) = rank(&request, &history, &deps, &dry, &facts, || {
+            let (panel, rejected, _) = rank(&request, &history, &deps, &dry, &facts, || {
                 Ok(HashMap::new())
             });
             assert_eq!(panel.members.len(), 1, "history pin {history_pin}");
-            let (_, seat) = seat_select(&request, &panel.members[0], &catalog).unwrap();
+            let (_, seat) = seat_select(&request, &panel.members[0]).unwrap();
             assert_eq!(
                 (
                     seat.provider.as_str(),
@@ -1890,7 +1933,7 @@ mod rejection_tests {
     fn what_an_answer_says_never_lifts_or_holds_a_mark() {
         let marked = Diagnostics {
             rejected: [(
-                "example/marked".into(),
+                RouteId::from_parts("example", "marked", None).to_owned_id(),
                 Rejection::WorkloadExcluded {
                     workload: "reason".into(),
                     by_user: false,

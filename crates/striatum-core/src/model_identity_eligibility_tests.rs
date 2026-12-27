@@ -80,6 +80,7 @@ fn core_eligibility_does_not_follow_a_colliding_route_key() {
             facts: facts.clone(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: Some(RequiredCapabilities {
                 min_context: Some(0.0),
@@ -119,6 +120,7 @@ fn panel_eligibility_does_not_follow_a_colliding_route_key() {
             facts,
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             availability_substrate: AvailabilitySubstrate::Host,

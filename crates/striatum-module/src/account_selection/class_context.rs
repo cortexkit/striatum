@@ -3486,7 +3486,7 @@ impl ClassContext {
         facts: impl IntoIterator<Item = &'a striatum_core::ModelFact>,
         priced: bool,
         defer_pool_pin: bool,
-    ) -> std::collections::HashSet<String> {
+    ) -> std::collections::HashSet<striatum_core::CapacityId> {
         let mut pausing = std::collections::HashSet::new();
         for fact in facts {
             if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
@@ -3499,7 +3499,7 @@ impl ClassContext {
                 .as_ref()
                 .is_some_and(|block| self.pauses_briefly(fact, block, priced))
             {
-                pausing.insert(capacity.legacy_capacity_key());
+                pausing.insert(capacity.to_owned_id());
             }
             if let Some(reset) = block
                 .and_then(|block| block.reset_at_ms)

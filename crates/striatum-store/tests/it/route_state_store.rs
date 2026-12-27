@@ -1742,6 +1742,7 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
             facts: vec![route.clone()],
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
 
             required_capabilities: None,
@@ -3473,6 +3474,7 @@ fn route_input<'a>(facts: Vec<ModelFact>) -> SelectModelRouteInput<'a> {
         facts,
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
 
         required_capabilities: None,

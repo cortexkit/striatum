@@ -6,6 +6,9 @@ mod class_panel_policy {
             .map(|(provider, model)| fact(provider, model));
         let owned = |specs: &[&str]| specs.iter().map(|spec| spec.to_string()).collect::<Vec<_>>();
         crate::panel_policy::operator_exclusions(&facts, &owned(all), &owned(group))
+            .iter()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .collect()
     }
 
     #[test]
@@ -87,6 +90,7 @@ mod class_panel_policy {
                         .iter()
                         .map(|key| key.as_str().unwrap().into())
                         .collect(),
+                    computed_operator_exclusions: Vec::new(),
                     operator_exclude_keys: Vec::new(),
                     required_capabilities: None,
                     availability_substrate: routing::AvailabilitySubstrate::Broca,

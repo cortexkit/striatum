@@ -76,19 +76,19 @@ impl SelectionPass<'_> {
         // operator ladder, read provider/model rules directly with pin admission
         // so exclusions other than pin_only and pin_only_for still apply.
         // Callers build the view for this consumer, so automatic_for is applied.
-        let mut operator_exclude_keys = if pinned {
+        let operator_exclude_keys = if pinned {
             Vec::new()
         } else {
             self.operator_exclude.to_vec()
         };
-        operator_exclude_keys.extend(self.policy_memo.exclusions(
+        let computed_operator_exclusions = self.policy_memo.exclusions(
             self.operator_config,
             self.consumer,
             self.facts,
             pinned,
             self.key_plan_covered,
             self.free_routes,
-        ));
+        );
         SelectModelRouteInput {
             target_agent: self.target_agent.to_owned(),
             target_is_head: self.operator_config.is_head_agent(self.target_agent),
@@ -105,6 +105,7 @@ impl SelectionPass<'_> {
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: self.exclude.to_vec(),
             operator_exclude_keys,
+            computed_operator_exclusions,
             required_capabilities: self.required_capabilities,
             is_subscription_route: Some(Box::new(move |route| {
                 subscription_covered(priced_per_token, &subscription_keys, route.id().as_view())
@@ -1301,6 +1302,7 @@ mod candidate_tests {
                         requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
                         runtime_snapshot: None,
                         exclude_route_keys: vec![],
+                        computed_operator_exclusions: Vec::new(),
                         operator_exclude_keys: vec![],
                         required_capabilities: None,
                         is_subscription_route: None,

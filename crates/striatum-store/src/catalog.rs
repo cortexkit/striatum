@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::sql_integer::{bind_u64, get_optional_u64};
+use striatum_core::RouteId;
 use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
 
 /// One catalog row served to read-only consumers. `excluded` stays separate from
@@ -945,16 +946,21 @@ impl SqliteRouteStateStore {
         resolution.borrowed_from
     }
 
-    /// Every stored route key that carries a non-blank canonical model id.
-    pub fn canonical_ids_by_route_key(&self) -> RouteStateResult<HashMap<String, String>> {
+    /// Attribute each non-blank canonical model id to its stored row's parts.
+    pub fn canonical_ids_by_route(&self) -> RouteStateResult<HashMap<RouteId, String>> {
         self.store
             .with_conn(|c: &Connection| {
                 let mut stmt = c.prepare(
-                    "SELECT route_key, canonical_id FROM model_facts
+                    "SELECT provider_id, model_id, variant, canonical_id FROM model_facts
                      WHERE canonical_id IS NOT NULL AND trim(canonical_id) != ''",
                 )?;
-                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                rows.collect::<rusqlite::Result<HashMap<String, String>>>()
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        RouteId::from_parts(row.get(0)?, row.get(1)?, row.get(2)?),
+                        row.get(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<HashMap<RouteId, String>>>()
             })
             .map_err(err)
     }

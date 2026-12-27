@@ -1038,6 +1038,7 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
             facts: facts.clone(),
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             available_models: striatum_core::RouteSet::from_capacities([
@@ -1061,7 +1062,7 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
         )
         .unwrap()
     };
-    assert_eq!(seat(snapshot.clone()).members[0].route_key, route);
+    assert_eq!(seat(snapshot.clone()).members[0].legacy_route_key(), route);
     // The all-exhausted control proves seating still honors a real pool wall.
     healthy["usage"]["secondary"]["usedPercent"] = json!(100);
     let windows: Vec<striatum_core::ProviderUsage> =

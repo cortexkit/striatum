@@ -501,6 +501,7 @@ fn exhausted_provider_loses_selection_to_unpressured_peer_end_to_end() {
         facts: facts.clone(),
         runtime_snapshot: Some(snap),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
 
         required_capabilities: None,
@@ -803,6 +804,7 @@ fn balance_only_positive_pool_keeps_provider_servable() {
         facts,
         runtime_snapshot: Some(snap),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
 
         required_capabilities: None,
@@ -1024,6 +1026,7 @@ fn an_idle_account_keeps_its_provider_off_the_all_accounts_wall() {
             facts: facts.clone(),
             runtime_snapshot: Some(snap),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
 
             required_capabilities: None,
@@ -1107,6 +1110,7 @@ fn an_exhausted_rolling_window_still_walls_its_route() {
             facts: facts.clone(),
             runtime_snapshot: Some(snap),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
 
             required_capabilities: None,
