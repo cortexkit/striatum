@@ -425,6 +425,7 @@ fn main() {
                 runtime_snapshot: Some(snap),
                 exclude_route_keys: Vec::new(),
                 operator_exclude_keys: operator.clone(),
+                computed_operator_exclusions: Vec::new(),
                 required_capabilities: None,
                 is_subscription_route: Some(Box::new(move |r: &ModelRoute| {
                     is_covered(cfg_ref, h.as_deref(), r)
@@ -461,6 +462,7 @@ fn main() {
             Some(&snapshot),
             ExclusionPolicy {
                 operator: &operator,
+                computed_operator: &[],
                 caller: &[],
             },
             None,
