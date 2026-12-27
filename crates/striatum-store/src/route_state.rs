@@ -1652,7 +1652,7 @@ mod tests {
         store.store.with_conn(|conn|conn.execute("UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,updated_at=?2 WHERE route_key='anthropic/billing'",params![now+86_400_000,now-1_800_000])).unwrap();
         drop(store);
         let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        let snapshot = store.build_snapshot(now as f64).unwrap();
+        let mut snapshot = store.build_snapshot(now as f64).unwrap();
         let scoped = &snapshot.by_route[&striatum_core::RouteId::from_parts(
             "anthropic",
             "opus",
@@ -1666,12 +1666,23 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("00000000-0000-4000-8000-0000000000a1"));
+        // The old fixture stores the billing route against the opus capacity.
+        // Even without catalog evidence, a lookup for `anthropic/billing`
+        // must still find the restriction on that exact route.
         assert_eq!(
-            snapshot.by_route[&striatum_core::RouteId::from_parts(
-                "anthropic".to_owned(),
-                "billing".to_owned(),
-                None
-            )]
+            snapshot.legacy_routes["anthropic/billing"].capacity_key,
+            "anthropic/opus"
+        );
+        striatum_core::model_router::resolve_legacy_route_states(&mut snapshot, &[]);
+        assert!(snapshot.unresolved_routes.contains_key("anthropic/billing"));
+        assert_eq!(
+            snapshot
+                .route_state(striatum_core::RouteId::from_parts(
+                    "anthropic",
+                    "billing",
+                    None
+                ))
+                .unwrap()
                 .quota_exhausted_until,
             Some((now + 1_800_000) as f64)
         );
