@@ -98,9 +98,12 @@ async fn outage_error_leaves_admissions_unanswered_on_both_surfaces() {
         assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD, "{answer}");
         let (replay_ty, replay) = runner.call("route.account_for", &params).await;
         assert_eq!(replay_ty, FrameType::Response, "{replay}");
+        let decision = answer["result"]["reason"]["decision_id"].as_str().unwrap();
+        assert!(!decision.is_empty(), "{answer}");
+        assert_eq!(replay["result"]["reason"]["decision_id"], decision);
         assert_eq!(
-            answer["result"]["decision_id"], replay["result"]["decision_id"],
-            "{replay}"
+            replay["result"]["budget_hold"],
+            answer["result"]["budget_hold"]
         );
     }
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
