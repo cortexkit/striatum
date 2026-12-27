@@ -415,25 +415,43 @@ pub(super) async fn handle_set_decision_outcome(
                                     let provider = provider.as_str();
                                     let model = model.as_str();
                                     let credential = credential.as_str();
-                                    tx.heal_authorized_probe(
-                                        &decision_id,
-                                        provider,
-                                        model,
-                                        observed_at_ms,
-                                    )?;
                                     let size = tx.size_admission_for_model_decision(
                                         &decision_id,
                                         provider,
                                         credential,
                                         model,
                                     )?;
+                                    let admitted_at =
+                                        size.map_or(decision.created_at as i64, |(_, at)| at);
+                                    let size = size.map(|(class, _)| class);
+                                    // Check ordinary recovery while any probe proof is still
+                                    // present. Probe settlement can retire a stale proof, but
+                                    // that must not make its route eligible for ordinary healing.
+                                    tx.heal_report_selected_route(
+                                        decision.selected_route_key.clone(),
+                                        decision.selected_provider_id.clone(),
+                                        decision.selected_model_id.clone(),
+                                        striatum_core::CapacityId::from_parts(provider, model),
+                                        &identity.account_ref,
+                                        credential,
+                                        size,
+                                        admitted_at,
+                                        observed_at_ms,
+                                        &decision_id,
+                                    )?;
+                                    tx.heal_authorized_probe(
+                                        &decision_id,
+                                        provider,
+                                        model,
+                                        observed_at_ms,
+                                    )?;
                                     tx.heal_serving_fences_in_scope(
                                         provider,
                                         &identity.account_ref,
                                         credential,
                                         model,
-                                        size.map(|(class, _)| class),
-                                        size.map_or(decision.created_at as i64, |(_, at)| at),
+                                        size,
+                                        admitted_at,
                                         observed_at_ms,
                                         Some(&scope),
                                     )?;

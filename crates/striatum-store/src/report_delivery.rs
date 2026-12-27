@@ -517,6 +517,42 @@ impl AccountTx<'_> {
             .collect())
     }
 
+    /// Recover ordinary route evidence only when the full ledger selection
+    /// names the proved serving capacity. The caller must verify the credential.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heal_report_selected_route(
+        &self,
+        route_key: Option<String>,
+        selected_provider: Option<String>,
+        selected_model: Option<String>,
+        serving: CapacityId<&str>,
+        account: &str,
+        credential: &str,
+        size: Option<u32>,
+        admitted_at: i64,
+        now: i64,
+        decision: &str,
+    ) -> RouteStateResult<()> {
+        if let Some(route) = RouteIdentity::selected_for_capacity(
+            route_key,
+            selected_provider,
+            selected_model,
+            serving,
+        ) {
+            self.heal_report_serving_route(
+                route.as_view(),
+                account,
+                credential,
+                size,
+                admitted_at,
+                now,
+                decision,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn heal_report_serving_route(
         &self,
@@ -694,23 +730,18 @@ impl AccountTx<'_> {
                         let account = identity.as_ref().map_or(credential.as_str(), |identity| {
                             identity.account_ref.as_str()
                         });
-                        if let Some(route) = RouteIdentity::selected_for_capacity(
+                        self.heal_report_selected_route(
                             route_key,
                             selected_provider,
                             Some(model.clone()),
                             CapacityId::from_parts(provider.as_str(), model.as_str()),
-                        ) {
-                            self.heal_report_serving_route(
-                                route.as_view(),
-                                account,
-                                credential,
-                                None,
-                                at,
-                                now,
-                                decision,
-                                None,
-                            )?;
-                        }
+                            account,
+                            credential,
+                            None,
+                            at,
+                            now,
+                            decision,
+                        )?;
                         self.heal_serving_fences_in_scope(
                             provider,
                             account,

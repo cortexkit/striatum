@@ -13,6 +13,7 @@ use striatum_core::accounts::PoolKey;
 use striatum_core::route_state_store::{
     CredentialEntitlementFence, CredentialRefusal, RouteStateResult,
 };
+use striatum_core::CapacityId;
 use striatum_store::{
     AccountAdmissionRow, AccountDecisionRecord, AccountEligibilityFact, AccountExclusionRow,
     AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
@@ -216,6 +217,18 @@ through_sql! {
         provider: &str,
         model: &str,
         now: i64,
+    ) -> RouteStateResult<()>;
+    fn heal_report_selected_route(
+        route_key: Option<String>,
+        selected_provider: Option<String>,
+        selected_model: Option<String>,
+        serving: CapacityId<&str>,
+        account: &str,
+        credential: &str,
+        size: Option<u32>,
+        admitted_at: i64,
+        now: i64,
+        decision: &str,
     ) -> RouteStateResult<()>;
     fn heal_serving_fences_in_scope(
         provider: &str,
