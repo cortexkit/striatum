@@ -22,6 +22,16 @@ pub(super) async fn bound_as(
     claim: &str,
     scoped: bool,
 ) -> Route {
+    bound_as_with_capabilities(harness, module, claim, scoped, None).await
+}
+
+pub(super) async fn bound_as_with_capabilities(
+    harness: &Arc<Harness>,
+    module: &str,
+    claim: &str,
+    scoped: bool,
+    capabilities: Option<&[&str]>,
+) -> Route {
     let channel = harness.reserve_channel();
     let mut bind = json!({
         "op":"route.bind", "route_channel":channel, "epoch":1,
@@ -31,6 +41,9 @@ pub(super) async fn bound_as(
         "caller":{"incarnation":"fixture","spawn":1,"authority_epoch":0,"claim":claim,"first_party":false,"origin":"other",
             "approved_declarations_digest":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
     });
+    if let Some(capabilities) = capabilities {
+        bind["consumer_capabilities"] = json!(capabilities);
+    }
     if scoped {
         bind["scope"] = json!({"owner":reserved("prefrontal"),"ref":"example-head","scope_epoch":1,"kind":"head","owner_authorized":true});
     }

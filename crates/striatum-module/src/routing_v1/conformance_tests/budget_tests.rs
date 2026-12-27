@@ -17,6 +17,7 @@ mod credit_conversation_tests;
 mod kept_question_tests;
 mod owner_reply_fixtures_tests;
 mod paid_move_tests;
+mod paired_wait_tests;
 mod prepaid_key_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
@@ -24,6 +25,7 @@ mod second_admission_tests;
 mod service_level_tests;
 mod settings_change_tests;
 mod silent_tracker_tests;
+pub(super) mod spend_kit_tests;
 mod time_window_tests;
 mod transport_tests;
 mod unpriced_tests;
@@ -214,6 +216,11 @@ impl Provider {
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
                                         let answer = match answer {
                                             Reply::Now(value) => Some(value),
+                                            Reply::Extend { hold, answer } => {
+                                                let calls = captured.lock().unwrap();
+                                                assert_eq!(calls.last().unwrap()["params"]["hold_id"], hold);
+                                                Some(answer)
+                                            }
                                             Reply::Lookup { previous, hit, miss } => {
                                                 let calls = captured.lock().unwrap();
                                                 let id = |call: &Value| call["params"]["request_id"].clone();
@@ -316,6 +323,10 @@ impl Provider {
 
 enum Reply {
     Now(Value),
+    Extend {
+        hold: &'static str,
+        answer: Value,
+    },
     Lookup {
         previous: usize,
         hit: Value,
