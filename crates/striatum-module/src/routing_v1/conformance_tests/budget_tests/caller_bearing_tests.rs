@@ -74,9 +74,14 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
 
     let (subject, _) = setup(true, false).await;
     let harness = subject.harness();
-    let route_capabilities = ["spend-check-wait/v1", "causes/v1", FINAL_ON_RESUME];
+    let route_capabilities = [
+        "spend-check-wait/v1",
+        "causes/v1",
+        FINAL_ON_RESUME,
+        "spending-unsettled/v1",
+    ];
     let mut routes = Vec::new();
-    for mask in 0..8 {
+    for mask in 0..16 {
         let declared: Vec<_> = route_capabilities
             .into_iter()
             .enumerate()
@@ -85,11 +90,12 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
         let route = bind_reader(&harness, fixture::RUNNER_ONE, &declared).await;
         routes.push(route);
     }
-    // All eight bindings of the same module are still live when read.
+    // Keep every binding live so a module-wide flag cannot pass this check.
     for (mask, route) in routes.iter().enumerate() {
         let caller = Caller::for_route(harness.routes(), route.channel, route.epoch).unwrap();
         assert_eq!(caller.attested_module(), Some(fixture::RUNNER_ONE));
         assert_eq!(caller.spend_check_wait, mask & 1 != 0, "binding {mask}");
+        assert_eq!(caller.spending_unsettled, mask & 9 == 9, "binding {mask}");
         assert_eq!(caller.reads_causes, mask & 2 != 0, "binding {mask}");
         assert_eq!(
             caller.account_final_on_resume,
@@ -98,7 +104,7 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
         );
     }
 
-    let bound = &routes[1];
+    let bound = &routes[9];
     let original = Caller::for_route(harness.routes(), bound.channel, bound.epoch).unwrap();
     let epoch = bound.epoch + 1;
     harness
@@ -108,22 +114,24 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
                 "target":{"kind":"management_surface","module_id":DEFAULT_MODULE_ID},
                 "identity":{"harness":"fixture-runner","session":"fixture-rebind"},
                 "principal":reserved(fixture::RUNNER_ONE),
-                "consumer_capabilities":["spend-check-wait/v10"],
+                "consumer_capabilities":["spend-check-wait/v10", "spending-unsettled/v1"],
             }),
             bound.channel,
             epoch,
         )
         .await;
     assert!(original.spend_check_wait);
+    assert!(original.spending_unsettled);
     assert!(!original.binding_is_current());
     assert!(Caller::for_route(harness.routes(), bound.channel, bound.epoch).is_none());
-    assert!(
-        !Caller::for_route(harness.routes(), bound.channel, epoch)
-            .unwrap()
-            .spend_check_wait
-    );
-    assert!(!Caller::for_event(fixture::RUNNER_ONE).spend_check_wait);
-    assert!(!Caller::unverified(&format!("reserved:{}", fixture::RUNNER_ONE)).spend_check_wait);
+    for caller in [
+        Caller::for_route(harness.routes(), bound.channel, epoch).unwrap(),
+        Caller::for_event(fixture::RUNNER_ONE),
+        Caller::unverified(&format!("reserved:{}", fixture::RUNNER_ONE)),
+    ] {
+        assert!(!caller.spend_check_wait);
+        assert!(!caller.spending_unsettled);
+    }
 }
 
 #[tokio::test]
