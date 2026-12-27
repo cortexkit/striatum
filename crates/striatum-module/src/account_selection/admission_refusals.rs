@@ -761,11 +761,24 @@ fn empty_roster_refusal_scoped(
     let rows = class_rows;
     if rows.is_empty() {
         checking("missing_class_credentials");
-        return untimed(
+        let mut reply = untimed(
             "auth_required",
             format!("routing selects no accounts for provider `{provider}`"),
             &exclusions,
         );
+        if params.is_some_and(|params| !params.moves_a_run())
+            && u64::try_from(now)
+                .is_ok_and(|at| classes.credentials.confirmed_empty_model_listing(at))
+        {
+            use crate::causes::{self, common};
+            if let Some(OpReply::Error { detail, .. }) = &mut reply {
+                *detail = causes::attach_to_detail(
+                    detail.take(),
+                    common::single(&common::LOGINS_MISSING).as_ref(),
+                );
+            }
+        }
+        return reply;
     }
     let rows: Vec<_> = rows
         .into_iter()

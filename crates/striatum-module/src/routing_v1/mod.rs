@@ -248,6 +248,15 @@ pub(crate) fn claims_request(request: &Value) -> bool {
         || shapes::claims(method, request.get("params").unwrap_or(&Value::Null))
 }
 
+/// Prove request shape before extending refusals that precede normal dispatch.
+pub(crate) fn early_cause_allowed(method: &str, params: &Value) -> bool {
+    match method {
+        ops::ROUTE_ACCOUNT_FOR => accounts::early_shape_is_valid(params),
+        ops::ROUTE_SELECT => select::early_shape_is_valid(params),
+        _ => false,
+    }
+}
+
 /// Everything a v1 op reads besides its request and its caller.
 pub(crate) struct Deps<'a> {
     pub quota_cache: &'a SharedQuotaCache,
@@ -500,7 +509,7 @@ pub(crate) async fn serve_request(
     let mut operation = String::new();
     let mut call_params = Value::Null;
     let mut call_stages = striatum_store::StoreStageTiming::default();
-    let reply = match request {
+    let mut reply = match request {
         Ok(mut request) => {
             let method = match request.get_mut("method").map(Value::take) {
                 Some(Value::String(method)) => method,
@@ -587,6 +596,11 @@ pub(crate) async fn serve_request(
             format!("the request body is not JSON: {error}"),
         )),
     };
+    if let Err(ref mut refusal) = reply {
+        if operation == ops::ROUTE_ACCOUNT_FOR {
+            crate::causes::limit_account_detail(&mut refusal.detail, caller.reads_causes);
+        }
+    }
     let panel_counts = if operation == ops::ROUTE_SELECT_PANEL {
         let answer = reply.as_ref().ok();
         (
@@ -938,10 +952,15 @@ fn provider_refusal(code: &str, message: impl Into<String>) -> Refusal {
 /// The refusal for something that routing couldn't read or save.
 fn store_refusal(error: impl Into<StoreFailure>) -> Refusal {
     let failure: StoreFailure = error.into();
-    match storage_answers::passing(failure.kind) {
+    let mut refusal = match storage_answers::passing(failure.kind) {
         Some(sentence) => passing_refusal(sentence),
         None => provider_refusal("store_error", format!("route-state store: {failure}")),
-    }
+    };
+    crate::causes::attach_to_fields(
+        &mut refusal.detail,
+        storage_answers::relay(failure.cause().cloned()).as_ref(),
+    );
+    refusal
 }
 
 /// The refusal while a storage fault lasts that can pass by itself.

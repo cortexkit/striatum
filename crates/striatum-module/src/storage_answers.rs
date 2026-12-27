@@ -7,6 +7,7 @@
 
 use std::sync::PoisonError;
 
+use cortexkit_causes::{Cause, Causes};
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use serde_json::{json, Map, Value};
 use striatum_core::{RouteStateStoreError, StoreErrorKind};
@@ -136,10 +137,24 @@ pub(crate) fn detail() -> Map<String, Value> {
 /// Why something that routing keeps couldn't be read or saved: the error on its
 /// way to an answer. The kind decides the answer's code and pause, so the text
 /// can be worded and wrapped freely.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct StoreFailure {
     pub(crate) kind: StoreErrorKind,
     text: String,
+    cause: Option<Box<Cause>>,
+}
+
+impl PartialEq for StoreFailure {
+    fn eq(&self, other: &Self) -> bool {
+        // Translation evidence is not part of the error's identity.
+        self.kind == other.kind && self.text == other.text
+    }
+}
+
+impl Eq for StoreFailure {}
+
+pub(crate) fn relay(cause: Option<Cause>) -> Option<Causes> {
+    crate::causes::merge(cause, None)
 }
 
 impl StoreFailure {
@@ -148,6 +163,7 @@ impl StoreFailure {
         Self {
             kind: StoreErrorKind::Other,
             text: text.into(),
+            cause: None,
         }
     }
 
@@ -161,24 +177,37 @@ impl StoreFailure {
 
     /// The answer to a request outside the routing contract.
     pub(crate) fn body(self) -> ErrorBody {
-        match passing(self.kind) {
+        let mut body = match passing(self.kind) {
             Some(sentence) => ErrorBody {
                 code: "routing_not_ready".into(),
                 message: sentence.into(),
                 detail: Some(Value::Object(detail())),
             },
             None => ErrorBody::new("store_error", self.text),
-        }
+        };
+        body.detail = crate::causes::attach_to_detail(
+            body.detail,
+            relay(self.cause.map(|cause| *cause)).as_ref(),
+        );
+        body
+    }
+
+    pub(crate) fn cause(&self) -> Option<&Cause> {
+        self.cause.as_deref()
     }
 
     /// The answer to an account request. The contract gives those one code for
     /// everything that keeps routing from choosing an account right now.
     /// `fault` words the message for a failure that doesn't pass by itself.
     pub(crate) fn account_refusal(self, fault: impl FnOnce(&Self) -> String) -> Refusal {
-        let (message, detail) = match passing(self.kind) {
+        let (message, mut detail) = match passing(self.kind) {
             Some(sentence) => (sentence.to_owned(), detail()),
             None => (fault(&self), Map::new()),
         };
+        crate::causes::attach_to_fields(
+            &mut detail,
+            relay(self.cause.map(|cause| *cause)).as_ref(),
+        );
         Refusal {
             code: RefusalCode::AccountSelectionUnavailable,
             message,
@@ -198,6 +227,7 @@ impl From<RouteStateStoreError> for StoreFailure {
         Self {
             kind: error.kind,
             text: error.to_string(),
+            cause: error.cause,
         }
     }
 }

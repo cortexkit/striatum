@@ -62,11 +62,11 @@ impl Ready {
         }
         let mut continuation = self.continuation.clone();
         continuation["selection_id"] = json!(id);
-        for params in [Self::admission(id), continuation] {
-            replies.push((
-                "route.account_for",
-                self.runner.call("route.account_for", &params).await,
-            ));
+        for (label, params) in [
+            ("route.account_for", Self::admission(id)),
+            ("route.account_for (continue)", continuation),
+        ] {
+            replies.push((label, self.runner.call("route.account_for", &params).await));
         }
         replies
     }
@@ -98,21 +98,32 @@ impl Ready {
             } else {
                 &self.caller
             };
-            replies.push((op, caller.call(op, &params).await));
+            let label = if op == "route.select" {
+                "route.select (engine)"
+            } else {
+                op
+            };
+            replies.push((label, caller.call(op, &params).await));
         }
-        for params in [
-            json!({"mode":"reassign"}),
-            json!({"fork_of":{"admission_id":"admission"}}),
-            json!({"caller":{"runner":fixture::RUNNER_ONE}}),
+        for (label, params) in [
+            (
+                "route.account_for (reassign without a pin)",
+                json!({"mode":"reassign"}),
+            ),
+            (
+                "route.account_for",
+                json!({"fork_of":{"admission_id":"admission"}}),
+            ),
+            (
+                "route.account_for",
+                json!({"caller":{"runner":fixture::RUNNER_ONE}}),
+            ),
         ] {
             let mut body = Self::admission("other-form");
             for (key, value) in params.as_object().unwrap() {
                 body[key] = value.clone();
             }
-            replies.push((
-                "route.account_for",
-                self.runner.call("route.account_for", &body).await,
-            ));
+            replies.push((label, self.runner.call("route.account_for", &body).await));
         }
         replies
     }
@@ -160,12 +171,21 @@ async fn a_withdrawn_or_unreadable_file_refuses_every_choice_and_price() {
     ready.trust.put(Some(sample!("withdrawn-file")));
     for (op, reply) in ready.choose("withdrawn").await {
         println!("{op}");
-        assert_withdrawn(&reply, "withdrawn");
+        assert_withdrawn(&reply, "withdrawn", expects_cause(op));
     }
     for (op, reply) in ready.price().await {
         println!("{op}");
-        assert_withdrawn(&reply, "withdrawn");
+        assert_withdrawn(&reply, "withdrawn", expects_cause(op));
     }
+    let invalid = ready
+        .caller
+        .call(
+            "route.select",
+            &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":0},
+        "concurrency_slots":[{"key":"test","running":0,"limit":1,"unknown_field":true}]}),
+        )
+        .await;
+    assert_withdrawn(&invalid, "withdrawn", false);
     for bytes in [
         b"{".to_vec(),
         String::from_utf8(sample!("verified-file").to_vec())
@@ -180,14 +200,18 @@ async fn a_withdrawn_or_unreadable_file_refuses_every_choice_and_price() {
         ready.trust.put(Some(&bytes));
         for (op, reply) in ready.choose("unknown").await {
             println!("{op}");
-            assert_withdrawn(&reply, "unknown");
+            assert_withdrawn(&reply, "unknown", expects_cause(op));
         }
     }
     ready.trust.put_directory();
-    for (_, reply) in ready.choose("unreadable").await {
-        assert_withdrawn(&reply, "unknown");
+    for (op, reply) in ready.choose("unreadable").await {
+        assert_withdrawn(&reply, "unknown", expects_cause(op));
     }
     assert_eq!(ready.recorded(), before, "a refused call recorded a choice");
+}
+
+fn expects_cause(label: &str) -> bool {
+    matches!(label, "route.select" | "route.account_for")
 }
 
 #[tokio::test]
@@ -282,8 +306,9 @@ async fn without_a_file_the_recorded_statuses_answer_with_the_same_rules() {
             .await;
         match expected {
             Expect::Works => assert_eq!(reply.0, FrameType::Response, "{}", reply.1),
-            Expect::Withdrawn => assert_withdrawn(&reply, "withdrawn"),
-            Expect::Changed | Expect::Pending => assert_not_ready(&reply),
+            Expect::Withdrawn => assert_withdrawn(&reply, "withdrawn", true),
+            Expect::Changed => assert_not_ready(&reply, Some(("catalog_reloading", "wait"))),
+            Expect::Pending => assert_not_ready(&reply, Some(("catalog_not_confirmed", "wait"))),
         }
         assert_eq!(producer.count("status"), 1);
     }
@@ -303,8 +328,8 @@ async fn a_status_whose_record_cannot_be_decoded_is_not_an_older_model_catalog()
                 (FrameType::Response, serde_json::to_vec(&status).unwrap()),
             );
         });
-        for (_, reply) in ready.choose("undecodable").await {
-            assert_withdrawn(&reply, "unknown");
+        for (op, reply) in ready.choose("undecodable").await {
+            assert_withdrawn(&reply, "unknown", expects_cause(op));
         }
     }
 }
@@ -332,8 +357,8 @@ async fn an_older_model_catalog_stays_older_until_a_file_appears() {
         .await;
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
     ready.trust.put(Some(sample!("withdrawn-file")));
-    for (_, reply) in ready.choose("file-appeared").await {
-        assert_withdrawn(&reply, "withdrawn");
+    for (op, reply) in ready.choose("file-appeared").await {
+        assert_withdrawn(&reply, "withdrawn", expects_cause(op));
     }
 }
 
@@ -368,16 +393,19 @@ async fn a_withdrawal_outlasts_its_file_until_something_says_verified() {
     };
     status(older_status());
     ready.trust.put(Some(sample!("withdrawn-file")));
-    assert_withdrawn(&ready.choose("seen").await[0].1, "withdrawn");
+    assert_withdrawn(&ready.choose("seen").await[0].1, "withdrawn", true);
     ready.trust.put(None);
-    for (_, reply) in ready.choose("file-gone").await {
-        assert_withdrawn(&reply, "withdrawn");
+    for (op, reply) in ready.choose("file-gone").await {
+        assert_withdrawn(&reply, "withdrawn", expects_cause(op));
     }
     // Neither a pending release nor unreadable content releases it.
     ready.trust.put(Some(sample!("first-release-pending-file")));
-    assert_not_ready(&ready.choose("pending").await[0].1);
+    assert_not_ready(
+        &ready.choose("pending").await[0].1,
+        Some(("catalog_not_confirmed", "wait")),
+    );
     ready.trust.put(None);
-    assert_withdrawn(&ready.choose("pending-gone").await[0].1, "withdrawn");
+    assert_withdrawn(&ready.choose("pending-gone").await[0].1, "withdrawn", true);
     status(sample!("verified-status").to_vec());
     for (op, (ty, reply)) in ready.choose("verified").await {
         assert_eq!(ty, FrameType::Response, "{op}: {reply}");
@@ -426,7 +454,7 @@ async fn started_work_can_renew_report_and_release_while_withdrawn() {
         )
         .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
-    assert_withdrawn(&ready.choose("still").await[0].1, "withdrawn");
+    assert_withdrawn(&ready.choose("still").await[0].1, "withdrawn", true);
 }
 
 #[tokio::test]

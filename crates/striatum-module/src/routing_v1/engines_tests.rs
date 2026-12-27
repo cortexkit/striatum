@@ -604,8 +604,14 @@ async fn engine_accounts_fail_closed_without_media_grant_or_eligible_key_and_nev
         .await;
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
+    let before = crate::causes::common::tests::paired(
+        "media-keys-withheld",
+        reply.1.clone(),
+        json!([{"code":"keys_withheld", "group":"permission", "values":{"category":"media-provider"}}]),
+        false,
+    );
     assert_eq!(
-        reply.1["detail"],
+        before["detail"],
         json!({"cause":"keys_withheld", "categories":["media-provider"]}),
         "{}",
         reply.1

@@ -159,9 +159,13 @@ pub(super) async fn handle_frame(
                             // Both request surfaces choose from the same catalog, so
                             // its trust is checked once, before either handler and
                             // before any runner is asked about the request.
-                            if let Err(refusal) =
-                                catalog_trust::check(op, &parsed["params"], &broca_credentials)
-                                    .await
+                            if let Err(refusal) = catalog_trust::check(
+                                op,
+                                &parsed["params"],
+                                &broca_credentials,
+                                caller.reads_causes,
+                            )
+                            .await
                             {
                                 let refusal = ErrorBody {
                                     code: refusal.code.as_str().to_owned(),

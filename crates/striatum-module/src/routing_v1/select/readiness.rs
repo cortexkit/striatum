@@ -45,7 +45,13 @@ fn depends_on_lists(refusal: &Refusal) -> bool {
 /// The answer while routing misses what every choice needs.
 pub(in crate::routing_v1) fn not_ready(deps: &Deps<'_>) -> Option<Refusal> {
     let credentials = deps.broca_credentials.lock().ok()?;
-    credentials.unread_for_selection(now_ms()).map(ask_again)
+    let (message, retry_after_ms, cause) = credentials.unread_for_selection(now_ms())?;
+    let mut refusal = ask_again((message, retry_after_ms));
+    crate::causes::attach_to_fields(
+        &mut refusal.detail,
+        cause.and_then(crate::causes::common::single).as_ref(),
+    );
+    Some(refusal)
 }
 
 fn ask_again((message, retry_after_ms): (&'static str, u64)) -> Refusal {

@@ -385,14 +385,7 @@ pub(super) async fn select_with_profile_lookup(
     select_with_profile_lookup_kind(params, caller, deps, profile_lookup, false, None).await
 }
 
-async fn select_with_profile_lookup_kind(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    profile_lookup: &ProfileLookup,
-    panel_seat: bool,
-    shared: Option<&RequestInputs>,
-) -> Result<Value, Refusal> {
+fn validate_select_shape(params: &Value) -> Result<(), Refusal> {
     super::refuse_unknown_members(params, MEMBERS)?;
     if super::shapes::NEW_SELECT
         .iter()
@@ -413,7 +406,18 @@ async fn select_with_profile_lookup_kind(
         params,
         "concurrency_slots",
         &["key", "running", "limit", "queued"],
-    )?;
+    )
+}
+
+async fn select_with_profile_lookup_kind(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    profile_lookup: &ProfileLookup,
+    panel_seat: bool,
+    shared: Option<&RequestInputs>,
+) -> Result<Value, Refusal> {
+    validate_select_shape(params)?;
     let config = shared.map_or_else(
         || operator_config(deps),
         |inputs| inputs.operator_config.clone(),
@@ -1041,13 +1045,7 @@ struct AdmittedDemand {
     placement: Option<cortexkit_role_routing::placement::Placement>,
 }
 
-fn admitted_demand(
-    params: &Value,
-    caller: &Caller,
-    shared: &RequestInputs,
-    consumers: &super::consumers::Registry,
-    evaluation: bool,
-) -> Result<AdmittedDemand, Refusal> {
+fn validate_request_members(params: &Value) -> Result<(), Refusal> {
     super::refuse_unknown_members(params, MEMBERS)?;
     // An omitted task_ref is valid, but a present value must be a string.
     // Reject null rather than letting the optional-string parser treat it as omitted.
@@ -1063,6 +1061,23 @@ fn admitted_demand(
             "task_ref must be 1-128 bytes of printable ASCII (0x21-0x7E)",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn early_shape_is_valid(params: &Value) -> bool {
+    validate_select_shape(params).is_ok()
+        && validate_request_members(params).is_ok()
+        && parse_select_request_serving(params, &super::describe::capabilities()).is_ok()
+}
+
+fn admitted_demand(
+    params: &Value,
+    caller: &Caller,
+    shared: &RequestInputs,
+    consumers: &super::consumers::Registry,
+    evaluation: bool,
+) -> Result<AdmittedDemand, Refusal> {
+    validate_request_members(params)?;
     let operator_config = &shared.operator_config;
     let consumer = parse_admitted_request(params, caller, consumers, evaluation)?.consumer;
     if !evaluation {
@@ -1121,9 +1136,10 @@ async fn prepare_selection(
         placement: declared_placement,
     } = admitted_demand(params, caller, shared, &consumers, evaluation.is_some())?;
     let consumer = request.consumer.clone();
-    if !crate::broca_credentials::wait_for_billing_catalog(deps.broca_credentials, BILLING_WAIT)
-        .await
-    {
+    use crate::broca_credentials::BillingReadiness;
+    let billing =
+        crate::broca_credentials::billing_readiness(deps.broca_credentials, BILLING_WAIT).await;
+    if billing != BillingReadiness::Loaded {
         // Like every other `routing_not_ready` answer: nothing was chosen or
         // admitted, so the caller may simply ask again in a moment.
         let mut refusal = provider_refusal(
@@ -1132,6 +1148,13 @@ async fn prepare_selection(
         );
         refusal.detail.insert("retryable".into(), json!(true));
         refusal.detail.insert("retry_after_ms".into(), json!(1000));
+        if billing == BillingReadiness::Pending {
+            use crate::causes::{self, common};
+            causes::attach_to_fields(
+                &mut refusal.detail,
+                common::single(&common::PRICES_PENDING).as_ref(),
+            );
+        }
         return Err(refusal);
     }
 

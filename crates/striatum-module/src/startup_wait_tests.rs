@@ -279,7 +279,11 @@ async fn a_person_hears_what_the_start_waits_for() {
     assert_says(&mut service, "doesn't give it its settings").await;
     crate::managed_settings::set_problem(&settings, None);
 
-    let full = WaitingFor::State(Some(StorageFault::DiskFull)).concern();
+    let full = WaitingFor::State(Some(StartupStorageFault {
+        fault: StorageFault::DiskFull,
+        cause: None,
+    }))
+    .concern();
     assert!(full.summary.starts_with("The disk is full"), "{full:?}");
 }
 
@@ -326,7 +330,17 @@ async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
         ),
         (FrameType::Error, CHANNEL, 1, 200)
     );
-    let refusal = body(&refused);
+    use crate::causes::common::tests::{entry, paired};
+    let refusal = paired(
+        "startup-account",
+        body(&refused),
+        json!([entry("loading_data", "wait")]),
+        false,
+    );
+    assert_eq!(
+        refusal["message"],
+        "Routing is loading its saved state; retry shortly."
+    );
     assert_eq!(refusal["code"], "account_selection_unavailable");
     assert_eq!(
         refusal["detail"],
@@ -356,6 +370,69 @@ async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
 
     service.finish_background();
     assert!(service.ended().await.unwrap().held.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_settings_wait_and_two_problems_keep_distinct_remedies() {
+    use crate::causes::common::tests::paired;
+    let mut service = Service::new(true);
+    service.finish_load();
+    let declare = service.request("config.declare").await;
+    service
+        .reply(&declare, json!({"op":"config.declare"}))
+        .await;
+    service.request("config.get").await;
+    service.bind(CHANNEL, 1).await;
+    let path = service.scratch.join("routing.jsonc");
+    for (problem, expected, message, retry_after_ms, legacy) in [
+        (None, json!([{"code":"loading_settings","group":"wait"}]), "waiting for the daemon's settings view; retry shortly", 1000, None),
+        (Some(Problem::rejected(&path, &["invalid value".into()])), json!([{"code":"settings_invalid","group":"settings","values":{"previous":"none"}}]),
+            "Routing can't use its settings: invalid value. It starts by itself once they are corrected in routing.jsonc.", 5000, Some("settings_not_usable")),
+        (Some(Problem::Withheld { reason: "not ready".into() }), json!([{"code":"settings_not_delivered","group":"connection","values":{"previous":"none"}}]),
+            "Routing is waiting for its settings: not ready. `ck config status` shows more.", 5000, Some("settings_not_usable")),
+    ] {
+        crate::managed_settings::set_problem(&path, problem);
+        service.send(FrameType::Request, CHANNEL, 1, 200,
+            json!({"method":"route.select","params":{"consumer":"fixture","requirements":{"iq":0}}})).await;
+        let response = service.recv().await;
+        assert_eq!(response.header.ty, FrameType::Error);
+        let old = paired("startup-settings", body(&response), expected, false);
+        let mut detail = json!({"retryable":true,"retry_after_ms":retry_after_ms});
+        if let Some(legacy) = legacy {
+            detail["cause"] = json!(legacy);
+        }
+        assert_eq!(old, json!({"code":"routing_not_ready","message":message,"detail":detail}));
+    }
+    crate::managed_settings::set_problem(&path, None);
+    service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+    assert!(service.ended().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_account_request_during_startup_keeps_the_old_reply() {
+    let mut service = Service::new(false);
+    service.bind(CHANNEL, 1).await;
+    service
+        .send(
+            FrameType::Request,
+            CHANNEL,
+            1,
+            200,
+            json!({"method":"route.account_for","params":{"provider":42}}),
+        )
+        .await;
+    let response = service.recv().await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    assert_eq!(
+        body(&response),
+        json!({
+            "code":"account_selection_unavailable", "message":"Routing is loading its saved state; retry shortly.",
+            "detail":{"code":"account_selection_unavailable", "retry_after_s":1, "retry_after_ms":1000,
+                "cause":"state_not_loaded", "decision_id":null, "exclusions":[]}
+        })
+    );
+    service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+    assert!(service.ended().await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -613,6 +690,7 @@ async fn a_start_that_waits_for_the_disk_says_so() {
         assert_eq!(refused["message"], message);
         assert_eq!(refused["detail"]["cause"], "store_unavailable");
         assert_eq!(refused["detail"]["retry_after_ms"], 5000);
+        assert!(refused["detail"].get("causes").is_none());
         assert_eq!(retry_class(code, &refused["detail"]), RetryClass::Transient);
     }
     start
