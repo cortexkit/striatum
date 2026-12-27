@@ -641,7 +641,7 @@ impl<'a> Selection<'a> {
         if let Some(preview) = self.prepared() {
             preview.following.borrow_mut().clear();
         }
-        let decided = self.decide(None).map_err(|failure: Undecided| {
+        let decided = self.decide(None, false).map_err(|failure: Undecided| {
             let mut refusal = PreviewRefusal::from(failure.code_and_reason());
             if let Undecided::Score(_, error) = &failure {
                 refusal.temporary = error.reason == RouteFailureReason::NoAvailableModel

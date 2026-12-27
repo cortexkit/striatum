@@ -20,6 +20,7 @@ struct Choice {
     pin_outcome: Option<PinOutcome>,
     ladder_variant: Option<String>,
     preferred: bool,
+    preferred_over_metered: bool,
     respects_keep_free: bool,
 }
 
@@ -287,7 +288,7 @@ impl Selection<'_> {
     /// starting with the pin in the consumer's settings.
     /// The continuing model falls through once it is no longer allowed. Older
     /// request bodies that name a `targetAgent` never reach this path.
-    fn choose(&self) -> Result<Choice, Refusal> {
+    fn choose(&self, hold_preferred_paid: bool) -> Result<Choice, Refusal> {
         let request = self.request;
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
@@ -463,12 +464,16 @@ impl Selection<'_> {
         // request, so the preference never admits a route the request would not
         // otherwise get.
         let mut preferred = false;
+        let mut preferred_over_metered = false;
         let laddered =
             classifier || consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder);
         if let (Ok((normal, select_policy::OrderBasis::Mode)), Some(prefer), false) =
             (&ordered, &request.prefer, laddered)
         {
-            if let Some(listed) = self.preferred(usable, prefer, normal) {
+            if let Some(listed) = self.preferred(usable, prefer, normal, hold_preferred_paid) {
+                preferred_over_metered = self.plans_come_first()
+                    && self.is_metered_pick(normal)
+                    && self.is_metered_pick(&listed);
                 ordered = Ok((listed, select_policy::OrderBasis::Mode));
                 preferred = true;
             }
@@ -492,6 +497,7 @@ impl Selection<'_> {
             pin_outcome,
             ladder_variant,
             preferred,
+            preferred_over_metered,
             respects_keep_free,
         })
     }
@@ -502,7 +508,7 @@ impl Selection<'_> {
         let operator_config = self.sources.operator_config;
         self.use_concurrency
             .set(!self.concurrency.full_routes.is_empty());
-        let mut choice = self.choose()?;
+        let mut choice = self.choose(false)?;
         let concurrency_failure = match &choice.ordered {
             Err(select_policy::OrderFailure::Score(error)) => {
                 error.reason == RouteFailureReason::ConcurrencyFull
@@ -554,8 +560,9 @@ impl Selection<'_> {
                     );
                 }
             }
+            let hold_preferred_paid = self.waits_for_plan_capacity(&choice);
             self.use_concurrency.set(false);
-            choice = self.choose()?;
+            choice = self.choose(hold_preferred_paid)?;
         }
         Ok(choice)
     }
@@ -565,10 +572,11 @@ impl Selection<'_> {
     pub(super) fn decide(
         &self,
         provenance: Option<&DecisionProvenance>,
+        plan_wait_at_other_tier: bool,
     ) -> Result<Decided, Undecided> {
         let operator_config = self.sources.operator_config;
         self.marks_lifted.set(MarksLifted::None);
-        self.without_paid.set(false);
+        self.without_paid.set(plan_wait_at_other_tier);
         let mut choice = self
             .choose_with_room(provenance)
             .map_err(Undecided::Refused)?;
@@ -579,9 +587,17 @@ impl Selection<'_> {
                 .choose_with_room(provenance)
                 .map_err(Undecided::Refused)?;
         }
-        if self.picks_paid(&choice) || self.waits_for_paid(&choice) {
+        let plans_full = self.waits_for_plan_capacity(&choice);
+        let probe_marked_capacity =
+            choice.preferred_over_metered && self.plans_come_first() && self.has_plan_route();
+        if self.picks_paid(&choice)
+            || self.waits_for_paid(&choice)
+            || ((plans_full || probe_marked_capacity)
+                && self.marks_lifted.get() == MarksLifted::None
+                && self.has_marked_model())
+        {
             if let Some(of_plans) = self
-                .choose_without_paid(provenance)
+                .choose_without_paid(provenance, plans_full, probe_marked_capacity)
                 .map_err(Undecided::Refused)?
             {
                 choice = of_plans;
@@ -592,9 +608,14 @@ impl Selection<'_> {
                 selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
             }
         }
+        let waits_for_plan = self.waits_for_plan_capacity(&choice);
         if let Err(failure) = &choice.ordered {
             // Before anything records the refusal: this one may not be answered.
-            if let Some(instead) = self.instead_of_refusing(failure) {
+            // A quota reset won't free an occupied plan slot.
+            if let Some(instead) = (!waits_for_plan && !plan_wait_at_other_tier)
+                .then(|| self.instead_of_refusing(failure))
+                .flatten()
+            {
                 return Err(Undecided::Instead(instead));
             }
         }
@@ -606,6 +627,7 @@ impl Selection<'_> {
             ladder_variant,
             preferred,
             respects_keep_free,
+            ..
         } = choice;
         let (selected, basis, explicit_variant) = match ordered {
             Ok((selected, order)) => {
@@ -680,7 +702,12 @@ impl Selection<'_> {
                         &no_route,
                     );
                 }
-                return Err(Undecided::Score(self.refusal_cause(&no_route), no_route));
+                let cause = if waits_for_plan {
+                    ScoreRefusal::NoRoute
+                } else {
+                    self.refusal_cause(&no_route)
+                };
+                return Err(Undecided::Score(cause, no_route));
             }
         };
         Ok(Decided {
@@ -711,12 +738,45 @@ impl Selection<'_> {
         };
         self.plans_come_first()
             && !choice.preferred
-            && !selected.score.objective.subscription_covered
+            && self.is_metered_pick(selected)
+            && self.has_plan_route()
+    }
+
+    pub(super) fn is_metered_pick(&self, selected: &SelectedModelRoute) -> bool {
+        !selected.score.objective.subscription_covered
             && !self.keyless_routes.contains(&selected.route_id)
             && !self.facts.iter().any(|fact| {
                 fact.states_free_rates() && fact.route_id() == selected.route_id.as_view()
             })
-            && self.has_plan_route()
+    }
+
+    fn waits_for_plan_capacity(&self, choice: &Choice) -> bool {
+        match &choice.ordered {
+            Ok((selected, select_policy::OrderBasis::Mode)) => self.queues_on_plan(selected),
+            Err(select_policy::OrderFailure::Score(error)) => self.plan_accounts_full(error),
+            _ => false,
+        }
+    }
+
+    pub(super) fn queues_on_plan(&self, selected: &SelectedModelRoute) -> bool {
+        self.plans_come_first()
+            && selected.below_floor.is_none()
+            && selected.score.objective.subscription_covered
+            && selected
+                .slot_saturation
+                .as_ref()
+                .is_some_and(|s| s.queued_on.is_some())
+    }
+
+    pub(super) fn plan_accounts_full(&self, error: &NoRouteError) -> bool {
+        self.plans_come_first()
+            && error.reason == RouteFailureReason::ConcurrencyFull
+            && error.rejected.iter().any(|row| {
+                row.reason == "concurrency_full"
+                    && self.facts.iter().any(|fact| {
+                        fact.route_id() == row.route_id.as_view() && self.plan_covers(fact)
+                    })
+            })
     }
 
     /// Whether the request would wait for a paused model, which can be one of a
@@ -731,39 +791,42 @@ impl Selection<'_> {
             && self.model_returns_soon()
     }
 
-    /// What the plans alone answer to a request that a pay-per-use key would
-    /// take now or in a moment: a model that the catalog keeps from this kind of
-    /// work, or a refusal while one of their models is about to return. `None`
-    /// leaves the request to the key.
+    /// Retry without metered routes. Some workload exclusions permit a model
+    /// to run as a fallback; hard exclusions still apply.
+    /// Keep an existing plan wait unless the retry finds a plan with room.
+    /// Keep a preferred metered choice unless the retry finds a capacity wait.
     fn choose_without_paid(
         &self,
         provenance: Option<&DecisionProvenance>,
+        plans_full: bool,
+        only_capacity: bool,
     ) -> Result<Option<Choice>, Refusal> {
         let marks = self.marks_lifted.get();
+        let without_paid = self.without_paid.get();
         let excluded = self.effort_diagnostics.lock().unwrap().rejected.clone();
         self.without_paid.set(true);
-        let mut wait = self.model_returns_soon();
+        let mut wait = !plans_full && !only_capacity && self.model_returns_soon();
         if !wait && marks == MarksLifted::None && self.has_marked_model() {
             self.lift_marks(MarksLifted::OfPlans);
-            // A plan whose accounts are all busy counts as unable to take the
-            // job, as in the scorer's `hold_back_paid`. So a full account must
-            // not be tried after all, and a queue is no answer.
-            let choice = self.choose()?;
+            let choice = self.choose(false)?;
             if let Ok((selected, _)) = &choice.ordered {
                 let queues = selected
                     .slot_saturation
                     .as_ref()
                     .is_some_and(|saturation| saturation.queued_on.is_some());
-                if selected.score.objective.subscription_covered && !queues {
+                if selected.score.objective.subscription_covered && !queues && !only_capacity {
                     return Ok(Some(choice));
                 }
             }
-            wait = self.model_returns_soon();
+            if !plans_full && self.waits_for_plan_capacity(&choice) {
+                return Ok(Some(choice));
+            }
+            wait = !plans_full && !only_capacity && self.model_returns_soon();
         }
         if wait {
             return self.choose_with_room(provenance).map(Some);
         }
-        self.without_paid.set(false);
+        self.without_paid.set(without_paid);
         self.marks_lifted.set(marks);
         self.effort_diagnostics.lock().unwrap().rejected = excluded;
         Ok(None)

@@ -12,6 +12,7 @@ use super::{
     runners,
 };
 use crate::broca_credentials::BrocaCredentials;
+mod busy_plan_tests;
 mod combined_mode_band_select_tests;
 mod credit_order_tests;
 mod finish_rollback_tests;

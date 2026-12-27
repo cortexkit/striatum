@@ -1990,7 +1990,7 @@ pub(crate) fn quality_gate(
 /// needed, because a plan covers it.
 pub const REASON_AFTER_PLANS: &str = "after_plans";
 
-fn after_plans(route_id: crate::RouteId) -> RejectedRoute {
+pub(crate) fn after_plans(route_id: crate::RouteId) -> RejectedRoute {
     RejectedRoute {
         route_id,
         reason: REASON_AFTER_PLANS.into(),
@@ -2012,8 +2012,9 @@ pub(crate) fn route_is_paid(
 }
 
 /// Take the pay-per-use routes out of a shortlist while a plan covers another
-/// route on it, and return them. `billing` says for a route whether a plan
-/// covers it and has room now, and whether it is paid.
+/// route on it, and return them. `billing` says whether a plan covers the route
+/// and whether it is paid. Capacity is applied later: a full plan still holds
+/// back metered routes, but another suitable route with room can be picked.
 pub(crate) fn hold_back_paid(
     gate: &mut QualityGate,
     config: &RoutingConfig,
@@ -2134,8 +2135,6 @@ fn admit_and_price_shortlist(
     availability_rejections: &crate::AvailabilityRejections,
     profiles: &RouteTaskProfiles,
     mut evaluation: Option<&mut RouteEvaluation>,
-    slots: Option<&ConcurrencySlots>,
-    concurrency: Option<&crate::concurrency_availability::ConcurrencyAvailability>,
     allow_unscored_decisions: bool,
 ) -> Result<PricedAdmission, NoRouteError> {
     let requirements = input.requirements;
@@ -2287,11 +2286,8 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let capacity = route.id().capacity();
-        let full = concurrency.is_some_and(|c| c.is_full(capacity))
-            || slots.is_some_and(|slots| slots.saturated(capacity).is_some());
         (
-            covered && !full,
+            covered,
             route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
         )
     });
@@ -2508,8 +2504,6 @@ pub fn price_selection_shortlist_with_profiles(
         &Default::default(),
         profiles,
         None,
-        None,
-        None,
         false,
     )?;
     Ok(PricedShortlist {
@@ -2660,8 +2654,6 @@ pub fn evaluate_model_route_with_concurrency(
         availability_rejections,
         profiles,
         evaluation,
-        slots,
-        concurrency,
         allow_unscored_decisions,
     )?;
 

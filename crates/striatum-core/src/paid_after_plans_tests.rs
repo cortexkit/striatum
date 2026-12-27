@@ -34,6 +34,16 @@ fn pick(
     full: Option<&str>,
     keyless: Option<&str>,
 ) -> SelectedModelRoute {
+    evaluate(facts, config, full, keyless, None).unwrap()
+}
+
+fn evaluate(
+    facts: &[ModelFact],
+    config: RoutingConfig,
+    full: Option<&str>,
+    keyless: Option<&str>,
+    required_capabilities: Option<RequiredCapabilities>,
+) -> Result<SelectedModelRoute, NoRouteError> {
     let mut concurrency = ConcurrencyAvailability::default();
     if let Some(route) = full {
         let account = AccountConcurrency {
@@ -71,7 +81,7 @@ fn pick(
         exclude_route_keys: Vec::new(),
         computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
-        required_capabilities: None,
+        required_capabilities,
         is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
         min_best_effort_adequacy: None,
         prefer_prompt_cache: false,
@@ -89,7 +99,34 @@ fn pick(
         Some(&concurrency),
         false,
     )
-    .unwrap()
+}
+
+#[test]
+fn a_busy_plan_wait_names_the_exact_model_even_if_a_sibling_prints_the_same() {
+    let mut effort = model(PLAN, "team", 1900.0, 20.0);
+    effort.variant = Some("small".into());
+    let literal = model(PLAN, "team/small", 1900.0, 20.0);
+    let key = model("paid", "cheap", 1900.0, 1.0);
+    for (busy, mut other) in [(effort.clone(), literal.clone()), (literal, effort)] {
+        let capacity = busy.route_id().capacity().legacy_capacity_key();
+        let choose = |sibling: &ModelFact| {
+            evaluate(
+                &[busy.clone(), sibling.clone(), key.clone()],
+                on(true),
+                Some(&capacity),
+                None,
+                None,
+            )
+        };
+        assert_eq!(choose(&other).unwrap().route_id.as_view(), other.route_id());
+        other.scores.elo = 1000.0;
+        let wait = choose(&other).unwrap_err();
+        assert_eq!(wait.reason, RouteFailureReason::ConcurrencyFull);
+        assert_eq!(
+            wait.earliest_reset_route.unwrap().as_view(),
+            busy.route_id()
+        );
+    }
 }
 
 #[test]
@@ -121,9 +158,25 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         selected.explanation
     );
 
-    // The plan's accounts are at their limit of parallel requests.
-    let full = pick(&facts, on(true), Some("plan/covered"), None);
-    assert_eq!(full.route_id.legacy_route_key(), "paid/cheap");
+    let full = evaluate(&facts, on(true), Some("plan/covered"), None, None).unwrap_err();
+    assert_eq!(full.reason, RouteFailureReason::ConcurrencyFull);
+    assert_eq!(full.earliest_reset, Some(1.0));
+    assert_eq!(
+        full.earliest_reset_route
+            .as_ref()
+            .map(|r| r.legacy_route_key())
+            .as_deref(),
+        Some("plan/covered")
+    );
+    assert!(full.rejected.iter().any(|route| {
+        route.route_id.legacy_route_key() == "paid/cheap" && route.reason == REASON_AFTER_PLANS
+    }));
+    assert_eq!(
+        pick(&facts, on(false), Some("plan/covered"), None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
     // Another model of the plan has room, although its id begins with the full one's.
     let below = [
         model(PLAN, "covered", 1900.0, 20.0),
@@ -138,6 +191,31 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         pick(&weak, on(true), None, None)
             .route_id
             .legacy_route_key(),
+        "paid/cheap"
+    );
+    assert_eq!(
+        pick(&weak, on(true), Some("plan/covered"), None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
+
+    let mut needs_more_context = facts.clone();
+    needs_more_context[0].context_window = Some(8_000.0);
+    assert_eq!(
+        evaluate(
+            &needs_more_context,
+            on(true),
+            Some("plan/covered"),
+            None,
+            Some(RequiredCapabilities {
+                vision: None,
+                min_context: Some(10_000.0)
+            }),
+        )
+        .unwrap()
+        .route_id
+        .legacy_route_key(),
         "paid/cheap"
     );
 }

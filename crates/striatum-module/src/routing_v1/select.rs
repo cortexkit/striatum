@@ -81,7 +81,7 @@ mod selection_tests;
 mod speed_twin_pin;
 mod tier_catalog;
 mod tier_fallback;
-use tier_fallback::{select_with_tier_fallback, TierTrace};
+use tier_fallback::{select_with_tier_fallback, PlanCapacity, TierTrace};
 #[cfg(test)]
 mod tool_need_tests;
 use attempt::Attempt;
@@ -1889,6 +1889,7 @@ async fn select_at_tier_attempt(
     let decided = selection.decide(
         // The refusal of the last service level is recorded already.
         (evaluation.is_none() && !inputs.judges_used_up).then_some(&priced.provenance),
+        tier_trace.holds_metered(),
     );
     if let Some(view) = evaluation.filter(|_| {
         !panel_seat
@@ -1914,10 +1915,15 @@ async fn select_at_tier_attempt(
             return Ok(SelectionAttempt::Opened(opened));
         }
         Err(failure) => {
+            if tier_trace.search_for_plan_room
+                && matches!(&failure, choose::Undecided::Score(_, error) if selection.plan_accounts_full(error))
+            {
+                tier_trace.plan_capacity = Some(PlanCapacity::Accounts);
+            }
             return Err(price_answer::name_cap(
                 selection.refusal(failure),
                 *paid_over_cap,
-            ))
+            ));
         }
     };
     if consumer_policy.operator_ladder() {
@@ -1962,6 +1968,14 @@ async fn select_at_tier_attempt(
     let (runner, keyless) = selection
         .runner(selected.route_id.as_view())
         .ok_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None))?;
+
+    if tier_trace.search_for_plan_room
+        && matches!(basis, Basis::Automatic | Basis::Preferred)
+        && selection.queues_on_plan(&selected)
+    {
+        tier_trace.plan_capacity = Some(PlanCapacity::CallerSlots);
+        return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
+    }
 
     if evaluation.is_some() {
         let mut preview = json!({
@@ -3332,7 +3346,10 @@ impl<'a> Selection<'a> {
     /// already says which model comes first, and decision models are tried one by
     /// one in an order of their own.
     fn plans_come_first(&self) -> bool {
-        self.routing_config.paid_after_plans && !self.laddered() && self.classifier_order.is_none()
+        self.routing_config.paid_after_plans
+            && !self.priced_per_token
+            && !self.laddered()
+            && self.classifier_order.is_none()
     }
 
     /// The input for scoring one attempt. When the attempt names a model, the
@@ -3703,11 +3720,22 @@ impl<'a> Selection<'a> {
         usable: &RouteSet,
         prefer: &[String],
         normal: &SelectedModelRoute,
+        hold_preferred_paid: bool,
     ) -> Option<SelectedModelRoute> {
         let normal_queues = normal
             .slot_saturation
             .as_ref()
             .is_some_and(|saturation| saturation.queued_on.is_some());
+        // A preferred route can change the ranking, but can't bypass a plan's
+        // queue by narrowing the scorer to a pay-per-use route.
+        let holds_paid = hold_preferred_paid
+            || (self.plans_come_first()
+                && normal_queues
+                && (normal.score.objective.subscription_covered && normal.below_floor.is_none()
+                    || normal
+                        .rejected
+                        .iter()
+                        .any(|row| row.reason == striatum_core::model_router::REASON_AFTER_PLANS)));
         prefer.iter().find_map(|entry| {
             let entry = RequestEntry::from(entry.as_str());
             let only: RouteSet = self
@@ -3725,7 +3753,10 @@ impl<'a> Selection<'a> {
                 .slot_saturation
                 .as_ref()
                 .is_some_and(|saturation| saturation.queued_on.is_some());
-            (listed.below_floor.is_none() && (normal_queues || !queues)).then_some(listed)
+            (listed.below_floor.is_none()
+                && (normal_queues || !queues)
+                && !(holds_paid && self.is_metered_pick(&listed)))
+            .then_some(listed)
         })
     }
 

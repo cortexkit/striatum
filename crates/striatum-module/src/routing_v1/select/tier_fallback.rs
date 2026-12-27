@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "tier_plan_wait_tests.rs"]
+mod tests;
+
 pub(super) async fn select_with_tier_fallback(
     params: &Value,
     caller: &Caller,
@@ -93,6 +97,7 @@ pub(super) async fn select_with_tier_fallback(
         }
     }
     let mut last = None;
+    trace.search_for_plan_room = !requested.is_exact_only() && fallback(requested).nth(1).is_some();
     for tier in fallback(requested) {
         match select_at_tier(
             params,
@@ -121,10 +126,37 @@ pub(super) async fn select_with_tier_fallback(
                 ) =>
             {
                 trace.record_failure(tier, &error);
-                last = Some(error);
+                if let Some(error) = trace.remember_plan_wait(tier, error) {
+                    last = Some(error);
+                }
             }
             Err(error) => return Err(error),
         }
+    }
+    if let Some(wait) = &trace.plan_wait {
+        return match wait.capacity {
+            PlanCapacity::Accounts => Err(wait.refusal.clone()),
+            PlanCapacity::CallerSlots => {
+                // Caller slots queue an ordinary selection. Commit it only
+                // after looking for a plan that can run now at another tier.
+                trace.search_for_plan_room = false;
+                select_at_tier(
+                    params,
+                    caller,
+                    deps,
+                    profile_lookup,
+                    Some(wait.tier),
+                    OwnLogin::None,
+                    &mut trace,
+                    settings_layers,
+                    panel_seat,
+                    evaluation,
+                    shared,
+                    inputs,
+                )
+                .await
+            }
+        };
     }
     if evaluation.is_none()
         && !panel_seat
@@ -164,9 +196,45 @@ pub(super) struct TierTrace {
     pub(super) attempts: Vec<Value>,
     pub(super) rejections: Vec<Value>,
     pub(super) affinity: bool,
+    pub(super) search_for_plan_room: bool,
+    pub(super) plan_capacity: Option<PlanCapacity>,
+    plan_wait: Option<TierPlanWait>,
+}
+
+pub(super) enum PlanCapacity {
+    Accounts,
+    CallerSlots,
+}
+
+struct TierPlanWait {
+    tier: cortexkit_role_routing::service_tier::ServiceTier,
+    capacity: PlanCapacity,
+    refusal: Refusal,
 }
 
 impl TierTrace {
+    /// Once a suitable plan is busy, a lower tier can offer room but can't
+    /// change the payer. Keep the highest tier's wait for when none has room.
+    fn remember_plan_wait(
+        &mut self,
+        tier: cortexkit_role_routing::service_tier::ServiceTier,
+        refusal: Refusal,
+    ) -> Option<Refusal> {
+        let Some(capacity) = self.plan_capacity.take() else {
+            return Some(refusal);
+        };
+        self.plan_wait.get_or_insert(TierPlanWait {
+            tier,
+            capacity,
+            refusal,
+        });
+        None
+    }
+
+    pub(super) fn holds_metered(&self) -> bool {
+        self.plan_wait.is_some()
+    }
+
     fn record_failure(
         &mut self,
         tier: cortexkit_role_routing::service_tier::ServiceTier,

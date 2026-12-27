@@ -17,14 +17,14 @@ use crate::model_facts::{
     fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
 };
 use crate::model_router::{
-    admit_without_demand, all_zero, classify_empty_admission, cost_basis, hold_back_paid,
-    merged_runtime_state, normalized_metered_cost, overqualification, paid_rejection, price_route,
-    prompt_params, quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection,
-    route_is_paid, route_is_uncached, selected_model, shortlist_has_task_profiles,
-    subscription_route_covered, surplus_term, wall_rejection, HardAdmission, NoRouteError,
-    ObjectiveBreakdown, PricingMode, QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute,
-    RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
-    SelectedModelRoute, SelectedRouteScore,
+    admit_without_demand, after_plans, all_zero, classify_empty_admission, cost_basis,
+    hold_back_paid, merged_runtime_state, normalized_metered_cost, overqualification,
+    paid_rejection, price_route, prompt_params, quality_gate, rank_shortlist,
+    requirements_are_valid, reserve_rejection, route_is_paid, route_is_uncached, selected_model,
+    shortlist_has_task_profiles, subscription_route_covered, surplus_term, wall_rejection,
+    HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode, QualityGate, RankCandidate,
+    RecoveryCandidates, RejectedRoute, RouteFailureReason, RouteRuntimeState, RouteTaskProfiles,
+    SelectModelRouteInput, SelectedModelRoute, SelectedRouteScore,
 };
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::route_scoring::{DemandBars, Fit};
@@ -371,10 +371,9 @@ impl<'a> RoutePreview<'a> {
         if let Some(reason) = gate.refusal {
             return Err(refused(reason, requirements));
         }
-        hold_back_paid(&mut gate, &self.config, |idx| {
+        let held = hold_back_paid(&mut gate, &self.config, |idx| {
             let route = &self.admitted[idx];
-            let full = enforce_concurrency.is_some() && route.full;
-            (route.covered && !full, route.paid)
+            (route.covered, route.paid)
         });
         let profiles = self.profiles.borrow()[set.0].clone();
         let use_profiles = self.use_task_profiles(&gate.shortlist, &profiles);
@@ -433,6 +432,10 @@ impl<'a> RoutePreview<'a> {
             let mut error = enforce_concurrency
                 .expect("only a concurrency cap empties a ranked shortlist")
                 .refusal(&full);
+            error.rejected.extend(
+                held.into_iter()
+                    .map(|idx| after_plans(self.admitted[idx].route.id().clone())),
+            );
             error.requirements = Some(requirements);
             return Err(error);
         };
