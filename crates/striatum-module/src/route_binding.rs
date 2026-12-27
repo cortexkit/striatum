@@ -30,6 +30,9 @@ pub(crate) struct BoundRoute {
     pub(crate) account_final_on_resume: bool,
     /// The caller can retry an unanswered spending check on this route.
     pub(crate) spend_check_wait: bool,
+    /// While earlier charges are being added up, the caller can repeat the
+    /// same choice without restarting its deadline.
+    pub(crate) spending_unsettled: bool,
     /// Older runners discard the whole spending detail if it includes `causes`.
     pub(crate) reads_causes: bool,
     /// Understanding causes does not imply support for new fields inside `limit`.
@@ -60,6 +63,7 @@ impl BoundRoute {
             own,
             account_final_on_resume: false,
             spend_check_wait: false,
+            spending_unsettled: false,
             reads_causes: false,
             reads_open_spend_limit: false,
             operator_app,
@@ -77,6 +81,7 @@ impl BoundRoute {
             own: false,
             account_final_on_resume: false,
             spend_check_wait: false,
+            spending_unsettled: false,
             reads_causes: false,
             reads_open_spend_limit: false,
             operator_app: None,

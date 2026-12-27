@@ -497,6 +497,8 @@ pub(super) async fn handle_control_request_with_readiness(
             };
             bound.account_final_on_resume = supports("account-final-on-resume/v1");
             bound.spend_check_wait = supports(cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER);
+            bound.spending_unsettled = bound.spend_check_wait
+                && supports(cortexkit_role_routing::SPENDING_UNSETTLED_CONSUMER);
             bound.reads_causes = supports("causes/v1");
             bound.reads_open_spend_limit =
                 supports(cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER);
