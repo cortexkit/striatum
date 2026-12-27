@@ -4,6 +4,10 @@ use super::{provider_refusal, refuse_unknown_members, store_refusal, Caller, Dep
 use cortexkit_role_routing::{budget, errors::Refusal, explain, select::SelectAnswer};
 use serde_json::{json, Value};
 
+#[cfg(test)]
+#[path = "../causes/picker_tests.rs"]
+mod picker_tests;
+
 pub(super) fn consumer_models(
     params: &Value,
     caller: &Caller,
@@ -274,7 +278,12 @@ pub(super) fn ladder_choices(
 }
 
 pub(super) fn head_choices(params: &Value, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    let reply = head_choices_with_config(params, deps, &super::operator_config(deps), None)?;
+    let reply = head_choices_answer(
+        params,
+        deps,
+        &super::operator_config(deps),
+        PickerSurface::Direct,
+    )?;
     if let Ok(credentials) = deps.broca_credentials.lock() {
         crate::head_choices::follow_empty_answer(&reply, &credentials);
     }
@@ -287,6 +296,21 @@ pub(super) fn head_choices_with_config(
     config: &crate::config_overrides::LiveConfig,
     preview: Option<&striatum_store::BlockState>,
 ) -> Result<Value, Refusal> {
+    head_choices_answer(params, deps, config, PickerSurface::Preview(preview))
+}
+
+// The direct picker and the nested operator preview have different readers.
+enum PickerSurface<'a> {
+    Direct,
+    Preview(Option<&'a striatum_store::BlockState>),
+}
+
+fn head_choices_answer(
+    params: &Value,
+    deps: &Deps<'_>,
+    config: &crate::config_overrides::LiveConfig,
+    surface: PickerSurface<'_>,
+) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["runner_module", "harness"])?;
     let request = cortexkit_role_routing::head_choices::parse_head_choices_request(params)?;
     let credentials = deps
@@ -294,14 +318,23 @@ pub(super) fn head_choices_with_config(
         .lock()
         .map_err(store_refusal)?
         .snapshot();
-    crate::head_choices::choices_with_preview(
-        deps.store,
-        config,
-        &credentials,
-        &request.runner_module,
-        request.harness.as_deref(),
-        preview,
-    )
+    match surface {
+        PickerSurface::Direct => crate::head_choices::choices_for_harness(
+            deps.store,
+            config,
+            &credentials,
+            &request.runner_module,
+            request.harness.as_deref(),
+        ),
+        PickerSurface::Preview(preview) => crate::head_choices::choices_with_preview(
+            deps.store,
+            config,
+            &credentials,
+            &request.runner_module,
+            request.harness.as_deref(),
+            preview,
+        ),
+    }
     .map_err(choice_error)
 }
 

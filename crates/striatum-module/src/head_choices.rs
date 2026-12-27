@@ -185,7 +185,7 @@ pub(crate) fn choices_for_harness(
     module: &str,
     harness: Option<&str>,
 ) -> Result<serde_json::Value, ErrorBody> {
-    choices_with_preview(store, config, credentials, module, harness, None)
+    choices(store, config, credentials, module, harness, None, true)
 }
 
 /// The same list for a preview, with the details of each effort. The preview
@@ -198,6 +198,18 @@ pub(crate) fn choices_with_preview(
     module: &str,
     harness: Option<&str>,
     preview: Option<&striatum_store::BlockState>,
+) -> Result<serde_json::Value, ErrorBody> {
+    choices(store, config, credentials, module, harness, preview, false)
+}
+
+fn choices(
+    store: &SqliteRouteStateStore,
+    config: &config_overrides::LiveConfig,
+    credentials: &BrocaCredentials,
+    module: &str,
+    harness: Option<&str>,
+    preview: Option<&striatum_store::BlockState>,
+    include_causes: bool,
 ) -> Result<serde_json::Value, ErrorBody> {
     let snapshot = ready_catalog(credentials)?;
     let (catalog_version, _) = snapshot.provider_index();
@@ -263,6 +275,7 @@ pub(crate) fn choices_with_preview(
     if models.is_empty() {
         use routing_v1::runners::PickerLists;
 
+        let cause_module = include_causes.then_some(runner.policy.module.as_str());
         let reason = match runner.picker_lists(credentials, harness, now_ms) {
             PickerLists::Pending => EmptyReason::ListPending,
             PickerLists::ProgramAbsent(Some(reason)) => reason,
@@ -285,18 +298,40 @@ pub(crate) fn choices_with_preview(
                     // that it may not list.
                     let withheld = credentials.withheld_chat_groups();
                     if !withheld.is_empty() {
-                        reply["empty"] = json!({
-                            "reason": EmptyReason::KeysWithheld, "categories": withheld
-                        });
+                        set_empty(
+                            &mut reply,
+                            EmptyReason::KeysWithheld,
+                            &withheld,
+                            cause_module,
+                        );
                         return Ok(reply);
                     }
                     EmptyReason::NoLoginFits
                 }
             }
         };
-        reply["empty"] = json!({"reason": reason});
+        set_empty(&mut reply, reason, &[], cause_module);
     }
     Ok(reply)
+}
+
+fn set_empty(
+    reply: &mut serde_json::Value,
+    reason: EmptyReason,
+    categories: &[&str],
+    cause_module: Option<&str>,
+) {
+    let causes = cause_module
+        .and_then(|module| crate::causes::picker::for_reason(&reason, module, categories));
+    let mut empty = json!({"reason": reason});
+    if !categories.is_empty() {
+        empty["categories"] = json!(categories);
+    }
+    reply["empty"] = empty;
+    crate::causes::attach_to_fields(
+        reply.as_object_mut().expect("picker result object"),
+        causes.as_ref(),
+    );
 }
 
 /// Have the runners asked again when a person was shown no model that a program
