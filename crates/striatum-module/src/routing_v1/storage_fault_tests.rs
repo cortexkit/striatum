@@ -257,6 +257,42 @@ async fn health(harness: &Harness) -> Value {
 }
 
 #[tokio::test]
+async fn health_relays_the_shared_cause_of_the_latest_typed_write_failure() {
+    let _clock = crate::InjectedClock::set(super::account_classes_tests::NOW);
+    let (harness, _) = setup("synthetic", false);
+    for (sqlite_code, label, expected, note) in [
+        (
+            rusqlite::ffi::SQLITE_CORRUPT,
+            "health-write-damaged",
+            r#"[{"code":"database_damaged","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+            "its database is damaged",
+        ),
+        (
+            rusqlite::ffi::SQLITE_READONLY,
+            "health-write-unavailable",
+            r#"[{"code":"database_unavailable","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+            "its database files can't be opened or changed",
+        ),
+    ] {
+        harness
+            .store()
+            .with_writer_for_test(|_| {
+                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(sqlite_code),
+                    Some("synthetic driver detail".into()),
+                ))
+            })
+            .unwrap_err();
+        let report = health(&harness).await;
+        assert!(
+            report["detail"].as_str().unwrap().contains(note),
+            "{report}"
+        );
+        crate::health_report::tests::assert_paired(label, &report, expected);
+    }
+}
+
+#[tokio::test]
 async fn health_names_the_last_failed_write_until_one_succeeds() {
     let (harness, _) = setup("synthetic", false);
     let consumer = harness.bind(reserved("class-owner"), None).await;
@@ -281,11 +317,17 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
     );
     let summary = full["summary"].as_str().unwrap();
     assert!(summary.starts_with("The disk is full"), "{summary}");
+    crate::health_report::tests::assert_paired(
+        "health-serving-disk-full",
+        &full,
+        r#"[{"code":"disk_full","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+    );
     free_disk(&harness);
     ok(&consumer, "route.select", &select()).await;
     let freed = health(&harness).await;
     assert_eq!(freed["detail"], healthy["detail"]);
     assert_eq!(freed["summary"], healthy["summary"]);
+    assert!(freed.get("causes").is_none(), "{freed}");
 
     // The account writer commits on its own thread.
     let other = lock(&harness);
@@ -296,6 +338,11 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
             .to_string()
             .contains("because its database is locked or busy"),
         "{locked}"
+    );
+    crate::health_report::tests::assert_paired(
+        "health-serving-database-in-use",
+        &locked,
+        r#"[{"code":"database_in_use","group":"wait","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
     );
     drop(other);
     // Nobody asks for anything, so only the background check can notice.

@@ -42,7 +42,7 @@ pub(crate) const fn sentence(fault: StorageFault) -> &'static str {
 }
 
 /// For health while routing works but its last write failed.
-pub(crate) fn while_serving(fault: StorageFault) -> Concern {
+pub(crate) fn while_serving(fault: StorageFault, cause: Option<Cause>) -> Concern {
     let advice = if fault.can_pass() {
         ""
     } else {
@@ -50,6 +50,7 @@ pub(crate) fn while_serving(fault: StorageFault) -> Concern {
     };
     Concern {
         area: Area::Storage,
+        cause,
         note: format!(
             "routing can't save its data, because {}{advice}",
             fault.reason()
@@ -78,9 +79,10 @@ pub(crate) fn while_serving(fault: StorageFault) -> Concern {
 }
 
 /// For health while the start waits for the fault to pass.
-pub(crate) fn while_starting(fault: StorageFault) -> Concern {
+pub(crate) fn while_starting(fault: StorageFault, cause: Option<Cause>) -> Concern {
     Concern {
         area: Area::Storage,
+        cause,
         note: format!(
             "routing can't start yet, because {}. It tries again by itself until it can",
             fault.reason()

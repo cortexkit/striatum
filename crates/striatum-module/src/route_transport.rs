@@ -47,7 +47,11 @@ pub(super) async fn handle_frame(
                 managed_settings::problem(config_path)
                     .map(|problem| problem.while_serving())
                     .into_iter()
-                    .chain(store.failed_write().map(storage_answers::while_serving))
+                    .chain(
+                        store
+                            .failed_write_evidence()
+                            .map(|(fault, cause)| storage_answers::while_serving(fault, cause)),
+                    )
                     .collect(),
             )
             .await?;
@@ -515,10 +519,18 @@ pub(super) async fn handle_control_request_with_readiness(
                 })
                 .unwrap_or_else(|_| (broca_credentials::lost_health(), false, None));
             if !pricing_ready {
+                // A poisoned lock hides the billing catalog; it doesn't prove
+                // the first load is still pending.
+                let definition = if trust.is_some() {
+                    &causes::common::PRICES_PENDING
+                } else {
+                    &causes::health::LOGIN_CHECK_FAILED
+                };
                 health.add(Concern {
                     area: Area::Prices,
                     note: "routing pricing not ready: awaiting first billing-plane load".into(),
                     summary: "AI Model Routing has no prices from the Model Catalog yet; new requests have to wait until they arrive, and it keeps asking by itself.",
+                    cause: causes::local_cause(definition, []),
                 });
             }
             let (trust, distrust) = match trust {
@@ -560,8 +572,7 @@ pub(super) async fn handle_control_request_with_readiness(
                 "quota": quota_metrics,
                 "consumerDeclarations": routing_v1::consumers::health(),
             }));
-            let body = serde_json::to_vec(&ModuleControlResponse::from(report))
-                .map_err(ModuleError::Json)?;
+            let body = serde_json::to_vec(&report).map_err(ModuleError::Json)?;
             let response = Frame::build_with_version(
                 frame.header.ver,
                 FrameType::Response,

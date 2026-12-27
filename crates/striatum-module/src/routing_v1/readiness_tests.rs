@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cortexkit_claustrum_client::ScopedCredentialListing;
+use cortexkit_claustrum_client::{decode_list_scoped_reply, ScopedCredentialListing};
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
@@ -162,6 +162,86 @@ async fn the_last_list_of_logins_serves_choices_for_a_day() {
                 assert_stale_logins(&reply);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn an_sdk_transient_does_not_prove_the_vault_is_locked() {
+    use crate::causes::common::tests::{entry, paired};
+    use crate::health_report::tests::assert_paired;
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, ready) = fixture();
+    harness.set_credentials(never_listed(&ready));
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let credentials = harness.credentials();
+    let roster = Default::default();
+    let persisted = Default::default();
+    let latest = Default::default();
+    let config = harness.config_path_for_test();
+    let logins = std::sync::Mutex::new(crate::supply_changed::Logins::new(Default::default()));
+    let failure = |code| {
+        decode_list_scoped_reply(json!({"result":{"error":{
+            "class":"transient","code":code,"message":"vault_locked"
+        }}}))
+    };
+    let health = || async {
+        let frame = crate::Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            0,
+            0,
+            1,
+            br#"{"op":"health.check"}"#.to_vec(),
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&harness.handle(frame).await.body).unwrap()
+    };
+
+    let loading = select(&caller, false).await;
+    assert_eq!(loading.0, FrameType::Error, "{}", loading.1);
+    let legacy_loading = paired(
+        "select-loading-control",
+        loading.1,
+        json!([entry("logins_loading", "wait")]),
+        false,
+    );
+    for (wire_code, label) in [
+        ("vault_locked", "health-transient-with-lock-code"),
+        ("different_transient", "health-transient-with-other-code"),
+    ] {
+        let reply = failure(wire_code);
+        assert_eq!(reply.as_ref().unwrap_err().code(), "credential_transient");
+        assert_eq!(
+            crate::account_quota::apply_live_listing_and_refresh(
+                reply,
+                &roster,
+                harness.store(),
+                &credentials,
+                &persisted,
+                &latest,
+                &config,
+                &logins,
+            )
+            .await,
+            None,
+        );
+        let refused = select(&caller, false).await;
+        assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+        assert_eq!(
+            paired(
+                &format!("select-{label}"),
+                refused.1,
+                json!([entry("logins_loading", "wait")]),
+                false
+            ),
+            legacy_loading,
+        );
+        assert_paired(
+            label,
+            &health().await,
+            r#"[{"code":"logins_loading","group":"wait"}]"#,
+        );
     }
 }
 

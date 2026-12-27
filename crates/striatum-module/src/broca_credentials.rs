@@ -503,7 +503,11 @@ pub(crate) struct ServingMethod {
 
 const NOT_LISTED: &str = "credential listing unavailable";
 
-fn unknown_reach(reason: &str, summary: &'static str) -> Concern {
+fn unknown_reach(
+    reason: &str,
+    summary: &'static str,
+    cause: Option<&cortexkit_causes::StaticCauseDefinition>,
+) -> Concern {
     // Answers in the older request format say from this listing whether the
     // Broca runner can be reached, so the note names that runner.
     let runner = crate::legacy_wire::BROCA;
@@ -511,6 +515,7 @@ fn unknown_reach(reason: &str, summary: &'static str) -> Concern {
         area: Area::Logins,
         note: format!("{runner} reachability unknown: {reason}"),
         summary,
+        cause: cause.and_then(|definition| causes::local_cause(definition, [])),
     }
 }
 
@@ -521,6 +526,7 @@ pub(crate) fn lost_health() -> (Health, serde_json::Value) {
     health.add(unknown_reach(
         NOT_LISTED,
         "After an internal error, AI Model Routing can't read the list of your logins, so new requests can fail; to repair this, run `ck module restart striatum`.",
+        Some(&causes::health::LOGIN_CHECK_FAILED),
     ));
     (health, CredentialData::default().health_metrics())
 }
@@ -1915,25 +1921,29 @@ impl CredentialData {
 
     /// Why the listing doesn't tell which providers have a login.
     fn fallback_reason(&self, now_ms: u64) -> Option<Concern> {
-        let (reason, summary) = if self.reached_at_ms.is_none() {
+        let (reason, summary, cause) = if self.reached_at_ms.is_none() {
             (
                 NOT_LISTED,
                 "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.",
+                Some(&common::LOGINS_LOADING),
             )
         } else if !self.listing_is_fresh(now_ms) {
             (
                 "credential listing stale (over 15 minutes)",
                 "AI Model Routing has had no answer from the Credential Vault about your logins for over 15 minutes; it uses the last list for up to a day and keeps asking by itself.",
+                // This concern starts earlier than the cutoff for new work.
+                (!self.listing_serves_selection(now_ms)).then_some(&common::LOGINS_STALE),
             )
         } else if self.providers.is_empty() {
             (
                 "no credentials map to catalog providers",
                 "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
+                Some(&common::LOGINS_MISSING),
             )
         } else {
             return None;
         };
-        Some(unknown_reach(reason, summary))
+        Some(unknown_reach(reason, summary, cause))
     }
 
     pub(crate) fn health(&self, now_ms: u64) -> (Health, serde_json::Value) {
@@ -1955,6 +1965,7 @@ impl CredentialData {
                     self.unreadable
                 ),
                 summary: "AI Model Routing couldn't read some entries of the Credential Vault and leaves them out; it works with your other logins.",
+                cause: causes::local_cause(&causes::health::LOGINS_UNREADABLE, []),
             });
         }
         (health, self.health_metrics())
@@ -1975,7 +1986,7 @@ impl CredentialData {
     #[cfg(test)]
     pub(crate) fn health_report(&self, now_ms: u64) -> subc_protocol::session::HealthReport {
         let (health, metrics) = self.health(now_ms);
-        health.report(metrics)
+        health.report(metrics).into_parts().0
     }
 
     #[cfg(test)]
