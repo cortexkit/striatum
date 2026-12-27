@@ -510,6 +510,7 @@ impl serde::Serialize for SelectedModelRoute {
 /// One shortlisted route priced in the selection it actually sat in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PricedShortlistEntry {
+    pub route_id: crate::RouteId,
     pub route_key: String,
     /// Cost component of the objective (clamped 0..1), not including quota.
     pub cost: f64,
@@ -2575,6 +2576,7 @@ pub fn price_selection_shortlist_with_profiles(
             .map(|s| {
                 let admitted = &priced.admissible[s.idx];
                 PricedShortlistEntry {
+                    route_id: admitted.route.id().clone(),
                     route_key: admitted.route.id().legacy_route_key(),
                     cost: s.objective.cost,
                     selection_cost: s.objective.selection_cost,
