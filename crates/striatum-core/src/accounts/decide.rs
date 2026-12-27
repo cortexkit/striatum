@@ -357,9 +357,14 @@ impl<'a> Allocator<'a> {
             if self.policy.strategy == AccountStrategy::RoundRobin {
                 return self.cold(Some(previous_pin(affinity)), None);
             }
-            // The caller asked for exactly the login that the pin already has.
             let mut exact_login = false;
-            if let Some(requested) = &self.request.requested_account {
+            // A caller without permission cannot change the choice. Avoid
+            // ranking the whole roster just to record that its hint was ignored.
+            if self.request.requested_account.is_some() && !self.may_request_account() {
+                self.explanation.requested_account = Some(RequestedAccountNote::Ignored {
+                    reason: RequestedAccountIgnored::NotGranted,
+                });
+            } else if let Some(requested) = &self.request.requested_account {
                 // Check an explicit choice as for a new chat. It needs
                 // permission, a usable login, and a score close to the best.
                 let placed = self.clone().cold(Some(previous_pin(affinity)), None);
@@ -367,7 +372,9 @@ impl<'a> Allocator<'a> {
                     .explanation
                     .requested_account
                     .clone()
-                    .unwrap_or_else(|| self.request_without_placement());
+                    .unwrap_or(RequestedAccountNote::Ignored {
+                        reason: RequestedAccountIgnored::NotEligible,
+                    });
                 if matches!(note, RequestedAccountNote::Ignored { .. }) {
                     self.explanation.requested_account = Some(note);
                 } else if self.policy.strategy == AccountStrategy::Ordered {
@@ -2144,17 +2151,6 @@ impl<'a> Allocator<'a> {
         self.policy
             .account_request_principals
             .contains(&self.request.principal)
-    }
-
-    /// Why a request is ignored when no account could take a new conversation.
-    fn request_without_placement(&self) -> RequestedAccountNote {
-        RequestedAccountNote::Ignored {
-            reason: if self.may_request_account() {
-                RequestedAccountIgnored::NotEligible
-            } else {
-                RequestedAccountIgnored::NotGranted
-            },
-        }
     }
 
     /// `requested_account` is honoured only for principals granted
