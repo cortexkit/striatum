@@ -201,7 +201,17 @@ async fn a_refused_credit_moves_the_run_to_a_plan_before_it_stops() {
 async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
     use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
 
-    for (expires, plan_room) in [(false, false), (false, true), (true, false), (true, true)] {
+    #[derive(Clone, Copy)]
+    enum Outage {
+        Disconnected,
+        Stopped,
+        Timeout,
+    }
+    use Outage::*;
+    for (outage, plan_room) in [Disconnected, Stopped, Timeout]
+        .into_iter()
+        .flat_map(|outage| [false, true].map(|room| (outage, room)))
+    {
         let (subject, _) = setup(false, false).await;
         let runner = opted_in(&subject, false).await;
         let owner = Provider::script_with_binding_trace(
@@ -218,7 +228,7 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
         readings(if plan_room { 10.0 } else { 100.0 });
 
         let params = step("after-credit-wait");
-        let answer = if expires {
+        let answer = if matches!(outage, Timeout) {
             // Consume the notification for the first, already answered call.
             owner.received.notified().await;
             let (answer, ()) = tokio::join!(
@@ -227,7 +237,13 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
             );
             answer
         } else {
-            tracked(&subject).clear_consumer();
+            if matches!(outage, Stopped) {
+                let mut stopped = capable();
+                stopped[0]["state"] = json!("stopped");
+                tracked(&subject).observe_catalog(&stopped, Some(true), &owner.consumer);
+            } else {
+                tracked(&subject).clear_consumer();
+            }
             runner.call("route.account_for", &params).await
         };
         if plan_room {
@@ -248,7 +264,7 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
         }
         assert_eq!(
             owner.calls.lock().unwrap().len(),
-            if expires { 2 } else { 1 }
+            if matches!(outage, Timeout) { 2 } else { 1 }
         );
     }
 }
