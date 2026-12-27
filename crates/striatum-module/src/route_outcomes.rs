@@ -380,6 +380,7 @@ pub(super) async fn handle_set_decision_outcome(
             .await;
         }
     }
+    let mut audit_recorded = false;
     // Only the credential that actually served the completed run is healed.
     if outcome == RouteOutcome::Completed {
         if let Some(credential) = provider_outcome
@@ -408,7 +409,8 @@ pub(super) async fn handle_set_decision_outcome(
                             let model = model.to_owned();
                             let credential = credential.to_owned();
                             let identity = identity.clone();
-                            account_writer::execute(
+                            let last_error = params.last_error.clone();
+                            audit_recorded = account_writer::execute(
                                 store,
                                 striatum_store::AccountCommandKind::Report,
                                 move |tx| {
@@ -424,21 +426,27 @@ pub(super) async fn handle_set_decision_outcome(
                                     let admitted_at =
                                         size.map_or(decision.created_at as i64, |(_, at)| at);
                                     let size = size.map(|(class, _)| class);
-                                    // Check ordinary recovery while any probe proof is still
-                                    // present. Probe settlement can retire a stale proof, but
-                                    // that must not make its route eligible for ordinary healing.
-                                    tx.heal_report_selected_route(
-                                        decision.selected_route_key.clone(),
-                                        decision.selected_provider_id.clone(),
-                                        decision.selected_model_id.clone(),
-                                        striatum_core::CapacityId::from_parts(provider, model),
-                                        &identity.account_ref,
-                                        credential,
-                                        size,
-                                        admitted_at,
-                                        observed_at_ms,
+                                    let first = tx.record_first_routing_completion(
                                         &decision_id,
+                                        last_error.as_deref(),
+                                        observed_at_ms,
                                     )?;
+                                    // A duplicate must not bypass a proof the first report
+                                    // retired. Check ordinary recovery before probe settlement.
+                                    if first {
+                                        tx.heal_report_selected_route(
+                                            decision.selected_route_key.clone(),
+                                            decision.selected_provider_id.clone(),
+                                            decision.selected_model_id.clone(),
+                                            striatum_core::CapacityId::from_parts(provider, model),
+                                            &identity.account_ref,
+                                            credential,
+                                            size,
+                                            admitted_at,
+                                            observed_at_ms,
+                                            &decision_id,
+                                        )?;
+                                    }
                                     tx.heal_authorized_probe(
                                         &decision_id,
                                         provider,
@@ -462,7 +470,7 @@ pub(super) async fn handle_set_decision_outcome(
                                         observed_at_ms,
                                         decision.created_at as i64,
                                     )?;
-                                    Ok(())
+                                    Ok(first)
                                 },
                             )
                             .map_err(|e| ModuleError::Message(e.to_string()))?;
@@ -581,6 +589,9 @@ pub(super) async fn handle_set_decision_outcome(
                 .map_err(|error| ModuleError::Message(error.to_string()))?;
             }
         }
+    }
+    if audit_recorded {
+        return send_ok(writer, ver, channel, epoch, corr).await;
     }
     match store.record_routing_outcome(
         &params.decision_id,

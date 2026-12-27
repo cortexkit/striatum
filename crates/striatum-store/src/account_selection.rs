@@ -44,6 +44,9 @@ pub const DECISION_MODE_SERVE: &str = "serve";
 const END_LEASE_SQL: &str = "UPDATE account_affinity SET lease_valid_until = ?2 \
     WHERE pin_id = ?1 AND (lease_valid_until IS NULL OR lease_valid_until > ?2)";
 
+const ROUTING_OUTCOME_AUDIT_SQL: &str =
+    "UPDATE model_route_decisions SET outcome=?1,outcome_at=?2,outcome_error=?3 WHERE id=?4";
+
 /// Read account-wide observation backoffs with `(now_ms, oldest_receipt_ms)`.
 /// The bound-kind predicates match migration 79's sparse partial index.
 const OBSERVATION_BACKOFFS_SQL: &str =
@@ -745,10 +748,15 @@ impl SqliteRouteStateStore {
         error: Option<&str>,
         at: i64,
     ) -> RouteStateResult<()> {
-        self.store.with_conn(|conn: &Connection| {
-            conn.execute("UPDATE model_route_decisions SET outcome=?1,outcome_at=?2,outcome_error=?3 WHERE id=?4",
-                params![outcome.as_str(),at,error,decision]).map(|_| ())
-        }).map_err(err)
+        self.store
+            .with_conn(|conn: &Connection| {
+                conn.execute(
+                    ROUTING_OUTCOME_AUDIT_SQL,
+                    params![outcome.as_str(), at, error, decision],
+                )
+                .map(|_| ())
+            })
+            .map_err(err)
     }
 
     pub fn record_account_eligibility(
@@ -763,6 +771,28 @@ impl SqliteRouteStateStore {
 }
 
 impl AccountTx<'_> {
+    /// Record completion only if it is the first terminal outcome. A changed
+    /// row permits ordinary route fence recovery but does not prove it ran.
+    pub fn record_first_routing_completion(
+        &self,
+        decision: &str,
+        error: Option<&str>,
+        at: i64,
+    ) -> RouteStateResult<bool> {
+        self.conn
+            .execute(
+                &format!("{ROUTING_OUTCOME_AUDIT_SQL} AND outcome IS NULL"),
+                params![
+                    striatum_core::RouteOutcome::Completed.as_str(),
+                    at,
+                    error,
+                    decision
+                ],
+            )
+            .map(|changed| changed == 1)
+            .map_err(err)
+    }
+
     pub fn route_fence_latest_reports(
         &self,
     ) -> RouteStateResult<std::collections::BTreeMap<String, i64>> {

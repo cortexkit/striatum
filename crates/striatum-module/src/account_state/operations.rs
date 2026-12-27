@@ -218,6 +218,11 @@ through_sql! {
         model: &str,
         now: i64,
     ) -> RouteStateResult<()>;
+    fn record_first_routing_completion(
+        decision: &str,
+        error: Option<&str>,
+        at: i64,
+    ) -> RouteStateResult<bool>;
     fn heal_report_selected_route(
         route_key: Option<String>,
         selected_provider: Option<String>,
