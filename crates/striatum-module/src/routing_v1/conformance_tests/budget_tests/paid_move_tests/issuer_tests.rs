@@ -325,27 +325,7 @@ async fn check_saved_card(issuer: &str, legacy: bool) {
 }
 
 fn copied_store(subject: &KitSubject, label: &str) -> cortexkit_test_support::ScratchDir {
-    let copy = cortexkit_test_support::ScratchDir::new(label);
-    let store = subject.harness().store_path();
-    for (source, name) in [
-        (store.clone(), "store.db"),
-        (store.with_file_name("history.db"), "history.db"),
-    ] {
-        rusqlite::Connection::open(source)
-            .unwrap()
-            .execute("VACUUM INTO ?1", [copy.join(name).to_str().unwrap()])
-            .unwrap();
-    }
-    // The test catalog uses invented families. The copied store opens before
-    // the fixture catalog is republished, so clear the stored family names.
-    rusqlite::Connection::open(copy.join("store.db"))
-        .unwrap()
-        .execute(
-            "UPDATE model_facts SET family=NULL WHERE provider_id LIKE 'example-%'",
-            [],
-        )
-        .unwrap();
-    copy
+    super::super::spend_kit_tests::copy_checkpoint(&subject.harness(), label)
 }
 
 #[tokio::test]

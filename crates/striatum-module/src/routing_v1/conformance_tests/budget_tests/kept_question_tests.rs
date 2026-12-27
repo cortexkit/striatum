@@ -684,7 +684,8 @@ async fn reopening_without_strict_placement_asks_for_current_terms() {
 async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
     use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
-    for (strict, caller_bearing) in [(true, false), (true, true), (false, false), (false, true)] {
+    for (has_prior, caller_bearing) in [(true, false), (true, true), (false, false), (false, true)]
+    {
         let (subject, _) = setup(true, false).await;
         let harness = subject.harness();
         let expected = ModelSpendState {
@@ -695,14 +696,14 @@ async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
         };
         harness.store().put_model_spend_state(&expected).unwrap();
         price(&subject, 2.0);
-        let runner = opted_in(&subject, strict).await;
+        let runner = opted_in(&subject, true).await;
         let mut current = allow();
         current["hold_id"] = json!("fixture-current-terms");
         let owner = tracker(
             &subject,
             vec![
                 UNANSWERED,
-                if strict {
+                if has_prior {
                     Reply::StrictRepeat {
                         previous: Some(0),
                         covered: allow(),
@@ -738,7 +739,7 @@ async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
             credentials.spending_tracker = budget.clone();
             credentials.connection_file_path = connection;
         }
-        let runner = opted_in(&subject, strict).await;
+        let runner = opted_in(&subject, true).await;
         withdraw_credential(&subject, prior["params"]["credential_id"].as_str().unwrap());
         price(&subject, 3.0);
         assert_wait(runner.call("route.account_for", &params).await);
@@ -754,7 +755,7 @@ async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
         assert_ne!(new["credential_id"], prior["params"]["credential_id"]);
         assert!(new["est_cost_nanos"].as_u64() > prior["params"]["est_cost_nanos"].as_u64());
         assert!(new.get("hold_id").is_none());
-        if strict {
+        if has_prior {
             assert_eq!(new["strict_placement"], true);
             assert_eq!(ty, FrameType::Error, "{answer}");
             assert_eq!(
@@ -763,7 +764,7 @@ async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
             );
             no_admission(&subject, id);
         } else {
-            assert!(new.get("strict_placement").is_none());
+            assert_eq!(new["strict_placement"], true);
             assert_eq!(ty, FrameType::Response, "{answer}");
             assert_eq!(
                 answer["result"]["budget_hold"]["hold_id"],

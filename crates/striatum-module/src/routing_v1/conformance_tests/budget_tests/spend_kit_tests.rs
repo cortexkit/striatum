@@ -106,6 +106,14 @@ pub(in super::super) fn effects(harness: &Harness) -> Result<SpendCheckEffects, 
 }
 
 pub(in super::super) fn reopen_checkpoint(harness: &Harness, label: &str) -> Arc<Harness> {
+    let snapshots = copy_checkpoint(harness, label);
+    Harness::from_template(label, &snapshots.path().join("store.db"))
+}
+
+pub(in super::super) fn copy_checkpoint(
+    harness: &Harness,
+    label: &str,
+) -> cortexkit_test_support::ScratchDir {
     let snapshots = cortexkit_test_support::ScratchDir::new(label);
     let state = harness.store_path();
     // Include commits still in SQLite's write-ahead log even while the old
@@ -132,7 +140,7 @@ pub(in super::super) fn reopen_checkpoint(harness: &Harness, label: &str) -> Arc
             [],
         )
         .unwrap();
-    Harness::from_template(label, &state)
+    snapshots
 }
 
 pub(in super::super) async fn restored_empty_waits(harness: Arc<Harness>) {
@@ -148,7 +156,7 @@ pub(in super::super) async fn restored_empty_waits(harness: Arc<Harness>) {
     let owner = Provider::script_tracking_bindings(&harness, stopped.clone(), vec![]).await;
     budget.observe_catalog(&stopped, Some(true), &owner.consumer);
 
-    let opted = wait_answer_tests::opted_in(&subject, false).await;
+    let opted = wait_answer_tests::opted_in(&subject, true).await;
     let params = request("fixture-post-restore-paid");
     let before = effects(&harness).unwrap();
     wait_answer_tests::assert_wait(opted.call("route.account_for", &params).await);

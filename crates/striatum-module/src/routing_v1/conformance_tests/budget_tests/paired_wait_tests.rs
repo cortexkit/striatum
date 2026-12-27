@@ -58,7 +58,7 @@ async fn live_paid_work_waits_and_retries_on_both_account_surfaces() {
     for mode in ["continue", "renew", "reassign"] {
         for caller_bearing in [false, true] {
             let (subject, _) = setup(true, false).await;
-            let runner = opted_in(&subject, false).await;
+            let runner = opted_in(&subject, true).await;
             let owner = Provider::script_tracking_bindings(
                 &subject.harness(),
                 capable(),
@@ -139,7 +139,7 @@ async fn live_paid_work_waits_and_retries_on_both_account_surfaces() {
 async fn concurrent_forks_use_their_own_binding_on_both_account_surfaces() {
     for caller_bearing in [false, true] {
         let (subject, legacy) = setup(true, true).await;
-        let runner = opted_in(&subject, false).await;
+        let runner = opted_in(&subject, true).await;
         let mut held = allow();
         held["hold_id"] = json!("fixture-fork-hold");
         let owner = Provider::script_tracking_bindings(
@@ -184,7 +184,7 @@ async fn concurrent_forks_use_their_own_binding_on_both_account_surfaces() {
 async fn pending_approval_survives_an_outage_on_both_account_surfaces() {
     for caller_bearing in [false, true] {
         let (subject, legacy) = setup(true, false).await;
-        let runner = opted_in(&subject, false).await;
+        let runner = opted_in(&subject, true).await;
         let pending = json!({"decision":"pending", "limit":limit(), "card_id":"fixture-pending"});
         let owner = Provider::script_tracking_bindings(
             &subject.harness(),

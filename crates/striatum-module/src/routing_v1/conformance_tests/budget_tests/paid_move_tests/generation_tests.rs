@@ -74,7 +74,7 @@ async fn delayed_allows_do_not_cross_owner_installations() {
     for when in [Placement, Lookup, BeforeExtension] {
         for return_to_a in [false, true] {
             let (subject, _) = setup(true, false).await;
-            let runner = opted_in(&subject, false).await;
+            let runner = opted_in(&subject, true).await;
             let a = capable();
             let mut b = a.clone();
             b[0]["module_id"] = json!(B);
@@ -213,7 +213,7 @@ async fn only_loss_of_limits_capability_ends_the_installation() {
 
     for changed in [LIMITS_KNOWN_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY] {
         let (subject, _) = setup(true, true).await;
-        let runner = opted_in(&subject, false).await;
+        let runner = opted_in(&subject, true).await;
         let (respond, in_flight) = tokio::sync::oneshot::channel();
         let loses_limits = changed == LIMITS_KNOWN_CAPABILITY;
         let mut replies = vec![Reply::Wait(in_flight)];
