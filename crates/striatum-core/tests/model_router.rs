@@ -217,7 +217,14 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 };
                 let refusal = route(true, Some(cooldown)).unwrap_err();
                 assert_eq!(refusal.rejected[0].reason, "cooldown_active");
-                assert_eq!(refusal.adequate_blockers.get(key), Some(&Some(20.0)));
+                assert_eq!(
+                    refusal
+                        .adequate_blockers
+                        .iter()
+                        .find(|(route, _)| route.legacy_route_key() == key)
+                        .map(|(_, reset)| reset),
+                    Some(&Some(20.0))
+                );
                 assert_eq!(refusal.earliest_reset, Some(20.0));
             } else {
                 let refusal = route(allow, None).unwrap_err();
@@ -844,7 +851,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         let rejection = blocked
             .rejected
             .iter()
-            .find(|r| r.route_key == "p/top")
+            .find(|r| r.route_id.legacy_route_key() == "p/top")
             .unwrap();
         assert_eq!(rejection.reason, refusal.unwrap_or("not_available"));
         assert_eq!(rejection.detail.as_deref(), detail);
@@ -859,11 +866,12 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         assert!(blocked
             .rejected
             .iter()
-            .any(|r| r.route_key == "p/pin-only" && r.reason == "excluded_by_operator"));
+            .any(|r| r.route_id.legacy_route_key() == "p/pin-only"
+                && r.reason == "excluded_by_operator"));
         assert!(blocked
             .rejected
             .iter()
-            .any(|r| r.route_key == "p/unreachable"
+            .any(|r| r.route_id.legacy_route_key() == "p/unreachable"
                 && r.reason == "not_available"
                 && r.detail.is_none()));
         let mut request = input(
@@ -936,7 +944,7 @@ fn confirmed_cooldown_blocks_a_route() {
     assert_eq!(
         r.rejected
             .iter()
-            .find(|x| x.route_key == "p/strong")
+            .find(|x| x.route_id.legacy_route_key() == "p/strong")
             .map(|x| x.reason.as_str()),
         Some("cooldown_active")
     );
@@ -2498,8 +2506,10 @@ fn unscored_rows_are_rejected_while_scored_rows_are_admitted() {
     assert!(selected
         .rejected
         .iter()
-        .any(|rejected| rejected.route_key == "p/unscored"
-            && rejected.reason == "unscored_awaiting_placement"));
+        .any(
+            |rejected| rejected.route_id.legacy_route_key() == "p/unscored"
+                && rejected.reason == "unscored_awaiting_placement"
+        ));
 }
 
 #[test]
@@ -3067,7 +3077,7 @@ mod slot_saturation {
         let skip = selected
             .rejected
             .iter()
-            .find(|rejected| rejected.route_key == "anthropic/opus")
+            .find(|rejected| rejected.route_id.legacy_route_key() == "anthropic/opus")
             .expect("the skipped route is in the rejected list");
         assert_eq!(skip.reason, "provider_saturated");
         assert_eq!(skip.detail.as_deref(), Some("anthropic/opus 50/40"));
@@ -3257,7 +3267,8 @@ fn subscription_margin_blocks_workers_but_not_heads() {
     assert!(worker
         .rejected
         .iter()
-        .any(|r| r.route_key == "anthropic/claude-opus" && r.reason == "subscription_reserve"));
+        .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus"
+            && r.reason == "subscription_reserve"));
     let rejection = worker
         .rejected
         .iter()
@@ -3278,7 +3289,7 @@ fn subscription_margin_blocks_workers_but_not_heads() {
     assert!(!head
         .rejected
         .iter()
-        .any(|r| r.route_key == "anthropic/claude-opus"));
+        .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus"));
     let unknown_worker =
         select_model_route(subscription_scenario(&[81.0], 20.0, "hire_research")).unwrap();
     assert!(unknown_worker
@@ -3688,7 +3699,14 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
     let error = select_model_route(input).unwrap_err();
     assert_eq!(error.reason, RouteFailureReason::QuotaOrCooldownExhausted);
     assert_eq!(error.earliest_reset, Some(until));
-    assert_eq!(error.earliest_reset_route.as_deref(), Some("xai/grok-4.7"));
+    assert_eq!(
+        error
+            .earliest_reset_route
+            .as_ref()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .as_deref(),
+        Some("xai/grok-4.7")
+    );
     let message = error.refusal_message();
     for expected in [
         "excluded by operator: 10",

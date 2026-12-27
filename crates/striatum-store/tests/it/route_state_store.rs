@@ -677,7 +677,7 @@ fn quota_outcome_retry_after_cools_route_until_the_reported_reset_mutation_proof
         selectable
             .rejected
             .iter()
-            .all(|route| route.route_key != ROUTE),
+            .all(|route| route.route_id.legacy_route_key() != ROUTE),
         "the route becomes selectable after the reported reset"
     );
 }
@@ -968,7 +968,10 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
         &RoutingConfig::default(),
     );
     assert_eq!(quota_admission.rejected.len(), 1);
-    assert_eq!(quota_admission.rejected[0].route_key, ROUTE);
+    assert_eq!(
+        quota_admission.rejected[0].route_id.legacy_route_key(),
+        ROUTE
+    );
     assert_eq!(
         quota_admission.rejected[0].reason, "quota_exhausted",
         "the existing longer quota wall remains authoritative over the shorter safety net"
@@ -1004,7 +1007,10 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
         &ModelRequirements { iq: 80.0, eq: 20.0 },
         &RoutingConfig::default(),
     );
-    assert_eq!(backoff_admission.rejected[0].route_key, ROUTE);
+    assert_eq!(
+        backoff_admission.rejected[0].route_id.legacy_route_key(),
+        ROUTE
+    );
     assert_eq!(backoff_admission.rejected[0].reason, "backoff_active");
     assert!(backoff_admission.rejected[0]
         .detail
@@ -2868,7 +2874,8 @@ fn migration_104_retires_inferred_scores_without_removing_catalog_facts() {
     let refusal = select_model_route(route_input(vec![legacy]))
         .expect_err("obsolete inferred scores must not authorize an automatic pick");
     assert!(refusal.rejected.iter().any(|rejected| {
-        rejected.route_key == "custom/legacy" && rejected.reason == "unscored_awaiting_placement"
+        rejected.route_id.legacy_route_key() == "custom/legacy"
+            && rejected.reason == "unscored_awaiting_placement"
     }));
 
     let curated = migrated

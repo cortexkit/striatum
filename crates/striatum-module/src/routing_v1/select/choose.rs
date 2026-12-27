@@ -93,9 +93,8 @@ fn accounts_blocked() -> NoRouteReason {
 }
 
 /// One entry of a consumer's ladder, resolved against the catalog.
-pub(super) struct LadderStep {
-    pub route_key: String,
-    pub variant: Option<String>,
+pub(super) struct LadderStep<'a> {
+    pub entry: &'a select_policy::LadderEntry,
     /// The entry's routes that a runner can reach and an account can serve.
     pub routes: RouteSet,
 }
@@ -105,19 +104,11 @@ impl Selection<'_> {
         self.consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
     }
 
-    pub(super) fn ladder_step(&self, entry: &str) -> Option<LadderStep> {
-        let route = work_model_pin::parse_pin(entry, self.facts)?;
-        let operator = self.consumer_policy.operator_ladder();
-        let route_key = if operator {
-            striatum_core::make_capacity_key(&route.provider, &route.model)
-        } else {
-            route.route_key()
-        };
-        Some(LadderStep {
-            routes: select_policy::routes_matching(self.available, self.facts, &route_key),
-            variant: operator.then_some(route.variant).flatten(),
-            route_key,
-        })
+    pub(super) fn ladder_step<'a>(&self, entry: &'a select_policy::LadderEntry) -> LadderStep<'a> {
+        LadderStep {
+            routes: select_policy::routes_matching(self.available, self.facts, &entry.target),
+            entry,
+        }
     }
 
     /// Request (or consumer settings) pin, then project pin, then the continuing
@@ -133,12 +124,17 @@ impl Selection<'_> {
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
         let (usable, available) = (self.usable, self.available);
-        let (project_pin, continuing) = (self.project_pin, self.continuing.as_deref());
+        let (project_pin, continuing) = (self.project_pin, self.continuing.as_ref());
         let classifier = self.classifier_order.is_some();
         let mut request_pin_exempt = self.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
             || request.pin_origin == Some(PinOrigin::User)
-            || request_pin_is_keep_free_exempt(request.pin.as_deref(), consumer_policy, facts);
+            || request_pin_is_keep_free_exempt(
+                request.pin.as_deref(),
+                consumer_policy,
+                facts,
+                self.ladder,
+            );
         let mut request_pin = request
             .pin
             .clone()
@@ -180,38 +176,35 @@ impl Selection<'_> {
             let mut result = None;
             let mut fallback_hold = None;
             let mut ledger_rejected = Vec::new();
-            for entry in consumer_policy.ladder.iter().flatten() {
-                let Some(step) = self.ladder_step(entry) else {
-                    continue;
-                };
-                let variant = step.variant;
-                let scored = self.score_ladder(
-                    &step.routes,
-                    consumer_policy,
-                    variant.as_deref(),
-                    Some(&step.route_key),
-                );
+            for entry in self.ladder.iter().flatten() {
+                let step = self.ladder_step(entry);
+                let variant = entry.variant();
+                let scored =
+                    self.score_ladder(&step.routes, consumer_policy, variant, Some(&entry.target));
                 if let Err(error) = &scored {
                     ledger_rejected.extend(
                         error
                             .rejected
                             .iter()
-                            .filter(|r| r.reason == "concurrency_full")
+                            .filter(|r| {
+                                r.reason == "concurrency_full"
+                                    && entry.owns_refusal(r.route_id.as_view())
+                            })
                             .cloned(),
                     );
                 }
                 if let Ok(mut selected) = scored {
                     selected.rejected.extend(ledger_rejected.clone());
-                    self.check_ladder_variant(&selected, variant.as_deref())?;
+                    self.check_ladder_variant(&selected, variant)?;
                     match self.account_check(&selected) {
                         Ok(()) => {
-                            ladder_variant = variant;
+                            ladder_variant = variant.map(str::to_owned);
                             result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
                             break;
                         }
                         Err(refusal) if refusal.code.as_str() == "account_hold" => {
                             if self.hold_ok {
-                                ladder_variant = variant;
+                                ladder_variant = variant.map(str::to_owned);
                                 result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
                                 break;
                             }
@@ -225,7 +218,8 @@ impl Selection<'_> {
                                         > refusal.detail.get("reset_at_ms").and_then(Value::as_i64)
                                 },
                             ) {
-                                fallback_hold = Some((selected, refusal, variant));
+                                fallback_hold =
+                                    Some((selected, refusal, variant.map(str::to_owned)));
                             }
                         }
                         Err(_) => {}
@@ -256,6 +250,7 @@ impl Selection<'_> {
                         usable,
                         consumer_policy,
                         facts,
+                        self.ladder,
                         |only, variant, key| {
                             let result = self.score_ladder(only, consumer_policy, variant, key);
                             if result.is_ok() {
@@ -356,7 +351,11 @@ impl Selection<'_> {
                 } else {
                     let routes = match &choice.ordered {
                         Err(select_policy::OrderFailure::Pin(refusal)) => {
-                            concurrency_rejected_routes(refusal)
+                            concurrency_rejected_routes(
+                                refusal,
+                                choice.request_pin.as_deref().or(self.project_pin),
+                                self.facts,
+                            )
                         }
                         _ => Vec::new(),
                     };
@@ -455,7 +454,11 @@ impl Selection<'_> {
                 if refusal.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
                 {
                     if let Some(provenance) = provenance {
-                        let routes = concurrency_rejected_routes(&refusal);
+                        let routes = concurrency_rejected_routes(
+                            &refusal,
+                            request_pin.as_deref().or(self.project_pin),
+                            self.facts,
+                        );
                         let error = self.concurrency.refusal(&routes);
                         let request = self.request;
                         if (request.pin.is_none() && request.pin_slot.is_none())
@@ -595,11 +598,10 @@ impl Selection<'_> {
             let classes = self.classes.filter(|_| !self.available.is_empty())?;
             let mut conditions = account_selection::class_context::LoginConditions::default();
             let all_marked = self.available.exact().all(|route| {
-                let key = route.legacy_route_key();
                 no_route
                     .rejected
                     .iter()
-                    .any(|row| row.route_key == key && row.reason == "login_condition")
+                    .any(|row| row.route_id == *route && row.reason == "login_condition")
                     && self
                         .facts
                         .iter()
@@ -640,7 +642,7 @@ impl Selection<'_> {
         ) && no_route.earliest_reset_route.as_ref().is_some_and(|key| {
             self.account_blocks.get(key).is_some_and(|block| {
                 block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
-            }) && self.ladder_names(key)
+            }) && self.ladder_names(key.as_view())
         });
         if named_non_quota {
             #[cfg(test)]
@@ -653,35 +655,39 @@ impl Selection<'_> {
         self.account_blocks.keys().any(|key| {
             #[cfg(test)]
             self.count_account_block_check();
-            let only = select_policy::exact_routes_named(self.available, key);
-            self.ladder_names(key) && !only.is_empty() && {
+            self.ladder_names(key.as_view()) && self.available.contains_exact(key.as_view()) && {
+                let only = std::iter::once(key.as_view()).collect();
                 let consumer_policy = self.consumer_policy;
-                let variant = consumer_policy
-                    .operator_ladder()
-                    .then(|| {
-                        consumer_policy.ladder.iter().flatten().find_map(|entry| {
-                            let route = work_model_pin::parse_pin(entry, self.facts)?;
-                            (striatum_core::make_capacity_key(&route.provider, &route.model)
-                                == *key)
-                                .then_some(route.variant)
-                                .flatten()
-                        })
-                    })
-                    .flatten();
-                self.score_ladder(&only, consumer_policy, variant.as_deref(), Some(key))
-                    .is_ok()
+                let matching = || {
+                    self.ladder
+                        .iter()
+                        .flatten()
+                        .filter(|entry| entry.permits_recovery(key.as_view()))
+                };
+                let entry = matching()
+                    .find(|entry| entry.variant().is_some())
+                    .or_else(|| matching().next());
+                let base = select_policy::RouteTarget::Automatic(key.clone());
+                self.score_ladder(
+                    &only,
+                    consumer_policy,
+                    entry.and_then(select_policy::LadderEntry::variant),
+                    Some(entry.map_or(&base, |entry| &entry.target)),
+                )
+                .is_ok()
             }
         })
     }
 
     /// Whether a ladder consumer lists this route. Every other consumer may use
     /// any route.
-    pub(super) fn ladder_names(&self, key: &str) -> bool {
+    pub(super) fn ladder_names(&self, route: RouteId<&str>) -> bool {
         !self.laddered()
-            || self.consumer_policy.ladder.iter().flatten().any(|entry| {
-                work_model_pin::parse_pin(entry, self.facts)
-                    .is_some_and(|route| route.route_key() == *key)
-            })
+            || self
+                .ladder
+                .iter()
+                .flatten()
+                .any(|entry| entry.permits_recovery(route))
     }
 
     #[cfg(test)]
@@ -757,7 +763,7 @@ impl Selection<'_> {
                 let fact = self
                     .facts
                     .iter()
-                    .find(|fact| fact_route_key(fact) == row.route_key)?;
+                    .find(|fact| fact.route_id() == row.route_id.as_view())?;
                 let capacity = *fact.route_id().capacity();
                 purchased_credit::is_withheld(self.snapshot, capacity).then(|| {
                     (
@@ -781,7 +787,7 @@ impl Selection<'_> {
             })
         } else if no_route.earliest_reset.is_none() {
             account_selection::limit_window::earliest(no_route.rejected.iter().filter_map(|row| {
-                let block = self.account_blocks.get(&row.route_key)?;
+                let block = self.account_blocks.get(&row.route_id)?;
                 block
                     .reset_at_ms
                     .is_none()

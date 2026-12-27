@@ -52,7 +52,7 @@ impl SweepEvidence {
         for entry in &self.scoring.excluded {
             if entry.reason == REASON_AFTER_PLANS {
                 self.settings
-                    .insert(entry.route_key.clone(), "/paid_keys".into());
+                    .insert(entry.route_id.legacy_route_key(), "/paid_keys".into());
             }
         }
         if !self
@@ -80,7 +80,7 @@ impl SweepEvidence {
                 )
             })
             .collect();
-        let source = |key| {
+        let source = |key: &str| {
             let (index, cost, covered) = *by_route.get(key)?;
             operator
                 .exclusion_setting(consumer, key, cost, covered)
@@ -90,8 +90,8 @@ impl SweepEvidence {
             if rejected.reason != REASON_EXCLUDED_BY_OPERATOR {
                 continue;
             }
-            let route = rejected.route_key.as_str();
-            let resolved = source(route).or_else(|| {
+            let route = rejected.route_id.legacy_route_key();
+            let resolved = source(&route).or_else(|| {
                 // The scorer also applies per-fact exclusions to descendants.
                 // When only an ancestor was denied, use the last matching denial,
                 // as the scorer does for its ordered list of model prefixes.
@@ -101,7 +101,7 @@ impl SweepEvidence {
                     .max_by_key(|(index, _)| *index)
             });
             let setting = resolved.map_or_else(|| "unknown".into(), |(_, setting)| setting);
-            self.settings.insert(route.to_owned(), setting);
+            self.settings.insert(route, setting);
         }
     }
 }
@@ -328,14 +328,14 @@ pub(super) async fn what_if_with_profile_lookup(
         let minimum_unverified_count = {
             // The count describes candidates that reached the quality check,
             // including candidates whose grade missed the current floor.
-            let blocked = evidence
+            let blocked: Vec<_> = evidence
                 .scoring
                 .excluded
                 .iter()
                 .filter(|rejected| rejected.reason != "below_floor")
-                .map(|rejected| rejected.route_key.as_str())
+                .map(|rejected| rejected.route_id.legacy_route_key())
                 .collect();
-            effort_diagnostics.unverified_models(&blocked)
+            effort_diagnostics.unverified_models(&blocked.iter().map(String::as_str).collect())
         };
         let mut excluded: Vec<_> = evidence
             .scoring
@@ -346,9 +346,10 @@ pub(super) async fn what_if_with_profile_lookup(
                 // variant, and no setting causes or lifts that. Only a rule
                 // that also refuses pins is worth naming instead of it.
                 let named_only = rejected.is_named_only();
+                let route = rejected.route_id.legacy_route_key();
                 let refusal = operator.route_policy_refusal_with_pin_and_setting(
                     &params.consumer,
-                    &rejected.route_key,
+                    &route,
                     pinned_ladder || named_only,
                 );
                 let reason = refusal
@@ -364,13 +365,10 @@ pub(super) async fn what_if_with_profile_lookup(
                 // expose the operator rule independently for clients. When the
                 // prose comes from a settings rule, the setting names that
                 // same rule; other reasons keep the scorer's own setting, if any.
-                let mut entry = json!({"route": rejected.route_key, "reason": reason});
+                let mut entry = json!({"route": route, "reason": reason});
                 if let Some((_, setting)) = refusal {
                     entry["setting"] = json!(setting);
-                } else if let Some(setting) = evidence
-                    .settings
-                    .get(&rejected.route_key)
-                    .filter(|_| !named_only)
+                } else if let Some(setting) = evidence.settings.get(&route).filter(|_| !named_only)
                 {
                     entry["setting"] = json!(setting);
                 }

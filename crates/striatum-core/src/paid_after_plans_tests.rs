@@ -42,7 +42,12 @@ fn pick(
             cap: 1,
             reset_at_ms: 1,
         };
-        concurrency.full_routes.insert(route.into(), vec![account]);
+        concurrency.full_routes.insert(
+            crate::CapacityId::from_legacy_key(route)
+                .unwrap()
+                .to_owned_id(),
+            vec![account],
+        );
     }
     let input = SelectModelRouteInput {
         target_agent: "worker".into(),
@@ -103,7 +108,7 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
     let passed = selected
         .rejected
         .iter()
-        .find(|route| route.route_key == "paid/cheap")
+        .find(|route| route.route_id.legacy_route_key() == "paid/cheap")
         .unwrap();
     assert_eq!(passed.reason, REASON_AFTER_PLANS);
     assert!(
@@ -177,7 +182,7 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
     let paid = refused
         .rejected
         .iter()
-        .find(|row| row.route_key == "paid/cheap");
+        .find(|row| row.route_id.legacy_route_key() == "paid/cheap");
     assert_eq!(paid.unwrap().reason, REASON_AFTER_PLANS);
 }
 

@@ -142,19 +142,20 @@ impl Selection<'_> {
         // those.
         let classifier = self.classifier_order.is_some();
         let ordered = (self.laddered() && !classifier).then(|| {
-            self.consumer_policy
-                .ladder
+            self.ladder
                 .iter()
                 .flatten()
                 .filter(|_| !self.consumer_policy.operator_ladder())
-                .filter_map(|entry| self.ladder_step(entry))
+                .map(|entry| self.ladder_step(entry))
                 .flat_map(|step| step.routes.into_exact())
                 .collect::<HashSet<RouteId>>()
         });
         let free = |model: &str| {
-            self.facts.iter().any(|fact| {
-                fact.route_id().capacity().legacy_capacity_key() == model
-                    && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
+            striatum_core::CapacityId::from_legacy_key(model).is_some_and(|capacity| {
+                self.facts.iter().any(|fact| {
+                    *fact.route_id().capacity() == capacity
+                        && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
+                })
             })
         };
         let waiting: RouteSet = self
@@ -167,9 +168,12 @@ impl Selection<'_> {
                     || ordered.as_ref().is_some_and(|routes| {
                         !routes.contains(&fact.route_id() as &dyn RouteLookup)
                     })
-                    || self
-                        .consumer_policy
-                        .operator_order_names(&fact_route_keys(fact))
+                    || (self.consumer_policy.operator_ladder()
+                        && self
+                            .ladder
+                            .iter()
+                            .flatten()
+                            .any(|entry| entry.target.names_route(fact.route_id())))
                 {
                     return None;
                 }

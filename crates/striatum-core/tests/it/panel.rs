@@ -330,7 +330,12 @@ fn admission_is_shared_not_reimplemented() {
     let singular_rejections: HashMap<_, _> = singular
         .rejected
         .iter()
-        .map(|rejected| (rejected.route_key.as_str(), rejected.reason.as_str()))
+        .map(|rejected| {
+            (
+                rejected.route_id.legacy_route_key(),
+                rejected.reason.as_str(),
+            )
+        })
         .collect();
     assert_eq!(singular_rejections["p/excluded"], "excluded");
     assert_eq!(singular_rejections["p/unavailable"], "not_available");

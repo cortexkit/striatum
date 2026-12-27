@@ -433,7 +433,7 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
         };
         let refusal = select_model_route(input).unwrap_err();
         assert_eq!(refusal.rejected.len(), 1);
-        assert_eq!(refusal.rejected[0].route_key, MODEL);
+        assert_eq!(refusal.rejected[0].route_id.legacy_route_key(), MODEL);
         assert_eq!(refusal.rejected[0].reason, "subscription_reserve");
         let detail: Value =
             serde_json::from_str(refusal.rejected[0].detail.as_deref().unwrap()).unwrap();

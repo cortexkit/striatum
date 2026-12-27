@@ -78,7 +78,7 @@ struct Step {
     /// A pin is taken whatever the demand is.
     pin: bool,
     variant: Option<String>,
-    key: Option<String>,
+    key: Option<select_policy::RouteTarget>,
 }
 
 /// Something else than a confirmed limit keeps a good route closed.
@@ -139,31 +139,30 @@ impl Selection<'_> {
                 .or(self.project_pin)?;
             let parsed = work_model_pin::parse_pin(pin, self.facts)?;
             let id = work_model_pin::route_keys(&parsed, self.facts);
-            let route = id.legacy_route_key();
-            let capacity = id.capacity().legacy_capacity_key();
+            let capacity = id.capacity().to_owned_id();
             self.valid_variant(&parsed.provider, &parsed.model, parsed.variant.as_deref())?;
             return Some(vec![Step {
-                routes: select_policy::routes_matching(self.available, self.facts, &route),
+                routes: select_policy::routes_matching(
+                    self.available,
+                    self.facts,
+                    &select_policy::RouteTarget::Automatic(id.to_owned_id()),
+                ),
                 named: true,
                 pin: true,
                 variant: parsed.variant,
-                key: Some(capacity),
+                key: Some(select_policy::RouteTarget::Capacity(capacity)),
             }]);
         }
         if let Some(order) = &self.classifier_order {
             return Some(
                 order
                     .entries()
-                    .map(|(route, exact)| Step {
-                        routes: if exact {
-                            select_policy::exact_routes_named(self.available, route)
-                        } else {
-                            select_policy::routes_matching(self.available, self.facts, route)
-                        },
+                    .map(|target| Step {
+                        routes: select_policy::routes_matching(self.available, self.facts, target),
                         named: false,
                         pin: false,
                         variant: None,
-                        key: Some(route.to_owned()),
+                        key: Some(target.clone()),
                     })
                     .collect(),
             );
@@ -171,22 +170,20 @@ impl Selection<'_> {
         if self.laddered() {
             let named = self.consumer_policy.operator_ladder();
             return Some(
-                self.consumer_policy
-                    .ladder
+                self.ladder
                     .iter()
                     .flatten()
                     .filter_map(|entry| {
-                        let step = self.ladder_step(entry)?;
-                        if named {
-                            let (provider, model) = step.route_key.split_once('/')?;
-                            self.valid_variant(provider, model, step.variant.as_deref())?;
+                        let step = self.ladder_step(entry);
+                        if let Some(pin) = &entry.pin {
+                            self.valid_variant(&pin.provider, &pin.model, entry.variant())?;
                         }
                         Some(Step {
                             routes: step.routes,
                             named,
                             pin: false,
-                            variant: step.variant,
-                            key: named.then_some(step.route_key),
+                            variant: entry.variant().map(str::to_owned),
+                            key: named.then(|| entry.target.clone()),
                         })
                     })
                     .collect(),
@@ -224,9 +221,9 @@ impl Selection<'_> {
         &self,
         step: &Step,
         classes: &'c account_selection::ClassContext,
-        seen: &mut HashSet<String>,
+        seen: &mut HashSet<RouteId>,
     ) -> Result<Vec<Route<'c>>, OtherReason> {
-        let (named, variant, key) = (step.named, step.variant.as_deref(), step.key.as_deref());
+        let (named, variant, key) = (step.named, step.variant.as_deref(), step.key.as_ref());
         let permitted = self.names_model(named, key);
         let mut allowed = step.routes.clone();
         allowed.retain(|route| {
@@ -247,21 +244,21 @@ impl Selection<'_> {
         let input = self.attempt_input(&allowed, snapshot, named, key);
         let scoring = Scoring::of_input(self, input, named, variant, key);
         let routes = &scoring.routes;
-        let rejected: HashMap<&str, &str> = routes
+        let rejected: HashMap<_, _> = routes
             .rejected()
             .iter()
-            .map(|row| (row.route_key.as_str(), row.reason.as_str()))
+            .map(|row| (row.route_id.as_view(), row.reason.as_str()))
             .collect();
         let mut good = Vec::new();
         for fact in self.facts {
-            let route_key = fact_route_key(fact);
-            if !allowed.contains_exact(fact.route_id())
-                || seen.contains(&route_key)
-                || !(step.pin || routes.could_serve(&route_key, &self.demand))
+            let id = fact.route_id();
+            if !allowed.contains_exact(id)
+                || seen.contains(&id as &dyn RouteLookup)
+                || !(step.pin || routes.could_serve(id, &self.demand))
             {
                 continue;
             }
-            match rejected.get(route_key.as_str()) {
+            match rejected.get(&id) {
                 Some(&("cooldown_active" | "backoff_active")) => return Err(OtherReason),
                 // Not for this job, or closed until a person does something.
                 Some(_) => continue,
@@ -275,7 +272,7 @@ impl Selection<'_> {
             }
             let route = route_for_selection(classes, fact, self.priced_per_token);
             if !route.is_lost() {
-                good.push((route_key, route));
+                good.push((id.to_owned_id(), route));
             }
         }
         if good.len() > 1 {
@@ -284,7 +281,6 @@ impl Selection<'_> {
                 .map(|pick| {
                     std::iter::once(pick.selected.route_id)
                         .chain(pick.following)
-                        .map(|id| id.legacy_route_key())
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();

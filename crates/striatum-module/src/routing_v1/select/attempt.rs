@@ -19,7 +19,7 @@ pub(super) struct Attempt {
     pub usable: RouteSet,
     pub rejections: AvailabilityRejections,
     pub runtime_unavailable: RouteSet,
-    pub account_blocks: HashMap<String, AccountBlock>,
+    pub account_blocks: HashMap<RouteId, AccountBlock>,
     pub subscription_keys: RouteSet,
     pub key_plan_covered: RouteSet,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
@@ -571,7 +571,7 @@ pub(super) fn prepare(
                 }
                 usable.remove_row(route);
                 if let Some(block) = block {
-                    account_blocks.insert(fact_route_key(fact), block);
+                    account_blocks.insert(route.to_owned_id(), block);
                 }
             }
         }
@@ -585,7 +585,7 @@ pub(super) fn prepare(
         let mut account_snapshot = snapshot.clone();
         for fact in &facts {
             let route = fact_route_keys(fact);
-            if let Some(block) = account_blocks.get(&route.id.legacy_route_key()) {
+            if let Some(block) = account_blocks.get(&route.id as &dyn RouteLookup) {
                 let state = account_snapshot
                     .by_capacity
                     .entry(route.id.capacity().to_owned_id())

@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use crate::concurrency_availability::ConcurrencyAvailability;
 use crate::model_facts::{
-    fact_route_key, fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
+    fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
 };
 use crate::model_router::{
     admit_without_demand, all_zero, classify_empty_admission, cost_basis, hold_back_paid,
@@ -209,7 +209,7 @@ impl<'a> RoutePreview<'a> {
             availability_rejections,
             allow_unscored_decisions,
         );
-        let mut rejected: Vec<_> = rejected.into_iter().map(|(_, row)| row).collect();
+        let mut rejected = rejected;
         let mut grades = Vec::new();
         let mut kept = Vec::new();
         for (route, runtime) in admitted {
@@ -226,7 +226,7 @@ impl<'a> RoutePreview<'a> {
                 paid: route_is_paid(&route, covered, input.runtime_snapshot.as_ref()),
                 uncached: route_is_uncached(&input, &route),
                 metered_cost: normalized_metered_cost(&route.fact),
-                full: concurrency.is_full(&route.id().capacity().legacy_capacity_key()),
+                full: concurrency.is_full(route.id().capacity()),
                 grade: grade_index(&mut grades, &route.fact),
                 route,
                 runtime,
@@ -425,9 +425,9 @@ impl<'a> RoutePreview<'a> {
             enforce_concurrency.is_none() || !self.admitted[gate.shortlist[position]].full
         });
         let Some(&winner) = ranking.order.first() else {
-            let full: Vec<String> = candidates
+            let full: Vec<_> = candidates
                 .iter()
-                .map(|candidate| candidate.route.id().legacy_route_key())
+                .map(|candidate| candidate.route.id().clone())
                 .collect();
             let mut error = enforce_concurrency
                 .expect("only a concurrency cap empties a ranked shortlist")
@@ -478,7 +478,7 @@ impl<'a> RoutePreview<'a> {
     /// admit. Keys that no demand can tell apart are held once.
     pub fn alone<'k>(
         &self,
-        keys: impl Iterator<Item = &'k str>,
+        keys: impl Iterator<Item = RouteId<&'k str>>,
         concurrency: &ConcurrencyAvailability,
     ) -> AloneCandidates {
         let admit = |facts: &[ModelFact], available: &crate::RouteSet| {
@@ -500,25 +500,22 @@ impl<'a> RoutePreview<'a> {
         // Routes known to be reachable raise the bar even when they cannot be
         // offered, so they count for every candidate.
         let reachable = admit(&self.input.facts, &crate::RouteSet::default()).top_routable;
-        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_key: HashMap<RouteId<&str>, Vec<usize>> = HashMap::new();
         for (idx, fact) in self.input.facts.iter().enumerate() {
             let route = fact.route_id();
             if route.variant().is_some() {
                 by_key
-                    .entry(route.capacity().legacy_capacity_key())
+                    .entry(RouteId::with_capacity(*route.capacity(), None))
                     .or_default()
                     .push(idx);
             }
-            by_key
-                .entry(route.legacy_route_key())
-                .or_default()
-                .push(idx);
+            by_key.entry(route).or_default().push(idx);
         }
         let mut grades = Vec::new();
         let mut found: Vec<Alone> = Vec::new();
         for key in keys {
             let facts: Vec<ModelFact> = by_key
-                .get(key)
+                .get(&key)
                 .into_iter()
                 .flatten()
                 .map(|&idx| self.input.facts[idx].clone())
@@ -538,7 +535,7 @@ impl<'a> RoutePreview<'a> {
                 .map(|(route, _)| {
                     (
                         grade_index(&mut grades, &route.fact),
-                        concurrency.is_full(&route.id().capacity().legacy_capacity_key()),
+                        concurrency.is_full(route.id().capacity()),
                     )
                 })
                 .collect();
@@ -594,13 +591,13 @@ impl<'a> RoutePreview<'a> {
 
     /// Whether a route would be good enough for this demand, if nothing held it
     /// back.
-    pub fn could_serve(&self, route_key: &str, requirements: &ModelRequirements) -> bool {
+    pub fn could_serve(&self, route: RouteId<&str>, requirements: &ModelRequirements) -> bool {
         self.demand_is_valid(requirements)
             && self
                 .input
                 .facts
                 .iter()
-                .filter(|fact| fact_route_key(fact) == route_key)
+                .filter(|fact| fact.route_id() == route)
                 .any(|fact| {
                     let fits = [self.bars(requirements).fit(fact)];
                     !self.gate(&fits, 0..1).shortlist.is_empty()
@@ -787,7 +784,7 @@ impl<'a> RoutePreview<'a> {
         &self,
         recoveries: &EarliestRecoveries,
         requirements: &ModelRequirements,
-    ) -> Option<(f64, String)> {
+    ) -> Option<(f64, crate::RouteId)> {
         recoveries.0.earliest(|fact, scale| {
             DemandBars::new(requirements, scale, &self.config)
                 .fit(fact)

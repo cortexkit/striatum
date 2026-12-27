@@ -64,16 +64,8 @@ pub(crate) fn capture_with_snapshot(
         if !caps.model_can_cap(provider, model) {
             continue;
         }
-        let capacity = striatum_core::model_facts::make_capacity_key(provider, &fact.model_id);
-        let route = striatum_core::model_facts::make_route_key(
-            provider,
-            &fact.model_id,
-            fact.variant.as_deref(),
-        );
-        if !checked.insert(capacity.clone()) {
-            if let Some(full) = availability.full_routes.get(&capacity).cloned() {
-                availability.full_routes.insert(route, full);
-            }
+        let capacity = *fact.route_id().capacity();
+        if !checked.insert(capacity) {
             continue;
         }
         let accounts = classes.select_eligible_accounts(provider, model, priced);
@@ -112,8 +104,9 @@ pub(crate) fn capture_with_snapshot(
             });
         }
         if full.len() == accounts.len() {
-            availability.full_routes.insert(capacity, full.clone());
-            availability.full_routes.insert(route, full);
+            availability
+                .full_routes
+                .insert(capacity.to_owned_id(), full);
         }
     }
     Ok(availability)
@@ -150,7 +143,7 @@ pub(crate) fn record(
                 .as_deref()
                 .and_then(|detail| serde_json::from_str(detail).ok())
                 .unwrap_or_default();
-            serde_json::json!({"route":route.route_key,"accounts":counts})
+            serde_json::json!({"route":route.route_id.legacy_route_key(),"accounts":counts})
         })
         .collect();
     let detail =

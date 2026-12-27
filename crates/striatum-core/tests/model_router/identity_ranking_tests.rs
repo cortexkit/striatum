@@ -130,7 +130,7 @@ fn identity_ranking_slots_share_efforts_but_not_colliding_capacities() {
             exact(&selected, "p", "team/small", None, "p/team/small");
             let skipped = selected.slot_saturation.unwrap().skipped;
             assert_eq!(skipped.len(), 2);
-            assert_eq!(skipped[1].route_key, "p/team/large");
+            assert_eq!(skipped[1].route_id.legacy_route_key(), "p/team/large");
             assert_eq!(skipped[1].slot, slot);
         }
     }
@@ -139,7 +139,7 @@ fn identity_ranking_slots_share_efforts_but_not_colliding_capacities() {
 fn assert_slot_bytes(selected: &SelectedModelRoute, slot: &ConcurrencySlotState) {
     let skipped = &selected.slot_saturation.as_ref().unwrap().skipped;
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].route_key, "p/team/small");
+    assert_eq!(skipped[0].route_id.legacy_route_key(), "p/team/small");
     assert_eq!(&skipped[0].slot, slot);
 }
 

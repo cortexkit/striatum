@@ -300,16 +300,32 @@ impl PricingMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RejectedRoute {
-    pub route_key: String,
+    pub route_id: crate::RouteId,
     pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// The refused credentials behind a `credential_unentitled` rejection.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub credential_ids: Vec<String>,
+}
+
+impl serde::Serialize for RejectedRoute {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut wire = serializer.serialize_struct(
+            "RejectedRoute",
+            2 + usize::from(self.detail.is_some()) + usize::from(!self.credential_ids.is_empty()),
+        )?;
+        wire.serialize_field("routeKey", &self.route_id.legacy_route_key())?;
+        wire.serialize_field("reason", &self.reason)?;
+        if let Some(detail) = &self.detail {
+            wire.serialize_field("detail", detail)?;
+        }
+        if !self.credential_ids.is_empty() {
+            wire.serialize_field("credentialIds", &self.credential_ids)?;
+        }
+        wire.end()
+    }
 }
 
 impl RejectedRoute {
@@ -563,10 +579,10 @@ pub struct NoRouteError {
     /// Earliest known recovery of a route that otherwise passes this request's
     /// admission and adequacy gates (millisecond epoch).
     pub earliest_reset: Option<f64>,
-    pub earliest_reset_route: Option<String>,
+    pub earliest_reset_route: Option<crate::RouteId>,
     /// Routes that clear the quality gate despite their admission fence, with
     /// the effective wall expiry when the fence is timed.
-    pub adequate_blockers: std::collections::BTreeMap<String, Option<f64>>,
+    pub adequate_blockers: BTreeMap<crate::RouteId, Option<f64>>,
     /// The scale the bars were drawn on, when `quality_at_100` is set and the
     /// refusal came after scoring.
     pub quality_scale: Option<QualityScaleRecord>,
@@ -607,9 +623,9 @@ impl NoRouteError {
                     .iter()
                     .filter_map(|route| {
                         self.adequate_blockers
-                            .get(&route.route_key)
+                            .get(&route.route_id)
                             .map(|reset| AdequateBlocker {
-                                route_key: route.route_key.clone(),
+                                route_key: route.route_id.legacy_route_key(),
                                 reset_at_ms: *reset,
                             })
                     })
@@ -664,11 +680,7 @@ impl NoRouteError {
             .map(|(label, routes)| {
                 let mut details = std::collections::BTreeSet::new();
                 for route in &routes {
-                    let provider = route
-                        .route_key
-                        .split('/')
-                        .next()
-                        .unwrap_or(&route.route_key);
+                    let provider = route.route_id.capacity().provider();
                     let mut detail = provider.to_string();
                     if let Some(raw) = &route.detail {
                         if let Some(until) = raw
@@ -676,7 +688,8 @@ impl NoRouteError {
                             .nth(1)
                             .and_then(|tail| tail.split([',', ')']).next())
                         {
-                            detail = format!("{}, until_ms={until}", route.route_key);
+                            detail =
+                                format!("{}, until_ms={until}", route.route_id.legacy_route_key());
                         }
                     }
                     details.insert(detail);
@@ -710,7 +723,7 @@ impl NoRouteError {
             .rejected
             .iter()
             .filter(|route| plan_is_unread(route))
-            .filter_map(|route| route.route_key.split('/').next())
+            .map(|route| route.route_id.capacity().provider())
             .collect();
         if plans.is_empty() {
             return;
@@ -724,6 +737,7 @@ impl NoRouteError {
 
     fn append_recovery(&self, message: &mut String) {
         if let (Some(until), Some(route)) = (self.earliest_reset, &self.earliest_reset_route) {
+            let route = route.legacy_route_key();
             if self.reason != RouteFailureReason::NoAdequateRoute || !message.ends_with('.') {
                 message.push('.');
             }
@@ -1068,7 +1082,7 @@ pub fn admit_routes_with_score_policy(
                 runtime,
             })
             .collect(),
-        rejected: rejected.into_iter().map(|(_, row)| row).collect(),
+        rejected,
         top_routable,
         quality_scale,
     }
@@ -1078,7 +1092,7 @@ pub fn admit_routes_with_score_policy(
 /// of one task, so a preview of many demands computes it once.
 pub(crate) struct HardAdmission {
     pub admitted: Vec<(ModelRoute, RouteRuntimeState)>,
-    pub rejected: Vec<(crate::RouteId, RejectedRoute)>,
+    pub rejected: Vec<RejectedRoute>,
     pub top_routable: TopRoutableScores,
     pub quality_scale: QualityScale,
 }
@@ -1106,27 +1120,25 @@ pub(crate) fn admit_without_demand(
             continue;
         }
         let route = fact_to_route(fact);
-        let route_key = route.id().legacy_route_key();
         let id = route.id().as_view();
-        let mut reject = |row| rejected.push((id.to_owned_id(), row));
         // Operator withdrawal is a hard wall, before scores or availability:
         // neither a high grade nor an explicit pin can make it routable.
         if fact.decommissioned {
-            reject(RejectedRoute {
+            rejected.push(RejectedRoute {
                 detail: None,
-                route_key,
+                route_id: id.to_owned_id(),
                 reason: "decommissioned".into(),
                 credential_ids: Vec::new(),
             });
             continue;
         }
         if fact.is_deprecated_upstream() {
-            reject(RejectedRoute {
+            rejected.push(RejectedRoute {
                 detail: Some(format!(
                     "{} is marked deprecated upstream; the provider no longer serves it",
-                    route_key
+                    id.legacy_route_key()
                 )),
-                route_key,
+                route_id: id.to_owned_id(),
                 reason: REASON_DEPRECATED_UPSTREAM.to_string(),
                 credential_ids: Vec::new(),
             });
@@ -1142,8 +1154,8 @@ pub(crate) fn admit_without_demand(
                         .map(str::to_owned)
                 })
         {
-            reject(RejectedRoute {
-                route_key,
+            rejected.push(RejectedRoute {
+                route_id: id.to_owned_id(),
                 reason,
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1151,8 +1163,8 @@ pub(crate) fn admit_without_demand(
             continue;
         }
         if unscored_requires_placement(fact, allow_unscored_decisions) {
-            reject(RejectedRoute {
-                route_key,
+            rejected.push(RejectedRoute {
+                route_id: id.to_owned_id(),
                 reason: "unscored_awaiting_placement".to_string(),
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1162,8 +1174,8 @@ pub(crate) fn admit_without_demand(
         // Refuse before the quality bar is computed: a model that can't be
         // picked must not raise the bar for the models that can.
         if fact.named_only && !config.admit_named_only {
-            reject(RejectedRoute {
-                route_key,
+            rejected.push(RejectedRoute {
+                route_id: id.to_owned_id(),
                 reason: REASON_EXCLUDED_BY_OPERATOR.to_string(),
                 detail: Some(NAMED_ONLY_DETAIL.into()),
                 credential_ids: Vec::new(),
@@ -1174,8 +1186,8 @@ pub(crate) fn admit_without_demand(
         // reports the fence as its reason. The fence also filters the caller's
         // available-model set upstream, and "not_available" there would hide why.
         if let Some(source) = exclusion_specs.source_for(id) {
-            reject(RejectedRoute {
-                route_key,
+            rejected.push(RejectedRoute {
+                route_id: id.to_owned_id(),
                 reason: match source {
                     ExclusionSource::Operator => REASON_EXCLUDED_BY_OPERATOR.to_string(),
                     ExclusionSource::Caller => REASON_EXCLUDED.to_string(),
@@ -1196,13 +1208,13 @@ pub(crate) fn admit_without_demand(
         }
         if unavailable {
             let refusal = runtime.credential_refusal.as_ref();
-            reject(RejectedRoute {
+            rejected.push(RejectedRoute {
                 detail: if refusal.is_some() {
                     None
                 } else {
                     availability_reason.map(str::to_owned)
                 },
-                route_key,
+                route_id: id.to_owned_id(),
                 reason: refusal
                     .map_or(REASON_NOT_AVAILABLE, |mark| mark.reason)
                     .to_string(),
@@ -1211,8 +1223,8 @@ pub(crate) fn admit_without_demand(
             continue;
         }
         if let Some(reason) = capability_rejection {
-            reject(RejectedRoute {
-                route_key,
+            rejected.push(RejectedRoute {
+                route_id: id.to_owned_id(),
                 reason: reason.to_string(),
                 detail: None,
                 credential_ids: Vec::new(),
@@ -1226,7 +1238,7 @@ pub(crate) fn admit_without_demand(
     for (_, route) in static_candidates {
         let runtime = merged_runtime_state(route.id().as_view(), runtime_snapshot);
         match wall_rejection(&route, &runtime, now) {
-            Some(wall) => rejected.push((route.id().clone(), wall)),
+            Some(wall) => rejected.push(wall),
             None => admitted.push((route, runtime)),
         }
     }
@@ -1249,7 +1261,7 @@ pub(crate) fn wall_rejection(
     // to the credential's vault listing can lift it, so it is checked first.
     if let Some(mark) = runtime.credential_refusal.as_ref() {
         return Some(RejectedRoute {
-            route_key: route.id().legacy_route_key(),
+            route_id: route.id().clone(),
             reason: mark.reason.to_string(),
             detail: None,
             credential_ids: mark.credential_ids.clone(),
@@ -1261,7 +1273,7 @@ pub(crate) fn wall_rejection(
     // nothing explains why the usage page still shows free capacity.
     if let Some(until) = runtime.cooldown_until.filter(|until| *until > now) {
         return Some(RejectedRoute {
-            route_key: route.id().legacy_route_key(),
+            route_id: route.id().clone(),
             reason: "cooldown_active".to_string(),
             detail: Some(wall_detail(until, now)),
             credential_ids: Vec::new(),
@@ -1270,7 +1282,7 @@ pub(crate) fn wall_rejection(
     let quota_until = latest_deadline(runtime.quota_exhausted_until, runtime.provider_reset_until);
     if let Some(until) = quota_until.filter(|until| *until > now) {
         return Some(RejectedRoute {
-            route_key: route.id().legacy_route_key(),
+            route_id: route.id().clone(),
             reason: "quota_exhausted".to_string(),
             detail: Some(wall_detail(until, now)),
             credential_ids: Vec::new(),
@@ -1280,7 +1292,7 @@ pub(crate) fn wall_rejection(
         .failure_backoff_until
         .is_some_and(|until| until > now)
         .then(|| RejectedRoute {
-            route_key: route.id().legacy_route_key(),
+            route_id: route.id().clone(),
             reason: "backoff_active".to_string(),
             detail: runtime.failure_backoff_reason.clone(),
             credential_ids: Vec::new(),
@@ -1296,7 +1308,7 @@ pub(crate) fn reserve_rejection(
     let covered = subscription_route_covered(route, input.is_subscription_route.as_deref());
     (covered && !subscription_budget_available(runtime, input.target_is_head)).then(|| {
         RejectedRoute {
-            route_key: route.id().legacy_route_key(),
+            route_id: route.id().clone(),
             reason: "subscription_reserve".into(),
             detail: runtime
                 .subscription_pool
@@ -1316,7 +1328,7 @@ pub(crate) fn paid_rejection(
 ) -> Option<RejectedRoute> {
     let covered = subscription_route_covered(route, input.is_subscription_route.as_deref());
     (config.without_paid && route_is_paid(route, covered, input.runtime_snapshot.as_ref()))
-        .then(|| after_plans(route.id().legacy_route_key()))
+        .then(|| after_plans(route.id().clone()))
 }
 
 /// Normalized speed 0..1 over the fixed tie-break range.
@@ -1974,9 +1986,9 @@ pub(crate) fn quality_gate(
 /// needed, because a plan covers it.
 pub const REASON_AFTER_PLANS: &str = "after_plans";
 
-fn after_plans(route_key: String) -> RejectedRoute {
+fn after_plans(route_id: crate::RouteId) -> RejectedRoute {
     RejectedRoute {
-        route_key,
+        route_id,
         reason: REASON_AFTER_PLANS.into(),
         detail: Some("a plan covers this job, and paid use comes after plans".into()),
         credential_ids: Vec::new(),
@@ -2209,7 +2221,7 @@ fn admit_and_price_shortlist(
                 .iter()
                 .filter(|a| !a.adequacy.clears_adequacy_floor())
                 .map(|a| RejectedRoute {
-                    route_key: a.route.id().legacy_route_key(),
+                    route_id: a.route.id().clone(),
                     reason: "below_floor".into(),
                     detail: None,
                     credential_ids: Vec::new(),
@@ -2263,16 +2275,16 @@ fn admit_and_price_shortlist(
         let route = &admissible[idx].route;
         let covered = covered(route);
         let capacity = route.id().capacity();
-        let full = concurrency.is_some_and(|c| c.is_full(&capacity.legacy_capacity_key()))
+        let full = concurrency.is_some_and(|c| c.is_full(capacity))
             || slots.is_some_and(|slots| slots.saturated(capacity).is_some());
         (
             covered && !full,
             route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
         )
     });
-    let held_back: Vec<String> = held_back
+    let held_back: Vec<_> = held_back
         .into_iter()
-        .map(|idx| admissible[idx].route.id().legacy_route_key())
+        .map(|idx| admissible[idx].route.id().clone())
         .collect();
     let QualityGate {
         shortlist,
@@ -2680,19 +2692,11 @@ pub fn evaluate_model_route_with_concurrency(
         .collect();
 
     if let Some(concurrency) = concurrency {
-        let full = |s: &Scored| {
-            concurrency.is_full(
-                &admissible[s.idx]
-                    .route
-                    .id()
-                    .capacity()
-                    .legacy_capacity_key(),
-            )
-        };
-        let removed: Vec<String> = scored
+        let full = |s: &Scored| concurrency.is_full(admissible[s.idx].route.id().capacity());
+        let removed: Vec<_> = scored
             .iter()
             .filter(|s| full(s))
-            .map(|s| admissible[s.idx].route.id().legacy_route_key())
+            .map(|s| admissible[s.idx].route.id().clone())
             .collect();
         let mut refusal = concurrency.refusal(&removed);
         scored.retain(|s| !full(s));
@@ -2777,7 +2781,7 @@ pub fn evaluate_model_route_with_concurrency(
             .map(|route| {
                 format!(
                     "route {} rejected: backoff_active{}",
-                    route.route_key,
+                    route.route_id.legacy_route_key(),
                     route
                         .detail
                         .as_deref()
@@ -2786,10 +2790,10 @@ pub fn evaluate_model_route_with_concurrency(
                 )
             }),
     );
-    let passed_over: Vec<&str> = rejected
+    let passed_over: Vec<_> = rejected
         .iter()
         .filter(|route| route.reason == REASON_AFTER_PLANS)
-        .map(|route| route.route_key.as_str())
+        .map(|route| route.route_id.legacy_route_key())
         .collect();
     if !passed_over.is_empty() {
         explanation.push(format!(
@@ -2800,7 +2804,7 @@ pub fn evaluate_model_route_with_concurrency(
     if let Some(saturation) = &slot_saturation {
         explanation.extend(saturation.explanation_lines());
         rejected.extend(saturation.skipped.iter().map(|skipped| RejectedRoute {
-            route_key: skipped.route_key.clone(),
+            route_id: skipped.route_id.clone(),
             reason: REASON_PROVIDER_SATURATED.to_string(),
             detail: Some(skipped.slot.describe()),
             credential_ids: Vec::new(),
@@ -2890,12 +2894,12 @@ fn excluded_on_purpose(reason: &str) -> bool {
 fn append_below_bar_blockers(
     message: &mut String,
     rejected: &[RejectedRoute],
-    adequate_blockers: &BTreeMap<String, Option<f64>>,
+    adequate_blockers: &BTreeMap<crate::RouteId, Option<f64>>,
 ) {
     let mut adequate = Vec::new();
     let mut other_counts = HashMap::new();
     for route in rejected {
-        if adequate_blockers.contains_key(&route.route_key) {
+        if adequate_blockers.contains_key(&route.route_id) {
             adequate.push(route);
         } else {
             *other_counts.entry(route.reason.as_str()).or_insert(0) += 1;
@@ -2925,7 +2929,7 @@ fn append_below_bar_blockers(
 }
 
 fn adequate_blocker_label(route: &RejectedRoute) -> String {
-    let label = format!("{}: {}", route.route_key, route.reason);
+    let label = format!("{}: {}", route.route_id.legacy_route_key(), route.reason);
     let Some(detail) = &route.detail else {
         return label;
     };
@@ -2962,18 +2966,17 @@ fn adequate_blockers(
     quality_scale: QualityScale,
     rejected: &[RejectedRoute],
     allow_unscored_decisions: bool,
-) -> std::collections::BTreeMap<String, Option<f64>> {
+) -> BTreeMap<crate::RouteId, Option<f64>> {
     let reasons: HashMap<_, _> = rejected
         .iter()
-        .map(|route| (route.route_key.as_str(), route.reason.as_str()))
+        .map(|route| (route.route_id.as_view(), route.reason.as_str()))
         .collect();
     input
         .facts
         .iter()
         .filter_map(|fact| {
             let route = fact.route_id();
-            let route_key = route.legacy_route_key();
-            let reason = reasons.get(route_key.as_str())?;
+            let reason = reasons.get(&route)?;
             if fact.decommissioned
                 || fact.is_deprecated_upstream()
                 || unscored_requires_placement(fact, allow_unscored_decisions)
@@ -2994,7 +2997,7 @@ fn adequate_blockers(
                     .and_then(|snapshot| route_wall_until(snapshot, route))
             })
             .flatten();
-            Some((route_key, reset))
+            Some((route.to_owned_id(), reset))
         })
         .collect()
 }
@@ -3008,9 +3011,9 @@ pub fn earliest_admissible_recovery(
     config: &RoutingConfig,
     operator_group: &[String],
     availability_rejections: &crate::AvailabilityRejections,
-    account_resets: &HashMap<String, f64>,
+    account_resets: &HashMap<crate::RouteId, f64>,
     allow_unscored_decisions: bool,
-) -> (Option<f64>, Option<String>) {
+) -> (Option<f64>, Option<crate::RouteId>) {
     recovery_candidates(
         input,
         config,
@@ -3040,7 +3043,7 @@ impl RecoveryCandidates {
     pub(crate) fn earliest(
         &self,
         clears: impl Fn(&ModelFact, QualityScale) -> bool,
-    ) -> Option<(f64, String)> {
+    ) -> Option<(f64, crate::RouteId)> {
         self.routes
             .iter()
             .filter(|(_, route)| clears(&route.fact, self.quality_scale))
@@ -3049,7 +3052,7 @@ impl RecoveryCandidates {
                     crate::model_identity::compare_legacy_route_keys(a.1.id(), b.1.id())
                 })
             })
-            .map(|(reset, route)| (*reset, route.id().legacy_route_key()))
+            .map(|(reset, route)| (*reset, route.id().clone()))
     }
 }
 
@@ -3058,7 +3061,7 @@ pub fn recovery_candidates(
     config: &RoutingConfig,
     operator_group: &[String],
     availability_rejections: &crate::AvailabilityRejections,
-    account_resets: &HashMap<String, f64>,
+    account_resets: &HashMap<crate::RouteId, f64>,
     allow_unscored_decisions: bool,
 ) -> Option<RecoveryCandidates> {
     let snapshot = input.runtime_snapshot.as_ref()?;
@@ -3078,7 +3081,7 @@ pub fn recovery_candidates(
         let account_reset = (!account_resets.is_empty())
             .then(|| {
                 account_resets
-                    .get(&route.legacy_route_key())
+                    .get(&route as &dyn crate::model_identity::RouteLookup)
                     .copied()
                     .filter(|reset| reset.is_finite() && *reset > snapshot.now)
             })
@@ -4578,14 +4581,14 @@ mod availability_credential_tests {
         let accountless = result
             .rejected
             .iter()
-            .find(|route| route.route_key == "vendor/accountless")
+            .find(|route| route.route_id.legacy_route_key() == "vendor/accountless")
             .unwrap();
         assert_eq!(accountless.reason, "no_eligible_account");
         assert_eq!(accountless.credential_ids, ["credential-a"]);
         let unavailable = result
             .rejected
             .iter()
-            .find(|route| route.route_key == "vendor/unavailable")
+            .find(|route| route.route_id.legacy_route_key() == "vendor/unavailable")
             .unwrap();
         assert_eq!(unavailable.reason, "not_available");
         assert!(unavailable.credential_ids.is_empty());

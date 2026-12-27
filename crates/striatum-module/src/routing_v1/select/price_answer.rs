@@ -126,20 +126,12 @@ pub(super) fn record_rejections(rejected: &mut Vec<RejectedRoute>, unpriceable: 
     }
     // The generic availability filter marks excluded candidates as unavailable.
     // Preserve the specific reason even when an ordered pass omits those rows.
-    let mut rendered: Vec<_> = unpriceable
-        .iter()
-        .map(|(route, refusal)| (route.legacy_route_key(), route, refusal))
-        .collect();
-    rendered.sort_by(|(_, a, _), (_, b, _)| {
-        striatum_core::model_identity::compare_legacy_route_keys(a, b)
-    });
-    rejected.retain(|row| {
-        rendered
-            .binary_search_by(|(key, _, _)| key.cmp(&row.route_key))
-            .is_err()
-    });
-    rejected.extend(rendered.into_iter().map(|(key, _, refused)| RejectedRoute {
-        route_key: key,
+    let mut ordered: Vec<_> = unpriceable.iter().collect();
+    ordered
+        .sort_by(|(a, _), (b, _)| striatum_core::model_identity::compare_legacy_route_keys(a, b));
+    rejected.retain(|row| !unpriceable.contains_key(&row.route_id));
+    rejected.extend(ordered.into_iter().map(|(route, refused)| RejectedRoute {
+        route_id: route.clone(),
         reason: refused.reason().into(),
         detail: None,
         credential_ids: Vec::new(),

@@ -213,8 +213,15 @@ fn a_refusal_judges_blocked_routes_on_the_fixed_scale_and_records_it() {
         )
         .unwrap_err()
     };
-    let adequate =
-        |error: &NoRouteError| error.adequate_blockers.keys().cloned().collect::<Vec<_>>();
+    let adequate = |error: &NoRouteError| {
+        let mut keys = error
+            .adequate_blockers
+            .keys()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
     let today = refuse(None);
     assert_eq!(adequate(&today), ["p/strongest"]);
     assert_eq!(today.quality_scale, None);

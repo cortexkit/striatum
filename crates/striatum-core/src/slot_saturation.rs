@@ -94,11 +94,20 @@ impl ConcurrencySlots {
 }
 
 /// A candidate passed over for this decision because its slot was full.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SkippedSaturatedRoute {
-    pub route_key: String,
+    pub route_id: RouteId,
     pub slot: ConcurrencySlotState,
+}
+
+impl Serialize for SkippedSaturatedRoute {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut wire = serializer.serialize_struct("SkippedSaturatedRoute", 2)?;
+        wire.serialize_field("routeKey", &self.route_id.legacy_route_key())?;
+        wire.serialize_field("slot", &self.slot)?;
+        wire.end()
+    }
 }
 
 /// What slot saturation did to one selection. Absent from a selection that
@@ -123,7 +132,7 @@ impl SlotSaturation {
             .map(|skipped| {
                 format!(
                     "route {} skipped: {}: {}",
-                    skipped.route_key,
+                    skipped.route_id.legacy_route_key(),
                     REASON_PROVIDER_SATURATED,
                     skipped.slot.describe()
                 )
@@ -154,7 +163,7 @@ pub fn pick_unsaturated<'a, S: AsRef<str> + 'a>(
     for (index, route) in ordered.into_iter().enumerate() {
         match slots.saturated(route.capacity()) {
             Some(slot) => skipped.push(SkippedSaturatedRoute {
-                route_key: route.legacy_route_key(),
+                route_id: route.to_owned_id(),
                 slot: slot.clone(),
             }),
             None if index == 0 => return (0, None),
@@ -229,7 +238,10 @@ mod tests {
         assert_eq!(index, 1);
         let saturation = saturation.expect("a skip is recorded");
         assert_eq!(saturation.skipped.len(), 1);
-        assert_eq!(saturation.skipped[0].route_key, "a/m/high");
+        assert_eq!(
+            saturation.skipped[0].route_id.legacy_route_key(),
+            "a/m/high"
+        );
         assert_eq!(saturation.queued_on, None);
         assert_eq!(
             saturation.explanation_lines(),

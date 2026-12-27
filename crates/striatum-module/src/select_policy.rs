@@ -1,11 +1,14 @@
 //! Apply consumer exclusions and select pinned models without quality ranking.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use striatum_core::model_facts::ModelRequirements;
 use striatum_core::model_identity::RouteLookup;
 use striatum_core::model_router::{SelectModelRouteInput, SelectedModelRoute};
-use striatum_core::{AvailabilityRejections, RequestEntry, RouteId, RouteSet, RoutingConfig};
+use striatum_core::{
+    AvailabilityRejections, CapacityId, RequestEntry, RouteId, RouteSet, RoutingConfig,
+};
 
 use striatum_core::model_facts::{fact_route_keys, ModelFact};
 
@@ -165,10 +168,11 @@ pub(crate) fn select_in_order(
     available: &RouteSet,
     policy: &crate::config_policy::ConsumerPolicy,
     facts: &[ModelFact],
+    ladder: &[Option<LadderEntry>],
     mut attempt: impl FnMut(
         &RouteSet,
         Option<&str>,
-        Option<&str>,
+        Option<&RouteTarget>,
     )
         -> Result<SelectedModelRoute, striatum_core::model_router::NoRouteError>,
 ) -> Result<SelectedModelRoute, striatum_core::model_router::NoRouteError> {
@@ -179,30 +183,17 @@ pub(crate) fn select_in_order(
     let mut rejected = Vec::new();
     let mut last = None;
     let mut concurrency_error = None;
-    let mut concurrency_reset: Option<(f64, Option<String>)> = None;
-    let mut earliest_reset: Option<(f64, Option<String>)> = None;
-    for pin in policy.ladder.iter().flatten() {
-        let target = if policy.operator_ladder() {
-            let Some(route) = crate::work_model_pin::parse_pin(pin, facts) else {
-                continue;
-            };
-            Some(route)
-        } else {
-            None
-        };
-        let key = target.as_ref().map_or_else(
-            || pin.clone(),
-            |route| striatum_core::make_capacity_key(&route.provider, &route.model),
-        );
-        let variant = target.as_ref().and_then(|route| route.variant.as_deref());
-        let only = routes_matching(available, facts, &key);
-        match attempt(&only, variant, Some(&key)) {
+    let mut concurrency_reset = None;
+    let mut earliest_reset = None;
+    for entry in ladder.iter().flatten() {
+        let only = routes_matching(available, facts, &entry.target);
+        match attempt(&only, entry.variant(), Some(&entry.target)) {
             Ok(mut selected) => {
                 selected.rejected.retain(|entry| {
                     !rejected
                         .iter()
                         .any(|prior: &striatum_core::model_router::RejectedRoute| {
-                            prior.route_key == entry.route_key
+                            prior.route_id == entry.route_id
                         })
                 });
                 selected.rejected.extend(rejected);
@@ -229,18 +220,11 @@ pub(crate) fn select_in_order(
                         earliest_reset = Some((reset, error.earliest_reset_route.clone()));
                     }
                 }
-                // For an entry `provider/model:high`, the scorer calls a refused route
-                // `provider/model/high`, also where the catalog lists only the model.
-                let named: std::collections::HashSet<String> = routes_named(facts, &key)
-                    .chain(target.as_ref().zip(variant).map(|(route, variant)| {
-                        striatum_core::make_route_key(&route.provider, &route.model, Some(variant))
-                    }))
-                    .collect();
                 rejected.extend(
                     error
                         .rejected
                         .iter()
-                        .filter(|entry| named.contains(&entry.route_key))
+                        .filter(|row| entry.owns_refusal(row.route_id.as_view()))
                         .cloned(),
                 );
                 last = Some(error);
@@ -561,18 +545,21 @@ pub(crate) fn explain_dotted_exclusions(
         if rejection.is_named_only() {
             // A settings rule that refuses even a pin is the stronger cause:
             // naming the model would not help while that rule stands.
-            if let Some(detail) =
-                config.route_policy_refusal_with_pin(consumer, &rejection.route_key, true)
-            {
+            if let Some(detail) = config.route_policy_refusal_with_pin(
+                consumer,
+                &rejection.route_id.legacy_route_key(),
+                true,
+            ) {
                 rejection.detail = Some(detail);
             }
             continue;
         }
         if rejection.reason == "excluded_by_operator" || rejection.reason == "not_available" {
-            if let Some(detail) = config.dotted_rule_refusal(consumer, &rejection.route_key) {
+            let key = rejection.route_id.legacy_route_key();
+            if let Some(detail) = config.dotted_rule_refusal(consumer, &key) {
                 rejection.detail = Some(detail);
             } else if quality_refusal {
-                if let Some(detail) = config.route_policy_refusal(consumer, &rejection.route_key) {
+                if let Some(detail) = config.route_policy_refusal(consumer, &key) {
                     rejection.detail = Some(detail);
                 }
             }
@@ -653,59 +640,242 @@ pub(crate) enum OrderFailure<PinE, ScoreE> {
     Score(ScoreE),
 }
 
-/// Whether `name` stands for a route: its exact key, or its model in any
-/// variant.
-///
-/// The text of a route key alone doesn't tell: `provider/team/small` can be
-/// variant `small` of `team`, or a model of its own that `provider/team` doesn't
-/// name. The capacity key says which.
-pub(crate) fn names_route(name: &str, route_key: &str, capacity_key: &str) -> bool {
-    name == route_key || name == capacity_key
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteTarget {
+    Capacity(CapacityId),
+    Rows(Arc<HashSet<RouteId>>),
+    /// When a difficulty relies on grades, only the route that earned the grade can run.
+    Exact(RouteId),
+    Automatic(RouteId),
+    /// A classifier task's raw entry can also express operator intent.
+    ClassifierOrder {
+        exact: Arc<HashSet<RouteId>>,
+        capacity_only: Arc<HashSet<RouteId>>,
+        operator: bool,
+    },
 }
 
-/// The keys of the routes that `name` stands for, see [`names_route`].
-pub(crate) fn routes_named<'a>(
-    facts: &'a [ModelFact],
-    name: &'a str,
-) -> impl Iterator<Item = String> + 'a {
-    let provider = name.split_once('/').map(|(provider, _)| provider);
-    facts
-        .iter()
-        .filter(move |fact| provider == Some(fact.provider_id.as_str()))
-        .filter_map(move |fact| {
-            let route = fact.route_id();
-            let key = route.legacy_route_key();
-            names_route(name, &key, &route.capacity().legacy_capacity_key()).then_some(key)
-        })
+impl RouteTarget {
+    pub(crate) fn names_route(&self, route: RouteId<&str>) -> bool {
+        match self {
+            Self::Capacity(capacity) => capacity.as_view() == *route.capacity(),
+            Self::Rows(rows) => rows.contains(&route as &dyn RouteLookup),
+            Self::ClassifierOrder {
+                exact,
+                capacity_only,
+                ..
+            } => {
+                let route = &route as &dyn RouteLookup;
+                exact.contains(route) || capacity_only.contains(route)
+            }
+            Self::Exact(exact) => exact.as_view() == route,
+            Self::Automatic(row) => {
+                row.as_view() == route
+                    || (row.variant().is_none() && row.capacity().as_view() == *route.capacity())
+            }
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> Option<CapacityId<&str>> {
+        match self {
+            Self::Capacity(capacity) => Some(capacity.as_view()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn operator_named(&self) -> bool {
+        matches!(self, Self::ClassifierOrder { operator: true, .. })
+    }
 }
 
-/// The routes in `available` that `name` stands for, see [`names_route`].
-pub(crate) fn routes_matching(available: &RouteSet, facts: &[ModelFact], name: &str) -> RouteSet {
-    facts
-        .iter()
-        .map(ModelFact::route_id)
-        .filter(|route| {
-            names_route(
-                name,
-                &route.legacy_route_key(),
-                &route.capacity().legacy_capacity_key(),
-            )
-        })
-        .filter(|route| {
-            available.contains_exact(*route)
-                || (route.variant().is_none() && available.contains_capacity(*route.capacity()))
-        })
-        .collect()
+enum SettingsName<'a> {
+    OperatorCapacity(CapacityId<&'a str>),
+    Raw {
+        value: &'a str,
+        operator_capacity: Option<CapacityId<&'a str>>,
+    },
 }
 
-/// A classifier entry still carries a legacy name. Match only the rendered
-/// exact route when it asks for one, rather than broadening to capacity.
-pub(crate) fn exact_routes_named(available: &RouteSet, name: &str) -> RouteSet {
-    available
+#[derive(Default)]
+struct NameMatches {
+    exact: HashSet<RouteId>,
+    capacity_only: HashSet<RouteId>,
+    has_operator_capacity: bool,
+}
+
+/// A raw settings name may denote both a full model and a different model's
+/// effort. Keep exact matches separate while resolving it: automatic classifier
+/// order suppresses only those, not all the efforts a raw capacity can name.
+fn routes_named(facts: &[ModelFact], name: SettingsName<'_>) -> NameMatches {
+    let operator_name;
+    let (value, operator_capacity, prefer_capacity) = match name {
+        SettingsName::OperatorCapacity(capacity) => {
+            operator_name = capacity.legacy_capacity_key();
+            (operator_name.as_str(), Some(capacity), true)
+        }
+        SettingsName::Raw {
+            value,
+            operator_capacity,
+        } => (value, operator_capacity, false),
+    };
+    let mut matches = NameMatches::default();
+    for route in facts.iter().map(ModelFact::route_id) {
+        if operator_capacity == Some(*route.capacity()) {
+            matches.has_operator_capacity = true;
+            if prefer_capacity {
+                break;
+            }
+        }
+        if route.legacy_route_key() == value {
+            matches.exact.insert(route.to_owned_id());
+        } else if !prefer_capacity && route.capacity().legacy_capacity_key() == value {
+            matches.capacity_only.insert(route.to_owned_id());
+        }
+    }
+    matches
+}
+
+/// Resolve settings before availability narrows the catalog. In particular,
+/// an unavailable whole model must not fall through to a same-spelled effort.
+pub(crate) struct LadderEntry {
+    pub(crate) target: RouteTarget,
+    pub(crate) pin: Option<cortexkit_role_routing::select::RouteRef>,
+    recovery: RouteTarget,
+}
+
+impl LadderEntry {
+    pub(crate) fn resolve(
+        entry: &str,
+        facts: &[ModelFact],
+        operator: bool,
+        classifier: bool,
+    ) -> Option<Self> {
+        let parsed = crate::work_model_pin::parse_pin(entry, facts);
+        if operator && !classifier {
+            let pin = parsed?;
+            let capacity = CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str());
+            let base = RouteId::with_capacity(capacity, None).to_owned_id();
+            let matches = routes_named(facts, SettingsName::OperatorCapacity(capacity));
+            let (target, recovery) = if matches.has_operator_capacity {
+                (
+                    RouteTarget::Capacity(capacity.to_owned_id()),
+                    RouteTarget::Exact(base),
+                )
+            } else {
+                let rows = RouteTarget::Rows(Arc::new(matches.exact));
+                (rows.clone(), rows)
+            };
+            Some(Self {
+                target,
+                pin: Some(pin),
+                recovery,
+            })
+        } else {
+            let operator_capacity = if operator {
+                parsed
+                    .as_ref()
+                    .map(|pin| CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str()))
+            } else {
+                None
+            };
+            let NameMatches {
+                mut exact,
+                capacity_only,
+                has_operator_capacity,
+            } = routes_named(
+                facts,
+                SettingsName::Raw {
+                    value: entry,
+                    operator_capacity,
+                },
+            );
+            // The account-recovery gate used only the parsed pin's base spelling,
+            // not the rest of the efforts a raw ladder entry can select.
+            let recovery = if operator {
+                match operator_capacity {
+                    Some(capacity) if has_operator_capacity => {
+                        RouteTarget::Exact(RouteId::with_capacity(capacity, None).to_owned_id())
+                    }
+                    Some(_) => RouteTarget::Rows(Arc::new(exact.clone())),
+                    None => RouteTarget::Rows(Arc::default()),
+                }
+            } else {
+                RouteTarget::Rows(Arc::new(
+                    if parsed.as_ref().is_some_and(|pin| pin.variant.is_none()) {
+                        exact.clone()
+                    } else {
+                        HashSet::new()
+                    },
+                ))
+            };
+            let target = if classifier {
+                RouteTarget::ClassifierOrder {
+                    exact: Arc::new(exact),
+                    capacity_only: Arc::new(capacity_only),
+                    operator,
+                }
+            } else {
+                exact.extend(capacity_only);
+                RouteTarget::Rows(Arc::new(exact))
+            };
+            Some(Self {
+                target,
+                pin: operator.then_some(parsed).flatten(),
+                recovery,
+            })
+        }
+    }
+
+    pub(crate) fn variant(&self) -> Option<&str> {
+        self.pin.as_ref().and_then(|pin| pin.variant.as_deref())
+    }
+
+    pub(crate) fn owns_refusal(&self, route: RouteId<&str>) -> bool {
+        self.target.names_route(route)
+            || self.pin.as_ref().is_some_and(|pin| {
+                pin.variant.as_deref().is_some_and(|effort| {
+                    route
+                        == RouteId::from_parts(
+                            pin.provider.as_str(),
+                            pin.model.as_str(),
+                            Some(effort),
+                        )
+                })
+            })
+    }
+
+    pub(crate) fn permits_recovery(&self, route: RouteId<&str>) -> bool {
+        self.recovery.names_route(route)
+    }
+}
+
+/// Only an available no-effort row can bring its sibling efforts into the attempt.
+pub(crate) fn routes_matching(
+    available: &RouteSet,
+    facts: &[ModelFact],
+    target: &RouteTarget,
+) -> RouteSet {
+    if let RouteTarget::Exact(route) = target {
+        let mut only = RouteSet::default();
+        if available.contains_exact(route.as_view()) {
+            only.insert_exact(route.as_view());
+        }
+        return only;
+    }
+    let rows = available
         .exact()
-        .filter(|id| id.legacy_route_key() == name)
         .map(RouteId::as_view)
-        .collect()
+        .filter(|&route| target.names_route(route));
+    // Capacity-only inputs do not assert that a base catalog row exists.
+    let bases = available
+        .capacities()
+        .map(|capacity| RouteId::with_capacity(capacity.as_view(), None))
+        .filter(|&base| {
+            !available.contains_exact(base)
+                && target.names_route(base)
+                && facts.iter().any(|fact| fact.route_id() == base)
+        });
+    rows.chain(bases).collect()
 }
 
 /// Request pin, then project pin, then a continuing model, then `mode`.
@@ -1189,15 +1359,28 @@ mod candidate_tests {
         ] {
             let expected: HashSet<String> = routes.iter().map(|key| (*key).to_owned()).collect();
             assert_eq!(
-                routes_matching(&available, &facts, name)
-                    .exact()
-                    .map(RouteId::legacy_route_key)
-                    .collect::<HashSet<_>>(),
+                routes_matching(
+                    &available,
+                    &facts,
+                    &LadderEntry::resolve(name, &facts, false, false)
+                        .unwrap()
+                        .target
+                )
+                .exact()
+                .map(RouteId::legacy_route_key)
+                .collect::<HashSet<_>>(),
                 expected,
                 "{name}"
             );
         }
-        assert!(routes_matching(&available, &facts, "example").is_empty());
+        assert!(routes_matching(
+            &available,
+            &facts,
+            &LadderEntry::resolve("example", &facts, false, false)
+                .unwrap()
+                .target
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1373,3 +1556,7 @@ mod order_unit_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "select_policy/ladder_tests.rs"]
+mod ladder_tests;

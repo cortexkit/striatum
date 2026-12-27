@@ -26,6 +26,10 @@ impl RouteSet {
         if route.variant().is_none() {
             self.insert_capacity(*route.capacity());
         }
+        self.insert_exact(route);
+    }
+
+    pub fn insert_exact(&mut self, route: RouteId<&str>) {
         self.exact.insert(route.to_owned_id());
     }
 
@@ -51,6 +55,10 @@ impl RouteSet {
 
     pub fn exact(&self) -> impl Iterator<Item = &RouteId> {
         self.exact.iter()
+    }
+
+    pub fn capacities(&self) -> impl Iterator<Item = &CapacityId> {
+        self.capacities.iter()
     }
 
     pub fn into_exact(self) -> impl Iterator<Item = RouteId> {

@@ -541,7 +541,7 @@ fn select_panel_admitted(
         admission
             .rejected
             .iter()
-            .filter(|(_, row)| reasons.contains(&row.reason.as_str()))
+            .filter(|row| reasons.contains(&row.reason.as_str()))
             .count()
     };
     let scored = considered_facts.len().saturating_sub(rejected_count(&[
@@ -579,7 +579,8 @@ fn select_panel_admitted(
     };
     let availability_label = input.availability_label.clone();
     let mut availability_causes = Vec::new();
-    for (route, rejected) in admission.rejected {
+    for rejected in admission.rejected {
+        let route = rejected.route_id;
         // Use the same merged route/capacity deadlines as admission. Display text
         // may change independently, and must not become a retry protocol.
         let reset_at_ms = matches!(
@@ -621,7 +622,7 @@ fn select_panel_admitted(
             } else {
                 rejected.detail
             },
-            model: rejected.route_key,
+            model: route.legacy_route_key(),
             reset_at_ms,
         };
         if cause.reason == PanelCauseReason::Unavailable

@@ -41,7 +41,7 @@ fn decommissioned_served_payload_excludes_select_and_canonical_resellers() {
     assert_eq!(facts.len(),2);
     let error = decommissioned_select(facts).expect_err("operator withdrawal must gate both routes");
     for provider in ["vendor", "reseller"] {
-        assert!(error.rejected.iter().any(|r|r.route_key==format!("{provider}/retired") && r.reason=="decommissioned"), "{error:?}");
+        assert!(error.rejected.iter().any(|r|r.route_id.legacy_route_key()==striatum_core::make_capacity_key(provider, "retired") && r.reason=="decommissioned"), "{error:?}");
     }
 }
 

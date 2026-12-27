@@ -49,7 +49,7 @@ pub(super) struct Scoring {
 struct ScoringKey {
     pinned: bool,
     explicit_variant: Option<String>,
-    recovery_key: Option<String>,
+    recovery_key: Option<select_policy::RouteTarget>,
     /// `None` for the selection's own usable routes, which stay the same set
     /// for every demand and are too many to compare each time.
     available: Option<RouteSet>,
@@ -102,7 +102,7 @@ impl Prepared {
         available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Result<SelectedModelRoute, NoRouteError> {
         let scoring = self.scoring(selection, available, pinned, explicit_variant, recovery_key);
         let enforced = selection
@@ -152,13 +152,13 @@ impl Prepared {
         available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Rc<Scoring> {
         let usable = std::ptr::eq(available, selection.usable);
         if let Some((_, scoring)) = self.scorings.borrow().iter().find(|(key, _)| {
             key.pinned == pinned
                 && key.explicit_variant.as_deref() == explicit_variant
-                && key.recovery_key.as_deref() == recovery_key
+                && key.recovery_key.as_ref() == recovery_key
                 && match &key.available {
                     Some(known) => !usable && known == available,
                     None => usable,
@@ -177,7 +177,7 @@ impl Prepared {
             ScoringKey {
                 pinned,
                 explicit_variant: explicit_variant.map(str::to_owned),
-                recovery_key: recovery_key.map(str::to_owned),
+                recovery_key: recovery_key.cloned(),
                 available: (!usable).then(|| available.clone()),
             },
             scoring.clone(),
@@ -201,14 +201,14 @@ impl Prepared {
                     .account_blocks
                     .keys()
                     .filter(|key| {
-                        !select_policy::exact_routes_named(selection.available, key).is_empty()
+                        selection.available.contains_exact(key.as_view())
                             && selection.sources.operator_config.route_allowed(
                                 selection.consumer,
-                                key,
+                                &key.legacy_route_key(),
                                 false,
                             )
                     })
-                    .map(String::as_str),
+                    .map(RouteId::as_view),
                 selection.concurrency,
             )
         });
@@ -224,7 +224,7 @@ impl Scoring {
         available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Self {
         let (input, keep_free_exempt) =
             selection.scoring_input(available, pinned, explicit_variant, recovery_key);
@@ -239,7 +239,7 @@ impl Scoring {
         mut input: striatum_core::SelectModelRouteInput<'static>,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Self {
         let variants =
             selection.catalog_scoring(&mut input, pinned, recovery_key, explicit_variant, false);
@@ -287,7 +287,7 @@ impl Scoring {
         selection: &Selection<'_>,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Option<&EarliestRecoveries> {
         self.recoveries
             .get_or_init(|| {
@@ -440,10 +440,16 @@ impl<'a> TaskQuery<'a> {
                         .ladder
                         .iter()
                         .flatten()
-                        .map(|entry| {
-                            let state = selection.ladder_entry_state(entry, &scoring.routes);
-                            let (model, quality, fixed_eq) = selection
-                                .ladder_entry_quality(entry, prepared, judged_at, fixed_eq);
+                        .zip(selection.ladder)
+                        .map(|(entry, target)| {
+                            let state =
+                                selection.ladder_entry_state(target.as_ref(), &scoring.routes);
+                            let (model, quality, fixed_eq) = selection.ladder_entry_quality(
+                                target.as_ref(),
+                                prepared,
+                                judged_at,
+                                fixed_eq,
+                            );
                             LadderEntry {
                                 value: entry.clone(),
                                 state,
@@ -554,7 +560,7 @@ impl<'a> Selection<'a> {
                 self.effort(fact, false, None)
                     .is_err_and(|reason| reason.can_be_lifted())
                     && self.available.contains_exact(fact.route_id())
-                    && self.ladder_names(&key)
+                    && self.ladder_names(fact.route_id())
                     && self.refused_by(fact, &key).is_none()
                     && (!self.without_paid.get() || self.plan_covers(fact))
             })
@@ -594,31 +600,31 @@ impl<'a> Selection<'a> {
         let routes = &prepared.automatic(self).routes;
         routes.rejected().iter().any(|row| {
             matches!(row.reason.as_str(), "cooldown_active" | "backoff_active")
-                && self.ladder_names(&row.route_key)
+                && self.ladder_names(row.route_id.as_view())
                 && (!self.without_paid.get()
                     || self.facts.iter().any(|fact| {
-                        fact_route_key(fact) == row.route_key && self.plan_covers(fact)
+                        fact.route_id() == row.route_id.as_view() && self.plan_covers(fact)
                     }))
-                && routes.could_serve(&row.route_key, &self.demand)
+                && routes.could_serve(row.route_id.as_view(), &self.demand)
         }) || {
             let paused = prepared.paused.get_or_init(|| {
                 let paused: Vec<_> = self
                     .facts
                     .iter()
                     .filter_map(|fact| {
-                        let key = fact_route_key(fact);
-                        let block = self.account_blocks.get(&key)?;
+                        let route = fact.route_id();
+                        let block = self.account_blocks.get(&route as &dyn RouteLookup)?;
                         let pauses =
                             self.classes?
                                 .pauses_briefly(fact, block, self.priced_per_token);
                         (pauses
                             && self.available.contains_exact(fact.route_id())
-                            && self.ladder_names(&key)
+                            && self.ladder_names(route)
                             && (!self.without_paid.get() || self.plan_covers(fact)))
-                        .then_some(key)
+                        .then_some(route)
                     })
                     .collect();
-                routes.alone(paused.iter().map(String::as_str), self.concurrency)
+                routes.alone(paused.into_iter(), self.concurrency)
             });
             routes.any_alone_serves(paused, &self.demand, false)
         }
@@ -700,10 +706,7 @@ impl<'a> Selection<'a> {
         };
         // Decision models that the task's order doesn't name follow by price.
         let ordered = match &self.classifier_order {
-            Some(order) => order.named(
-                &decided.selected.route_id.legacy_route_key(),
-                &decided.selected.route_id.capacity().legacy_capacity_key(),
-            ),
+            Some(order) => order.named(decided.selected.route_id.as_view()),
             None => self.laddered(),
         };
         let why = if decided.basis != Basis::Automatic || ordered {
@@ -734,13 +737,13 @@ impl<'a> Selection<'a> {
         let scoring = preview.automatic(self);
         let below_bar = self.attempt_config(false, None).allow_best_effort;
         if self.laddered() {
-            return self.consumer_policy.ladder.iter().flatten().any(|entry| {
+            return self.ladder.iter().flatten().any(|entry| {
                 matches!(
-                    self.ladder_entry_state(entry, &scoring.routes),
+                    self.ladder_entry_state(Some(entry), &scoring.routes),
                     Readiness::OutOfQuota { .. }
                 ) && (below_bar
                     || self
-                        .ladder_entry_quality(entry, preview, Some(self.demand), None)
+                        .ladder_entry_quality(Some(entry), preview, Some(self.demand), None)
                         .1
                         .and_then(|(_, fit)| fit)
                         .is_some_and(|fit| fit.iq && fit.eq))
@@ -829,24 +832,23 @@ impl<'a> Selection<'a> {
         explicit: Option<&str>,
     ) -> Vec<(SelectedModelRoute, Option<String>)> {
         let policy = self.consumer_policy;
-        policy
-            .ladder
+        self.ladder
             .iter()
             .flatten()
-            .filter_map(|entry| self.ladder_step(entry))
+            .map(|entry| self.ladder_step(entry))
             .skip_while(|step| {
                 !(step.routes.contains_exact(selected.route_id.as_view())
-                    && step.variant.as_deref() == explicit)
+                    && step.entry.variant() == explicit)
             })
             .skip(1)
             .filter_map(|step| {
-                let variant = step.variant.as_deref();
+                let variant = step.entry.variant();
                 let next = self
-                    .score_ladder(&step.routes, policy, variant, Some(&step.route_key))
+                    .score_ladder(&step.routes, policy, variant, Some(&step.entry.target))
                     .ok()?;
                 self.check_ladder_variant(&next, variant).ok()?;
                 self.account_check(&next).ok()?;
-                Some((next, step.variant))
+                Some((next, variant.map(str::to_owned)))
             })
             .collect()
     }
@@ -860,23 +862,16 @@ impl<'a> Selection<'a> {
     ) -> impl Iterator<Item = SelectedModelRoute> + 's {
         order
             .entries()
-            .skip_while(|(route, exact)| {
-                !(selected.route_id.legacy_route_key() == *route
-                    || (!exact && selected.route_id.capacity().legacy_capacity_key() == *route))
-            })
+            .skip_while(|target| !target.names_route(selected.route_id.as_view()))
             .skip(1)
-            .filter_map(|(route, exact)| self.score_decision_models(self.usable, route, exact).ok())
+            .filter_map(|target| self.score_decision_models(self.usable, target).ok())
             .filter(|next| self.account_check(next).is_ok())
     }
 
     /// Whether the task could use this decision model by itself or by its order.
-    fn allows_decision_model(
-        &self,
-        decisions: &DecisionModels<'_>,
-        fact: &ModelFact,
-        route_key: &str,
-    ) -> bool {
-        (decisions.usable)(fact) && (!fact.named_only || self.names_model(false, Some(route_key)))
+    fn allows_decision_model(&self, decisions: &DecisionModels<'_>, fact: &ModelFact) -> bool {
+        (decisions.usable)(fact)
+            && (!fact.named_only || decisions.routes.operator_names_exact(fact.route_id()))
     }
 
     /// The counterpart of [`Self::allowed_route_out_of_quota`] for the models
@@ -888,10 +883,8 @@ impl<'a> Selection<'a> {
         let scoring = decisions.prepared.automatic(self);
         self.facts.iter().any(|fact| {
             let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            let legacy_capacity = route.id.capacity().legacy_capacity_key();
-            order.tries(&legacy_route, &legacy_capacity)
-                && self.allows_decision_model(decisions, fact, &legacy_route)
+            order.tries(route.id)
+                && self.allows_decision_model(decisions, fact)
                 && matches!(
                     self.readiness(fact, &scoring.routes),
                     Readiness::OutOfQuota { .. }
@@ -921,15 +914,14 @@ impl<'a> Selection<'a> {
             .filter_map(|fact| {
                 let route = fact.route_id();
                 let route_key = route.legacy_route_key();
-                let capacity_key = route.capacity().legacy_capacity_key();
                 let reach = match &pin {
                     // A grade never keeps the one fixed model from the task.
                     Some(pin) => (pin.provider == fact.provider_id && pin.model == fact.model_id)
                         .then_some(100),
                     None => decisions
                         .routes
-                        .reach(&route_key, &capacity_key)
-                        .filter(|_| self.allows_decision_model(decisions, fact, &route_key)),
+                        .reach(route)
+                        .filter(|_| self.allows_decision_model(decisions, fact)),
                 }?;
                 let price = credentials.as_ref().and_then(|credentials| {
                     crate::routing_v1::classifier::input_price(credentials, fact)
@@ -960,14 +952,18 @@ impl<'a> Selection<'a> {
 
     /// Whether a ladder entry can run at all right now, at any demand. Needs a
     /// selection whose demand is zero.
-    fn ladder_entry_state(&self, entry: &str, routes: &RoutePreview<'_>) -> Readiness {
+    fn ladder_entry_state(
+        &self,
+        entry: Option<&select_policy::LadderEntry>,
+        routes: &RoutePreview<'_>,
+    ) -> Readiness {
         let policy = self.consumer_policy;
-        let Some(step) = self.ladder_step(entry) else {
+        let Some(entry) = entry else {
             return Readiness::Unavailable("unknown_model".into());
         };
-        let variant = step.variant.as_deref();
-        if let Ok(selected) =
-            self.score_ladder(&step.routes, policy, variant, Some(&step.route_key))
+        let step = self.ladder_step(entry);
+        let variant = entry.variant();
+        if let Ok(selected) = self.score_ladder(&step.routes, policy, variant, Some(&entry.target))
         {
             if self.check_ladder_variant(&selected, variant).is_err() {
                 return Readiness::Unavailable("invalid_variant".into());
@@ -982,11 +978,7 @@ impl<'a> Selection<'a> {
         let mut states = self
             .facts
             .iter()
-            .filter(|fact| {
-                let route = fact_route_keys(fact);
-                route.id.legacy_route_key() == step.route_key
-                    || route.id.capacity().legacy_capacity_key() == step.route_key
-            })
+            .filter(|fact| entry.target.names_route(fact.route_id()))
             .map(|fact| {
                 let route = fact_route_key(fact);
                 // Only a ladder from the settings names its models. One that a
@@ -1021,7 +1013,7 @@ impl<'a> Selection<'a> {
     /// whether the entry is good enough.
     fn ladder_entry_quality(
         &self,
-        entry: &str,
+        entry: Option<&select_policy::LadderEntry>,
         prepared: &Prepared,
         demand: Option<ModelRequirements>,
         fixed_eq: Option<(f64, Option<f64>)>,
@@ -1030,27 +1022,24 @@ impl<'a> Selection<'a> {
         Option<(Reach, Option<Fit>)>,
         Option<(FixedEqReach, RouteBilling)>,
     ) {
-        let Some(step) = self.ladder_step(entry) else {
+        let Some(entry) = entry else {
             return (None, None, None);
         };
+        let step = self.ladder_step(entry);
         // The same choice as in [`Selection::score_ladder`].
         let scoring = if self.consumer_policy.operator_ladder() {
             prepared.scoring(
                 self,
                 &step.routes,
                 true,
-                step.variant.as_deref(),
-                Some(&step.route_key),
+                entry.variant(),
+                Some(&entry.target),
             )
         } else {
             prepared.scoring(self, &step.routes, false, None, None)
         };
         let routes = &scoring.routes;
-        let named = |fact: &&ModelFact| {
-            let route = fact_route_keys(fact);
-            route.id.legacy_route_key() == step.route_key
-                || route.id.capacity().legacy_capacity_key() == step.route_key
-        };
+        let named = |fact: &&ModelFact| entry.target.names_route(fact.route_id());
         let quality = routes
             .facts()
             .iter()
@@ -1061,12 +1050,9 @@ impl<'a> Selection<'a> {
         let fact = self.facts.iter().find(named);
         let model = fact.map(|fact| fact.route_id().capacity().legacy_capacity_key());
         let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
             routes
                 .fixed_eq_reaches(eq, iq, |id| {
-                    let key = id.legacy_route_key();
-                    key == step.route_key || key == legacy_route
+                    entry.permits_recovery(id.as_view()) || id.as_view() == fact.route_id()
                 })
                 .map(|(_, reach)| (reach, self.billing(fact, routes)))
                 .max_by_key(|(reach, _)| reach.iq)
@@ -1078,8 +1064,6 @@ impl<'a> Selection<'a> {
     /// say about using it.
     fn readiness(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> Readiness {
         let route = fact_route_keys(fact);
-        let legacy_route = route.id.legacy_route_key();
-        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         if fact.decommissioned {
             return Readiness::Unavailable("decommissioned".into());
         }
@@ -1100,7 +1084,7 @@ impl<'a> Selection<'a> {
                 reason.to_owned()
             });
         }
-        if let Some(block) = self.account_blocks.get(&legacy_route) {
+        if let Some(block) = self.account_blocks.get(&route.id as &dyn RouteLookup) {
             return if block.out_of_quota() {
                 Readiness::OutOfQuota {
                     until_ms: block.reset_at_ms.and_then(|at| u64::try_from(at).ok()),
@@ -1126,7 +1110,8 @@ impl<'a> Selection<'a> {
             }
             Some(block) => Readiness::Unavailable(block.reason),
             None if self.usable.contains_exact(route.id) => {
-                if self.use_concurrency_at_start() && self.concurrency.is_full(&legacy_capacity) {
+                if self.use_concurrency_at_start() && self.concurrency.is_full(route.id.capacity())
+                {
                     Readiness::Unavailable("concurrency_full".into())
                 } else {
                     Readiness::Ready

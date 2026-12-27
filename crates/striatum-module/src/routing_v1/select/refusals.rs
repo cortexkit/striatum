@@ -184,7 +184,7 @@ pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
         .map(|reset| reset as u64);
     if no_route.reason != RouteFailureReason::ConcurrencyFull
         && no_route.rejected.iter().any(|route| {
-            Some(&route.route_key) == no_route.earliest_reset_route.as_ref()
+            Some(&route.route_id) == no_route.earliest_reset_route.as_ref()
                 && is_quota_blocker(&route.reason)
         })
     {

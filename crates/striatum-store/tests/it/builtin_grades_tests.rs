@@ -204,7 +204,8 @@ fn catalog_grade_admits_only_the_regraded_former_seed_after_upgrade() {
         picked
             .rejected
             .iter()
-            .any(|r| r.route_key == UNGRADED && r.reason == "unscored_awaiting_placement"),
+            .any(|r| r.route_id.legacy_route_key() == UNGRADED
+                && r.reason == "unscored_awaiting_placement"),
         "the catalog row without a human grade must not be admitted"
     );
     assert_eq!(ungraded.score_provenance, ScoreProvenance::Unscored);

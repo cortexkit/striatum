@@ -88,7 +88,7 @@ fn snapshot_recovery_lifts_a_synthetic_pins_unresolved_wall_only_in_its_copy() {
             &HashMap::new(),
             false,
         ),
-        (Some(5_000.0), Some("p/team/small".into()))
+        (Some(5_000.0), Some(synthetic.route_id().to_owned_id()))
     );
     assert_eq!(attempt.runtime_snapshot.as_ref().unwrap(), &snapshot);
     assert!(snapshot.by_route.is_empty());
@@ -515,7 +515,7 @@ fn a_plan_nobody_can_read_is_refused_with_the_missing_reading() {
         let row = error
             .rejected
             .iter()
-            .find(|row| row.route_key == "acme/claude-opus")
+            .find(|row| row.route_id.legacy_route_key() == "acme/claude-opus")
             .unwrap();
         assert_eq!(row.reason, "subscription_reserve");
         serde_json::from_str(row.detail.as_deref().unwrap()).unwrap()

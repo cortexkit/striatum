@@ -3174,7 +3174,8 @@ mod tests {
         assert!(selected
             .rejected
             .iter()
-            .any(|r| r.route_key == "xai/grok-4.7" && r.reason == "quota_exhausted"));
+            .any(|r| r.route_id.legacy_route_key() == "xai/grok-4.7"
+                && r.reason == "quota_exhausted"));
         let pricing = selected.score.objective.subscription_pricing.unwrap();
         // Neither provider has a measured or operator value, so both use M = 1.
         // Sol wins with unmeasured value; saved resets remain unused.
@@ -3186,7 +3187,7 @@ mod tests {
         assert!(!selected
             .rejected
             .iter()
-            .any(|r| r.route_key == "anthropic/claude-opus-5-5"));
+            .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus-5-5"));
 
         // The five Claude accounts contribute 60 + 60 + 70 + 0 + 5
         // points after their per-account margin, but still lose on price.

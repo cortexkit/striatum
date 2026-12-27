@@ -1079,7 +1079,7 @@ pub(super) fn decision_input_for(
                         "message": failure.refusal_message(),
                         "bestRejected": failure.best_rejected.as_ref(),
                         "earliestReset": failure.earliest_reset,
-                        "earliestResetRoute": failure.earliest_reset_route,
+                        "earliestResetRoute": failure.earliest_reset_route.as_ref().map(striatum_core::RouteId::legacy_route_key),
                         "blockingCauses": failure.blocking_causes(),
                         "policySources": policy_sources,
                         "workload": serde_json::Value::Null,

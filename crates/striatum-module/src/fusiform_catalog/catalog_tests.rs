@@ -761,7 +761,8 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
             assert!(admission
                 .rejected
                 .iter()
-                .any(|row| row.route_key == restricted && row.reason == "not_available"));
+                .any(|row| row.route_id.legacy_route_key() == restricted
+                    && row.reason == "not_available"));
         }
         cache.refresh_serving_methods(
             &crate::account_quota::AccountQuotaState::default(),
