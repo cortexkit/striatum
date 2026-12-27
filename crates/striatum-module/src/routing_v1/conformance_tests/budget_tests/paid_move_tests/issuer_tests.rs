@@ -197,6 +197,53 @@ async fn replacement_confirmed_during_settings_change_neither_reasks_nor_withdra
 }
 
 #[tokio::test]
+async fn only_a_confirmed_withdrawal_lets_new_settings_ask_another_owner() {
+    for withdrawal in [Some(false), None, Some(true)] {
+        let (subject, _) = setup(true, true).await;
+        let runner = opted_in(&subject, true).await;
+        let (respond, in_flight) = tokio::sync::oneshot::channel();
+        let (retire, retiring) = tokio::sync::oneshot::channel();
+        let (a, modules) = tracker_as(
+            &subject,
+            BUDGET_MODULE,
+            vec![Reply::Wait(in_flight), Reply::Wait(retiring)],
+        )
+        .await;
+        let (b, replacement) = tracker_as(&subject, REPLACEMENT, vec![Reply::Now(allow())]).await;
+        let budget = tracked(&subject);
+        budget.observe_catalog(&modules, Some(true), &a.consumer);
+        let id = "fixture-withdrawing-settings";
+        let params = request(id);
+        let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+            a.received.notified().await;
+            subject.harness().replace_settings(|settings| {
+                settings["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens": 4000});
+            });
+            respond.send(card()).unwrap();
+            a.received.notified().await;
+            assert_eq!(calls(&a)[1]["method"], "budget.withdraw");
+            budget.observe_catalog(&replacement, Some(true), &b.consumer);
+            if let Some(withdrawn) = withdrawal {
+                retire.send(json!({"withdrawn":withdrawn})).unwrap();
+            } else {
+                drop(retire);
+            }
+        });
+        if withdrawal == Some(true) {
+            assert_eq!(answer.0, FrameType::Response, "{answer:?}");
+            assert_eq!(answer.1["result"]["budget_hold"]["owner"], REPLACEMENT);
+            assert_eq!(calls(&b).len(), 1);
+        } else {
+            assert!(calls(&b).is_empty(), "{withdrawal:?}: {:?}", calls(&b));
+            assert_wait(answer);
+            assert_wait(runner.call("route.account_for", &params).await);
+            assert!(calls(&b).is_empty());
+            no_admission(&subject, id);
+        }
+    }
+}
+
+#[tokio::test]
 async fn cached_card_replay_after_restart_does_not_ask_for_spending_or_cleanup() {
     let (subject, _) = setup(true, false).await;
     let runner = opted_in(&subject, true).await;

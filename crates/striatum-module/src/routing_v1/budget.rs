@@ -2519,6 +2519,51 @@ impl Budget {
             // and that attempt starts under the new settings.
             if let Some(settings) = has_answer.then(replaced_settings).flatten() {
                 // An open card asks about a login that the old settings chose.
+                // A missing withdrawal reply or an answer that won the race
+                // leaves the original owner responsible for that question.
+                if let Some(owner) = pending_owner.as_deref() {
+                    let disputed = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .disputes
+                        .contains(&(original.0.clone(), request.request_id.clone()), owner);
+                    let withdrawn = !disputed
+                        && self
+                            .1
+                            .withdraw(owner, request.request_id.clone(), card_expires_at_ms)
+                            .await
+                            .is_some_and(|reply| reply.withdrawn);
+                    if !withdrawn {
+                        self.0.lock().unwrap().remember_standing(
+                            original,
+                            Standing {
+                                proposal,
+                                request,
+                                owner: owner.to_owned(),
+                                limit_resets_at_ms: limit.limit.resets_at_ms,
+                                unpriced,
+                                estimate,
+                                recovery: recovering,
+                            },
+                        );
+                        let error = if self
+                            .1
+                            .endpoint()
+                            .is_ok_and(|current| current.module() != owner)
+                        {
+                            spending_owner_changed(caller.spend_check_wait)
+                        } else {
+                            refusal(&limit, caller)
+                        };
+                        return Attempt::Answered(R::refused(error));
+                    }
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .pending_cards
+                        .remove(&original, &request.request_id);
+                }
                 self.withdraw_question(&original).await;
                 return Attempt::SettingsChanged {
                     settings,
