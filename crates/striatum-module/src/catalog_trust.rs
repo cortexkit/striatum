@@ -582,7 +582,6 @@ pub(crate) async fn check(
     method: &str,
     params: &Value,
     credentials: &SharedBrocaCredentials,
-    reads_causes: bool,
 ) -> Result<(), Refusal> {
     if !guards(method, params) {
         return Ok(());
@@ -592,9 +591,6 @@ pub(crate) async fn check(
         let mut reply = refusal(refused, method, params);
         if crate::routing_v1::early_cause_allowed(method, params) {
             causes::attach_to_fields(&mut reply.detail, refused.typed_causes().as_ref());
-            if method == ops::ROUTE_ACCOUNT_FOR {
-                causes::limit_account_detail(&mut reply.detail, reads_causes);
-            }
         }
         reply
     })

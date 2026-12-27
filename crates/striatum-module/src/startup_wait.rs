@@ -327,7 +327,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 () = wait_for_hold_deadline(deadline) => {
                     let (_, frame) =
                         self.held.pop_front().expect("only a held request has a deadline");
-                    refuse_unready_request(self.writer, frame, &self.waiting_for, &self.routes).await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 }
                 output = &mut work => return Ok(Event::Done(output)),
                 (reader, frame) = &mut self.next => {
@@ -386,8 +386,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
             }
             FrameType::Request if self.routes.is_bound(header.channel, header.epoch) => {
                 if self.held.len() == STARTUP_HOLD_LIMIT {
-                    refuse_unready_request(self.writer, frame, &self.waiting_for, &self.routes)
-                        .await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 } else {
                     self.held
                         .push_back((Instant::now() + STARTUP_HOLD_TIME, frame));
@@ -416,7 +415,6 @@ async fn refuse_unready_request(
     writer: &mpsc::Sender<Frame>,
     frame: Frame,
     waiting_for: &WaitingFor,
-    routes: &BoundRoutes,
 ) -> Result<(), ModuleError> {
     let trouble = waiting_for.trouble();
     let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
@@ -485,14 +483,6 @@ async fn refuse_unready_request(
             body.detail,
             waiting_for.typed_causes(trouble.as_ref()).as_ref(),
         );
-        if method == crate::account_selection::ACCOUNT_FOR_OP {
-            if let Some(detail) = body.detail.as_mut().and_then(Value::as_object_mut) {
-                let reads_causes = routes
-                    .get(header.channel, header.epoch)
-                    .is_some_and(|binding| binding.reads_causes);
-                causes::limit_account_detail(detail, reads_causes);
-            }
-        }
     }
     send_route_error_body(
         writer,

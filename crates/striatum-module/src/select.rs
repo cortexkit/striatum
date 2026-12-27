@@ -610,9 +610,7 @@ pub(super) async fn handle_legacy_request(
                 detail,
             } = reply
             {
-                let mut refusal =
-                    routing_v1::accounts::caller_bearing_refusal(&code, message, detail);
-                causes::limit_account_detail(&mut refusal.detail, caller.reads_causes);
+                let refusal = routing_v1::accounts::caller_bearing_refusal(&code, message, detail);
                 return send_route_error_body(
                     writer,
                     ver,

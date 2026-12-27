@@ -509,7 +509,7 @@ pub(crate) async fn serve_request(
     let mut operation = String::new();
     let mut call_params = Value::Null;
     let mut call_stages = striatum_store::StoreStageTiming::default();
-    let mut reply = match request {
+    let reply = match request {
         Ok(mut request) => {
             let method = match request.get_mut("method").map(Value::take) {
                 Some(Value::String(method)) => method,
@@ -596,11 +596,6 @@ pub(crate) async fn serve_request(
             format!("the request body is not JSON: {error}"),
         )),
     };
-    if let Err(ref mut refusal) = reply {
-        if operation == ops::ROUTE_ACCOUNT_FOR {
-            crate::causes::limit_account_detail(&mut refusal.detail, caller.reads_causes);
-        }
-    }
     let panel_counts = if operation == ops::ROUTE_SELECT_PANEL {
         let answer = reply.as_ref().ok();
         (

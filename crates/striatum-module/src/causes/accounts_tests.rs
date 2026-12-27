@@ -22,7 +22,7 @@ async fn account(runner: &Route, request: &Value, frame: FrameType) -> Value {
 // Old Voice and Media versions copy each detail value into a length-limited
 // failure report. Check the actual account reply, not just the array helper.
 #[tokio::test]
-async fn long_account_advice_respects_the_reader_on_each_binding() {
+async fn long_account_advice_is_complete_even_without_opt_in() {
     let _clock = crate::InjectedClock::set(NOW);
     // Both reasons name the provider. Adding one letter takes the compact
     // array from 255 to 257 bytes without exceeding the provider name limit.
@@ -69,15 +69,11 @@ async fn long_account_advice_respects_the_reader_on_each_binding() {
             {"code":"credit_exhausted","group":"limit","values":values}]);
         assert_eq!(expected.to_string().len(), size);
         for (binding, route) in [("new", &reader), ("old", &legacy)] {
-            let mut answer = account(route, &params, FrameType::Error).await;
+            let answer = account(route, &params, FrameType::Error).await;
             assert_eq!(answer["code"], "account_pool_exhausted", "{answer}");
             assert_eq!(answer["detail"]["reset_at_ms"], NOW + 3_600_000);
             println!("account-length {size} {binding} {answer}");
-            let added = answer["detail"].as_object_mut().unwrap().remove("causes");
-            assert_eq!(
-                added.as_ref(),
-                (binding == "new" || size <= 256).then_some(&expected)
-            );
+            assert_eq!(answer["detail"]["causes"], expected, "{binding} {size}");
         }
     }
 }

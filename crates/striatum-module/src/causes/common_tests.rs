@@ -104,10 +104,10 @@ fn common_entries_have_canonical_bytes_and_allowed_values() {
 }
 
 #[test]
-fn account_legacy_limit_counts_whole_compact_utf8_array() {
+fn account_detail_keeps_whole_multibyte_reason_lists() {
     let cause =
         |text| Cause::new("fixture_wait", Group::WAIT).with_value("label", Value::quote(text));
-    for (total, suffix, survived) in [(256, "", true), (257, "x", false)] {
+    for (total, suffix) in [(256, ""), (257, "x")] {
         let causes = merge(
             [
                 cause(format!("{}{suffix}", "é".repeat(55))),
@@ -122,12 +122,8 @@ fn account_legacy_limit_counts_whole_compact_utf8_array() {
         let compact = serde_json::to_string(&array).unwrap();
         assert_eq!(compact.len(), total);
         assert!(compact.chars().count() < 256);
-        for (opted_in, keep) in [(false, survived), (true, true)] {
-            let mut projected = detail.clone();
-            crate::causes::limit_account_detail(&mut projected, opted_in);
-            assert_eq!(projected.remove("causes"), keep.then(|| array.clone()));
-            assert_eq!(projected["retry_after_ms"], json!(17));
-        }
+        assert_eq!(array, json!(causes));
+        assert_eq!(detail["retry_after_ms"], json!(17));
     }
 }
 
