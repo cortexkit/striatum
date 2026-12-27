@@ -139,8 +139,8 @@ impl State {
             other != admission
                 && other.0 == admission.0
                 && prior.owner == owner
-                && prior.request.request_id == request.request_id
-                && prior.request.credential_id != request.credential_id
+                && prior.terms.request.request_id == request.request_id
+                && prior.terms.request.credential_id != request.credential_id
         };
         reply.approval.is_some()
             || reply.card_expires_at_ms.is_some()

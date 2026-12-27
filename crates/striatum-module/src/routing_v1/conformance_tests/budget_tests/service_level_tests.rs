@@ -117,6 +117,7 @@ async fn synthetic_admit(
                 surface: Surface::RoutingV1,
                 selection: None,
                 on_pin: false,
+                continuation_question: None,
                 original: (caller.principal.clone(), tier.to_owned()),
                 caller: &caller,
                 card: None,

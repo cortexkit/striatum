@@ -216,7 +216,7 @@ impl State {
             .placements
             .extend(questions.map(|(admission, asked)| {
                 (
-                    (admission.0.clone(), asked.request.request_id.clone()),
+                    (admission.0.clone(), asked.terms.request.request_id.clone()),
                     asked.owner.clone(),
                 )
             }));
