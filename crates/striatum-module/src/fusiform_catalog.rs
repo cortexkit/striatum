@@ -29,7 +29,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use striatum_core::time_windows::{active_multiplier, decode_time_windows, TimeWindowSchedule};
-use striatum_core::{BillingPlane, BillingRate, RouteStateStore as _};
+use striatum_core::{make_capacity_key, BillingPlane, BillingRate, RouteStateStore as _};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, SqliteRouteStateStore};
 
 use crate::shared::Shared;
@@ -566,7 +566,7 @@ impl CatalogSnapshot {
         let seconds = request.requirements.duration_ms? as f64 / 1000.0;
         let price = self
             .audio_input_prices
-            .get(&format!("{provider}/{model}"))?;
+            .get(&make_capacity_key(provider, model))?;
         // Transcript length belongs to the speech, not the model. Output-token
         // prices therefore do not enter the transcription ranking estimate.
         let cost = if let Some((amount, per)) = price.per_second {
@@ -802,7 +802,7 @@ fn base_rates_after(
 ) -> Shared<BTreeMap<String, Arc<ModelRates>>> {
     let mut base = snapshot.rates.clone();
     for (provider_id, model_id) in &snapshot.retained {
-        let served_key = format!("{provider_id}/{model_id}");
+        let served_key = make_capacity_key(provider_id, model_id);
         if let Some(rates) = prior.get(&served_key) {
             base.insert(served_key, Arc::clone(rates));
         }
@@ -1793,14 +1793,14 @@ pub(crate) fn apply_mapped_catalog(
             .catalog_targets(&facts);
         striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
         for fact in facts {
-            let route = format!("{}/{}", fact.provider_id, fact.model_id);
+            let route = make_capacity_key(&fact.provider_id, &fact.model_id);
             let catalog_key = striatum_core::score_alias::catalog_key(&targets, &route);
             if let Some(grade) = snapshot.grades.get(&catalog_key) {
                 grades.entry(route).or_insert_with(|| grade.clone());
             }
             if let Some(model) = snapshot.decommissioned.get(&catalog_key) {
                 decommissioned
-                    .entry(format!("{}/{}", fact.provider_id, fact.model_id))
+                    .entry(make_capacity_key(&fact.provider_id, &fact.model_id))
                     .or_insert_with(|| model.clone());
             }
         }

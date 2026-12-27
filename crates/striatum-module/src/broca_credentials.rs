@@ -14,7 +14,7 @@ use std::{
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 #[cfg(test)]
 use striatum_core::make_route_key;
-use striatum_core::ModelFact;
+use striatum_core::{make_capacity_key, ModelFact};
 
 use crate::health_report::{Area, Concern, Health};
 use crate::shared::Shared;
@@ -871,7 +871,7 @@ impl CredentialData {
             .priced_targets
             .get(&fact.provider_id)
             .unwrap_or(&fact.provider_id);
-        let model = format!("{provider}/{}", fact.model_id);
+        let model = make_capacity_key(provider, &fact.model_id);
         self.billing_catalog
             .wire_api(&model, auth_method)
             .unwrap_or_else(|| self.wire_apis.get(&model).map(String::as_str))
@@ -955,7 +955,7 @@ impl CredentialData {
         auth_method: &str,
         pricing: &striatum_core::RoutePricing,
     ) {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         let list_rates = pricing.subscription_multiplier(&key).is_some();
         self.price_plane(fact, auth_method, list_rates);
     }
@@ -990,7 +990,7 @@ impl CredentialData {
         &self,
         fact: &ModelFact,
     ) -> crate::fusiform_catalog::RouteTimeWindows {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         self.billing_catalog
             .time_windows_for(&striatum_core::score_alias::catalog_key(
                 &self.priced_targets,
@@ -1014,7 +1014,7 @@ impl CredentialData {
 
     /// The catalog key (`provider/model`) whose rates price `fact`'s route.
     pub(crate) fn catalog_route_key(&self, fact: &ModelFact) -> String {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         striatum_core::score_alias::catalog_key(&self.priced_targets, &key)
     }
 
@@ -1786,7 +1786,7 @@ impl CredentialData {
         }
         let catalog = facts.iter().collect();
         for fact in facts {
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let key = make_capacity_key(&fact.provider_id, &fact.model_id);
             let method = self.serving_method(fact, &catalog);
             let catalog_key = striatum_core::score_alias::catalog_key(&self.priced_targets, &key);
             let multiplier_configured = pricing.subscription_multiplier(&key).is_some();

@@ -395,7 +395,7 @@ pub(crate) fn page_models(
             if let (Some(provider), Some(model)) =
                 (model["provider"].as_str(), model["model"].as_str())
             {
-                models.insert(format!("{provider}/{model}"));
+                models.insert(striatum_core::make_capacity_key(provider, model));
             }
         }
     }

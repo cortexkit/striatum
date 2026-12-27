@@ -77,8 +77,9 @@ fn spec_matches_key(spec: &ParsedSpec, key: &str) -> bool {
     match &spec.model {
         None => true,
         Some(model) => {
-            let prefix = format!("{}/{}", spec.provider, model);
-            key == prefix || key.starts_with(&format!("{prefix}/"))
+            let prefix = crate::make_capacity_key(&spec.provider, model);
+            key.strip_prefix(prefix.as_str())
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
         }
     }
 }
