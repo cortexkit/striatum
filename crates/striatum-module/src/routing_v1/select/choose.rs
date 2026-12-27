@@ -8,7 +8,7 @@ use super::*;
 use crate::causes::{local_cause, selection as facts};
 
 const MARKS_LIFTED_EXPLANATION: &str =
-    "the catalog keeps this model from this kind of work, but no other model could do it";
+    "the catalog keeps this model from this kind of work, but no other suitable model is available now";
 
 struct Choice {
     ordered: Result<
@@ -20,8 +20,26 @@ struct Choice {
     pin_outcome: Option<PinOutcome>,
     ladder_variant: Option<String>,
     preferred: bool,
+    /// `prefer` chose a pay-per-use route where the automatic order had chosen
+    /// another pay-per-use route, or a free one. The automatic order hadn't
+    /// tried the plans' models that the catalog keeps from this kind of work.
     preferred_over_metered: bool,
+    preferred_over_free: bool,
+    /// The automatic answer, whatever `prefer` made of it, passed over plans
+    /// that could do the job but have no room.
+    plans_busy: bool,
+    /// Made without the accounts' limits on simultaneous requests, after a plan
+    /// was found busy with them.
+    past_plan_limit: bool,
     respects_keep_free: bool,
+}
+
+/// Whether the caller would queue this selection on a full slot of its own.
+pub(super) fn queues(selected: &SelectedModelRoute) -> bool {
+    selected
+        .slot_saturation
+        .as_ref()
+        .is_some_and(|saturation| saturation.queued_on.is_some())
 }
 
 /// The route a selection settled on, before its effort and runner are resolved.
@@ -425,7 +443,7 @@ impl Selection<'_> {
                         true,
                     )
                 },
-                |only| self.score(only),
+                |only| self.score_continuing(only),
                 || {
                     if classifier {
                         return self.score(usable);
@@ -465,15 +483,20 @@ impl Selection<'_> {
         // otherwise get.
         let mut preferred = false;
         let mut preferred_over_metered = false;
+        let mut preferred_over_free = false;
+        let plans_busy = matches!(&ordered,
+            Ok((normal, select_policy::OrderBasis::Mode)) if normal.plans_busy);
         let laddered =
             classifier || consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder);
         if let (Ok((normal, select_policy::OrderBasis::Mode)), Some(prefer), false) =
             (&ordered, &request.prefer, laddered)
         {
             if let Some(listed) = self.preferred(usable, prefer, normal, hold_preferred_paid) {
-                preferred_over_metered = self.plans_come_first()
-                    && self.is_metered_pick(normal)
-                    && self.is_metered_pick(&listed);
+                if self.plans_come_first() && self.is_metered_pick(&listed) {
+                    preferred_over_metered = self.is_metered_pick(normal);
+                    preferred_over_free =
+                        !preferred_over_metered && !normal.score.objective.subscription_covered;
+                }
                 ordered = Ok((listed, select_policy::OrderBasis::Mode));
                 preferred = true;
             }
@@ -497,8 +520,23 @@ impl Selection<'_> {
             ladder_variant,
             preferred,
             preferred_over_metered,
+            preferred_over_free,
+            plans_busy,
+            past_plan_limit: false,
             respects_keep_free,
         })
+    }
+
+    /// Score the model that the conversation already runs on. Waiting for a
+    /// plan at a higher service tier keeps a new pay-per-use key from the job,
+    /// but it doesn't take away the one that the conversation has.
+    fn score_continuing(&self, only: &RouteSet) -> Result<SelectedModelRoute, NoRouteError> {
+        let without_paid = self.without_paid.get();
+        self.without_paid
+            .set(without_paid && !self.plan_waits_at_other_tier.get());
+        let scored = self.score(only);
+        self.without_paid.set(without_paid);
+        scored
     }
 
     /// [`Self::choose`] with the accounts that have room for another request,
@@ -562,9 +600,10 @@ impl Selection<'_> {
                     );
                 }
             }
-            let hold_preferred_paid = self.waits_for_plan_capacity(&choice);
+            let hold_preferred_paid = choice.plans_busy || self.waits_for_plan_capacity(&choice);
             self.use_concurrency.set(false);
             choice = self.choose(hold_preferred_paid)?;
+            choice.past_plan_limit = hold_preferred_paid;
         }
         Ok(choice)
     }
@@ -579,6 +618,7 @@ impl Selection<'_> {
         let operator_config = self.sources.operator_config;
         self.marks_lifted.set(MarksLifted::None);
         self.without_paid.set(plan_wait_at_other_tier);
+        self.plan_waits_at_other_tier.set(plan_wait_at_other_tier);
         let mut choice = self
             .choose_with_room(provenance)
             .map_err(Undecided::Refused)?;
@@ -591,23 +631,37 @@ impl Selection<'_> {
         }
         let plans_full = self.waits_for_plan_capacity(&choice);
         let probe_marked_capacity =
-            choice.preferred_over_metered && self.plans_come_first() && self.has_plan_route();
-        if self.picks_paid(&choice)
-            || self.waits_for_paid(&choice)
-            || ((plans_full || probe_marked_capacity)
+            (choice.preferred_over_metered || choice.preferred_over_free) && self.has_plan_route();
+        let may_wait = self.picks_paid(&choice) || self.waits_for_paid(&choice);
+        if may_wait
+            || ((plans_full || probe_marked_capacity || self.weak_plan_full(&choice))
                 && self.marks_lifted.get() == MarksLifted::None
                 && self.has_marked_model())
         {
+            let caps = self.use_concurrency.get();
             if let Some(of_plans) = self
-                .choose_without_paid(provenance, plans_full, probe_marked_capacity)
+                .choose_without_paid(provenance, plans_full, probe_marked_capacity, may_wait)
                 .map_err(Undecided::Refused)?
             {
-                choice = of_plans;
+                if choice.preferred_over_free {
+                    // Without `prefer`, the free route would have had the job
+                    // and no mark would have been lifted. So it takes the job
+                    // rather than making it wait for the busy plan.
+                    self.without_paid.set(plan_wait_at_other_tier);
+                    self.use_concurrency.set(caps);
+                    self.lift_marks(MarksLifted::None);
+                    choice = self.choose(true).map_err(Undecided::Refused)?;
+                } else {
+                    choice = of_plans;
+                }
             }
         }
         if self.marks_lifted.get() != MarksLifted::None {
             if let Ok((selected, _)) = &mut choice.ordered {
-                selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
+                // An unmarked free route can win while the marks are lifted.
+                if self.mark_lifted_for(selected) {
+                    selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
+                }
             }
         }
         let waits_for_plan = self.waits_for_plan_capacity(&choice);
@@ -767,20 +821,42 @@ impl Selection<'_> {
         self.plans_come_first()
             && selected.below_floor.is_none()
             && selected.score.objective.subscription_covered
-            && selected
-                .slot_saturation
-                .as_ref()
-                .is_some_and(|s| s.queued_on.is_some())
+            && queues(selected)
     }
 
+    /// Whether a plan that can do the job well enough only lacks room for it.
     pub(super) fn plan_accounts_full(&self, error: &NoRouteError) -> bool {
         self.plans_come_first()
             && error.reason == RouteFailureReason::ConcurrencyFull
+            && error.plans_busy
+    }
+
+    /// Whether the full routes include one of a plan, but none that clears the
+    /// quality floor. Nothing waits for such a plan, but one of its marked
+    /// models may have room and do the job properly.
+    fn weak_plan_full(&self, choice: &Choice) -> bool {
+        let Err(select_policy::OrderFailure::Score(error)) = &choice.ordered else {
+            return false;
+        };
+        self.plans_come_first()
+            && error.reason == RouteFailureReason::ConcurrencyFull
+            && !error.plans_busy
             && error.rejected.iter().any(|row| {
                 row.reason == "concurrency_full"
                     && self.facts.iter().any(|fact| {
                         fact.route_id() == row.route_id.as_view() && self.plan_covers(fact)
                     })
+            })
+    }
+
+    /// Whether this route could be chosen only because the marks are lifted.
+    fn mark_lifted_for(&self, selected: &SelectedModelRoute) -> bool {
+        self.facts
+            .iter()
+            .find(|fact| fact.route_id() == selected.route_id.as_view())
+            .is_some_and(|fact| {
+                self.effort(fact, false, None)
+                    .is_ok_and(|choice| choice.workload_mark_lifted)
             })
     }
 
@@ -799,39 +875,45 @@ impl Selection<'_> {
     /// Retry without metered routes. Some workload exclusions permit a model
     /// to run as a fallback; hard exclusions still apply.
     /// Keep an existing plan wait unless the retry finds a plan with room.
-    /// Keep a preferred metered choice unless the retry finds a capacity wait.
+    /// Keep a preferred metered choice (`only_capacity`) unless the retry finds
+    /// a busy plan: `prefer` may pass over a plan with room, not jump its queue.
+    /// `may_wait` allows waiting for a plan's model that pauses briefly.
     fn choose_without_paid(
         &self,
         provenance: Option<&DecisionProvenance>,
         plans_full: bool,
         only_capacity: bool,
+        may_wait: bool,
     ) -> Result<Option<Choice>, Refusal> {
         let marks = self.marks_lifted.get();
         let without_paid = self.without_paid.get();
+        let other_tier = self.plan_waits_at_other_tier.get();
+        let use_concurrency = self.use_concurrency.get();
         let excluded = self.effort_diagnostics.lock().unwrap().rejected.clone();
         self.without_paid.set(true);
-        let mut wait = !plans_full && !only_capacity && self.model_returns_soon();
+        self.plan_waits_at_other_tier.set(false);
+        let mut wait = may_wait && self.model_returns_soon();
         if !wait && marks == MarksLifted::None && self.has_marked_model() {
             self.lift_marks(MarksLifted::OfPlans);
-            let choice = self.choose(false)?;
+            let choice = self.choose_with_room(provenance)?;
             if let Ok((selected, _)) = &choice.ordered {
-                let queues = selected
-                    .slot_saturation
-                    .as_ref()
-                    .is_some_and(|saturation| saturation.queued_on.is_some());
-                if selected.score.objective.subscription_covered && !queues && !only_capacity {
+                let has_room = selected.score.objective.subscription_covered && !queues(selected);
+                let busy = choice.plans_busy || choice.past_plan_limit;
+                if (has_room && !only_capacity) || (busy && !plans_full) {
                     return Ok(Some(choice));
                 }
             }
             if !plans_full && self.waits_for_plan_capacity(&choice) {
                 return Ok(Some(choice));
             }
-            wait = !plans_full && !only_capacity && self.model_returns_soon();
+            wait = may_wait && self.model_returns_soon();
         }
         if wait {
             return self.choose_with_room(provenance).map(Some);
         }
         self.without_paid.set(without_paid);
+        self.plan_waits_at_other_tier.set(other_tier);
+        self.use_concurrency.set(use_concurrency);
         self.marks_lifted.set(marks);
         self.effort_diagnostics.lock().unwrap().rejected = excluded;
         Ok(None)

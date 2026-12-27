@@ -19,7 +19,7 @@ use crate::model_facts::{
 use crate::model_router::{
     admit_without_demand, after_plans, all_zero, classify_empty_admission, cost_basis,
     hold_back_paid, merged_runtime_state, normalized_metered_cost, overqualification,
-    paid_rejection, price_route, prompt_params, quality_gate, rank_shortlist,
+    paid_rejection, plans_busy, price_route, prompt_params, quality_gate, rank_shortlist,
     requirements_are_valid, reserve_rejection, route_is_paid, route_is_uncached, selected_model,
     shortlist_has_task_profiles, subscription_route_covered, surplus_term, wall_rejection,
     HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode, QualityGate, RankCandidate,
@@ -424,6 +424,14 @@ impl<'a> RoutePreview<'a> {
         let ranking = rank_shortlist(&candidates, gate.best_effort, 1 + FOLLOWING, |position| {
             enforce_concurrency.is_none() || !self.admitted[gate.shortlist[position]].full
         });
+        let plans_busy = plans_busy(
+            &self.config,
+            gate.best_effort,
+            gate.shortlist.iter().map(|&idx| {
+                let route = &self.admitted[idx];
+                (route.covered, enforce_concurrency.is_some() && route.full)
+            }),
+        );
         let Some(&winner) = ranking.order.first() else {
             let full: Vec<_> = candidates
                 .iter()
@@ -437,6 +445,7 @@ impl<'a> RoutePreview<'a> {
                     .map(|idx| after_plans(self.admitted[idx].route.id().clone())),
             );
             error.requirements = Some(requirements);
+            error.plans_busy = plans_busy;
             return Err(error);
         };
         let chosen = &candidates[winner];
@@ -469,6 +478,7 @@ impl<'a> RoutePreview<'a> {
                 below_floor: None,
                 priced_with_basket: use_profiles,
                 slot_saturation: None,
+                plans_busy,
             },
             following: ranking.order[1..]
                 .iter()
@@ -842,5 +852,6 @@ fn refused(reason: RouteFailureReason, requirements: ModelRequirements) -> NoRou
         earliest_reset_route: None,
         adequate_blockers: Default::default(),
         quality_scale: None,
+        plans_busy: false,
     }
 }

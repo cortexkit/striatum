@@ -44,6 +44,25 @@ fn evaluate(
     keyless: Option<&str>,
     required_capabilities: Option<RequiredCapabilities>,
 ) -> Result<SelectedModelRoute, NoRouteError> {
+    let requirements = ModelRequirements { iq: 90.0, eq: 0.0 };
+    evaluate_for(
+        facts,
+        config,
+        full,
+        keyless,
+        required_capabilities,
+        requirements,
+    )
+}
+
+fn evaluate_for(
+    facts: &[ModelFact],
+    config: RoutingConfig,
+    full: Option<&str>,
+    keyless: Option<&str>,
+    required_capabilities: Option<RequiredCapabilities>,
+    requirements: ModelRequirements,
+) -> Result<SelectedModelRoute, NoRouteError> {
     let mut concurrency = ConcurrencyAvailability::default();
     if let Some(route) = full {
         let account = AccountConcurrency {
@@ -62,7 +81,7 @@ fn evaluate(
     let input = SelectModelRouteInput {
         target_agent: "worker".into(),
         target_is_head: false,
-        requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
+        requirements,
         available_models: facts.iter().map(ModelFact::route_id).collect(),
         facts: facts.to_vec(),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
@@ -218,6 +237,54 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         .legacy_route_key(),
         "paid/cheap"
     );
+}
+
+/// Whoever prefers a paid route needs to know that a plan is busy even when a
+/// free route wins, and that a plan too weak for the job doesn't count.
+#[test]
+fn only_plans_that_can_do_the_job_and_have_no_room_count_as_busy() {
+    let plan = model(PLAN, "covered", 1900.0, 20.0);
+    let key = model("paid", "cheap", 1900.0, 1.0);
+    let facts = [
+        plan.clone(),
+        key.clone(),
+        model("zero", "price", 1900.0, 0.0),
+    ];
+    let full = Some("plan/covered");
+    let free_wins = pick(&facts, on(true), full, None);
+    assert_eq!(free_wins.route_id.legacy_route_key(), "zero/price");
+    assert!(free_wins.plans_busy);
+    assert!(!pick(&facts, on(true), None, None).plans_busy);
+    assert!(!pick(&facts, on(false), full, None).plans_busy);
+    let mut with_room = facts.to_vec();
+    with_room.push(model(PLAN, "other", 1900.0, 20.0));
+    assert!(!pick(&with_room, on(true), full, None).plans_busy);
+
+    let wait = |facts: &[ModelFact]| {
+        let error = evaluate(facts, on(true), full, None, None).unwrap_err();
+        assert_eq!(error.reason, RouteFailureReason::ConcurrencyFull);
+        error.plans_busy
+    };
+    assert!(wait(&[plan, key]));
+    // Each of the plan's two models is weak in one respect, so neither clears
+    // the bar and nothing waits for them.
+    let scores = |id: &str, elo: f64, eq: f64| {
+        let mut fact = model(PLAN, id, elo, 20.0);
+        fact.scores.eq = eq;
+        fact
+    };
+    let mut weak = [
+        scores("covered", 1900.0, 1600.0),
+        scores("covered", 1600.0, 1900.0),
+    ];
+    weak[1].variant = Some("high".into());
+    let demand = ModelRequirements {
+        iq: 100.0,
+        eq: 100.0,
+    };
+    let error = evaluate_for(&weak, on(true), full, None, None, demand).unwrap_err();
+    assert_eq!(error.reason, RouteFailureReason::ConcurrencyFull);
+    assert!(!error.plans_busy);
 }
 
 /// The module asks once more without the paid routes when one was picked. What

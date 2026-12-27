@@ -68,6 +68,7 @@ impl ConcurrencyAvailability {
             earliest_reset_route: earliest.map(|(_, route)| route.clone()),
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
         }
     }
 }

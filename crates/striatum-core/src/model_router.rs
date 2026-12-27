@@ -474,6 +474,10 @@ pub struct SelectedModelRoute {
     /// the normal winner will queue. Absent when no counts were sent or they
     /// changed nothing.
     pub slot_saturation: Option<SlotSaturation>,
+    /// Plans come first and every plan route good enough for the job is at a
+    /// limit on simultaneous requests, so buying it now would jump the queue.
+    /// The selected route can be a free one with room. Not serialized.
+    pub plans_busy: bool,
 }
 
 impl serde::Serialize for SelectedModelRoute {
@@ -590,6 +594,9 @@ pub struct NoRouteError {
     /// The scale the bars were drawn on, when `quality_at_100` is set and the
     /// refusal came after scoring.
     pub quality_scale: Option<QualityScaleRecord>,
+    /// The same as [`SelectedModelRoute::plans_busy`]. False when the full plan
+    /// routes were only the closest ones below the quality floor.
+    pub plans_busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -2032,6 +2039,25 @@ pub(crate) fn hold_back_paid(
     held
 }
 
+/// Whether plans could do the job well enough but have no room for it now.
+/// `billing` says for each route of the shortlist whether a plan covers it and
+/// whether it is at a limit on simultaneous requests.
+pub(crate) fn plans_busy(
+    config: &RoutingConfig,
+    best_effort: bool,
+    mut billing: impl Iterator<Item = (bool, bool)>,
+) -> bool {
+    if !config.paid_after_plans || best_effort {
+        return false;
+    }
+    let mut any = false;
+    let room = billing.any(|(covered, full)| {
+        any |= covered;
+        covered && !full
+    });
+    any && !room
+}
+
 /// A shortlist uses task prices only when every candidate has a profile.
 /// Otherwise the whole shortlist compares output prices per million tokens.
 pub(crate) fn shortlist_has_task_profiles(
@@ -2154,6 +2180,7 @@ fn admit_and_price_shortlist(
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
         });
     }
     let capability_only = all_zero(&requirements);
@@ -2174,6 +2201,7 @@ fn admit_and_price_shortlist(
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
         });
     }
 
@@ -2267,6 +2295,7 @@ fn admit_and_price_shortlist(
             earliest_reset,
             earliest_reset_route,
             quality_scale: recorded_scale,
+            plans_busy: false,
         });
     }
 
@@ -2360,6 +2389,7 @@ fn admit_and_price_shortlist(
             earliest_reset,
             earliest_reset_route,
             quality_scale: recorded_scale,
+            plans_busy: false,
         });
     }
 
@@ -2696,6 +2726,18 @@ pub fn evaluate_model_route_with_concurrency(
         .map(|position| taken[position].take().expect("each position is used once"))
         .collect();
 
+    let plans_busy = plans_busy(
+        config,
+        best_effort,
+        scored.iter().map(|s| {
+            let capacity = admissible[s.idx].route.id().capacity();
+            (
+                s.objective.subscription_covered,
+                concurrency.is_some_and(|c| c.is_full(capacity))
+                    || slots.is_some_and(|slots| slots.saturated(capacity).is_some()),
+            )
+        }),
+    );
     if let Some(concurrency) = concurrency {
         let full = |s: &Scored| concurrency.is_full(admissible[s.idx].route.id().capacity());
         let removed: Vec<_> = scored
@@ -2710,6 +2752,7 @@ pub fn evaluate_model_route_with_concurrency(
                 candidate_quality_scores(&input.facts, &admitted_keys(&admissible));
             refusal.requirements = Some(input.requirements);
             refusal.quality_scale = quality_scale;
+            refusal.plans_busy = plans_busy;
             rejected.extend(refusal.rejected);
             refusal.rejected = rejected;
             return Err(refusal);
@@ -2861,6 +2904,7 @@ pub fn evaluate_model_route_with_concurrency(
                 adequacy: winner_admissible.adequacy.adequacy,
                 floor: ADEQUACY_FLOOR,
             }),
+        plans_busy,
     })
 }
 

@@ -187,6 +187,7 @@ fn scorer_error(reason: RouteFailureReason, cause: &str, reset: Option<u64>) -> 
         earliest_reset_route: Some(wall.clone()),
         adequate_blockers: [(wall, reset.map(|at| at as f64))].into(),
         quality_scale: None,
+        plans_busy: false,
     }
 }
 

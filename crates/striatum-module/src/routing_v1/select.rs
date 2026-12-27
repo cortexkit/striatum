@@ -1796,6 +1796,7 @@ async fn select_at_tier_attempt(
             .map_or(&live_effort_diagnostics, |view| &view.effort_diagnostics),
         marks_lifted: Default::default(),
         without_paid: Default::default(),
+        plan_waits_at_other_tier: Default::default(),
         panel_seat,
         opened: (evaluation.is_none()
             && !panel_seat
@@ -1969,9 +1970,12 @@ async fn select_at_tier_attempt(
         .runner(selected.route_id.as_view())
         .ok_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None))?;
 
+    // While a higher tier's plan is waited for, a queue at this tier is no
+    // faster, whichever route it is on.
     if tier_trace.search_for_plan_room
         && matches!(basis, Basis::Automatic | Basis::Preferred)
-        && selection.queues_on_plan(&selected)
+        && (selection.queues_on_plan(&selected)
+            || (tier_trace.holds_metered() && choose::queues(&selected)))
     {
         tier_trace.plan_capacity = Some(PlanCapacity::CallerSlots);
         return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
@@ -2476,6 +2480,10 @@ struct Selection<'a> {
     /// Whether the demand being decided leaves out the pay-per-use routes,
     /// because the plans can answer it. See [`Selection::decide`].
     without_paid: std::cell::Cell<bool>,
+    /// Whether the pay-per-use routes are left out only because a plan is
+    /// waited for at a higher service tier. A conversation that already runs on
+    /// one of them then keeps it.
+    plan_waits_at_other_tier: std::cell::Cell<bool>,
     panel_seat: bool,
     /// Accounts opened beyond their readings, `None` where a refusal must not
     /// lead to a saved reset: in previews, for a panel's seat, and while other
@@ -3743,20 +3751,11 @@ impl<'a> Selection<'a> {
         normal: &SelectedModelRoute,
         hold_preferred_paid: bool,
     ) -> Option<SelectedModelRoute> {
-        let normal_queues = normal
-            .slot_saturation
-            .as_ref()
-            .is_some_and(|saturation| saturation.queued_on.is_some());
-        // A preferred route can change the ranking, but can't bypass a plan's
-        // queue by narrowing the scorer to a pay-per-use route.
-        let holds_paid = hold_preferred_paid
-            || (self.plans_come_first()
-                && normal_queues
-                && (normal.score.objective.subscription_covered && normal.below_floor.is_none()
-                    || normal
-                        .rejected
-                        .iter()
-                        .any(|row| row.reason == striatum_core::model_router::REASON_AFTER_PLANS)));
+        let normal_queues = choose::queues(normal);
+        // A preferred route can change the ranking, but it can't bypass the
+        // queue of a plan by narrowing the scorer to a pay-per-use route. That
+        // holds as well when a free route has room and wins without `prefer`.
+        let holds_paid = hold_preferred_paid || normal.plans_busy;
         prefer.iter().find_map(|entry| {
             let entry = RequestEntry::from(entry.as_str());
             let only: RouteSet = self
@@ -3770,12 +3769,8 @@ impl<'a> Selection<'a> {
                 return None;
             }
             let listed = self.score(&only).ok()?;
-            let queues = listed
-                .slot_saturation
-                .as_ref()
-                .is_some_and(|saturation| saturation.queued_on.is_some());
             (listed.below_floor.is_none()
-                && (normal_queues || !queues)
+                && (normal_queues || !choose::queues(&listed))
                 && !(holds_paid && self.is_metered_pick(&listed)))
             .then_some(listed)
         })
@@ -4762,6 +4757,7 @@ mod tests {
         let refusal = |reason, reset| NoRouteError {
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
             candidates: Vec::new(),
             reason,
             message: "m".into(),
@@ -4815,6 +4811,7 @@ mod tests {
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
             quality_scale: None,
+            plans_busy: false,
         };
         error
             .rejected

@@ -41,7 +41,7 @@ async fn a_lifted_mark_is_named_in_the_decision_and_every_preview() {
     );
     let explanation = detail["explanation"].to_string();
     assert!(
-        explanation.contains("no other model could do it"),
+        explanation.contains("no other suitable model is available now"),
         "{explanation}"
     );
     let id: String = rusqlite::Connection::open(harness.store_path())
