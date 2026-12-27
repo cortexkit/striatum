@@ -219,7 +219,7 @@ enum Phase {
         run: Arc<Mutex<Option<ServedRun>>>,
         /// Whether the work would draw on credit now, to compare as well.
         paid_credits: Arc<AtomicBool>,
-        changed: Arc<Mutex<Option<Refusal>>>,
+        changed: Arc<Mutex<Option<Change>>>,
     },
     /// What a continuation answers without offering a login.
     Continue(ContinueAnswer),
@@ -420,24 +420,24 @@ impl Allowed {
         proposal: &Proposal,
         request: &VerdictRequest,
         unpriced: bool,
-    ) -> Option<Refusal> {
+    ) -> Option<Change> {
         if self.proposal.credential_id != proposal.credential_id
             || self.proposal.account_id != proposal.account_id
         {
-            return Some(moved());
+            return Some(Change::Login);
         }
         if self.proposal.chosen_tier != proposal.chosen_tier {
-            return Some(tier_moved());
+            return Some(Change::Tier);
         }
         if self.proposal.run_id() != proposal.run_id() {
-            return Some(run_moved());
+            return Some(Change::Run);
         }
         if self.proposal.paid_extra != proposal.paid_extra {
-            return Some(price_moved());
+            return Some(Change::Price);
         }
         let mut asked = self.asked.clone();
         asked.card = request.card;
-        (asked != *request || self.asked_unpriced != unpriced).then(price_moved)
+        (asked != *request || self.asked_unpriced != unpriced).then_some(Change::Price)
     }
 }
 
@@ -469,25 +469,26 @@ fn refusal(detail: &SpendLimitReached) -> Refusal {
     Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail)
 }
 
-fn moved() -> Refusal {
-    Refusal::new(
-        RefusalCode::parse("account_selection_unavailable"),
-        "The chosen login changed while routing was checking the spending limit. Retry the admission.",
-    )
+/// What no longer matches the question that the Spending Tracker answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Login,
+    Tier,
+    /// What the work costs, or whether a plan pays for it.
+    Price,
+    Run,
 }
 
-fn tier_moved() -> Refusal {
-    Refusal::new(
-        RefusalCode::parse("account_selection_unavailable"),
-        "The chosen service tier changed while routing was checking the spending limit. Retry the admission.",
-    )
-}
-
-fn price_moved() -> Refusal {
-    Refusal::new(
-        RefusalCode::parse("account_selection_unavailable"),
-        "The expected price changed while routing was checking the spending limit. Retry the admission.",
-    )
+impl From<Change> for Refusal {
+    fn from(change: Change) -> Self {
+        let message = match change {
+            Change::Login => "The chosen login changed while routing was checking the spending limit. Retry the admission.",
+            Change::Tier => "The chosen service tier changed while routing was checking the spending limit. Retry the admission.",
+            Change::Price => "The expected price changed while routing was checking the spending limit. Retry the admission.",
+            Change::Run => "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
+        };
+        Self::new(RefusalCode::parse("account_selection_unavailable"), message)
+    }
 }
 
 fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
@@ -499,13 +500,6 @@ fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
         .as_ref()
         .and_then(|scope| scope.project_id.as_deref());
     (agent, project)
-}
-
-fn run_moved() -> Refusal {
-    Refusal::new(
-        RefusalCode::parse("account_selection_unavailable"),
-        "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
-    )
 }
 
 /// How long work waits before it asks whether the update was installed.
@@ -797,7 +791,7 @@ impl Pass {
                 // the roster no longer has a suitable login. An allow still has
                 // to pass the allocator again before any spend can start.
                 *output.lock().unwrap() = Some(prior.clone());
-                return Some(moved());
+                return Some(Change::Login.into());
             }
         }
         let _ = admission_body.set(body.to_owned());
@@ -951,28 +945,28 @@ impl Pass {
                 } else {
                     chosen_tier != old_tier
                 };
-                let refusal = if credential_id != proposal.credential_id
+                let change = if credential_id != proposal.credential_id
                     || account_id != proposal.account_id
                     || fingerprint != proposal.fingerprint
                 {
-                    Some(moved())
+                    Some(Change::Login)
                 } else if tier_changed {
-                    Some(tier_moved())
+                    Some(Change::Tier)
                 } else if live.as_ref().map(|run| run.admission_id.as_str()) != proposal.run_id() {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
-                    Some(run_moved())
+                    Some(Change::Run)
                 } else if is_paid_extra(uses_paid_credits, method.unwrap_or_default())
                     != proposal.paid_extra
                 {
                     // The plan reached its limit, or was reset, while the
                     // question was out. The answer is about the other case.
-                    Some(price_moved())
+                    Some(Change::Price)
                 } else if let Some(check) = extension_check {
                     if uses_paid_credits != proposal.uses_paid_credits
                         || !pays_for_use(uses_paid_credits)
                     {
-                        Some(price_moved())
+                        Some(Change::Price)
                     } else {
                         let credit_at_ms = proposal.credit_step.map(|step| step.at_ms);
                         let PriceInputs {
@@ -1005,13 +999,13 @@ impl Pass {
                             || !live
                                 .step_estimate(check.now, || {})
                                 .is_ok_and(|estimate| estimate.nanos == check.nanos))
-                        .then(price_moved)
+                        .then_some(Change::Price)
                     }
                 } else {
                     None
                 };
-                let rejected = refusal.is_some();
-                *changed.lock().unwrap() = refusal;
+                let rejected = change.is_some();
+                *changed.lock().unwrap() = change;
                 if rejected {
                     Err(AdmissionError::Budget)
                 } else {
@@ -1497,7 +1491,7 @@ impl Budget {
             let kept = {
                 let mut state = self.0.lock().unwrap();
                 if saved.watch.get().is_some() {
-                    Err(run_moved())
+                    Err(Change::Run)
                 } else {
                     let now = crate::now_ms();
                     let live = state
@@ -1523,9 +1517,9 @@ impl Budget {
             match kept {
                 Ok(kept) if continuation => existing_hold = kept,
                 Ok(kept) => run_hold = kept,
-                Err(refusal) => {
+                Err(change) => {
                     self.release_unused(allowed).await;
-                    return Attempt::Answered(R::refused(refusal));
+                    return Attempt::Answered(R::refused(change.into()));
                 }
             }
             Some(saved.watch)
@@ -1816,12 +1810,12 @@ impl Budget {
         let asked_unpriced = unpriced;
         let (endpoint, reply) = match (allowed, recovered) {
             (Some(mut allowed), _) => {
-                let refusal = allowed.mismatch(&proposal, &request, unpriced);
-                if let Some(refusal) = refusal {
+                let change = allowed.mismatch(&proposal, &request, unpriced);
+                if let Some(change) = change {
                     allowed.releasable |= allowed.proposal.run_id() != proposal.run_id()
                         && self.left_behind(allowed.run_hold.as_ref(), &allowed.hold);
                     self.release_unused(Some(allowed)).await;
-                    return Attempt::Answered(R::refused(refusal));
+                    return Attempt::Answered(R::refused(change.into()));
                 }
                 let allowed = *allowed;
                 unpriced = allowed.unpriced;
@@ -1903,7 +1897,7 @@ impl Budget {
                 } else {
                     state.forget_standing(&original);
                 }
-                return Attempt::Answered(R::refused(price_moved()));
+                return Attempt::Answered(R::refused(Change::Price.into()));
             }
         }
         if let (
@@ -2184,10 +2178,10 @@ impl Budget {
             let live = live_run.lock().unwrap().take();
             let run_changed = changed.is_some()
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
-            let price_changed = changed
-                .as_ref()
-                .is_some_and(|changed: &Refusal| changed.message == price_moved().message);
-            if run_changed || price_changed || (moving.is_some() && changed.is_some()) {
+            if run_changed
+                || changed == Some(Change::Price)
+                || (moving.is_some() && changed.is_some())
+            {
                 // A card for the other run's question, for another login or for
                 // another price answers no later one.
                 let mut state = self.0.lock().unwrap();
@@ -2204,7 +2198,7 @@ impl Budget {
             }
             // A changed placement needs its own verdict. The runner decides
             // whether to try again after this admission failed.
-            return Attempt::Answered(changed.map_or(answer, R::refused));
+            return Attempt::Answered(changed.map_or(answer, |change| R::refused(change.into())));
         }
         let mut state = self.0.lock().unwrap();
         if continuation {
@@ -2367,6 +2361,6 @@ impl Budget {
         if ended.left_behind {
             self.give_back(endpoint.clone(), &hold.hold_id).await;
         }
-        Attempt::Answered(R::refused(run_moved()))
+        Attempt::Answered(R::refused(Change::Run.into()))
     }
 }
