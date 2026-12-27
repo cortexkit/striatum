@@ -199,9 +199,16 @@ impl Cached {
         self.retry_at = None;
     }
 
-    fn unavailable(&mut self) {
+    fn retry_unavailable(&mut self) {
         self.outcome = Outcome::Unavailable;
         self.retry_at = Some(Instant::now() + RETRY_DELAY);
+    }
+
+    fn failed(&mut self) {
+        // Only an uninterrupted series of unknown_project replies can prove
+        // absence. A failed lookup says nothing about whether it exists.
+        self.first_miss = None;
+        self.retry_unavailable();
     }
 }
 
@@ -243,6 +250,7 @@ async fn lookup(path: &Path, project: &str) -> ProjectLookup {
             // the last delivered view still applies, as it would after a
             // failed refresh.
             let mut cache = slot.cached.lock().unwrap();
+            cache.failed();
             let view = cache.fallback();
             cache.waiting_after_deadline |= matches!(view.delegated, DelegatedProject::Waiting);
             view
@@ -317,7 +325,7 @@ impl Slot {
                 cache.outcome != Outcome::Cold,
             )
         };
-        match fetch(wire, project).await {
+        match fetch(wire, project, self).await {
             Ok(Some(delivery)) => self.accept(wire, project, delivery).await,
             Ok(None) => {
                 self.cached.lock().unwrap().miss(Instant::now());
@@ -330,7 +338,7 @@ impl Slot {
                 }
             }
             Err(reason) => {
-                self.cached.lock().unwrap().unavailable();
+                self.cached.lock().unwrap().failed();
                 self.warn_unavailable(project, &reason);
             }
         }
@@ -393,12 +401,12 @@ impl Slot {
                 _ => {}
             }
             if report.is_some() {
-                cache.unavailable();
+                cache.retry_unavailable();
             }
         }
         if let Some(report) = &report {
             if let Err(error) = wire.call(CONFIG_APPLIED_OP, report, CALL_TIMEOUT).await {
-                self.cached.lock().unwrap().unavailable();
+                self.cached.lock().unwrap().failed();
                 self.warn_unavailable(project, &error.to_string());
                 return;
             }
@@ -407,7 +415,7 @@ impl Slot {
         match outcome {
             Ok(view) => cache.delivered(view),
             Err(reasons) => {
-                cache.unavailable();
+                cache.failed();
                 if pending && report.is_some() {
                     if cache.ordinary.is_none() {
                         cache.ordinary = active;
@@ -457,7 +465,11 @@ struct Delivery {
     report: Option<ConfigAppliedRequest>,
 }
 
-async fn get_project_config(wire: &Wire, project: &str) -> Result<serde_json::Value, ConfigError> {
+async fn get_project_config(
+    wire: &Wire,
+    project: &str,
+    slot: &Slot,
+) -> Result<serde_json::Value, ConfigError> {
     let mut request = ConfigGetRequest::new();
     request.project_id = Some(project.into());
     let mut backoffs = BUSY_BACKOFFS.into_iter();
@@ -473,6 +485,7 @@ async fn get_project_config(wire: &Wire, project: &str) -> Result<serde_json::Va
         };
         if matches!(&result, Err(ConfigError::Refused(error)) if error.code == "config_busy") {
             if let Some(delay) = backoffs.next() {
+                slot.cached.lock().unwrap().failed();
                 tracing::debug!(
                     project_id = project,
                     ?delay,
@@ -486,8 +499,8 @@ async fn get_project_config(wire: &Wire, project: &str) -> Result<serde_json::Va
     }
 }
 
-async fn fetch(wire: &Wire, project: &str) -> Result<Option<Delivery>, String> {
-    let body = match get_project_config(wire, project).await {
+async fn fetch(wire: &Wire, project: &str, slot: &Slot) -> Result<Option<Delivery>, String> {
+    let body = match get_project_config(wire, project, slot).await {
         Ok(body) => body,
         Err(ConfigError::Refused(error)) if error.code == "unknown_project" => return Ok(None),
         Err(error) => return Err(error.to_string()),

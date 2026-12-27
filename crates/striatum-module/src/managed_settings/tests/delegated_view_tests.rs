@@ -141,19 +141,21 @@ async fn delegated_views_only_confirm_a_fresh_miss_and_keep_ordinary_fallbacks()
     assert_eq!(current(&path, ID).await.delegated_providers, expected);
     daemon.remove_project(ID);
     advance(Duration::from_secs(1)).await;
+    assert_eq!(current(&path, ID).await.delegated_providers, expected);
+    advance(Duration::from_secs(30)).await;
     assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
     for _ in 0..3 {
         assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
         assert!(!project_view(&path, ID).await.unwrap().applied);
     }
-    assert_eq!(daemon.gets(ID), 5, "burst did not fetch a second miss");
+    assert_eq!(daemon.gets(ID), 6, "burst did not fetch a second miss");
 
     daemon.delay(ID);
     advance(Duration::from_secs(1)).await;
     assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
     daemon.remove_project(ID);
     advance(Duration::from_secs(1)).await;
-    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
 
     // A positive view starts a new confirmation window, even after absence.
     daemon.set(ID, rule(json!(["example-2"])));
@@ -169,6 +171,90 @@ async fn delegated_views_only_confirm_a_fresh_miss_and_keep_ordinary_fallbacks()
         allow(&["example-2"])
     );
     assert!(!project_view(&path, ID).await.unwrap().applied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegated_views_restart_the_absence_window_after_a_timeout() {
+    let (_dir, path, daemon, _connection) = setup().await;
+    let started = tokio::time::Instant::now();
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    assert_eq!(daemon.gets(ID), 1);
+
+    // At t=15 the service stops answering. A timeout is not evidence that
+    // the project was continuously unknown during that time.
+    daemon.delay(ID);
+    advance(Duration::from_secs(15)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    assert_eq!(daemon.gets(ID), 2);
+
+    daemon.remove_project(ID);
+    advance(
+        Duration::from_secs(31)
+            .checked_sub(started.elapsed())
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(lookup(&path, ID).await, DelegatedProject::Waiting),
+        "the fresh miss at t=31 starts a new window"
+    );
+    assert!(!project_view(&path, ID).await.unwrap().applied);
+    assert_eq!(daemon.gets(ID), 3, "the ordinary lookup reused the miss");
+
+    advance(Duration::from_secs(29)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    advance(Duration::from_secs(1)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
+    assert_eq!(daemon.gets(ID), 5, "confirmation was a fresh fetch at t=61");
+
+    daemon.delay(ID);
+    advance(Duration::from_secs(1)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    assert_eq!(daemon.gets(ID), 6, "the cached outage still waits");
+
+    daemon.remove_project(ID);
+    advance(Duration::from_secs(1)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    assert_eq!(
+        daemon.gets(ID),
+        7,
+        "a new miss after the outage starts over"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegated_views_restart_the_absence_window_even_when_a_busy_retry_answers() {
+    let (_dir, path, daemon, _connection) = setup().await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+
+    advance(Duration::from_secs(31)).await;
+    daemon.refuse_busy_for(ID, 1);
+    let request = RequestViews::default();
+    assert!(!request.get(&path, ID).await.unwrap().applied);
+    assert!(
+        matches!(
+            request.lookup(&path, ID).await.delegated,
+            DelegatedProject::Waiting
+        ),
+        "the miss after the busy response starts a new window"
+    );
+    assert_eq!(daemon.gets(ID), 3, "busy was followed by a fresh fetch");
+
+    advance(Duration::from_secs(29)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Waiting));
+    advance(Duration::from_secs(1)).await;
+    assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
+
+    daemon.set(ID, rule(json!(["example"])));
+    daemon.refuse_busy_for(ID, 1);
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        current(&path, ID).await.delegated_providers,
+        allow(&["example"])
+    );
+    assert!(project_view(&path, ID).await.unwrap().applied);
+    assert_eq!(daemon.gets(ID), 7, "a valid view on retry applies at once");
 }
 
 #[tokio::test(start_paused = true)]
@@ -244,6 +330,11 @@ async fn delegated_views_keep_the_unusable_mark_through_failures_and_unconfirmed
 
     daemon.remove_project(ID);
     advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        current(&path, ID).await.delegated_providers,
+        DelegatedProviders::Unusable
+    );
+    advance(Duration::from_secs(30)).await;
     assert!(matches!(lookup(&path, ID).await, DelegatedProject::Absent));
     daemon.refuse(ID);
     advance(Duration::from_secs(1)).await;
