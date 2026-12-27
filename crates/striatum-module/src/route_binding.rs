@@ -30,6 +30,8 @@ pub(crate) struct BoundRoute {
     pub(crate) account_final_on_resume: bool,
     /// Older runners discard the whole spending detail if it includes `causes`.
     pub(crate) reads_causes: bool,
+    /// Understanding causes does not imply support for new fields inside `limit`.
+    pub(crate) reads_open_spend_limit: bool,
     /// The app id the daemon stamped; it doesn't replace the principal.
     pub(crate) operator_app: Option<String>,
     /// The person at this computer or on one of their paired devices.
@@ -56,6 +58,7 @@ impl BoundRoute {
             own,
             account_final_on_resume: false,
             reads_causes: false,
+            reads_open_spend_limit: false,
             operator_app,
             is_person: is_person(principal, scope.is_some(), harness),
             scope: scope.map(DecisionScope::from_stamp),
@@ -71,6 +74,7 @@ impl BoundRoute {
             own: false,
             account_final_on_resume: false,
             reads_causes: false,
+            reads_open_spend_limit: false,
             operator_app: None,
             is_person: false,
             scope: None,

@@ -145,6 +145,7 @@ impl Provider {
                                         assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
+                                        assert_eq!(body["consumer_capabilities"], json!(["open-spend-limit/v1"]), "{body}");
                                         route_epoch += 1;
                                         respond(&mut stream, &frame, json!({
                                             "op":"route.open","route_channel":7,"route_epoch":route_epoch

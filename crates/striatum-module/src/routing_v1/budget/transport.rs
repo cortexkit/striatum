@@ -171,7 +171,9 @@ impl Endpoint {
                 CallOptions {
                     timeout: deadline,
                     ..Default::default()
-                },
+                }
+                .with_consumer_capability(cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER)
+                .expect("the spending contract declares a valid capability"),
             )
             .await
     }

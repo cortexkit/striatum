@@ -493,6 +493,8 @@ pub(super) async fn handle_control_request_with_readiness(
             };
             bound.account_final_on_resume = supports("account-final-on-resume/v1");
             bound.reads_causes = supports("causes/v1");
+            bound.reads_open_spend_limit =
+                supports(cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER);
             routes.bind(route_channel, bound);
             Ok(())
         }

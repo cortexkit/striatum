@@ -63,6 +63,52 @@ fn invalid_stored_state() -> ContinueAnswer {
     ))
 }
 
+// After an undo, AI Model Routing 0.1.1 forwards answer_json verbatim but reads
+// only known fields in request_json. Keep the optional breakdown alongside the
+// normalized question, not in the answer that an older runner has to read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpendingReplay {
+    routing_held_nanos: u64,
+}
+
+fn record_answer(
+    request: &ContinueRequest,
+    body_json: &str,
+    answer: &ContinueAnswer,
+) -> serde_json::Result<V1Recorded> {
+    let held = match answer {
+        ContinueAnswer::Hold(hold) if hold.routing_code == "spend_limit_reached" => {
+            hold.detail["limit"]["held_nanos"].as_u64()
+        }
+        _ => None,
+    };
+    if let Some(routing_held_nanos) = held {
+        #[derive(serde::Serialize)]
+        struct StoredQuestion<'a> {
+            #[serde(flatten)]
+            request: &'a ContinueRequest,
+            #[serde(flatten)]
+            replay: SpendingReplay,
+        }
+        let body_json = serde_json::to_string(&StoredQuestion {
+            request,
+            replay: SpendingReplay { routing_held_nanos },
+        })?;
+        let mut stored = serde_json::to_value(answer)?;
+        if let Some(limit) = stored["detail"]["limit"].as_object_mut() {
+            limit.remove("held_nanos");
+        }
+        return Ok(V1Recorded {
+            body_json,
+            answer_json: serde_json::to_string(&stored)?,
+        });
+    }
+    Ok(V1Recorded {
+        body_json: body_json.to_owned(),
+        answer_json: serde_json::to_string(answer)?,
+    })
+}
+
 fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refusal> {
     let Ok(first) = serde_json::from_str::<ContinueRequest>(&record.body_json) else {
         return Ok(json!(invalid_stored_state()));
@@ -73,11 +119,23 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
             "selection_id already names a different request",
         ));
     }
-    let Ok(answer) = serde_json::from_str::<Value>(&record.answer_json) else {
+    let Ok(mut answer) = serde_json::from_str::<Value>(&record.answer_json) else {
         return Ok(json!(invalid_stored_state()));
     };
     if serde_json::from_value::<ContinueAnswer>(answer.clone()).is_err() {
         return Ok(json!(invalid_stored_state()));
+    }
+    if answer["kind"] == "hold" && answer["routing_code"] == "spend_limit_reached" {
+        // A missing breakdown is normal for answers from an earlier version.
+        if let Ok(replay) = serde_json::from_str::<SpendingReplay>(&record.body_json) {
+            let held = replay.routing_held_nanos;
+            if answer["detail"]["limit"]["spent_nanos"]
+                .as_u64()
+                .is_some_and(|spent| held <= spent)
+            {
+                answer["detail"]["limit"]["held_nanos"] = json!(held);
+            }
+        }
     }
     Ok(answer)
 }
@@ -819,10 +877,11 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let answer_json=serde_json::to_string(&answer).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
-        tx.record_continuation(principal,&request.selection_id,&V1Recorded {body_json:body_json.clone(),answer_json:answer_json.clone()},
+        let recorded = record_answer(request, &body_json, &answer)
+            .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
+        tx.record_continuation(principal,&request.selection_id,&recorded,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
-        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::from_str(&answer_json).map_err(unavailable))
+        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable))
     }).map_err(|error| match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,

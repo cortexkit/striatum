@@ -457,23 +457,31 @@ fn spending_causes(detail: &SpendLimitReached) -> cortexkit_causes::Causes {
     cause.into()
 }
 
-fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
-    let mut refusal = Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail);
-    if caller.reads_causes {
-        refusal
-            .detail
-            .insert("causes".into(), json!(spending_causes(detail)));
+fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> SpendLimitReached {
+    // Older runners discard the whole detail if either object contains a field
+    // they don't recognize. A runner may know one extension but not the other.
+    if !caller.reads_open_spend_limit {
+        detail.limit.held_nanos = None;
     }
-    refusal
+    detail.causes = caller.reads_causes.then(|| json!(spending_causes(&detail)));
+    detail
+}
+
+fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
+    Refusal::with(
+        RefusalCode::parse(CODE),
+        MESSAGE,
+        &for_reader(detail.clone(), caller),
+    )
 }
 
 /// A stored hold may be replayed over a different channel. Project it only
 /// after reading the recorded answer, never into the persisted detail.
 pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
-    if caller.reads_causes && answer["kind"] == "hold" && answer["routing_code"] == CODE {
+    if answer["kind"] == "hold" && answer["routing_code"] == CODE {
         if let Ok(limit) = <SpendLimitReached as serde::Deserialize>::deserialize(&answer["detail"])
         {
-            answer["detail"]["causes"] = json!(spending_causes(&limit));
+            answer["detail"] = json!(for_reader(limit, caller));
         }
     }
 }
@@ -1978,11 +1986,7 @@ impl Budget {
                 state.forget_standing(&original);
             }
         }
-        if let Some(mut limit) = limit {
-            // Older Model Runner versions discard the entire refusal if a
-            // limit contains an unknown field. Keep the breakdown internally
-            // but send only the total until runners can read the extra field.
-            limit.limit.held_nanos = None;
+        if let Some(limit) = limit {
             // An unpriced extension may have sent the fallback minimum. The
             // card still stands for an unknown price, not a quoted minimum.
             let estimate = if request.hold_id.is_some() {

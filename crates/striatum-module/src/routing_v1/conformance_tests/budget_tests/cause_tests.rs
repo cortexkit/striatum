@@ -16,6 +16,76 @@ fn pending() -> Value {
 }
 
 #[tokio::test]
+async fn held_amount_and_spending_cause_follow_independent_readers_even_on_replay() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    let (subject, old) = setup(true, false).await;
+    let harness = subject.harness();
+    let amount = "open-spend-limit/v1";
+    let causes = "causes/v1";
+    let both = bind_reader(&harness, fixture::RUNNER_ONE, &[amount, causes]).await;
+    let cause_only = bind_reader(&harness, fixture::RUNNER_ONE, &[causes]).await;
+    let amount_only = bind_reader(&harness, fixture::RUNNER_ONE, &[amount]).await;
+    let neither = bind_reader(&harness, fixture::RUNNER_ONE, &[FINAL_ON_RESUME]).await;
+    let mut detailed = pending();
+    detailed["limit"]["held_nanos"] = json!(600_000);
+    let readers = [
+        (&old, false, false),
+        (&both, true, true),
+        (&cause_only, false, true),
+        (&amount_only, true, false),
+        (&neither, false, false),
+    ];
+    let mut answers = vec![Some(detailed.clone()); readers.len()];
+    answers.extend([Some(allow()), Some(detailed.clone())]);
+    let owner = Provider::register(&harness, running_owner(), answers).await;
+    let expected = |amount: bool, cause: bool| {
+        let mut detail = json!({"limit":limit(),"card_id":"sample-card-pending"});
+        if amount {
+            detail["limit"]["held_nanos"] = json!(600_000);
+        }
+        if cause {
+            detail["causes"] = json!([{"code":"spending_approval_pending","group":"wait"}]);
+        }
+        detail
+    };
+    for (route, amount, cause) in readers {
+        let (ty, answer) = route
+            .call("route.account_for", &request("fixture-held-card"))
+            .await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["detail"], expected(amount, cause));
+    }
+    // The first reader cannot see the breakdown. It must still be stored for
+    // a later reader, without leaking either field to the next older one.
+    let (_, params) = start_continuation(&old, "fixture-held-replay").await;
+    for (route, amount, cause) in readers {
+        let (ty, answer) = route.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["detail"], expected(amount, cause));
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), readers.len() + 2);
+
+    // AI Model Routing 0.1.1 reads the normalized question and returns the stored
+    // answer verbatim after an undo. It cannot filter fields for a runner.
+    use cortexkit_role_routing::account_continue::{ContinueAnswer, ContinueRequest};
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    let stored = harness
+        .store()
+        .account_read(|tx| tx.continuation(&principal, "fixture-move"))
+        .unwrap()
+        .unwrap();
+    let old_question: ContinueRequest = serde_json::from_str(&stored.body_json).unwrap();
+    assert!(old_question.same_question(&serde_json::from_value(params).unwrap()));
+    let old_answer: Value = serde_json::from_str(&stored.answer_json).unwrap();
+    serde_json::from_value::<ContinueAnswer>(old_answer.clone()).unwrap();
+    assert_eq!(
+        old_answer,
+        json!({"kind":"hold","routing_code":"spend_limit_reached",
+        "detail":expected(false, false),"until_ms":EXPIRES})
+    );
+}
+
+#[tokio::test]
 async fn spending_detail_only_changes_on_the_route_that_requested_causes() {
     let (subject, old) = setup(true, false).await;
     let harness = subject.harness();
