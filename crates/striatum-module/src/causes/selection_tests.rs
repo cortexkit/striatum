@@ -2,6 +2,29 @@ use cortexkit_role_routing_conformance::fixture;
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
+#[test]
+fn reserve_sources_skip_ambiguous_capacity_keys() {
+    let mut variant = crate::tests::fact("example", "multi");
+    variant.variant = Some("fast".into());
+    let slash_model = crate::tests::fact("example", "multi/fast");
+    let mut unambiguous = crate::tests::fact("example", "single");
+    unambiguous.variant = Some("fast".into());
+    let facts = [variant.clone(), slash_model, variant, unambiguous];
+    let sources = super::choose::reserve_sources(
+        &facts,
+        [
+            "example/multi/fast",
+            "example/single/fast",
+            "example/missing",
+        ]
+        .into_iter(),
+    );
+    assert!(matches!(sources.get("example/multi/fast"), Some(None)));
+    let source = sources["example/single/fast"].unwrap();
+    assert_eq!(source.model_id, "single");
+    assert!(!sources.contains_key("example/missing"));
+}
+
 use super::super::conformance_tests::reserved;
 use super::super::dispatch_tests::configured;
 use crate::causes::common::tests::paired;

@@ -4,6 +4,8 @@
 //! Live selections, `route.what_if` and the task preview all decide here, so a
 //! preview cannot rank or refuse by rules of its own.
 
+use std::cell::OnceCell;
+
 use super::*;
 use crate::causes::{local_cause, selection as facts};
 
@@ -115,10 +117,16 @@ pub(super) fn verification_cause(
     facts::for_provider(&facts::PROVIDER_VERIFICATION, provider)
 }
 
+pub(super) fn checked_pin_provider<'a>(provider: &'a str, code: &str) -> Option<&'a str> {
+    // The catalog checks the provider before reporting other pin refusals.
+    // Parsing the pin alone doesn't prove the provider exists.
+    (!matches!(code, "invalid_model_pin" | "unknown_model_provider")).then_some(provider)
+}
+
 fn reserve_cause(
     snapshot: &ModelRouteStateSnapshot,
     capacity: &str,
-    provider: &str,
+    provider: Option<&str>,
 ) -> Option<cortexkit_causes::Cause> {
     let pool = snapshot
         .by_capacity
@@ -136,7 +144,34 @@ fn reserve_cause(
     {
         return None;
     }
-    facts::for_provider(&facts::QUOTA_RESERVED, Some(provider))
+    facts::for_provider(&facts::QUOTA_RESERVED, provider)
+}
+
+pub(super) fn reserve_sources<'fact, 'key>(
+    facts: &'fact [ModelFact],
+    pending: impl Iterator<Item = &'key str>,
+) -> HashMap<&'key str, Option<&'fact ModelFact>> {
+    let pending: HashSet<_> = pending.collect();
+    let mut matched = HashMap::new();
+    // A model ID can itself contain a slash. Match the exact route key once
+    // per fact and omit keys that match different provider or model IDs.
+    for fact in facts {
+        let key = fact_route_key(fact);
+        let Some(&key) = pending.get(key.as_str()) else {
+            continue;
+        };
+        matched
+            .entry(key)
+            .and_modify(|prior: &mut Option<&ModelFact>| {
+                if prior.is_some_and(|prior| {
+                    prior.provider_id != fact.provider_id || prior.model_id != fact.model_id
+                }) {
+                    *prior = None;
+                }
+            })
+            .or_insert(Some(fact));
+    }
+    matched
 }
 
 /// One entry of a consumer's ladder, resolved against the catalog.
@@ -195,45 +230,40 @@ impl Selection<'_> {
         let pin_refusal =
             account_selection::limit_window::attach(pin_refusal, refusal.limit_window());
         self.with_pin_cause(answer, pin_refusal, || {
-            self.account_block_cause(block?, provider)
+            self.account_block_cause(block?, Some(provider))
         })
     }
 
     pub(super) fn account_block_cause(
         &self,
         block: &AccountBlock,
-        provider: &str,
+        provider: Option<&str>,
     ) -> Option<cortexkit_causes::Cause> {
         if !block.out_of_quota() {
             return None;
         }
-        facts::quota_exhausted(Some(provider), block.quota_reset_at_ms, self.now as u64)
+        facts::quota_exhausted(provider, block.quota_reset_at_ms, self.now as u64)
     }
 
     pub(super) fn pin_cause(
         &self,
         reason: PinUnavailableReason,
-        provider: &str,
+        provider: Option<&str>,
         key: &str,
         recovery: Option<&AccountBlock>,
         reserve: Option<(&ModelRouteStateSnapshot, &str)>,
         quota_wall: bool,
         pause_until: Option<u64>,
     ) -> Option<cortexkit_causes::Cause> {
-        let known_provider = self
-            .facts
-            .iter()
-            .any(|fact| fact.provider_id == provider)
-            .then_some(provider);
         match reason {
             PinUnavailableReason::UnknownModel | PinUnavailableReason::UnknownProvider => {
-                facts::for_provider(&facts::MODEL_MISSING, known_provider)
+                facts::for_provider(&facts::MODEL_MISSING, provider)
             }
             PinUnavailableReason::DeprecatedUpstream => {
-                facts::for_provider(&facts::MODEL_RETIRED, known_provider)
+                facts::for_provider(&facts::MODEL_RETIRED, provider)
             }
             PinUnavailableReason::InvalidVariant => {
-                facts::for_provider(&facts::EFFORT_UNAVAILABLE, known_provider)
+                facts::for_provider(&facts::EFFORT_UNAVAILABLE, provider)
             }
             PinUnavailableReason::QuotaExhausted => {
                 if let Some(block) = recovery.or_else(|| self.account_blocks.get(key)) {
@@ -242,7 +272,7 @@ impl Selection<'_> {
                     reserve_cause(snapshot, capacity, provider)
                 } else if quota_wall {
                     // The local quota restriction can expire at a recheck, not at a provider reset.
-                    facts::quota_exhausted(known_provider, None, self.now as u64)
+                    facts::quota_exhausted(provider, None, self.now as u64)
                 } else {
                     None
                 }
@@ -250,12 +280,7 @@ impl Selection<'_> {
             PinUnavailableReason::Cooldown | PinUnavailableReason::Backoff
                 if recovery.is_none() =>
             {
-                facts::timed(
-                    &facts::MODEL_PAUSED,
-                    known_provider,
-                    pause_until,
-                    self.now as u64,
-                )
+                facts::timed(&facts::MODEL_PAUSED, provider, pause_until, self.now as u64)
             }
             _ => None,
         }
@@ -951,7 +976,7 @@ impl Selection<'_> {
             }
             ScoreRefusal::AccountsBlocked(key) => key.as_ref().and_then(|key| {
                 let block = self.account_blocks.get(key)?;
-                self.account_block_cause(block, crate::select::provider_of(key))
+                self.account_block_cause(block, Some(crate::select::provider_of(key)))
             }),
             ScoreRefusal::NoRoute if no_route.reason == RouteFailureReason::ConcurrencyFull => {
                 facts::timed(
@@ -967,6 +992,8 @@ impl Selection<'_> {
             return refusal;
         }
         let mut entries: Vec<_> = primary.into_iter().collect();
+        let reserves = OnceCell::new();
+        let mut reserve_sent = false;
         // The rejected rows retain the scorer's order. Ignore unsuitable rows
         // and don't give multiple choices for the same remedy.
         for row in &no_route.rejected {
@@ -975,17 +1002,30 @@ impl Selection<'_> {
             };
             let provider = crate::select::provider_of(&row.route_key);
             let entry = match row.reason.as_str() {
-                "subscription_reserve" => self
-                    .facts
-                    .iter()
-                    .find(|fact| fact_route_key(fact) == row.route_key)
-                    .and_then(|fact| {
-                        reserve_cause(self.snapshot, &fact_route_keys(fact).capacity_key, provider)
-                    }),
+                "subscription_reserve" if !reserve_sent => {
+                    let sources = reserves.get_or_init(|| {
+                        reserve_sources(
+                            self.facts,
+                            no_route.rejected.iter().filter_map(|row| {
+                                (row.reason == "subscription_reserve"
+                                    && no_route.adequate_blockers.contains_key(&row.route_key))
+                                .then_some(row.route_key.as_str())
+                            }),
+                        )
+                    });
+                    let entry = sources.get(row.route_key.as_str()).and_then(|fact| {
+                        let fact = (*fact)?;
+                        let capacity =
+                            striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+                        reserve_cause(self.snapshot, &capacity, Some(&fact.provider_id))
+                    });
+                    reserve_sent = entry.is_some();
+                    entry
+                }
                 "quota_exhausted" => self
                     .account_blocks
                     .get(&row.route_key)
-                    .and_then(|block| self.account_block_cause(block, provider)),
+                    .and_then(|block| self.account_block_cause(block, Some(provider))),
                 "cooldown_active" | "backoff_active" => facts::timed(
                     &facts::MODEL_PAUSED,
                     Some(provider),

@@ -3550,7 +3550,7 @@ impl<'a> Selection<'a> {
         let mut snapshot = self.snapshot.clone();
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, &pin_capacity);
-        let refused = |code: &str, cause: Option<String>, message: String| {
+        let refused = |code: &str, cause: Option<String>, message, provider| {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
                     classes.login_condition_detail(
@@ -3565,7 +3565,7 @@ impl<'a> Selection<'a> {
                         &detail.detail(),
                     );
                     return self.with_pin_cause(answer, refusal, || {
-                        choose::verification_cause(&detail, Some(&parsed.provider))
+                        choose::verification_cause(&detail, provider)
                     });
                 }
             }
@@ -3635,7 +3635,7 @@ impl<'a> Selection<'a> {
             self.with_pin_cause(answer, refusal, || {
                 self.pin_cause(
                     reason,
-                    &parsed.provider,
+                    provider,
                     &pin_key,
                     account_recovery.as_ref(),
                     reserve_limited.then_some((&snapshot, pin_capacity.as_str())),
@@ -3656,7 +3656,10 @@ impl<'a> Selection<'a> {
             self.classifier_order.is_some(),
             self.request.requirements.tools == Some(ToolsRequirement::Required),
         )
-        .map_err(|refusal| refused(&refusal.code, refusal.cause, refusal.message))?;
+        .map_err(|refusal| {
+            let provider = choose::checked_pin_provider(&parsed.provider, &refusal.code);
+            refused(&refusal.code, refusal.cause, refusal.message, provider)
+        })?;
         self.check_eligible_pin(pin, &selected, variant)?;
         // Hard pin admission remains shared with legacy selection. Reprice only
         // the admitted route, retaining its real demand's profile bucket.
@@ -3710,6 +3713,7 @@ impl<'a> Selection<'a> {
                         .first()
                         .map(|rejected| rejected.reason.clone()),
                     error.refusal_message(),
+                    Some(selected.model.provider_id.as_str()),
                 )
             }
         })?;
