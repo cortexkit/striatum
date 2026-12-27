@@ -239,15 +239,15 @@ pub(super) fn prepare(
         provenance: inputs.priced.provenance.clone(),
         entitlement_fences: inputs.priced.entitlement_fences.clone(),
         subscription_plan_providers: inputs.priced.subscription_plan_providers.clone(),
-        // A single-attempt selection can use the original context, including
-        // its already-built indexes. Only tier retries need a pristine clone.
+        // A single-attempt selection can use the original context and its
+        // indexes. Tier and panel payment retries need an intact starting view.
         classes: if run.is_comparison() {
             inputs
                 .priced
                 .classes
                 .as_ref()
                 .map(account_selection::ClassContext::for_project_comparison)
-        } else if service_tier.is_none() {
+        } else if service_tier.is_none() && !run.panel_payment.tracked() {
             inputs.priced.classes.take()
         } else {
             inputs.priced.classes.clone()

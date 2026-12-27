@@ -13,8 +13,12 @@ use striatum_core::provider_model_spec::RequestEntry;
 use striatum_core::{panel as scoring, CapacityId, RouteId};
 
 use super::select::readiness::{not_ready, not_ready_instead};
+use super::select::{self, project as providers};
 use super::{operator_config, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
+
+mod project;
+use project::{PassPolicy, Scope};
 
 // Replacement reads and writes the whole history. Only replacements of the
 // same panel must wait for one another; creation and unrelated panels proceed.
@@ -41,6 +45,8 @@ struct StoredPanel {
     history: BTreeSet<String>,
     #[serde(default)]
     served_history: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<project::Binding>,
 }
 
 pub(super) async fn select_panel(
@@ -63,24 +69,112 @@ pub(super) async fn select_panel(
     let config = operator_config(deps);
     super::consumers::effective(&config).admit(&request.consumer, caller)?;
     let policy = request_policy(&request, &config)?;
-    if request.estimate == Some(true) {
-        // Keep stale-evidence repairs local to this estimate and never reserve
-        // a live probe or recovery test.
+    let shared = select::RequestInputs::read_with_config(deps, config.clone(), config)?;
+    shared.refuse_variants("exclude", request.exclude.as_deref())?;
+    shared.refuse_variants("available_routes", request.available_routes.as_deref())?;
+    let scope = Scope::read(&request, caller, deps, &shared, true).await?;
+    let providers = scope.providers();
+    let baseline;
+    let evaluated;
+    let pass_policy;
+    if request.estimate == Some(true) || !providers.unrestricted() {
         let accounts =
             crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
-        let inputs = super::select::RequestInputs::read_with_config(deps, config.clone(), config)?;
         let dry = DryRun {
             accounts: &accounts,
-            inputs: &inputs,
-            profile_lookup: &super::select::live_profile_lookup,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
         };
-        let evaluated = evaluate_panel(&request, policy, caller, deps, &dry)
+        baseline = if providers.unrestricted()
+            || (providers.denies_all() && providers.overlap().is_none())
+        {
+            None
+        } else {
+            let accounts = accounts.fork();
+            let dry = DryRun {
+                accounts: &accounts,
+                ..dry
+            };
+            Some(
+                seat_panel(
+                    &request,
+                    policy,
+                    caller,
+                    deps,
+                    Some(&dry),
+                    &shared,
+                    PassPolicy::baseline(&scope),
+                )
+                .await?,
+            )
+        };
+        let baseline = || {
+            baseline
+                .iter()
+                .flat_map(|panel| panel.seats.iter().filter_map(Seat::evaluated))
+        };
+        pass_policy = PassPolicy::restricted(&scope, providers, baseline());
+        if request.estimate == Some(true) || providers.overlap().is_some() {
+            let trial_accounts = accounts.fork();
+            let trial_dry = DryRun {
+                accounts: &trial_accounts,
+                ..dry
+            };
+            let trial = seat_panel(
+                &request,
+                policy,
+                caller,
+                deps,
+                Some(&trial_dry),
+                &shared,
+                PassPolicy::restricted(&scope, providers, baseline()),
+            )
             .await
             .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
-        refuse_empty_before_ready(evaluated.seats.is_empty(), deps)?;
+            if let Some(overlap) = providers
+                .overlap()
+                .filter(|_| trial.seats.len() < policy.width())
+            {
+                for alone in overlap.into_iter().filter(|rule| !rule.unusable()) {
+                    let accounts = accounts.fork();
+                    let dry = DryRun {
+                        accounts: &accounts,
+                        ..dry
+                    };
+                    let alone = seat_panel(
+                        &request,
+                        policy,
+                        caller,
+                        deps,
+                        Some(&dry),
+                        &shared,
+                        PassPolicy::restricted(&scope, alone, baseline()),
+                    )
+                    .await?;
+                    if alone
+                        .seats
+                        .iter()
+                        .any(|seat| !trial.seats.iter().any(|other| other.slot() == seat.slot()))
+                    {
+                        return Err(providers::waiting());
+                    }
+                }
+            }
+            evaluated = Some(trial);
+        } else {
+            evaluated = None;
+        }
+    } else {
+        pass_policy = PassPolicy::ordinary(&scope);
+        evaluated = None;
+    }
+    if request.estimate == Some(true) {
+        let evaluated = evaluated.expect("the estimate ran on a private account view");
+        refuse_empty_before_ready(evaluated.seats.is_empty() && !providers.denies_all(), deps)?;
         let seats = evaluated
             .seats
             .into_iter()
+            .filter_map(Seat::into_evaluated)
             .map(|seat| {
                 let mut estimated = PanelEstimateSeat::new(seat.slot, seat.phase, seat.answer);
                 estimated.family = seat.family;
@@ -95,10 +189,10 @@ pub(super) async fn select_panel(
         answer.shortfall = evaluated.shortfall;
         return serde_json::to_value(answer).map_err(store_refusal);
     }
-    let seated = seat_panel(&request, policy, caller, deps, None)
+    let seated = seat_panel(&request, policy, caller, deps, None, &shared, pass_policy)
         .await
         .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
-    refuse_empty_before_ready(seated.seats.is_empty(), deps)?;
+    refuse_empty_before_ready(seated.seats.is_empty() && !providers.denies_all(), deps)?;
     // A live pass admits every seat through `route.select`, so each is `Live`.
     let seats = seated
         .seats
@@ -122,6 +216,7 @@ pub(super) async fn select_panel(
             .map(|s| s.answer.route.route_key())
             .collect(),
         served_history: answer.seats.iter().map(|s| s.answer.route.pin()).collect(),
+        binding: Some(project::Binding::record(caller)),
         answer,
     };
     deps.store
@@ -178,6 +273,7 @@ pub(super) fn request_policy(
 /// configuration/catalogue inputs and a private account-state copy. Seats use
 /// select's evaluation path, which returns before recording a decision, taking
 /// a hold or acquiring a pool key, and no panel row is written.
+#[derive(Clone, Copy)]
 pub(super) struct DryRun<'a> {
     pub accounts: &'a crate::account_selection::Sweep,
     pub inputs: &'a super::select::RequestInputs,
@@ -196,6 +292,7 @@ pub(super) struct EvaluatedSeat {
     /// The scorer's rank within the seat's phase; absent for a random extra draw.
     pub rank: Option<usize>,
     pub catalog_choice: Option<super::efforts::Choice>,
+    payable: bool,
 }
 
 /// What a dry-run panel would seat, with the scorer's admission evidence.
@@ -217,16 +314,26 @@ pub(super) async fn evaluate_panel(
     deps: &Deps<'_>,
     dry: &DryRun<'_>,
 ) -> Result<PanelEvaluation, Refusal> {
-    let seated = seat_panel(request, policy, caller, deps, Some(dry)).await?;
+    let shared = dry.inputs;
+    shared.refuse_variants("exclude", request.exclude.as_deref())?;
+    shared.refuse_variants("available_routes", request.available_routes.as_deref())?;
+    let scope = Scope::read(request, caller, deps, shared, false).await?;
+    let seated = seat_panel(
+        request,
+        policy,
+        caller,
+        deps,
+        Some(dry),
+        shared,
+        PassPolicy::ordinary(&scope),
+    )
+    .await?;
     Ok(PanelEvaluation {
         // A dry pass checks every seat through select's evaluation path.
         seats: seated
             .seats
             .into_iter()
-            .filter_map(|seat| match seat {
-                Seat::Evaluated(seat) => Some(seat),
-                Seat::Live(_) => None,
-            })
+            .filter_map(Seat::into_evaluated)
             .collect(),
         shortfall: seated.shortfall,
         out_of_quota: seated.out_of_quota,
@@ -245,6 +352,20 @@ impl Seat {
         match self {
             Seat::Live(seat) => seat.slot,
             Seat::Evaluated(seat) => seat.slot,
+        }
+    }
+
+    fn evaluated(&self) -> Option<&EvaluatedSeat> {
+        match self {
+            Self::Evaluated(seat) => Some(seat),
+            Self::Live(_) => None,
+        }
+    }
+
+    fn into_evaluated(self) -> Option<EvaluatedSeat> {
+        match self {
+            Self::Evaluated(seat) => Some(seat),
+            Self::Live(_) => None,
         }
     }
 }
@@ -310,14 +431,32 @@ async fn seat_panel(
     caller: &Caller,
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
+    shared: &select::RequestInputs,
+    mut eligibility: PassPolicy<'_>,
 ) -> Result<SeatedPanel, Refusal> {
-    let mut shared = panel_inputs(deps, dry)?;
-    shared.refuse_variants("exclude", request.exclude.as_deref())?;
-    shared.refuse_variants("available_routes", request.available_routes.as_deref())?;
-    let mut pass = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
+    let mut shared = shared.clone();
+    let mut pass = seat_panel_once(
+        request,
+        policy,
+        caller,
+        deps,
+        dry,
+        &shared,
+        &mut eligibility,
+    )
+    .await?;
     if pass.seats.is_empty() && marks_give_way(&pass.diagnostics, &pass.rejected) {
         shared.efforts.marks_lifted = true;
-        pass = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
+        pass = seat_panel_once(
+            request,
+            policy,
+            caller,
+            deps,
+            dry,
+            &shared,
+            &mut eligibility,
+        )
+        .await?;
     }
     let out_of_quota = pass.rejected.iter().any(|candidate| candidate.out_of_quota);
     let shortfall = (pass.seats.len() < policy.width()).then(|| {
@@ -327,6 +466,7 @@ async fn seat_panel(
             policy.width(),
             request.package_tokens,
             causes(pass.rejected),
+            eligibility.providers.unusable(),
         )
     });
     Ok(SeatedPanel {
@@ -346,18 +486,18 @@ async fn seat_panel_once(
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
+    eligibility: &mut PassPolicy<'_>,
 ) -> Result<Pass, Refusal> {
     let (panel, _, mut rejected, canonical_ids, catalog) = candidates(
         request,
         &[],
         &BTreeSet::new(),
         &[],
-        caller,
         deps,
         dry,
         shared,
-    )
-    .await?;
+        eligibility,
+    )?;
     let mut seats = Vec::new();
     let mut families = HashSet::new();
     let mut models = HashSet::new();
@@ -382,29 +522,21 @@ async fn seat_panel_once(
             .find(|seat| seat.route_id == member.route_id);
         let slot = scored.map_or(seats.len() as u64, |seat| seat.slot as u64);
         let top = policy.top_k as u64;
-        let seat = seat_select(request, member)?;
-        let admission = match dry {
-            None => admit_seat(seat, request, member, slot, top, caller, deps, shared)
-                .await?
-                .map(Seat::Live),
-            Some(dry) => {
-                let rank = scored.and_then(|seat| seat.rank);
-                evaluate_seat(
-                    seat,
-                    member,
-                    slot,
-                    top,
-                    rank,
-                    caller,
-                    deps,
-                    dry,
-                    shared,
-                    catalog.choices.get(&member.route_id),
-                )
-                .await?
-                .map(Seat::Evaluated)
-            }
-        };
+        let admission = try_seat(
+            request,
+            member,
+            slot,
+            top,
+            scored.and_then(|seat| seat.rank),
+            caller,
+            deps,
+            dry,
+            shared,
+            &catalog,
+            eligibility,
+            false,
+        )
+        .await?;
         match admission {
             SeatAdmission::Seated(seat) => {
                 families.insert(family);
@@ -418,7 +550,7 @@ async fn seat_panel_once(
             }
             SeatAdmission::Rejected(candidate) => {
                 if candidate.refillable {
-                    vacancies.push((slot, member));
+                    vacancies.push((slot, member, candidate.returns_soon));
                 }
                 rejected.push(candidate);
             }
@@ -429,8 +561,9 @@ async fn seat_panel_once(
     // dropped spares below the panel class's minimum quality grade and spares
     // whose context window can't hold the evidence package, so only family
     // and canonical-model uniqueness are checked here.
-    for (slot, original) in vacancies {
-        let mut plan_full = catalog.plan_routes.contains(&original.route_id)
+    for (slot, original, full) in vacancies {
+        let mut plan_full = full
+            && catalog.plan_routes.contains(&original.route_id)
             && !families.contains(&family(original.family.as_deref()))
             && !canonical_ids
                 .get(&original.route_id)
@@ -447,35 +580,21 @@ async fn seat_panel_once(
                 continue;
             }
             let member = spare_member(spare);
-            let seat = seat_select(request, &member)?;
-            let admission = match dry {
-                None => admit_seat(
-                    seat,
-                    request,
-                    &member,
-                    slot,
-                    policy.top_k as u64,
-                    caller,
-                    deps,
-                    shared,
-                )
-                .await?
-                .map(Seat::Live),
-                Some(dry) => evaluate_seat(
-                    seat,
-                    &member,
-                    slot,
-                    policy.top_k as u64,
-                    None,
-                    caller,
-                    deps,
-                    dry,
-                    shared,
-                    catalog.choices.get(&member.route_id),
-                )
-                .await?
-                .map(Seat::Evaluated),
-            };
+            let admission = try_seat(
+                request,
+                &member,
+                slot,
+                policy.top_k as u64,
+                None,
+                caller,
+                deps,
+                dry,
+                shared,
+                &catalog,
+                eligibility,
+                plan_full,
+            )
+            .await?;
             match admission {
                 SeatAdmission::Seated(seat) => {
                     families.insert(family(member.family.as_deref()));
@@ -491,7 +610,9 @@ async fn seat_panel_once(
                 SeatAdmission::Rejected(candidate) => {
                     // A busy plan still covers this seat. Try another plan or a
                     // free route, but leave a shortfall rather than charge for it.
-                    plan_full |= candidate.refillable && catalog.plan_routes.contains(&spare.route);
+                    plan_full |= candidate.returns_soon
+                        && candidate.refillable
+                        && catalog.plan_routes.contains(&spare.route);
                     rejected.push(candidate);
                 }
             }
@@ -539,7 +660,9 @@ fn panel_shortfall(
     required: usize,
     package_tokens: Option<u64>,
     rejected: Vec<PanelRejectedCandidate>,
+    unusable: bool,
 ) -> PanelShortfall {
+    let scored = scored.filter(|_| !unusable);
     let code = scored
         .map(|s| match s.code {
             scoring::PanelShortfallCode::PackageUnmeetable => ShortfallCode::PackageUnmeetable,
@@ -548,7 +671,10 @@ fn panel_shortfall(
             scoring::PanelShortfallCode::SizeReduced => ShortfallCode::SizeReduced,
         })
         .unwrap_or(ShortfallCode::SizeReduced);
-    let message = match scored {
+    let message = if unusable {
+        providers::unusable().message
+    } else {
+        match scored {
             Some(scored) => format!(
                 "{} Final admission seated {} of {} requested slots.",
                 scored.detail, seated, required
@@ -557,7 +683,8 @@ fn panel_shortfall(
                 "Final runner or credential admission seated only {} of {} requested slots; see candidate causes.",
                 seated, required
             ),
-        };
+        }
+    };
     let mut detail = PanelShortfallDetail::new(message);
     detail.package_tokens = package_tokens;
     detail.causes = rejected;
@@ -622,6 +749,12 @@ fn seat_rejection(
     ) {
         return None;
     }
+    if providers::is_project_refusal(refusal) {
+        let mut rejected = Rejected::for_good(project::rejected(route.pin(), refusal));
+        // A different model may still have credentials that this seat can use.
+        rejected.refillable = true;
+        return Some(rejected);
+    }
     let mut cause = PanelRejectedCandidate::new(route.pin(), refusal.code.as_str());
     cause.reset_at_ms = refusal.detail.get("reset_at_ms").and_then(Value::as_u64);
     cause.detail = Some(json!(refusal));
@@ -648,6 +781,54 @@ fn seat_phase(slot: u64, top: u64) -> PanelPhase {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn try_seat(
+    request: &SelectPanelRequest,
+    member: &scoring::PanelMember,
+    slot: u64,
+    top: u64,
+    rank: Option<usize>,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    dry: Option<&DryRun<'_>>,
+    shared: &select::RequestInputs,
+    catalog: &CatalogSeats,
+    eligibility: &mut PassPolicy<'_>,
+    plan_full: bool,
+) -> Result<SeatAdmission<Seat>, Refusal> {
+    let phase = seat_phase(slot, top);
+    let policy = eligibility.seat(phase.clone(), plan_full);
+    let attempted = seat_select(request, member)?;
+    Ok(match dry {
+        Some(dry) => evaluate_seat(
+            attempted,
+            member,
+            slot,
+            top,
+            rank,
+            caller,
+            deps,
+            dry,
+            shared,
+            catalog.choices.get(&member.route_id),
+            policy,
+        )
+        .await?
+        .map(|seat| {
+            eligibility.spent(phase, seat.payable);
+            Seat::Evaluated(seat)
+        }),
+        None => admit_seat(
+            attempted, request, member, slot, top, caller, deps, shared, policy,
+        )
+        .await?
+        .map(|(seat, payable)| {
+            eligibility.spent(phase, payable);
+            Seat::Live(seat)
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn admit_seat(
     (select, route): (Value, cortexkit_role_routing::select::RouteRef),
     request: &SelectPanelRequest,
@@ -657,17 +838,23 @@ async fn admit_seat(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
-) -> Result<SeatAdmission, Refusal> {
-    let answer = match super::select::panel_seat(
+    policy: select::panel::SeatPolicy<'_>,
+) -> Result<SeatAdmission<(PanelSeat, bool)>, Refusal> {
+    let (answer, payable) = match select::panel::pick(
         &select,
         crate::work_model_pin::pin_parts(&route),
         caller,
         deps,
         shared,
+        policy,
+        None,
     )
     .await
     {
-        Ok(answer) => serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
+        Ok((answer, payable)) => (
+            serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
+            payable,
+        ),
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
                 .map(SeatAdmission::Rejected)
@@ -681,7 +868,7 @@ async fn admit_seat(
         .as_ref()
         .and_then(|t| t.get(slot as usize))
         .copied();
-    Ok(SeatAdmission::Seated(seat))
+    Ok(SeatAdmission::Seated((seat, payable)))
 }
 
 /// `admit_seat` for a dry run: the same pinned select request, checked by
@@ -698,6 +885,7 @@ async fn evaluate_seat(
     dry: &DryRun<'_>,
     shared: &super::select::RequestInputs,
     catalog_choice: Option<&super::efforts::Choice>,
+    policy: select::panel::SeatPolicy<'_>,
 ) -> Result<SeatAdmission<EvaluatedSeat>, Refusal> {
     // The seat request's requirements are the inert `iq: 0`; the evaluation's
     // demand must match it, as the live seat check reads it from the request.
@@ -710,19 +898,19 @@ async fn evaluate_seat(
         effort_diagnostics: Mutex::new(Default::default()),
         task: None,
     };
-    let evaluated = super::select::evaluate_with_inputs(
+    let evaluated = select::panel::pick(
         &select,
+        crate::work_model_pin::pin_parts(&route),
         caller,
         deps,
-        &view,
-        dry.profile_lookup,
         shared,
-        Some(crate::work_model_pin::pin_parts(&route)),
+        policy,
+        Some((&view, dry.profile_lookup)),
     )
     .await;
     dry.accounts
         .after_evaluation(deps.settings.path(), true, slot as usize + 1);
-    let answer = match evaluated {
+    let (answer, payable) = match evaluated {
         Ok(answer) => answer,
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -740,6 +928,7 @@ async fn evaluate_seat(
         family: member.family.clone(),
         rank,
         catalog_choice: catalog_choice.cloned(),
+        payable,
     }))
 }
 
@@ -761,6 +950,7 @@ async fn replace(
         .map_err(store_refusal)?
         .ok_or_else(Refusal::unknown_decision)?;
     let mut state: StoredPanel = serde_json::from_str(&raw).map_err(store_refusal)?;
+    project::Binding::check(&state, caller, deps)?;
     let slot = request.replace.slot;
     if slot >= state.answer.policy.size {
         return Err(Refusal::invalid_request(
@@ -784,106 +974,231 @@ async fn replace(
         .chain(request.exclude.iter().flatten().map(String::as_str))
         .map(RequestEntry::from)
         .collect::<Vec<_>>();
-    let mut shared = read_inputs()?;
+    let shared = read_inputs()?;
     shared.refuse_variants("exclude", request.exclude.as_deref())?;
-    let answer = loop {
-        let standing: Vec<_> = state
+    shared.consumers().admit(&state.request.consumer, caller)?;
+    let mut seat_request = state.request.clone();
+    if state.binding.is_none() {
+        // An older request may name a project for its settings lookup. Only
+        // the replacement's attested stamp can set the project in that case.
+        if let (Some(stamp), Some(settings)) =
+            (caller.stamped_project(), &mut seat_request.settings)
+        {
+            if settings.project_id.as_deref().is_some_and(|id| id != stamp) {
+                settings.project_id = None;
+            }
+        }
+    }
+    let scope = Scope::read(&seat_request, caller, deps, &shared, true).await?;
+    let providers = scope.providers();
+    let replacement = Replacement {
+        id,
+        slot,
+        top: state.answer.policy.top,
+        request: &seat_request,
+        exclude: &exclude,
+        served_history: &state.served_history,
+        standing: state
             .answer
             .seats
             .iter()
             .filter(|s| s.slot != slot)
-            .collect();
-        let (panel, package_blocked, mut rejected, _, catalog) = candidates(
-            &state.request,
-            &exclude,
-            &state.served_history,
-            &standing,
-            caller,
-            deps,
-            None,
-            &shared,
-        )
-        .await?;
-        let mut answer = PanelReplacement::unseated(
-            id,
-            slot,
-            if package_blocked {
-                ReplacementCause::PackageUnmeetable
-            } else {
-                ReplacementCause::NoCandidate
-            },
-        );
-        let mut plan_full = false;
-        let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
-        let phase = scoring_phase(slot, state.answer.policy.top);
-        let spares = panel
-            .runner_up
-            .iter()
-            .filter(|spare| spare.phase == phase)
-            .map(|spare| std::borrow::Cow::Owned(spare_member(spare)));
-        for (index, member) in members.chain(spares).enumerate() {
-            // Normally replacement considers the scored seats. A busy plan
-            // warrants looking for another ready option outside those seats.
-            if index >= panel.members.len() && !plan_full {
-                break;
-            }
-            if plan_full && catalog.metered_routes.contains(&member.route_id) {
-                continue;
-            }
-            match admit_seat(
-                seat_select(&state.request, &member)?,
-                &state.request,
-                &member,
-                slot,
-                state.answer.policy.top,
-                caller,
-                deps,
-                &shared,
-            )
-            .await?
+            .collect(),
+    };
+    let baseline;
+    let policy = if providers.unrestricted() {
+        PassPolicy::ordinary(&scope)
+    } else {
+        let accounts =
+            crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
+        let compare = accounts.fork();
+        let dry = DryRun {
+            accounts: &compare,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        baseline = if providers.denies_all() && providers.overlap().is_none() {
+            None
+        } else {
+            replacement
+                .pick(
+                    caller,
+                    deps,
+                    Some(&dry),
+                    &shared,
+                    PassPolicy::baseline(&scope),
+                )
+                .await?
+                .ok()
+        };
+        let baseline = || baseline.as_ref().and_then(Seat::evaluated);
+        if let Some(overlap) = providers.overlap() {
+            let trial = accounts.fork();
+            let dry = DryRun {
+                accounts: &trial,
+                ..dry
+            };
+            if replacement
+                .pick(
+                    caller,
+                    deps,
+                    Some(&dry),
+                    &shared,
+                    PassPolicy::restricted(&scope, providers, baseline()),
+                )
+                .await?
+                .is_err()
             {
-                SeatAdmission::Rejected(candidate) => {
-                    plan_full |=
-                        candidate.refillable && catalog.plan_routes.contains(&member.route_id);
-                    rejected.push(candidate);
+                for alone in overlap.into_iter().filter(|rule| !rule.unusable()) {
+                    let accounts = accounts.fork();
+                    let dry = DryRun {
+                        accounts: &accounts,
+                        ..dry
+                    };
+                    if replacement
+                        .pick(
+                            caller,
+                            deps,
+                            Some(&dry),
+                            &shared,
+                            PassPolicy::restricted(&scope, alone, baseline()),
+                        )
+                        .await?
+                        .is_ok()
+                    {
+                        return Err(providers::waiting());
+                    }
                 }
-                SeatAdmission::Seated(seat) => {
-                    state.history.insert(seat.answer.route.route_key());
-                    state.served_history.insert(seat.answer.route.pin());
-                    state.answer.seats.retain(|s| s.slot != slot);
-                    state.answer.seats.push(seat.clone());
-                    state.answer.seats.sort_by_key(|s| s.slot);
-                    answer = PanelReplacement::seated(id, seat);
-                    deps.store
-                        .v1_update_panel(id, &serde_json::to_string(&state).map_err(store_refusal)?)
-                        .map_err(store_refusal)?;
+            }
+        }
+        PassPolicy::restricted(&scope, providers, baseline())
+    };
+    let answer = match replacement
+        .pick(caller, deps, None, &shared, policy)
+        .await?
+    {
+        Ok(Seat::Live(seat)) => {
+            state.history.insert(seat.answer.route.route_key());
+            state.served_history.insert(seat.answer.route.pin());
+            state.answer.seats.retain(|s| s.slot != slot);
+            state.answer.seats.push(seat.clone());
+            state.answer.seats.sort_by_key(|s| s.slot);
+            deps.store
+                .v1_update_panel(id, &serde_json::to_string(&state).map_err(store_refusal)?)
+                .map_err(store_refusal)?;
+            PanelReplacement::seated(id, seat)
+        }
+        Ok(Seat::Evaluated(_)) => unreachable!("a live replacement returns a decision"),
+        Err(answer) => answer,
+    };
+    serde_json::to_value(answer).map_err(store_refusal)
+}
+
+struct Replacement<'a> {
+    id: &'a str,
+    slot: u64,
+    top: u64,
+    request: &'a SelectPanelRequest,
+    exclude: &'a [RequestEntry],
+    served_history: &'a BTreeSet<String>,
+    standing: Vec<&'a PanelSeat>,
+}
+
+impl Replacement<'_> {
+    async fn pick(
+        &self,
+        caller: &Caller,
+        deps: &Deps<'_>,
+        dry: Option<&DryRun<'_>>,
+        shared: &select::RequestInputs,
+        mut eligibility: PassPolicy<'_>,
+    ) -> Result<Result<Seat, PanelReplacement>, Refusal> {
+        let mut shared = shared.clone();
+        loop {
+            let (panel, package_blocked, mut rejected, _, catalog) = candidates(
+                self.request,
+                self.exclude,
+                self.served_history,
+                &self.standing,
+                deps,
+                dry,
+                &shared,
+                &eligibility,
+            )?;
+            let mut plan_full = false;
+            let mut refill = false;
+            let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
+            let phase = scoring_phase(self.slot, self.top);
+            let spares = panel
+                .runner_up
+                .iter()
+                .filter(|spare| spare.phase == phase)
+                .map(|spare| std::borrow::Cow::Owned(spare_member(spare)));
+            for (index, member) in members.chain(spares).enumerate() {
+                // Look outside the scored seats only when a seat passed its place on.
+                if index >= panel.members.len() && !(refill || plan_full) {
                     break;
                 }
+                if plan_full && catalog.metered_routes.contains(&member.route_id) {
+                    continue;
+                }
+                match try_seat(
+                    self.request,
+                    &member,
+                    self.slot,
+                    self.top,
+                    None,
+                    caller,
+                    deps,
+                    dry,
+                    &shared,
+                    &catalog,
+                    &mut eligibility,
+                    plan_full,
+                )
+                .await?
+                {
+                    SeatAdmission::Seated(seat) => return Ok(Ok(seat)),
+                    SeatAdmission::Rejected(candidate) => {
+                        refill |=
+                            candidate.refillable && candidate.cause.reason == providers::REASON;
+                        plan_full |= candidate.refillable
+                            && candidate.returns_soon
+                            && catalog.plan_routes.contains(&member.route_id);
+                        rejected.push(candidate);
+                    }
+                }
             }
-        }
-        // As for a whole panel, the catalog's own workload marks give way
-        // before the seat stays empty.
-        if answer.cause.is_some()
-            && !package_blocked
-            && !shared.efforts.marks_lifted
-            && marks_give_way(&catalog.diagnostics, &rejected)
-        {
-            shared.efforts.marks_lifted = true;
-            continue;
-        }
-        if answer.cause.is_some() {
+            if !package_blocked
+                && !shared.efforts.marks_lifted
+                && marks_give_way(&catalog.diagnostics, &rejected)
+            {
+                shared.efforts.marks_lifted = true;
+                continue;
+            }
+            let mut answer = PanelReplacement::unseated(
+                self.id,
+                self.slot,
+                if package_blocked
+                    && !eligibility.denied_baseline_seat(seat_phase(self.slot, self.top))
+                {
+                    ReplacementCause::PackageUnmeetable
+                } else {
+                    ReplacementCause::NoCandidate
+                },
+            );
             answer.detail = panel_shortfall(
                 panel.shortfall.as_ref(),
                 0,
                 1,
-                state.request.package_tokens,
+                self.request.package_tokens,
                 causes(rejected),
+                eligibility.providers.unusable(),
             )
             .detail;
+            return Ok(Err(answer));
         }
-        break answer;
-    };
-    serde_json::to_value(answer).map_err(store_refusal)
+    }
 }
 
 fn legacy_base_history<'a>(
@@ -969,6 +1284,7 @@ fn field(
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
+    providers: providers::Providers<'_>,
 ) -> Result<Field, Refusal> {
     #[cfg(test)]
     if dry.is_some() {
@@ -1025,7 +1341,13 @@ fn field(
         policy.runner.as_deref(),
         |runner, route| registry.runs(runner, route),
     );
-    if let Some(classes) = priced.classes.as_mut().filter(|_| dry.is_none()) {
+    // A restricted panel only reserves probes while committing an individual
+    // permitted seat, not while gathering candidates or comparing policies.
+    if let Some(classes) = priced
+        .classes
+        .as_mut()
+        .filter(|_| dry.is_none() && providers.unrestricted())
+    {
         let without_logins =
             super::select::keyless::models_without_logins(&facts, &registry, &runners);
         classes
@@ -1221,15 +1543,15 @@ fn field(
     })
 }
 
-async fn candidates(
+fn candidates(
     request: &SelectPanelRequest,
     extra_exclude: &[RequestEntry],
     served_history: &BTreeSet<String>,
     standing: &[&PanelSeat],
-    caller: &Caller,
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
+    eligibility: &PassPolicy<'_>,
 ) -> Result<
     (
         scoring::SelectedPanel,
@@ -1241,16 +1563,7 @@ async fn candidates(
     Refusal,
 > {
     let config = &shared.operator_config;
-    // Validate the requested project id against the caller's daemon-stamped
-    // project before reading candidates, even if the panel will be empty.
-    let (layers, _) = super::scoped_settings(
-        request.settings.as_ref(),
-        caller,
-        deps,
-        config,
-        Some(&shared.project_views),
-    )
-    .await?;
+    let layers = &eligibility.scope.layers;
     let consumers = shared.consumers();
     let mut policy =
         config.consumer_policy(&request.consumer, &Default::default(), &consumers.policies);
@@ -1275,11 +1588,12 @@ async fn candidates(
         dry,
         shared,
         &consumers,
-        &layers,
+        layers,
         &policy,
         metered,
         prepared,
-        || deps.store.canonical_ids_by_route().map_err(store_refusal),
+        || eligibility.scope.canonical_ids(deps),
+        eligibility.providers,
     )
 }
 
@@ -1298,6 +1612,7 @@ fn candidates_with_inputs(
     metered: bool,
     prepared: super::select::PricedInputs,
     read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
+    providers: providers::Providers<'_>,
 ) -> Result<
     (
         scoring::SelectedPanel,
@@ -1325,16 +1640,17 @@ fn candidates_with_inputs(
             deps,
             dry,
             shared,
+            providers,
         )
     };
-    let field = if standing.is_empty() {
+    let field = if standing.is_empty() && providers.unrestricted() {
         prepared.panel_field(request, find)?
     } else {
         Arc::new(find(prepared)?)
     };
     let Field {
         mut facts,
-        snapshot,
+        mut snapshot,
         mut rejected,
         pausing,
         stored_ids,
@@ -1461,7 +1777,8 @@ fn candidates_with_inputs(
                         ));
                         return false;
                     }
-                    if choice.minimum_unverified.is_some()
+                    if providers.permits(&fact.provider_id)
+                        && choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
                         && !fact.named_only
                         && !operator_exclude
@@ -1482,6 +1799,17 @@ fn candidates_with_inputs(
                     let mut candidate =
                         PanelRejectedCandidate::new(route.legacy_route_key(), reason.code());
                     candidate.detail = Some(json!(reason));
+                    if !providers.permits(&fact.provider_id) {
+                        let refusal = if providers.unusable() {
+                            providers::unusable()
+                        } else {
+                            providers::denied(None, Some(&fact.provider_id))
+                        };
+                        rejected.push(project::rejected(route.legacy_route_key(), &refusal));
+                        // A denied provider cannot trigger a retry that ignores
+                        // the catalog's workload restrictions.
+                        return false;
+                    }
                     rejected.push(candidate);
                     catalog
                         .diagnostics
@@ -1498,9 +1826,20 @@ fn candidates_with_inputs(
     // Both reasons can be reported for a specific route or a whole capacity.
     let mut soon = HashSet::new();
     let mut withheld = HashMap::new();
+    let mut availability = striatum_core::AvailabilityRejections::default();
     for fact in &facts {
         let route = fact.route_id();
         let capacity = route.capacity();
+        if !providers.permits(capacity.provider()) {
+            // The core includes statically routable rows in the quality scale
+            // but removes an availability rejection before ranking any seat.
+            snapshot
+                .route_state_or_default(route)
+                .statically_routable
+                .get_or_insert(true);
+            availability.insert_exact(route, providers::REASON.into());
+            continue;
+        }
         if outcome.routing_config.paid_after_plans && !metered {
             let covered = striatum_core::billing::plan_pays(
                 fact.billing_plane.as_ref(),
@@ -1593,7 +1932,7 @@ fn candidates_with_inputs(
         &outcome.routing_config,
         &panel_policy,
         &context,
-        &Default::default(),
+        &availability,
     )
     .map_err(|e| Refusal::invalid_request("class", e.0))?;
     // The scorer groups unlabeled lineages as `other`; the public answer keeps
@@ -1604,7 +1943,8 @@ fn candidates_with_inputs(
     let package_blocked = panel
         .shortfall
         .as_ref()
-        .is_some_and(|s| s.code == scoring::PanelShortfallCode::PackageUnmeetable);
+        .is_some_and(|s| s.code == scoring::PanelShortfallCode::PackageUnmeetable)
+        && !providers.unusable();
     // Admission pins the exact served effort, while the route key still
     // identifies the catalog row used for ranking and capacity.
     let apply = |key: &RouteId, params: &mut serde_json::Map<String, Value>| {
@@ -1623,8 +1963,21 @@ fn candidates_with_inputs(
     let scored_out = panel
         .rejected_causes
         .iter()
-        .filter(|cause| cause.reason != scoring::PanelCauseReason::Decommissioned);
+        .filter(|cause| cause.reason != scoring::PanelCauseReason::Decommissioned)
+        .filter(|cause| !providers.unusable() || !matches!(cause.subject, PanelSubject::None));
     rejected.extend(scored_out.map(|cause| {
+        let denied = match &cause.subject {
+            PanelSubject::Route(route) if availability.exact_reason(route.as_view()).is_some() => {
+                Some(route.capacity().provider())
+            }
+            _ => None,
+        };
+        if cause.reason == scoring::PanelCauseReason::Unavailable {
+            if let Some(provider) = denied {
+                let refusal = if providers.unusable() { providers::unusable() } else { providers::denied(None, Some(provider)) };
+                return Rejected::for_good(project::rejected(cause.subject.legacy_model(), &refusal));
+            }
+        }
         let reason = serde_json::to_value(cause.reason).expect("panel reason is JSON");
         let mut candidate = PanelRejectedCandidate::new(
             cause.subject.legacy_model(),
@@ -1678,6 +2031,15 @@ fn candidates_with_inputs(
             out_of_quota,
         }
     }));
+    if providers.unusable() {
+        let refusal = providers::unusable();
+        for rejected in &mut rejected {
+            if !rejected.cause.model.is_empty() {
+                *rejected =
+                    Rejected::for_good(project::rejected(rejected.cause.model.clone(), &refusal));
+            }
+        }
+    }
     Ok((
         panel,
         package_blocked,
@@ -1842,6 +2204,7 @@ mod in_memory_tests {
             metered,
             prepared,
             read_canonical_ids,
+            Default::default(),
         )
         .unwrap();
         (panel, rejected, catalog)
@@ -1983,7 +2346,9 @@ mod in_memory_tests {
             )
             .await;
         let caller = caller.caller_for_test();
-        let SeatAdmission::Seated(live) = admit_seat(
+        let scope = Scope::unscoped();
+        let policy = PassPolicy::ordinary(&scope);
+        let SeatAdmission::Seated((live, _)) = admit_seat(
             pinned.clone(),
             &request,
             member,
@@ -1992,13 +2357,24 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            policy.seat(PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
             panic!("the live ranked seat must be admitted");
         };
         let SeatAdmission::Seated(evaluated) = evaluate_seat(
-            pinned, member, 0, 2, None, &caller, &deps, &dry, &shared, None,
+            pinned,
+            member,
+            0,
+            2,
+            None,
+            &caller,
+            &deps,
+            &dry,
+            &shared,
+            None,
+            policy.seat(PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
@@ -2222,13 +2598,31 @@ mod in_memory_tests {
         let shared = inputs(&deps, &facts);
         let mut restricted = request.clone();
         restricted.available_routes = Some(vec!["p/team".into()]);
-        let unavailable = seat_panel_once(&restricted, policy, &caller, &deps, None, &shared)
-            .await
-            .unwrap();
+        let scope = Scope::unscoped();
+        let mut eligibility = PassPolicy::ordinary(&scope);
+        let unavailable = seat_panel_once(
+            &restricted,
+            policy,
+            &caller,
+            &deps,
+            None,
+            &shared,
+            &mut eligibility,
+        )
+        .await
+        .unwrap();
         assert!(unavailable.seats.is_empty());
-        let pass = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
-            .await
-            .unwrap();
+        let pass = seat_panel_once(
+            &request,
+            policy,
+            &caller,
+            &deps,
+            None,
+            &shared,
+            &mut eligibility,
+        )
+        .await
+        .unwrap();
         let [Seat::Live(seat)] = &pass.seats[..] else {
             panic!("the path model should have the only live seat");
         };
@@ -2251,6 +2645,7 @@ mod in_memory_tests {
             ),
             history: BTreeSet::from(["p/team/small".into()]),
             served_history: BTreeSet::from(["p/team/small".into()]),
+            binding: None,
         };
         deps.store
             .v1_create_panel(
@@ -2264,9 +2659,17 @@ mod in_memory_tests {
         // The two walls share a spelling but close separate model capacities.
         block("p/team/small");
         let shared = inputs(&deps, &facts);
-        let blocked = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
-            .await
-            .unwrap();
+        let blocked = seat_panel_once(
+            &request,
+            policy,
+            &caller,
+            &deps,
+            None,
+            &shared,
+            &mut eligibility,
+        )
+        .await
+        .unwrap();
         assert!(
             blocked.seats.is_empty(),
             "both routes still have active walls"
@@ -2283,9 +2686,17 @@ mod in_memory_tests {
             inputs: &shared,
             profile_lookup: &select::live_profile_lookup,
         };
-        let live = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
-            .await
-            .unwrap();
+        let live = seat_panel_once(
+            &request,
+            policy,
+            &caller,
+            &deps,
+            None,
+            &shared,
+            &mut eligibility,
+        )
+        .await
+        .unwrap();
         let [Seat::Live(seat)] = &live.seats[..] else {
             panic!("the effort model should have the only live seat");
         };
@@ -2297,9 +2708,17 @@ mod in_memory_tests {
             "panel-keyed",
             Some("panel-key"),
         );
-        let evaluated = seat_panel_once(&request, policy, &caller, &deps, Some(&dry), &shared)
-            .await
-            .unwrap();
+        let evaluated = seat_panel_once(
+            &request,
+            policy,
+            &caller,
+            &deps,
+            Some(&dry),
+            &shared,
+            &mut eligibility,
+        )
+        .await
+        .unwrap();
         let [Seat::Evaluated(seat)] = &evaluated.seats[..] else {
             panic!("the effort model should have the only evaluated seat");
         };
@@ -2630,7 +3049,7 @@ mod lock_tests {
         let mut refused = PanelRejectedCandidate::new("example/fourth:xhigh", "auth_required");
         refused.detail =
             Some(json!({"code": "auth_required", "message": "runner requires credentials"}));
-        let shortfall = panel_shortfall(None, 3, 4, Some(46_960), vec![refused.clone()]);
+        let shortfall = panel_shortfall(None, 3, 4, Some(46_960), vec![refused.clone()], false);
         assert_eq!(shortfall.code, ShortfallCode::SizeReduced);
         let decoded: PanelShortfall = serde_json::from_value(json!(shortfall)).unwrap();
         let typed = decoded.typed_detail().unwrap().unwrap();
@@ -2639,7 +3058,7 @@ mod lock_tests {
         assert_eq!(detail["package_tokens"], 46_960);
         assert_eq!(detail["causes"], json!([refused]));
         assert!(detail["message"].as_str().unwrap().contains("3 of 4"));
-        let unknown_package = panel_shortfall(None, 0, 4, None, Vec::new());
+        let unknown_package = panel_shortfall(None, 0, 4, None, Vec::new(), false);
         assert_eq!(
             unknown_package.detail.unwrap()["package_tokens"],
             Value::Null

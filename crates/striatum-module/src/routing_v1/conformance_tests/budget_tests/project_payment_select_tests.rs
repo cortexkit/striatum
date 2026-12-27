@@ -2,6 +2,8 @@ use super::*;
 use crate::managed_settings::test_daemon::ID;
 use crate::routing_v1::account_classes_tests as classes;
 
+mod project_panel_payment_tests;
+
 const CONSUMER: &str = "prefrontal.mason";
 const PLAN: &str = "synthetic";
 const KEY: &str = "example-metered";

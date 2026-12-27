@@ -1,0 +1,234 @@
+use super::*;
+use crate::managed_settings::projects::DelegatedProject;
+use crate::routing_v1::select::{self, panel as select_panel, project as providers};
+use cortexkit_role_routing::select::ProjectSettings;
+
+/// `None` in the panel row means that its writer did not record a binding.
+/// An explicitly unscoped panel must not be mistaken for that older format.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Binding {
+    Unscoped,
+    Project(String),
+}
+
+impl Binding {
+    pub(super) fn record(caller: &Caller) -> Self {
+        caller
+            .stamped_project()
+            .map_or(Self::Unscoped, |id| Self::Project(id.to_owned()))
+    }
+
+    pub(super) fn check(
+        state: &StoredPanel,
+        caller: &Caller,
+        deps: &Deps<'_>,
+    ) -> Result<(), Refusal> {
+        let stamp = caller.stamped_project();
+        let matches = match &state.binding {
+            Some(Self::Unscoped) => stamp.is_none(),
+            Some(Self::Project(id)) => stamp == Some(id.as_str()),
+            None => {
+                let mut proved = None;
+                for seat in &state.answer.seats {
+                    if let Some(id) = deps
+                        .store
+                        .v1_decision(&seat.answer.decision_id)
+                        .map_err(store_refusal)?
+                        .and_then(|decision| decision.project_id)
+                    {
+                        if proved.as_ref().is_some_and(|earlier| earlier != &id) {
+                            return Err(Refusal::unknown_decision());
+                        }
+                        proved = Some(id);
+                    }
+                }
+                proved.as_deref().is_none_or(|id| stamp == Some(id))
+            }
+        };
+        matches.then_some(()).ok_or_else(Refusal::unknown_decision)
+    }
+}
+
+pub(super) struct Scope {
+    pub layers: crate::tier_settings::Layers,
+    status: Option<ProjectSettings>,
+    project: Option<DelegatedProject>,
+    canonical_ids: Option<HashMap<RouteId, String>>,
+}
+
+impl Scope {
+    #[cfg(test)]
+    pub(super) fn unscoped() -> Self {
+        Self {
+            layers: Default::default(),
+            status: None,
+            project: None,
+            canonical_ids: None,
+        }
+    }
+
+    pub(super) async fn read(
+        request: &SelectPanelRequest,
+        caller: &Caller,
+        deps: &Deps<'_>,
+        shared: &select::RequestInputs,
+        delegated: bool,
+    ) -> Result<Self, Refusal> {
+        let settings = request.settings.as_ref();
+        let config = &shared.operator_config;
+        if let Some(stamp) = caller.stamped_project().filter(|_| delegated) {
+            if let Some(settings) = settings {
+                settings.check_project_stamp(Some(stamp))?;
+            }
+            let (layers, status, project) =
+                providers::lookup(settings, stamp, deps, config, &shared.project_views).await?;
+            if matches!(project, DelegatedProject::Waiting) {
+                return Err(providers::waiting());
+            }
+            let canonical_ids = (!providers::policies(Some(&project)).unrestricted())
+                .then(|| deps.store.canonical_ids_by_route().map_err(store_refusal))
+                .transpose()?;
+            Ok(Self {
+                layers,
+                status,
+                project: Some(project),
+                canonical_ids,
+            })
+        } else {
+            let (layers, status) = super::super::scoped_settings(
+                settings,
+                caller,
+                deps,
+                config,
+                Some(&shared.project_views),
+            )
+            .await?;
+            Ok(Self {
+                layers,
+                status,
+                project: None,
+                canonical_ids: None,
+            })
+        }
+    }
+
+    pub(super) fn providers(&self) -> providers::Providers<'_> {
+        providers::policies(self.project.as_ref())
+    }
+
+    pub(super) fn canonical_ids(
+        &self,
+        deps: &Deps<'_>,
+    ) -> Result<HashMap<RouteId, String>, Refusal> {
+        // Family and model deduplication must start from the same catalog on
+        // both sides of a comparison and throughout any later refill.
+        match &self.canonical_ids {
+            Some(ids) => Ok(ids.clone()),
+            None => deps.store.canonical_ids_by_route().map_err(store_refusal),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Payment<'a> {
+    Ordinary,
+    Baseline,
+    Restricted {
+        remaining: [usize; 2],
+        denied: [Option<&'a str>; 2],
+    },
+}
+
+pub(super) struct PassPolicy<'a> {
+    pub scope: &'a Scope,
+    pub providers: providers::Providers<'a>,
+    payment: Payment<'a>,
+}
+
+impl<'a> PassPolicy<'a> {
+    pub(super) fn ordinary(scope: &'a Scope) -> Self {
+        Self {
+            scope,
+            providers: Default::default(),
+            payment: Payment::Ordinary,
+        }
+    }
+
+    pub(super) fn baseline(scope: &'a Scope) -> Self {
+        Self {
+            scope,
+            providers: Default::default(),
+            payment: Payment::Baseline,
+        }
+    }
+
+    pub(super) fn restricted(
+        scope: &'a Scope,
+        providers: providers::Providers<'a>,
+        baseline: impl IntoIterator<Item = &'a EvaluatedSeat>,
+    ) -> Self {
+        if providers.unrestricted() {
+            return Self::ordinary(scope);
+        }
+        let mut remaining = [0; 2];
+        let mut denied = [None; 2];
+        for seat in baseline {
+            let index = phase_index(seat.phase.clone());
+            remaining[index] += usize::from(seat.payable);
+            let provider = seat.answer.route.provider.as_str();
+            if !providers.permits(provider) {
+                denied[index].get_or_insert(provider);
+            }
+        }
+        Self {
+            scope,
+            providers,
+            payment: Payment::Restricted { remaining, denied },
+        }
+    }
+
+    pub(super) fn seat(&self, phase: PanelPhase, plan_full: bool) -> select_panel::SeatPolicy<'_> {
+        use select_panel::PaymentCheck;
+        let (payment, can_pay) = match self.payment {
+            Payment::Ordinary => (PaymentCheck::Ordinary, true),
+            Payment::Baseline => (PaymentCheck::Baseline, true),
+            Payment::Restricted { remaining, denied } => {
+                let index = phase_index(phase);
+                (
+                    PaymentCheck::Restricted {
+                        denied: denied[index],
+                    },
+                    remaining[index] != 0 && !plan_full,
+                )
+            }
+        };
+        select_panel::SeatPolicy {
+            layers: &self.scope.layers,
+            status: self.scope.status.clone(),
+            providers: self.providers,
+            payment,
+            can_pay,
+        }
+    }
+
+    pub(super) fn spent(&mut self, phase: PanelPhase, payable: bool) {
+        if let Payment::Restricted { remaining, .. } = &mut self.payment {
+            remaining[phase_index(phase)] -= usize::from(payable);
+        }
+    }
+
+    pub(super) fn denied_baseline_seat(&self, phase: PanelPhase) -> bool {
+        matches!(self.payment, Payment::Restricted { denied, .. } if denied[phase_index(phase)].is_some())
+    }
+}
+
+fn phase_index(phase: PanelPhase) -> usize {
+    usize::from(phase == PanelPhase::Extra)
+}
+
+pub(super) fn rejected(model: String, refusal: &Refusal) -> PanelRejectedCandidate {
+    let mut cause = PanelRejectedCandidate::new(model, providers::REASON);
+    cause.detail = Some(json!(refusal));
+    cause
+}

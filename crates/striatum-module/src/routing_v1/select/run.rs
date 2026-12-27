@@ -17,6 +17,7 @@ pub(super) struct Run<'a, 'view> {
     pub(super) nonpayable_routes: Option<&'a std::sync::Arc<RouteSet>>,
     pub(super) pins: Pins,
     pub(super) named_payment: Option<(&'a RouteId, Basis)>,
+    pub(super) panel_payment: super::panel::PaymentCheck<'a>,
     account_snapshot: Option<&'a std::sync::Arc<crate::account_state::AccountState>>,
 }
 
@@ -29,6 +30,7 @@ impl<'a, 'view> Run<'a, 'view> {
             nonpayable_routes: None,
             pins: Pins::Normal,
             named_payment: None,
+            panel_payment: Default::default(),
             account_snapshot: None,
         }
     }
@@ -41,6 +43,7 @@ impl<'a, 'view> Run<'a, 'view> {
             nonpayable_routes: None,
             pins: Pins::Normal,
             named_payment: None,
+            panel_payment: Default::default(),
             account_snapshot: Some(&view.accounts.initial),
         }
     }
@@ -56,6 +59,7 @@ impl<'a, 'view> Run<'a, 'view> {
             nonpayable_routes: None,
             pins: Pins::Normal,
             named_payment: None,
+            panel_payment: Default::default(),
             account_snapshot: Some(accounts),
         }
     }
@@ -137,6 +141,9 @@ impl Run<'_, '_> {
         accounts_enabled: bool,
     ) -> bool {
         !self.blocks_payment(route)
+            // The baseline does not promise that its runner follows a binding.
+            // Keep its ordinary covered routes in the comparison.
+            || matches!(self.panel_payment, super::panel::PaymentCheck::Baseline)
             || registry.get(runner).is_some_and(|runner| {
                 runner.keyless(route) || (accounts_enabled && runner.follows_account_choice)
             })
@@ -159,13 +166,14 @@ pub(super) enum Payment {
 
 pub(super) enum Answer {
     Wire(Value),
+    Panel { wire: Value, payable: bool },
     Compared(Compared),
 }
 
 impl Answer {
     pub(super) fn wire(self) -> Value {
         match self {
-            Self::Wire(value) => value,
+            Self::Wire(value) | Self::Panel { wire: value, .. } => value,
             Self::Compared(_) => unreachable!("a comparison is never returned on the wire"),
         }
     }

@@ -20,18 +20,27 @@ impl<'a> Providers<'a> {
         }
     }
 
-    pub(super) fn unrestricted(self) -> bool {
+    pub(in crate::routing_v1) fn unrestricted(self) -> bool {
         self.active
             .into_iter()
             .chain(self.pending)
             .all(|rule| *rule == DelegatedProviders::Omitted)
     }
 
-    fn unusable(self) -> bool {
+    pub(in crate::routing_v1) fn unusable(self) -> bool {
         self.active
             .into_iter()
             .chain(self.pending)
             .any(|rule| *rule == DelegatedProviders::Unusable)
+    }
+
+    pub(in crate::routing_v1) fn denies_all(self) -> bool {
+        self.unusable()
+            || self
+                .active
+                .into_iter()
+                .chain(self.pending)
+                .any(|rule| matches!(rule, DelegatedProviders::Allow(ids) if ids.is_empty()))
     }
 
     pub(in crate::routing_v1) fn permits(self, provider: &str) -> bool {
@@ -43,6 +52,10 @@ impl<'a> Providers<'a> {
                 DelegatedProviders::Allow(ids) => ids.contains(provider),
                 DelegatedProviders::Unusable => false,
             })
+    }
+
+    pub(in crate::routing_v1) fn overlap(self) -> Option<[Self; 2]> {
+        Some([Self::one(self.active?), Self::one(self.pending?)])
     }
 }
 
@@ -98,7 +111,7 @@ pub(in crate::routing_v1) fn waiting() -> Refusal {
     refusal
 }
 
-fn unusable() -> Refusal {
+pub(in crate::routing_v1) fn unusable() -> Refusal {
     let mut refusal = Refusal::no_route(NoRouteReason::parse(REASON), None);
     refusal.message =
         "The project's delegated_providers in .cortexkit/striatum.jsonc could not be applied."
@@ -123,7 +136,7 @@ pub(in crate::routing_v1) fn denied(pin: Option<&str>, provider: Option<&str>) -
     )
 }
 
-pub(super) fn charge_denied(pin: Option<&str>, provider: Option<&str>) -> Refusal {
+pub(in crate::routing_v1) fn charge_denied(pin: Option<&str>, provider: Option<&str>) -> Refusal {
     let mut refusal = denied(pin, provider);
     refusal.message = "A choice permitted by delegated_providers in .cortexkit/striatum.jsonc could add a charge.".into();
     refusal
@@ -159,7 +172,7 @@ pub(super) fn payment(
     }
 }
 
-pub(super) fn is_project_refusal(refusal: &Refusal) -> bool {
+pub(in crate::routing_v1) fn is_project_refusal(refusal: &Refusal) -> bool {
     refusal.detail.get("reason").and_then(Value::as_str) == Some(REASON)
 }
 
@@ -328,7 +341,7 @@ pub(super) async fn choose(
     };
     let mut live = Run::live(providers);
     if providers.unrestricted() {
-        reserve_probes(inputs, deps, live)?;
+        reserve_probes(inputs, deps, live, None)?;
         return selection.pick(inputs, live).await.map(Answer::wire);
     }
 
@@ -424,7 +437,7 @@ pub(super) async fn choose(
         }
     }
 
-    reserve_probes(inputs, deps, live)?;
+    reserve_probes(inputs, deps, live, None)?;
     let result = selection.pick(inputs, live).await;
     match (result, restriction) {
         (Err(live), Some((compared, provider)))
@@ -478,7 +491,9 @@ impl ChoiceRequest<'_, '_> {
     ) -> Result<run::Compared, Refusal> {
         match self.pick(inputs, run).await? {
             Answer::Compared(pick) => Ok(pick),
-            Answer::Wire(_) => unreachable!("a comparison must not commit a decision"),
+            Answer::Wire(_) | Answer::Panel { .. } => {
+                unreachable!("a comparison must not commit a decision")
+            }
         }
     }
 
@@ -540,28 +555,14 @@ fn automatic_payment_limits(
     inputs: &SelectionInputs,
     config: &crate::config_overrides::LiveConfig,
 ) -> std::sync::Arc<RouteSet> {
-    let policy = &inputs.consumer_policy;
-    let ladder: Vec<_> = policy
-        .ladder
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter(|_| policy.operator_ladder())
-        .filter_map(|entry| select_policy::LadderEntry::resolve(entry, &inputs.facts, true, false))
-        .collect();
+    let ladder = payment_ladder(inputs);
     // Naming permission belongs to a catalog row. Only restrict the shared
     // account lookup when every row on that capacity has the same limit.
     let mut limits = RouteSet::default();
     let mut payable = RouteSet::default();
     for fact in inputs.facts.iter() {
         let route = fact.route_id();
-        let named = ladder.iter().any(|entry| entry.target.names_route(route));
-        if config.route_allowed_with_default(
-            &inputs.request.consumer,
-            &route.legacy_route_key(),
-            named,
-            RouteCost::PayPerUse,
-        ) {
+        if automatic_route_can_pay(&inputs.request.consumer, route, config, &ladder) {
             payable.insert_capacity(*route.capacity());
         } else {
             limits.insert_exact(route);
@@ -574,6 +575,48 @@ fn automatic_payment_limits(
         }
     }
     std::sync::Arc::new(limits)
+}
+
+pub(super) fn panel_seat_can_pay(
+    inputs: &SelectionInputs,
+    config: &crate::config_overrides::LiveConfig,
+    route: RouteId<&str>,
+) -> bool {
+    automatic_route_can_pay(
+        &inputs.request.consumer,
+        route,
+        config,
+        &payment_ladder(inputs),
+    )
+}
+
+fn payment_ladder(inputs: &SelectionInputs) -> Vec<select_policy::LadderEntry> {
+    let policy = &inputs.consumer_policy;
+    policy
+        .ladder
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|_| policy.operator_ladder())
+        .filter_map(|entry| select_policy::LadderEntry::resolve(entry, &inputs.facts, true, false))
+        .collect()
+}
+
+fn automatic_route_can_pay(
+    consumer: &str,
+    route: RouteId<&str>,
+    config: &crate::config_overrides::LiveConfig,
+    ladder: &[select_policy::LadderEntry],
+) -> bool {
+    // Payment authorized by a distinct route cannot release a metered
+    // credential that the person only allows when this route is named.
+    let named = ladder.iter().any(|entry| entry.target.names_route(route));
+    config.route_allowed_with_default(
+        consumer,
+        &route.legacy_route_key(),
+        named,
+        RouteCost::PayPerUse,
+    )
 }
 
 fn can_compare(refusal: &Refusal) -> bool {
@@ -620,10 +663,11 @@ fn same_reason(a: &Refusal, b: &Refusal) -> bool {
     a.code == b.code && a.detail.get("reason") == b.detail.get("reason")
 }
 
-fn reserve_probes(
+pub(super) fn reserve_probes(
     inputs: &mut SelectionInputs,
     deps: &Deps<'_>,
     run: Run<'_, '_>,
+    capacity: Option<CapacityId<&str>>,
 ) -> Result<(), Refusal> {
     if let Some(classes) = inputs.priced.classes.as_mut() {
         run.constrain(classes);
@@ -633,6 +677,7 @@ fn reserve_probes(
         classes
             .reserve_selection_probes_where(deps.store, deps.broca_credentials, |fact| {
                 run.providers.permits(&fact.provider_id)
+                    && capacity.is_none_or(|capacity| fact.route_id().capacity() == &capacity)
                     && run.named_payment.is_none_or(|(pin, _)| {
                         pin.as_view().capacity() == fact.route_id().capacity()
                     })
