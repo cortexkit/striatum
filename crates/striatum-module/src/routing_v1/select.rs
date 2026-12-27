@@ -77,6 +77,8 @@ mod saved_reset;
 mod selection_tests;
 mod speed_twin_pin;
 mod tier_catalog;
+mod tier_fallback;
+use tier_fallback::{select_with_tier_fallback, PlanCapacity, TierTrace};
 #[cfg(test)]
 mod tool_need_tests;
 use attempt::Attempt;
@@ -520,195 +522,6 @@ async fn select_with_profile_lookup_kind(
         }
     }
     result
-}
-
-async fn select_with_tier_fallback(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    profile_lookup: &ProfileLookup,
-    request: &SelectRequest,
-    settings_layers: &crate::tier_settings::Layers,
-    project_settings: Option<cortexkit_role_routing::select::ProjectSettings>,
-    panel_seat: bool,
-    shared: &RequestInputs,
-    inputs: &mut SelectionInputs,
-    evaluation: Option<&Evaluation<'_>>,
-) -> Result<Value, Refusal> {
-    use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
-    let mut trace = TierTrace {
-        project_settings,
-        ..Default::default()
-    };
-    let Some(requested) = inputs.twin_pin_tier.or(request.service_tier) else {
-        return select_at_tier(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            None,
-            OwnLogin::None,
-            &mut trace,
-            settings_layers,
-            panel_seat,
-            evaluation,
-            shared,
-            inputs,
-        )
-        .await;
-    };
-    if let Some(previous) = request
-        .affinity
-        .as_deref()
-        .map(|key| {
-            deps.store
-                .v1_affinity_decision(&caller.principal, &request.consumer, key)
-        })
-        .transpose()
-        .map_err(store_refusal)?
-        .flatten()
-    {
-        if let Some(bound) = deps
-            .store
-            .bound_decision(&previous.decision_id)
-            .map_err(store_refusal)?
-            .and_then(|decision| decision.facts.service_tier)
-        {
-            if let Some(tier) = ServiceTier::parse(&bound.tier)
-                .filter(|tier| fallback(requested).any(|level| level == *tier))
-            {
-                let credential = deps
-                    .store
-                    .decision_provider_identity(&previous.decision_id)
-                    .map_err(store_refusal)?
-                    .and_then(|identity| identity.credential_id);
-                let running = crate::account_state::published(deps.store, inputs.now as i64)
-                    .map_err(store_refusal)?
-                    .login_of_live_decision(&previous.decision_id);
-                let own_login = match (&running, &credential) {
-                    (Some(login), _) => OwnLogin::Only(login),
-                    (None, Some(login)) => OwnLogin::LastRun(login),
-                    (None, None) => OwnLogin::None,
-                };
-                trace.affinity = true;
-                match select_at_tier(
-                    params,
-                    caller,
-                    deps,
-                    profile_lookup,
-                    Some(tier),
-                    own_login,
-                    &mut trace,
-                    settings_layers,
-                    panel_seat,
-                    evaluation,
-                    shared,
-                    inputs,
-                )
-                .await
-                {
-                    Ok(answer) => return Ok(answer),
-                    Err(error) => trace.record_failure(tier, &error),
-                }
-                trace.affinity = false;
-            }
-        }
-    }
-    let mut last = None;
-    for tier in fallback(requested) {
-        match select_at_tier(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            Some(tier),
-            OwnLogin::None,
-            &mut trace,
-            settings_layers,
-            panel_seat,
-            evaluation,
-            shared,
-            inputs,
-        )
-        .await
-        {
-            Ok(answer) => return Ok(answer),
-            Err(error)
-                if matches!(
-                    error.code,
-                    RefusalCode::NoRoute
-                        | RefusalCode::PinUnavailable
-                        | RefusalCode::AccountHold
-                        | RefusalCode::AuthRequired
-                ) =>
-            {
-                trace.record_failure(tier, &error);
-                last = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if evaluation.is_none()
-        && !panel_seat
-        && inputs
-            .priced
-            .classes
-            .as_ref()
-            .is_some_and(|classes| classes.quota.saved_resets.can_help())
-    {
-        inputs.judges_used_up = true;
-        let judged = select_at_tier(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            Some(requested.min(ServiceTier::Standard)),
-            OwnLogin::None,
-            &mut trace,
-            settings_layers,
-            panel_seat,
-            evaluation,
-            shared,
-            inputs,
-        )
-        .await;
-        match judged {
-            Err(refusal) if !refusal.detail.contains_key("waiting_for") => {}
-            judged => return judged,
-        }
-    }
-    Err(last.unwrap_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None)))
-}
-
-#[derive(Default)]
-struct TierTrace {
-    project_settings: Option<cortexkit_role_routing::select::ProjectSettings>,
-    attempts: Vec<Value>,
-    rejections: Vec<Value>,
-    affinity: bool,
-}
-
-impl TierTrace {
-    fn record_failure(
-        &mut self,
-        tier: cortexkit_role_routing::service_tier::ServiceTier,
-        refusal: &Refusal,
-    ) {
-        if matches!(
-            refusal.code,
-            RefusalCode::AccountHold | RefusalCode::AuthRequired
-        ) {
-            self.rejections
-                .push(json!({"check": "account", "refusal_code": refusal.code}));
-        }
-        self.attempts.push(json!({
-            "tier": tier.as_str(),
-            "affinity": self.affinity,
-            "refusal_code": refusal.code,
-            "reason": refusal.detail.get("reason"),
-            "rejections": std::mem::take(&mut self.rejections),
-        }));
-    }
 }
 
 /// The recorded requirements of a refused classification request.
@@ -2031,6 +1844,7 @@ async fn select_at_tier_attempt(
     let decided = selection.decide(
         // The refusal of the last service level is recorded already.
         (evaluation.is_none() && !inputs.judges_used_up).then_some(&priced.provenance),
+        tier_trace.holds_metered(),
     );
     if let Some(view) = evaluation.filter(|_| {
         !panel_seat
@@ -2056,10 +1870,15 @@ async fn select_at_tier_attempt(
             return Ok(SelectionAttempt::Opened(opened));
         }
         Err(failure) => {
+            if tier_trace.search_for_plan_room
+                && matches!(&failure, choose::Undecided::Score(_, error) if selection.plan_accounts_full(error))
+            {
+                tier_trace.plan_capacity = Some(PlanCapacity::Accounts);
+            }
             return Err(price_answer::name_cap(
                 selection.refusal(failure),
                 *paid_over_cap,
-            ))
+            ));
         }
     };
     if consumer_policy.operator_ladder() {
@@ -2110,6 +1929,14 @@ async fn select_at_tier_attempt(
     let (runner, keyless) = selection
         .runner(&selected.route_key, &selected.capacity_key)
         .ok_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None))?;
+
+    if tier_trace.search_for_plan_room
+        && matches!(basis, Basis::Automatic | Basis::Preferred)
+        && selection.queues_on_plan(&selected)
+    {
+        tier_trace.plan_capacity = Some(PlanCapacity::CallerSlots);
+        return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
+    }
 
     if evaluation.is_some() {
         let mut preview = json!({
@@ -3471,7 +3298,10 @@ impl<'a> Selection<'a> {
     /// already says which model comes first, and decision models are tried one by
     /// one in an order of their own.
     fn plans_come_first(&self) -> bool {
-        self.routing_config.paid_after_plans && !self.laddered() && self.classifier_order.is_none()
+        self.routing_config.paid_after_plans
+            && !self.priced_per_token
+            && !self.laddered()
+            && self.classifier_order.is_none()
     }
 
     /// The input for scoring one attempt. When the attempt names a model, the
@@ -3861,11 +3691,22 @@ impl<'a> Selection<'a> {
         usable: &HashSet<String>,
         prefer: &[String],
         normal: &SelectedModelRoute,
+        hold_preferred_paid: bool,
     ) -> Option<SelectedModelRoute> {
         let normal_queues = normal
             .slot_saturation
             .as_ref()
             .is_some_and(|saturation| saturation.queued_on.is_some());
+        // A preferred route can change the ranking, but can't bypass a plan's
+        // queue by narrowing the scorer to a pay-per-use route.
+        let holds_paid = hold_preferred_paid
+            || (self.plans_come_first()
+                && normal_queues
+                && (normal.score.objective.subscription_covered && normal.below_floor.is_none()
+                    || normal
+                        .rejected
+                        .iter()
+                        .any(|row| row.reason == striatum_core::model_router::REASON_AFTER_PLANS)));
         prefer.iter().find_map(|entry| {
             let entry = RequestEntry::from(entry.as_str());
             let only: HashSet<String> = self
@@ -3883,7 +3724,10 @@ impl<'a> Selection<'a> {
                 .slot_saturation
                 .as_ref()
                 .is_some_and(|saturation| saturation.queued_on.is_some());
-            (listed.below_floor.is_none() && (normal_queues || !queues)).then_some(listed)
+            (listed.below_floor.is_none()
+                && (normal_queues || !queues)
+                && !(holds_paid && self.is_metered_pick(&listed)))
+            .then_some(listed)
         })
     }
 

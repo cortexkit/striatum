@@ -414,7 +414,7 @@ async fn seat_panel_once(
             }
             SeatAdmission::Rejected(candidate) => {
                 if candidate.refillable {
-                    vacancies.push(slot);
+                    vacancies.push((slot, member));
                 }
                 rejected.push(candidate);
             }
@@ -425,14 +425,15 @@ async fn seat_panel_once(
     // dropped spares below the panel class's minimum quality grade and spares
     // whose context window can't hold the evidence package, so only family
     // and canonical-model uniqueness are checked here.
-    for slot in vacancies {
+    for (slot, original) in vacancies {
+        let mut plan_full = catalog.plan_routes.contains(&original.route_key)
+            && !families.contains(&family(original.family.as_deref()))
+            && !canonical_ids
+                .get(&original.route_key)
+                .is_some_and(|id| !id.trim().is_empty() && models.contains(id));
         for spare in &panel.runner_up {
-            if spare.phase
-                != if slot < policy.top_k as u64 {
-                    scoring::PanelPhase::TopK
-                } else {
-                    scoring::PanelPhase::Extra
-                }
+            if spare.phase != scoring_phase(slot, policy.top_k as u64)
+                || (plan_full && catalog.metered_routes.contains(&spare.route_key))
                 || !attempted.insert(spare.route_key.clone())
                 || families.contains(&family(spare.family.as_deref()))
                 || canonical_ids
@@ -441,14 +442,7 @@ async fn seat_panel_once(
             {
                 continue;
             }
-            let member = scoring::PanelMember {
-                route_key: spare.route_key.clone(),
-                prompt_params: spare.prompt_params.clone(),
-                family: spare.family.clone(),
-                temperature: None,
-                max_output_tokens: spare.max_output_tokens,
-                context_window: spare.context_window,
-            };
+            let member = spare_member(spare);
             let seat = seat_select(request, &member, &catalog)?;
             let admission = match dry {
                 None => admit_seat(
@@ -490,7 +484,13 @@ async fn seat_panel_once(
                     seats.push(seat);
                     break;
                 }
-                SeatAdmission::Rejected(candidate) => rejected.push(candidate),
+                SeatAdmission::Rejected(candidate) => {
+                    // A busy plan still covers this seat. Try another plan or a
+                    // free route, but leave a shortfall rather than charge for it.
+                    plan_full |=
+                        candidate.refillable && catalog.plan_routes.contains(&spare.route_key);
+                    rejected.push(candidate);
+                }
             }
         }
     }
@@ -501,6 +501,25 @@ async fn seat_panel_once(
         rejected,
         diagnostics: catalog.diagnostics,
     })
+}
+
+fn scoring_phase(slot: u64, top: u64) -> scoring::PanelPhase {
+    if slot < top {
+        scoring::PanelPhase::TopK
+    } else {
+        scoring::PanelPhase::Extra
+    }
+}
+
+fn spare_member(spare: &scoring::PanelRunnerUp) -> scoring::PanelMember {
+    scoring::PanelMember {
+        route_key: spare.route_key.clone(),
+        prompt_params: spare.prompt_params.clone(),
+        family: spare.family.clone(),
+        temperature: None,
+        max_output_tokens: spare.max_output_tokens,
+        context_window: spare.context_window,
+    }
 }
 
 /// What an answer says about the candidates without a seat.
@@ -799,11 +818,27 @@ async fn replace(
                 ReplacementCause::NoCandidate
             },
         );
-        for member in &panel.members {
+        let mut plan_full = false;
+        let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
+        let phase = scoring_phase(slot, state.answer.policy.top);
+        let spares = panel
+            .runner_up
+            .iter()
+            .filter(|spare| spare.phase == phase)
+            .map(|spare| std::borrow::Cow::Owned(spare_member(spare)));
+        for (index, member) in members.chain(spares).enumerate() {
+            // Normally replacement considers the scored seats. A busy plan
+            // warrants looking for another ready option outside those seats.
+            if index >= panel.members.len() && !plan_full {
+                break;
+            }
+            if plan_full && catalog.metered_routes.contains(&member.route_key) {
+                continue;
+            }
             match admit_seat(
-                seat_select(&state.request, member, &catalog)?,
+                seat_select(&state.request, &member, &catalog)?,
                 &state.request,
-                member,
+                &member,
                 slot,
                 state.answer.policy.top,
                 caller,
@@ -812,7 +847,11 @@ async fn replace(
             )
             .await?
             {
-                SeatAdmission::Rejected(candidate) => rejected.push(candidate),
+                SeatAdmission::Rejected(candidate) => {
+                    plan_full |=
+                        candidate.refillable && catalog.plan_routes.contains(&member.route_key);
+                    rejected.push(candidate);
+                }
                 SeatAdmission::Seated(seat) => {
                     state.history.insert(seat.answer.route.route_key());
                     state.served_history.insert(seat.answer.route.pin());
@@ -867,6 +906,8 @@ struct CatalogSeats {
     capacities: HashMap<String, String>,
     choices: HashMap<String, super::efforts::Choice>,
     diagnostics: super::efforts::Diagnostics,
+    plan_routes: HashSet<String>,
+    metered_routes: HashSet<String>,
 }
 
 /// What the panels of one task choose from, before the panel's class matters.
@@ -1360,8 +1401,24 @@ async fn candidates(
     // By the names a rejected model can have, what to say when only bought
     // credit is left on its key and the settings keep it from this task.
     let mut withheld = HashMap::new();
+    let subscription_covers = |route: &str, capacity: &str| {
+        subscription.contains(route) || subscription.contains(capacity)
+    };
     for fact in &facts {
         let route = fact_route_keys(fact);
+        if outcome.routing_config.paid_after_plans && !metered {
+            let covered = striatum_core::billing::plan_pays(
+                fact.billing_plane.as_ref(),
+                subscription_covers(&route.route_key, &route.capacity_key),
+            );
+            if covered {
+                catalog.plan_routes.insert(route.route_key.clone());
+            } else if !fact.states_free_rates()
+                && !snapshot.keyless_routes.contains(&route.route_key)
+            {
+                catalog.metered_routes.insert(route.route_key.clone());
+            }
+        }
         if super::select::purchased_credit::is_withheld(&snapshot, &route.capacity_key) {
             let unread = super::select::purchased_credit::is_unread(&snapshot, &route.capacity_key);
             let sentence = super::withheld_credit_sentence(&fact.provider_id, unread);
@@ -1426,8 +1483,7 @@ async fn candidates(
             )
             .to_owned(),
             is_subscription_route: Some(Box::new(|route| {
-                subscription.contains(&route.route_key)
-                    || subscription.contains(&route.capacity_key)
+                subscription_covers(&route.route_key, &route.capacity_key)
             })),
         },
         &outcome.routing_config,

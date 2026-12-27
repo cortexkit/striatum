@@ -1962,7 +1962,7 @@ pub(crate) fn quality_gate(
 /// needed, because a plan covers it.
 pub const REASON_AFTER_PLANS: &str = "after_plans";
 
-fn after_plans(route_key: String) -> RejectedRoute {
+pub(crate) fn after_plans(route_key: String) -> RejectedRoute {
     RejectedRoute {
         route_key,
         reason: REASON_AFTER_PLANS.into(),
@@ -1984,8 +1984,9 @@ pub(crate) fn route_is_paid(
 }
 
 /// Take the pay-per-use routes out of a shortlist while a plan covers another
-/// route on it, and return them. `billing` says for a route whether a plan
-/// covers it and has room now, and whether it is paid.
+/// route on it, and return them. `billing` says whether a plan covers the route
+/// and whether it is paid. Capacity is applied later: a full plan still holds
+/// back metered routes, but another suitable route with room can be picked.
 pub(crate) fn hold_back_paid(
     gate: &mut QualityGate,
     config: &RoutingConfig,
@@ -2097,8 +2098,6 @@ fn admit_and_price_shortlist(
     availability_rejections: &HashMap<String, String>,
     profiles: &RouteTaskProfiles,
     mut evaluation: Option<&mut RouteEvaluation>,
-    slots: Option<&ConcurrencySlots>,
-    concurrency: Option<&crate::concurrency_availability::ConcurrencyAvailability>,
     allow_unscored_decisions: bool,
 ) -> Result<PricedAdmission, NoRouteError> {
     let requirements = input.requirements;
@@ -2249,10 +2248,8 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let full = concurrency.is_some_and(|c| c.is_full(&route.capacity_key))
-            || slots.is_some_and(|slots| slots.saturated(&route.capacity_key).is_some());
         (
-            covered && !full,
+            covered,
             route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
         )
     });
@@ -2462,17 +2459,8 @@ pub fn price_selection_shortlist_with_profiles(
     config: &RoutingConfig,
     profiles: &RouteTaskProfiles,
 ) -> Result<PricedShortlist, NoRouteError> {
-    let priced = admit_and_price_shortlist(
-        &input,
-        config,
-        &[],
-        &HashMap::new(),
-        profiles,
-        None,
-        None,
-        None,
-        false,
-    )?;
+    let priced =
+        admit_and_price_shortlist(&input, config, &[], &HashMap::new(), profiles, None, false)?;
     Ok(PricedShortlist {
         use_basket: priced.use_basket,
         degraded_by: priced.degraded_by,
@@ -2621,8 +2609,6 @@ pub fn evaluate_model_route_with_concurrency(
         availability_rejections,
         profiles,
         evaluation,
-        slots,
-        concurrency,
         allow_unscored_decisions,
     )?;
 
