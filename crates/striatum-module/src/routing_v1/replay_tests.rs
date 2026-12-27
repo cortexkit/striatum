@@ -21,6 +21,8 @@ mod effort_delta;
 mod fusiform_media_wave;
 #[path = "replay_tests/legacy_decode_tests.rs"]
 mod legacy_decode;
+#[path = "replay_tests/raw_decision_tests.rs"]
+mod raw_decision;
 #[path = "replay_tests/selection_identity_tests.rs"]
 mod selection_identity;
 #[path = "replay_tests/unresolved_outcome_tests.rs"]
