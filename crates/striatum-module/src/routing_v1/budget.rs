@@ -234,6 +234,9 @@ struct Proposal {
     /// What the selection's answer said one task costs.
     select_task_usd: Option<f64>,
     fact: Option<ModelFact>,
+    /// Read from the same snapshot as the quote. A later publication cannot
+    /// make a fallback estimate from an earlier snapshot safe to compare.
+    login_prices_loaded: bool,
     input_tokens: u64,
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
@@ -857,6 +860,7 @@ impl Pass {
                     select_id: select_id.map(str::to_owned),
                     select_task_usd,
                     fact,
+                    login_prices_loaded: catalog.is_some_and(PlaneCatalog::is_loaded),
                     input_tokens,
                     time_windows,
                     run: run.lock().unwrap().clone(),
@@ -1520,6 +1524,24 @@ impl Budget {
             if let Some(outdated) = wait {
                 return self.wait_for_update(outdated, continuation, proposal, allocate);
             }
+        }
+        // After a restart a pending card may exist only at the Tracker. Until
+        // login prices arrive, pricing input at the output rate can turn an
+        // unchanged retry into a permanent refusal. A loaded catalog with no
+        // price is different: keep the ordinary unpriced spending check.
+        if strict
+            && !renews
+            && extended.is_none()
+            && (replay.is_none() || strict_card.is_some())
+            && !live.as_ref().unwrap_or(&proposal).login_prices_loaded
+        {
+            self.release_unused(allowed).await;
+            return Attempt::Answered(R::refused(Refusal::with(
+                RefusalCode::AccountSelectionUnavailable,
+                "Routing is loading login prices. Retry the same account request in 3 seconds.",
+                &json!({"code":"account_selection_unavailable", "cause":"prices_pending",
+                    "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
+            )));
         }
         if let (true, Some(card), Some(live)) = (strict, strict_card, live) {
             match live.is_covered_by(card, agent_id, project_id, now) {

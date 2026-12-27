@@ -74,6 +74,40 @@ fn is_strict(call: &Value) -> bool {
     }
 }
 
+#[tokio::test]
+async fn strict_placement_waits_for_the_first_login_prices_before_repeating_a_quote() {
+    let prices = [("rate.input", 5.0), ("rate.output", 25.0)];
+    for form in [Reassign, CallerBearing] {
+        let subject = setup_with_rates(true, [Some(5.0), Some(25.0)], &prices)
+            .await
+            .0;
+        let harness = subject.harness();
+        let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
+        let runner = strict_runner(&subject).await;
+        let params = admission("restart-quote", form);
+        // A restart can restore the model row before per-login prices arrive.
+        // The fallback would price the prompt at the higher output rate.
+        harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .publish_billing_catalog(Default::default());
+        let (ty, answer) = runner.call("route.account_for", &params).await;
+        assert!(calls(&owner).is_empty(), "cold quote: {:?}", calls(&owner));
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+        assert_eq!(answer["detail"]["retry_after_ms"], 3000, "{answer}");
+        set_rates(&subject, [Some(5.0), Some(25.0)], &prices);
+        granted(&runner, form, &params).await;
+        let asks = calls(&owner);
+        assert_eq!(asks.len(), 1);
+        assert!(is_strict(&asks[0]));
+        assert_eq!(asks[0]["params"]["request_id"], "restart-quote");
+        // The fixture reserves 64,000 output tokens and prices 1,024 input tokens.
+        assert_eq!(asks[0]["params"]["est_cost_nanos"], 1_605_120_000);
+    }
+}
+
 /// The final refusal. It names no time, so nobody waits for it or repeats it.
 pub(super) fn stops_for_good(form: Form, (ty, answer): &(FrameType, Value)) {
     let (code, detail) = if form == Continue {

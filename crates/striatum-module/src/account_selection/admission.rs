@@ -1555,7 +1555,9 @@ pub(super) fn budget_checked(
                 (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
-                (*route).map(|(classes, _)| &classes.credentials.billing_catalog),
+                ctx.classes
+                    .as_ref()
+                    .map(|classes| &classes.credentials.billing_catalog),
             )
         },
     )?;
