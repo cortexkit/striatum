@@ -856,7 +856,12 @@ impl Selection<'_> {
         if let Some(preview) = self.prepared().filter(|_| !self.laddered()) {
             return preview.any_blocked_serves(self);
         }
-        let blocked = self.account_blocks.keys().find(|key| {
+        // The first eligible block supplies the explanation. Hash order can
+        // otherwise tell the person to wait for a later provider, and change
+        // the answer on every retry. Keep checking eligibility before naming it.
+        let mut blocks: Vec<_> = self.account_blocks.iter().collect();
+        blocks.sort_unstable_by_key(|(key, block)| (block.reset_at_ms.unwrap_or(i64::MAX), *key));
+        let blocked = blocks.into_iter().map(|(key, _)| key).find(|key| {
             #[cfg(test)]
             self.count_account_block_check();
             self.ladder_names(key) && self.available.contains(*key) && {

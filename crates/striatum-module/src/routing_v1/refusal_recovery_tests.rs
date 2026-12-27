@@ -131,6 +131,18 @@ fn fingerprint(body: &[u8]) -> (usize, String) {
     (body.len(), format!("{:x}", Sha256::digest(body)))
 }
 
+fn original_fingerprint(body: &[u8], expected: Value) -> (usize, String) {
+    let reply: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(reply["detail"]["causes"], expected);
+    // Remove just the new member from the frame, without normalizing or
+    // reordering a single byte of the original reply.
+    let original =
+        std::str::from_utf8(body)
+            .unwrap()
+            .replacen(&format!(r#""causes":{expected},"#), "", 1);
+    fingerprint(original.as_bytes())
+}
+
 #[tokio::test]
 async fn walled_many_provider_refusals_keep_their_exact_bytes() {
     let _clock = crate::InjectedClock::set(FIXTURE_NOW);
@@ -146,9 +158,19 @@ async fn walled_many_provider_refusals_keep_their_exact_bytes() {
         String::from_utf8_lossy(&cooling)
     );
 
-    // On a mismatch, the bodies printed above show what changed.
+    // Provider zero recovers first. If it is cooling, the first account
+    // recovery that can actually serve the task belongs to provider one.
+    let quota = |provider| {
+        json!({"code":"quota_exhausted","group":"limit",
+        "values":{"provider":{"id":format!("cpu-provider-{provider}")},"when":provider_reset(provider)}})
+    };
+    let paused = json!({"code":"model_paused","group":"wait",
+        "values":{"provider":{"id":"cpu-provider-0"},"delay":3_600_001}});
     assert_eq!(
-        [fingerprint(&all_walled), fingerprint(&cooling)],
+        [
+            original_fingerprint(&all_walled, json!([quota(0)])),
+            original_fingerprint(&cooling, json!([quota(1), paused]))
+        ],
         [
             (ALL_WALLED.0, ALL_WALLED.1.to_owned()),
             (ONE_PROVIDER_COOLING.0, ONE_PROVIDER_COOLING.1.to_owned())
