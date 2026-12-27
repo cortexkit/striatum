@@ -107,9 +107,10 @@ fn disjoint_candidates_refusal_scoped(
         .flat_map(|fact| {
             classes.eligible_rows(
                 classes
-                    .class(
+                    .request_class(
                         fact,
                         class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                        params.decision.project_nonpayable(),
                     )
                     .rows,
                 fact,
@@ -672,7 +673,8 @@ fn empty_roster_refusal_scoped(
         Some(reply)
     };
     let fact = classes.fact_for(provider, model);
-    let route_class = fact.map(|fact| classes.class(fact, priced));
+    let project_nonpayable = params.is_some_and(|params| params.decision.project_nonpayable());
+    let route_class = fact.map(|fact| classes.request_class(fact, priced, project_nonpayable));
     let paid_rows = if params.is_some_and(|params| params.model_decision_id.is_none())
         && route_class.as_ref().is_some_and(|class| class.subscription)
     {
@@ -820,6 +822,16 @@ fn empty_roster_refusal_scoped(
     let mut windows = Vec::new();
     let mut credential_causes = Vec::new();
     for row in &rows {
+        if let Some(credit) = fact
+            .filter(|_| project_nonpayable)
+            .and_then(|fact| classes.payable_bought_credit(row, fact))
+        {
+            fenced_cause = true;
+            row_resets.push(credit.plan_pays_again_at);
+            exclusions.push(json!({"account_id":classes.account_id(row),
+                "credential_id":row.id, "reason":"quota_exhausted", "reset_at_ms":credit.plan_pays_again_at}));
+            continue;
+        }
         if let Some(credit) = classes.withheld_credit.get(&row.id) {
             withheld_credit.push(credit);
             let mut exclusion = json!({"account_id":classes.account_id(row),

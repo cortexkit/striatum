@@ -1133,6 +1133,7 @@ fn select_request(
                 service_tier: None,
                 login_not_required: false,
                 respects_keep_free: false,
+                project_nonpayable: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
                 task: None,

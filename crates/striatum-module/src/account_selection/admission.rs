@@ -985,6 +985,11 @@ pub(crate) fn account_for_parsed(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> OpReply {
     if !ctx.flags.enabled {
+        match parsed.decision.get() {
+            Ok(_) if parsed.decision.project_nonpayable() => return project_payment_unservable(),
+            Err(error) => return store_error(error),
+            Ok(_) => {}
+        }
         return OpReply::typed(
             DISABLED_CODE,
             format!(
@@ -1398,7 +1403,7 @@ pub(super) fn prepare_and_admit(
                 // Keep temporary exclusions on the existing retry path.
                 let accounts: BTreeSet<_> = classes.facts()
                     .filter(|fact| fact.provider_id == provider && fact.model_id == parsed.model)
-                    .flat_map(|fact| classes.class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly).rows)
+                    .flat_map(|fact| classes.request_class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly, parsed.decision.project_nonpayable()).rows)
                     .map(|row| classes.account_id(row).to_owned()).collect();
                 return Err(because("candidates_filter", OpReply::typed(
                     "account_selection_unavailable",
@@ -1511,6 +1516,11 @@ pub(super) fn budget_checked(
     ctx: &CommandContext,
     fingerprint: &str,
 ) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
+    if params.decision.project_nonpayable() {
+        // The allocator has already enforced the binding. Even a trial may
+        // not ask for a hold or approval to spend on this decision.
+        return Ok(reply);
+    }
     let (Some(pass), OpReply::Result(result)) = (&params.budget, &reply) else {
         // The caller is told that the spending limit was reached. A stored
         // refusal from looking for a plan instead would contradict that.
@@ -1654,6 +1664,32 @@ pub(super) fn decision_class(
     }
 }
 
+pub(super) fn project_payment_unservable() -> OpReply {
+    unservable_refusal(
+        cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+pub(super) fn project_credit_exhausted(
+    login: Option<(&str, &str)>,
+    reset: Option<i64>,
+    now: i64,
+) -> OpReply {
+    let retry = reset
+        .filter(|at| *at > now)
+        .map(|at| at.abs_diff(now).div_ceil(1000));
+    OpReply::typed(
+        "account_pool_exhausted",
+        "The account's plan has no included usage left for this model.",
+        json!({
+            "code": "account_pool_exhausted", "retry_after_s": retry, "reset_at_ms": reset,
+            "exclusions": login.into_iter().map(|(account, id)| json!({"account_id":account,"credential_id":id,"reason":"quota_exhausted","reset_at_ms":reset})).collect::<Vec<_>>(),
+        }),
+    )
+}
+
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
@@ -1669,17 +1705,54 @@ pub(super) fn prepare_roster(
 > {
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
+    let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+    let project_nonpayable = parsed.decision.project_nonpayable();
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
+            if project_nonpayable {
+                if let Some(fact) = classes.fact_for(&provider, &parsed.model) {
+                    let route = classes.request_class(fact, priced, true);
+                    let offered = route
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| parsed.offers_pair(classes.account_id(row), &row.id));
+                    if route.rows.is_empty()
+                        && classes
+                            .credentials
+                            .listed_credentials()
+                            .iter()
+                            .any(|row| classes.serves_decision_class(row, fact, false))
+                    {
+                        return Err(project_payment_unservable());
+                    }
+                    if let Some(credit) = classes
+                        .only_bought_credit(offered.clone(), &provider, &parsed.model)
+                        .filter(|_| {
+                            offered
+                                .clone()
+                                .all(|row| classes.payable_bought_credit(row, fact).is_some())
+                        })
+                    {
+                        return Err(project_credit_exhausted(
+                            None,
+                            credit.plan_pays_again_at,
+                            ctx.now_ms,
+                        ));
+                    }
+                }
+            }
             let (roster, fenced) = classes.roster_before_login_conditions(
                 &provider,
                 &parsed.model,
-                class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                priced,
+                project_nonpayable,
             );
             route_fenced = fenced;
             roster
         }
+        None if project_nonpayable => return Err(project_payment_unservable()),
         None => roster_for_model(ctx, &provider, Some(&parsed.model)),
     };
     if !keep_route_fenced {
@@ -2121,6 +2194,19 @@ pub(super) fn serve_with_details(
     {
         return Ok(refusal);
     }
+    if params.decision.project_nonpayable() {
+        if let Some(refusal) = fork_parent.as_ref().and_then(|parent| {
+            fork::project_login_refusal(
+                ctx.classes.as_ref(),
+                provider,
+                &params.model,
+                &parent.credential_id,
+                now,
+            )
+        }) {
+            return Ok(refusal);
+        }
+    }
     let established = match affinity_row.as_ref() {
         Some(affinity) => tx.pin_has_started(affinity)?,
         None => false,
@@ -2155,6 +2241,19 @@ pub(super) fn serve_with_details(
     {
         return Ok(refusal);
     }
+    if params.mode == RequestMode::Renew && params.decision.project_nonpayable() {
+        if let Some(refusal) = affinity_row.as_ref().and_then(|pin| {
+            fork::project_login_refusal(
+                ctx.classes.as_ref(),
+                provider,
+                &params.model,
+                &pin.credential_id,
+                now,
+            )
+        }) {
+            return Ok(refusal);
+        }
+    }
     let quota_without_source = ctx
         .classes
         .as_ref()
@@ -2179,6 +2278,7 @@ pub(super) fn serve_with_details(
             classes.allocation_context(provider, &params.model)
         });
     inputs.hold_ok = params.hold_ok;
+    inputs.project_nonpayable = params.decision.project_nonpayable();
     inputs.renewal = renewal;
     inputs.renewal_without_run = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
     inputs.reassigning = params.mode == RequestMode::Reassign;
@@ -2402,6 +2502,8 @@ pub(super) fn serve_with_details(
                 })
                 .any(|origin| binding_reading(origin, &account.account_id));
             if !fresh
+                && !(inputs.project_nonpayable
+                    && can_draw_paid_credits(&inputs, &account.account_id))
                 && origins.iter().any(|origin| {
                     origin.quota
                         && account.credentials.iter().any(|credential| {
@@ -2444,7 +2546,9 @@ pub(super) fn serve_with_details(
     }
     let mut fences = load_fences(tx, provider)?;
     fences.retain(|fence| {
-        if params.keeps_login() {
+        if params.keeps_login()
+            || (inputs.project_nonpayable && can_draw_paid_credits(&inputs, &fence.account_id))
+        {
             return true;
         }
         let due = origins.iter().find(|origin| {
@@ -3223,6 +3327,17 @@ pub(super) fn serve_with_details(
             ))
         }
     }
+}
+
+fn can_draw_paid_credits(
+    inputs: &striatum_core::accounts::policy::AllocationContext,
+    account: &str,
+) -> bool {
+    inputs.older_credit.contains_key(account)
+        || inputs
+            .credits
+            .get(account)
+            .is_some_and(|credit| credit.spendable)
 }
 
 /// Whether a request with the id of `existing` asks the same as it did. A

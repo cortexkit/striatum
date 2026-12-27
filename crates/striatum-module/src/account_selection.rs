@@ -436,6 +436,15 @@ pub(crate) fn handle_with_budget(
         };
     }
     if !ctx.flags.enabled {
+        if method == ACCOUNT_FOR_OP {
+            match decision.get() {
+                Ok(_) if decision.project_nonpayable() => {
+                    return admission::project_payment_unservable()
+                }
+                Err(error) => return store_error(error),
+                Ok(_) => {}
+            }
+        }
         return OpReply::typed(
             DISABLED_CODE,
             format!("{method} is not served: account selection is disabled in routing policy"),

@@ -144,16 +144,14 @@ fn route<'a>(
     classes: &'a ClassContext,
     fact: &striatum_core::ModelFact,
     policy: &AllocatorPolicy,
-    priced: bool,
+    rows: Vec<&'a ListedCredential>,
     size: Option<u32>,
     just_refused: Option<&str>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Route<'a> {
     Route {
         model: fact.model_id.clone(),
-        logins: classes
-            .class(fact, priced)
-            .rows
+        logins: rows
             .into_iter()
             .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
             .map(|row| {
@@ -173,9 +171,15 @@ pub(crate) fn route_for_selection<'a>(
 ) -> Route<'a> {
     let route_id = fact.route_id();
     let policy = classes.config.allocator_policy_ref(&fact.provider_id);
-    route(classes, fact, policy, priced, None, None, |row| {
-        classes.service_tier_allows(route_id.capacity(), &row.id)
-    })
+    route(
+        classes,
+        fact,
+        policy,
+        classes.class(fact, priced).rows,
+        None,
+        None,
+        |row| classes.service_tier_allows(route_id.capacity(), &row.id),
+    )
 }
 
 /// The request for `params` got no account. `usable` says which of the route's
@@ -210,7 +214,9 @@ pub(super) fn next(
             classes,
             fact,
             &policy,
-            priced,
+            classes
+                .request_class(fact, priced, params.decision.project_nonpayable())
+                .rows,
             Some(size),
             asker.refused_account,
             |row| {

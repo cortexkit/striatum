@@ -2168,6 +2168,52 @@ impl ClassContext {
             .any(|row| row.covered && rows[row.index].id == credential)
     }
 
+    /// Resolve a bound decision's roster before metered fallback has a chance
+    /// to substitute payable keys for a plan that is busy or out of quota.
+    pub(super) fn request_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced: bool,
+        project_nonpayable: bool,
+    ) -> RouteClass<'_> {
+        if !project_nonpayable {
+            return self.class(fact, priced);
+        }
+        let rows = self.credentials.listed_credentials();
+        let serving = self.serving_index.fact(
+            &self.config,
+            &self.credentials,
+            fact,
+            &self.catalog.auth,
+            &self.catalog.targets,
+        );
+        let continuation = self
+            .continuation_credential
+            .as_deref()
+            .map(|id| self.method(id));
+        let rows: Vec<_> = serving
+            .selection
+            .iter()
+            .filter_map(|entry| {
+                let row = &rows[entry.index];
+                (continuation.is_none_or(|method| {
+                    method != "unknown" && row.auth_method.as_deref() == Some(method)
+                }) && !priced
+                    && entry.covered
+                    && !crate::routing_v1::budget::pays_for_use(
+                        row.auth_method.as_deref(),
+                        false,
+                        || entry.covered,
+                    ))
+                .then_some(row)
+            })
+            .collect();
+        RouteClass {
+            subscription: !rows.is_empty(),
+            rows,
+        }
+    }
+
     /// Whether `row` serves `fact` in the account class a routing decision
     /// allows. Unlike [`Self::class`], this ignores which class quota and
     /// metered fallback pick right now: a fork stays on its parent's login
@@ -2987,7 +3033,7 @@ impl ClassContext {
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.shared_roster(provider, model, priced_per_token, || {
             let (mut roster, mut fenced) =
-                self.build_route_roster(provider, model, priced_per_token, false);
+                self.build_route_roster(provider, model, priced_per_token, false, false);
             roster.skip_route_fenced(&fenced);
             fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
             (roster, fenced)
@@ -3001,8 +3047,9 @@ impl ClassContext {
         provider: &str,
         model: &str,
         priced_per_token: bool,
+        project_nonpayable: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        self.build_route_roster(provider, model, priced_per_token, true)
+        self.build_route_roster(provider, model, priced_per_token, true, project_nonpayable)
     }
 
     fn build_route_roster(
@@ -3011,6 +3058,7 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
+        project_nonpayable: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         let fact = self.fact_for(provider, model);
         let fenced = self.route_fenced_accounts(provider, model);
@@ -3018,12 +3066,13 @@ impl ClassContext {
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
             for row in self
-                .class(fact, priced_per_token)
+                .request_class(fact, priced_per_token, project_nonpayable)
                 .rows
                 .into_iter()
                 .filter(|row| {
                     (include_conditioned || row.condition.is_none())
                         && self.eligible_without_login_condition(row, fact)
+                        && (!project_nonpayable || self.payable_bought_credit(row, fact).is_none())
                 })
             {
                 let view = self.view(row, fact);
@@ -3104,7 +3153,8 @@ impl ClassContext {
         {
             return None;
         }
-        let (mut roster, fenced) = self.roster_before_login_conditions(provider, model, priced);
+        let (mut roster, fenced) =
+            self.roster_before_login_conditions(provider, model, priced, false);
         if !fenced.is_empty() {
             return None;
         }
@@ -3455,6 +3505,8 @@ impl ClassContext {
         }
         let mut inputs = self.allocation_context(provider, model);
         inputs.hold_ok = Some(hold_ok);
+        inputs.project_nonpayable =
+            admission.is_some_and(|(params, _)| params.decision.project_nonpayable());
         // A continuation spends its existing prompt cache. Reuse affinity's
         // fence checks, retaining a healthy account even when quota readings are
         // missing or stale, rather than making a cold choice.
@@ -3476,10 +3528,24 @@ impl ClassContext {
             })
         });
         inputs.mid_run = affinity.is_some();
-        let mut roster = self.roster_for(provider, model, priced);
         // The allocator has to know of a paused account that will serve again:
         // it waits for that account's free quota instead of paying credit.
-        let (open, mut paused) = self.roster_and_fences_for(provider, model, priced);
+        let (open, mut paused) = if inputs.project_nonpayable {
+            let (mut roster, mut fenced) =
+                self.build_route_roster(provider, model, priced, false, true);
+            roster.skip_route_fenced(&fenced);
+            fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
+            (roster, fenced)
+        } else {
+            self.roster_and_fences_for(provider, model, priced)
+        };
+        let mut roster = if inputs.project_nonpayable {
+            let mut roster = open.clone();
+            self.avoid_transient_accounts(&mut roster, provider, model);
+            roster
+        } else {
+            self.roster_for(provider, model, priced)
+        };
         if !paused.is_empty() {
             // An account behind a reported limit isn't paused: another one goes
             // on to its bought credit meanwhile, as it does in the admission.
@@ -3495,7 +3561,9 @@ impl ClassContext {
                 .is_some_and(|roster| !roster.accounts.is_empty())
         {
             roster = if fenced {
-                let mut all = self.build_route_roster(provider, model, priced, false).0;
+                let mut all = self
+                    .build_route_roster(provider, model, priced, false, inputs.project_nonpayable)
+                    .0;
                 self.skip_limited_logins(&mut all, provider, model);
                 all
             } else {
