@@ -228,7 +228,7 @@ async fn a_plans_large_model_comes_before_the_small_one_of_a_paid_key() {
     assert_eq!(detail["reasoning"]["workload_mark_lifted"], true);
     let explanation = detail["explanation"].to_string();
     assert!(
-        explanation.contains("no other model could do it"),
+        explanation.contains("no other suitable model is available now"),
         "{explanation}"
     );
     let key = detail["rejected"]
@@ -407,6 +407,101 @@ async fn a_full_account_model_cap_does_not_hide_a_larger_plan_model_with_room() 
         "{other}: {detail}"
     );
     assert_eq!(detail["reasoning"]["workload_mark_lifted"], true);
+    let explanation = detail["explanation"].to_string();
+    assert!(
+        explanation.contains("no other suitable model is available now"),
+        "{explanation}"
+    );
+}
+
+/// Start a run on this model by naming it, which no workload mark prevents.
+async fn occupy(harness: &Arc<Harness>, model: &str) {
+    let (provider, name) = model.split_once('/').unwrap();
+    let caller = harness.bind(reserved("prefrontal"), None).await;
+    let request = json!({"consumer": LOOKUP, "requirements": {"iq": 30}, "pin": model});
+    let (frame, selected) = caller.call("route.select", &request).await;
+    assert_eq!(frame, FrameType::Response, "{selected}");
+    let runner = harness.bind(reserved("broca"), None).await;
+    let admission = json!({
+        "provider": provider, "model": name, "conversation_key": "example-run",
+        "decision_id": selected["result"]["decision_id"], "admission_id": "example-run",
+    });
+    let (frame, admitted) = runner.call("route.account_for", &admission).await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+}
+
+#[tokio::test]
+async fn a_full_plan_with_only_marked_models_still_takes_work_exempt_from_account_caps() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (enforced, priority) in [
+        (true, "interactive"),
+        (false, "worker"),
+        (false, "interactive"),
+        (true, "worker"),
+    ] {
+        let harness = google(ALLOWED, |_| {});
+        let (large, _) = look_up(&harness, json!({})).await.unwrap();
+        harness.edit_config(|config| {
+            config["concurrency"] = json!({"providers": {"google": {"limit": 1}},
+                "enforcement_enabled": enforced});
+            config["consumer_priorities"] = json!({LOOKUP: priority});
+        });
+        deliver_settings(&harness);
+        occupy(&harness, &large).await;
+        for extra in [json!({}), json!({"prefer": [KEY]})] {
+            let case = format!("enforced={enforced}, priority={priority}, {extra}");
+            let answer = look_up(&harness, extra).await;
+            if enforced && priority == "worker" {
+                let refusal = answer.unwrap_err();
+                assert_eq!(refusal["detail"]["reason"], "concurrency_full", "{case}");
+            } else {
+                let (picked, detail) = answer.unwrap();
+                assert_eq!(picked, large, "{case}");
+                assert_eq!(detail["reasoning"]["workload_mark_lifted"], true, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_free_model_takes_the_job_when_a_preferred_key_would_pass_a_full_marked_plan() {
+    let _clock = crate::InjectedClock::set(NOW);
+    const FREE: &str = "openai/gpt-5.6-sol";
+    let harness = google(ALLOWED, |catalog| {
+        let row = &mut catalog["models"][FREE];
+        for rate in ["rate.input", "rate.output"] {
+            row[rate] = json!({"state": "stated_zero"});
+        }
+        row["workload.lookup.excluded"] = json!(false);
+    });
+    harness.edit_config(|config| {
+        config["concurrency"] = json!({"providers": {"google": {"limit": 1}}});
+    });
+    let preferred = json!({"prefer": [KEY]});
+    let answer = || look_up(&harness, preferred.clone());
+    let automatic = json!({"detail": true});
+    assert_eq!(look_up(&harness, automatic).await.unwrap().0, FREE);
+    assert_eq!(answer().await.unwrap().0, KEY);
+    occupy(&harness, "google/antigravity-claude-sonnet-5-5").await;
+    let (picked, detail) = answer().await.unwrap();
+    assert_eq!(picked, FREE, "{detail}");
+    assert_eq!(detail["reasoning"]["workload_mark_lifted"], Value::Null);
+    let explanation = detail["explanation"].to_string();
+    assert!(!explanation.contains("the catalog keeps"), "{explanation}");
+}
+
+/// `prefer` asks for a model outright as long as nobody queues for the plan.
+#[tokio::test]
+async fn a_preferred_key_is_used_while_a_plan_has_room_or_only_pauses() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = kimi(ALLOWED);
+    let preferred = json!({"prefer": [KEY]});
+    let picked = look_up(&harness, preferred.clone()).await.unwrap().0;
+    assert_eq!(picked, KEY, "with room");
+    close(&harness, SMALL, RouteWallClass::Transient);
+    waits(&harness).await;
+    let picked = look_up(&harness, preferred).await.unwrap().0;
+    assert_eq!(picked, KEY, "paused");
 }
 
 #[tokio::test]
