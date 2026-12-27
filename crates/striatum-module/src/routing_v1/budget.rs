@@ -463,6 +463,17 @@ pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
         if let Ok(limit) = <SpendLimitReached as serde::Deserialize>::deserialize(&answer["detail"])
         {
             answer["detail"] = for_reader(limit, caller);
+        } else if let Some(detail) = answer.get_mut("detail").and_then(Value::as_object_mut) {
+            // An unreadable detail can't supply new causes, but its optional
+            // fields still belong only to readers that asked for them.
+            if !caller.reads_causes {
+                detail.remove("causes");
+            }
+            if !caller.reads_open_spend_limit {
+                if let Some(limit) = detail.get_mut("limit").and_then(Value::as_object_mut) {
+                    limit.remove("held_nanos");
+                }
+            }
         }
     }
 }
