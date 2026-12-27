@@ -2102,7 +2102,8 @@ pub struct RouteEvaluation {
 pub struct EvaluatedRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_before_reset: Option<Box<ResetProjection>>,
-    pub route: String,
+    #[serde(rename = "route", serialize_with = "serialize_evaluated_route_id")]
+    pub route_id: crate::RouteId,
     pub billing: crate::billing::RouteBilling,
     pub fit: BTreeMap<ModelMetric, MetricFit>,
     pub adequacy: f64,
@@ -2117,6 +2118,13 @@ pub struct EvaluatedRoute {
     /// (fresh input, cached read, cache write, output, reasoning); `None`
     /// marks a kind with no rate.
     pub rates_per_mtok: BTreeMap<&'static str, Option<f64>>,
+}
+
+fn serialize_evaluated_route_id<S: serde::Serializer>(
+    route: &crate::RouteId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&route.legacy_route_key())
 }
 
 fn admit_and_price_shortlist(
@@ -2440,7 +2448,7 @@ fn admit_and_price_shortlist(
                             reset.window.is_some() || !reset.binding_short_windows.is_empty()
                         })
                         .cloned(),
-                    route: a.route.id().legacy_route_key(),
+                    route_id: a.route.id().clone(),
                     billing: crate::billing::RouteBilling::from_priced_fact(
                         &a.route.fact,
                         s.objective.subscription_covered,
