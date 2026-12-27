@@ -6,7 +6,7 @@
 //! selection reads ([`crate::prepare_selection_inputs`],
 //! [`crate::price_selection_inputs`]), the scorer
 //! and the pin admission
-//! ([`crate::work_model_pin::select_with_availability`]). What this module
+//! ([`crate::work_model_pin::select_with_parts`]). What this module
 //! adds is the v1 request: which runners can serve, the requirements the
 //! scorer has no input for, the consumer's policy, the project's pin and the
 //! affinity preference, and the decision binding.
@@ -223,14 +223,15 @@ pub(super) async fn select(
         if params.get("kind").is_some() {
             let mut resolved = params.clone();
             resolved.as_object_mut().unwrap().remove("kind");
-            return select_kind(&resolved, caller, deps, false).await;
+            return select_kind(&resolved, caller, deps).await;
         }
     }
-    select_kind(params, caller, deps, false).await
+    select_kind(params, caller, deps).await
 }
 
 pub(super) async fn panel_seat(
     params: &Value,
+    panel_pin: RouteId<&str>,
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &RequestInputs,
@@ -240,20 +241,14 @@ pub(super) async fn panel_seat(
         caller,
         deps,
         &live_profile_lookup,
-        true,
+        Some(panel_pin),
         Some(shared),
     )
     .await
 }
 
-async fn select_kind(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    panel_seat: bool,
-) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, panel_seat, None)
-        .await
+async fn select_kind(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
+    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, None, None).await
 }
 
 pub(super) fn live_profile_lookup(
@@ -313,7 +308,7 @@ pub(super) async fn evaluate(
     profile_lookup: &ProfileLookup,
 ) -> Result<Value, Refusal> {
     let shared = RequestInputs::read(deps, Some(view))?;
-    evaluate_with_inputs(params, caller, deps, view, profile_lookup, &shared, false).await
+    evaluate_with_inputs(params, caller, deps, view, profile_lookup, &shared, None).await
 }
 
 pub(super) async fn evaluate_with_inputs(
@@ -323,9 +318,9 @@ pub(super) async fn evaluate_with_inputs(
     view: &Evaluation<'_>,
     profile_lookup: &ProfileLookup,
     shared: &RequestInputs,
-    panel_seat: bool,
+    panel_pin: Option<RouteId<&str>>,
 ) -> Result<Value, Refusal> {
-    let request = if panel_seat {
+    let request = if panel_pin.is_some() {
         let consumers = shared.consumers();
         Some(parse_admitted_request(params, caller, &consumers, true)?)
     } else {
@@ -341,8 +336,9 @@ pub(super) async fn evaluate_with_inputs(
         Some(&shared.project_views),
     )
     .await?;
-    let mut inputs = prepare_selection(params, caller, deps, shared, &layers, Some(view)).await?;
-    if panel_seat {
+    let mut inputs =
+        prepare_selection(params, caller, deps, shared, &layers, Some(view), panel_pin).await?;
+    if panel_pin.is_some() {
         let request = inputs.request.clone();
         return select_with_tier_fallback(
             params,
@@ -370,7 +366,7 @@ pub(super) async fn evaluate_with_inputs(
         OwnLogin::None,
         &mut TierTrace::default(),
         &preview_layers,
-        panel_seat,
+        false,
         Some(view),
         shared,
         &mut inputs,
@@ -385,7 +381,7 @@ pub(super) async fn select_with_profile_lookup(
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
 ) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, false, None).await
+    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, None, None).await
 }
 
 async fn select_with_profile_lookup_kind(
@@ -393,9 +389,10 @@ async fn select_with_profile_lookup_kind(
     caller: &Caller,
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
-    panel_seat: bool,
+    panel_pin: Option<RouteId<&str>>,
     shared: Option<&RequestInputs>,
 ) -> Result<Value, Refusal> {
+    let panel_seat = panel_pin.is_some();
     super::refuse_unknown_members(params, MEMBERS)?;
     if super::shapes::NEW_SELECT
         .iter()
@@ -441,8 +438,16 @@ async fn select_with_profile_lookup_kind(
                 &owned
             }
         };
-        let mut inputs =
-            prepare_selection(params, caller, deps, shared, &project_layers, None).await?;
+        let mut inputs = prepare_selection(
+            params,
+            caller,
+            deps,
+            shared,
+            &project_layers,
+            None,
+            panel_pin,
+        )
+        .await?;
         effective_request = inputs.request.clone();
         select_with_tier_fallback(
             params,
@@ -979,6 +984,7 @@ pub(super) fn take_input_builds(harness: &super::conformance_tests::Harness) -> 
 /// Every tier attempt clones it before applying tier or sticky-account filters.
 struct SelectionInputs {
     request: SelectRequest,
+    panel_pin: Option<RouteId>,
     slot_pin: Option<String>,
     /// The consumer's settings pin, for when the request's own pin falls back.
     fallback_pin: Option<String>,
@@ -1114,6 +1120,7 @@ async fn prepare_selection(
     shared: &RequestInputs,
     project_layers: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
+    panel_pin: Option<RouteId<&str>>,
 ) -> Result<SelectionInputs, Refusal> {
     let operator_config = &shared.operator_config;
     let consumers = shared.consumers();
@@ -1169,7 +1176,12 @@ async fn prepare_selection(
     let mut operator_pin = consumer_policy.pin.as_ref().map(|pin| {
         pin.variant.as_ref().map_or_else(
             || pin.model.clone(),
-            |variant| format!("{}:{variant}", pin.model),
+            |variant| {
+                CapacityId::from_legacy_key(&pin.model).map_or_else(
+                    || format!("{}:{variant}", pin.model),
+                    |capacity| RouteId::with_capacity(capacity, Some(variant)).legacy_pin(),
+                )
+            },
         )
     });
     let consumer_pinned =
@@ -1214,21 +1226,33 @@ async fn prepare_selection(
     } else {
         &mut slot_pin
     };
-    let twin_pin_tier = speed_twin_pin::resolve(
-        &mut request,
-        settings_pin,
-        &shared.facts,
-        &shared.catalog_targets,
-    )?;
+    // Panel ranking uses the serving model after faster catalog entries have
+    // been folded into its service levels. The pin text may name such an entry
+    // even when the panel actually picked a different model and effort.
+    let twin_pin_tier = if panel_pin.is_some() {
+        None
+    } else {
+        speed_twin_pin::resolve(
+            &mut request,
+            settings_pin,
+            &shared.facts,
+            &shared.catalog_targets,
+        )?
+    };
     let priced_per_token = select_policy::priced_per_token(&consumer_policy, legacy_consumer);
     // The settings can list the tasks that may spend a provider's bought credit.
     // The list is for requests that name one of its models, never for others.
-    let purchased_credit_provider = [&request.pin, &slot_pin, &project_pin]
-        .into_iter()
-        .flatten()
-        .next()
-        .and_then(|pin| pin.split_once('/'))
-        .map(|(provider, _)| provider)
+    let purchased_credit_provider = panel_pin
+        .as_ref()
+        .map(|pin| pin.capacity().provider())
+        .or_else(|| {
+            [&request.pin, &slot_pin, &project_pin]
+                .into_iter()
+                .flatten()
+                .next()
+                .and_then(|pin| pin.split_once('/'))
+                .map(|(provider, _)| provider)
+        })
         .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
     let purchased_credit_provider = purchased_credit_provider.map(str::to_owned);
     let mut start = shared.priced(
@@ -1452,6 +1476,7 @@ async fn prepare_selection(
     count_input_build(&shared.operator_config, 1);
     Ok(SelectionInputs {
         request,
+        panel_pin: panel_pin.map(|pin| pin.to_owned_id()),
         slot_pin,
         fallback_pin,
         project_pin,
@@ -1868,6 +1893,7 @@ async fn select_at_tier_attempt(
         });
     let runs: &RunsRoute<'_> = &runs;
     let selection = Selection {
+        panel_pin: inputs.panel_pin.as_ref().map(RouteId::as_view),
         request,
         consumer_policy,
         consumer_pinned: inputs.consumer_pinned,
@@ -2505,6 +2531,7 @@ enum MarksLifted {
 /// Everything one select's automatic and pinned attempts share.
 struct Selection<'a> {
     request: &'a SelectRequest,
+    panel_pin: Option<RouteId<&'a str>>,
     consumer_policy: &'a crate::config_policy::ConsumerPolicy,
     /// The request's pin comes from the consumer's settings.
     consumer_pinned: bool,
@@ -3424,6 +3451,13 @@ impl<'a> Selection<'a> {
         input
     }
 
+    /// The panel's hard pin already names a model and effort independently of
+    /// how the pin is spelled. Other pins are resolved against the catalog.
+    fn pin_parts<'p>(&'p self, pin: &'p str) -> Option<RouteId<&'p str>> {
+        self.panel_pin
+            .or_else(|| work_model_pin::parse_pin_parts(pin, self.facts))
+    }
+
     /// A named model, through the same pin admission a work run's `model=`
     /// takes: hard admission only, never a quality ranking.
     fn pin(
@@ -3432,11 +3466,11 @@ impl<'a> Selection<'a> {
         available: &RouteSet,
         keep_free_exempt: bool,
     ) -> Result<SelectedModelRoute, Refusal> {
-        let parsed = work_model_pin::parse_pin(pin, self.facts)
+        let requested = self
+            .pin_parts(pin)
             .ok_or_else(|| Refusal::pin_unavailable(pin, PinUnavailableReason::Invalid, None))?;
-        let variant = parsed.variant.as_deref();
-        let requested =
-            RouteId::from_parts(parsed.provider.as_str(), parsed.model.as_str(), variant);
+        let variant = requested.variant();
+        let capacity = requested.capacity();
         let source = work_model_pin::source_row(self.facts, requested);
         if source.is_some_and(|fact| fact.decommissioned) {
             return Err(Refusal::pin_unavailable(
@@ -3448,7 +3482,7 @@ impl<'a> Selection<'a> {
         if self
             .exclude
             .iter()
-            .any(|entry| entry.covers(&parsed.provider, &parsed.model))
+            .any(|entry| entry.covers(capacity.provider(), capacity.model()))
             || !self.sources.operator_config.route_allowed(
                 self.consumer,
                 &requested.capacity().legacy_capacity_key(),
@@ -3461,7 +3495,7 @@ impl<'a> Selection<'a> {
                 None,
             ));
         }
-        let pin_id = work_model_pin::route_keys(&parsed, self.facts);
+        let pin_id = work_model_pin::resolve_route_keys(requested, self.facts);
         if let Some(refused) = self.unpriceable.get(&pin_id as &dyn RouteLookup) {
             return Err(refused.refusal());
         }
@@ -3472,8 +3506,8 @@ impl<'a> Selection<'a> {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
                     classes.login_condition_detail(
-                        &parsed.provider,
-                        &parsed.model,
+                        capacity.provider(),
+                        capacity.model(),
                         self.priced_per_token,
                     )
                 }) {
@@ -3542,8 +3576,9 @@ impl<'a> Selection<'a> {
             account_selection::limit_window::attach(refusal, window)
         };
         let catalog = self.reasoning_catalog();
-        let mut selected = work_model_pin::select_with_availability(
+        let mut selected = work_model_pin::select_with_parts(
             pin,
+            self.panel_pin,
             self.pass().input(available, snapshot.clone()),
             self.routing_config,
             self.slots,
