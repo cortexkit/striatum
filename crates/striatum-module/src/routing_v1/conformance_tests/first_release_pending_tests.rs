@@ -461,7 +461,10 @@ async fn first_release_pending_selection_refuses_with_retry_hint() {
     assert_eq!(answer["code"], "routing_not_ready", "{answer}");
     assert_eq!(
         answer["detail"],
-        json!({"retryable":true,"retry_after_ms":1000})
+        json!({
+            "retryable":true, "retry_after_ms":1000,
+            "causes":[{"code":"prices_pending", "group":"wait"}]
+        })
     );
 }
 

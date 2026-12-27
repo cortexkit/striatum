@@ -1335,7 +1335,10 @@ async fn a_slow_billing_plane_answers_routing_not_ready_within_the_v1_bound() {
     assert_eq!(reply.1["code"], "routing_not_ready", "{}", reply.1);
     assert_eq!(
         reply.1["detail"],
-        json!({"retryable": true, "retry_after_ms": 1000}),
+        json!({
+            "retryable":true, "retry_after_ms":1000,
+            "causes":[{"code":"prices_pending", "group":"wait"}]
+        }),
         "{}",
         reply.1
     );
