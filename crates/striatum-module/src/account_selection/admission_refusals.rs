@@ -553,26 +553,6 @@ pub(super) fn lost_probe_refusal(
     )
 }
 
-/// The contract code for an empty eligible roster with class-aware routing.
-/// A route fence that closed every usable account is already answered as
-/// `account_pool_exhausted` by `route_fence_refusal`. What remains is split
-/// by cause, because Broca classes `account_not_authorized` as an auth
-/// failure and pauses the worker: an account limit must never use it.
-/// - An unknown provider is a caller error (`invalid_request`), not a login.
-/// - No serving credential for the payment class at all needs a login
-///   (`auth_required`).
-/// - Every remaining credential excluded by a fence (a billing or
-///   entitlement credential fence, a route fence, or quota exhaustion) is an
-///   account limit (`account_pool_exhausted`), with `reset_at_ms` when any
-///   fence or window names a known reset and without it otherwise.
-/// - Every remaining credential excluded by operator policy for this request
-///   (model or account eligibility, or the size band) is one the caller may
-///   not use (`account_not_authorized`).
-/// When causes mix, the most recoverable wins: `account_pool_exhausted`
-/// beats `account_not_authorized`.
-/// Return `None` when serving credentials exist but the calling model-execution
-/// module offers none of them in its candidate list. The allocator preserves
-/// that disagreement as permanent `account_unservable`, rather than requiring sign-in.
 fn bought_credit_exclusion(account: &str, credential: &str, credit: BoughtCredit) -> Value {
     let mut row = json!({"account_id":account, "credential_id":credential,
         "reason":"bought_credit_withheld", "reset_at_ms":credit.plan_pays_again_at});
@@ -669,6 +649,26 @@ pub(super) fn project_credit_roster_refusal(
     (!offered.is_empty()).then(|| project_credit_refusal(offered, now))
 }
 
+/// The contract code for an empty eligible roster with class-aware routing.
+/// A route fence that closed every usable account is already answered as
+/// `account_pool_exhausted` by `route_fence_refusal`. What remains is split
+/// by cause, because Broca classes `account_not_authorized` as an auth
+/// failure and pauses the worker: an account limit must never use it.
+/// - An unknown provider is a caller error (`invalid_request`), not a login.
+/// - No serving credential for the payment class at all needs a login
+///   (`auth_required`).
+/// - Every remaining credential excluded by a fence (a billing or
+///   entitlement credential fence, a route fence, or quota exhaustion) is an
+///   account limit (`account_pool_exhausted`), with `reset_at_ms` when any
+///   fence or window names a known reset and without it otherwise.
+/// - Every remaining credential excluded by operator policy for this request
+///   (model or account eligibility, or the size band) is one the caller may
+///   not use (`account_not_authorized`).
+/// When causes mix, the most recoverable wins: `account_pool_exhausted`
+/// beats `account_not_authorized`.
+/// Return `None` when serving credentials exist but the calling model-execution
+/// module offers none of them in its candidate list. The allocator preserves
+/// that disagreement as permanent `account_unservable`, rather than requiring sign-in.
 pub(super) fn empty_roster_refusal(
     classes: &ClassContext,
     provider: &str,
