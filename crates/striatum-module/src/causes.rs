@@ -12,6 +12,7 @@ use crate::DEFAULT_MODULE_ID;
 
 pub(crate) mod accounts;
 pub(crate) mod common;
+pub(crate) mod doctor;
 pub(crate) mod health;
 pub(crate) mod picker;
 pub(crate) mod selection;
@@ -22,6 +23,7 @@ mod tests;
 const DOMAINS: &[&[StaticCauseDefinition]] = &[
     accounts::DEFINITIONS,
     common::DEFINITIONS,
+    doctor::DEFINITIONS,
     health::DEFINITIONS,
     picker::DEFINITIONS,
     selection::DEFINITIONS,
