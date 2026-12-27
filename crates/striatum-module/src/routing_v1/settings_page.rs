@@ -44,6 +44,9 @@ struct Page<'a> {
     edits: &'a [Edit],
     catalog: PageCatalog,
     quality_scale: QualityScale,
+    /// Older versions rechecked the first available account on every turn.
+    /// This rule applies whether the preferred or fallback accounts go first.
+    ordered_keeps_account: bool,
     paid_keys: Setting<crate::config_overrides::PaidKeys>,
     tasks: Vec<tasks::Row>,
     plans: Vec<plans::Row>,
@@ -270,6 +273,7 @@ impl Work {
             edits: draft.edits(),
             catalog: capture.catalog.clone(),
             quality_scale,
+            ordered_keeps_account: true,
             paid_keys: view.paid_keys(),
             tasks,
             plans: plans::rows(shown, &view, &self.deps.borrow()),

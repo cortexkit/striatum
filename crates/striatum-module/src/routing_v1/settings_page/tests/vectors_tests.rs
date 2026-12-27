@@ -48,7 +48,7 @@ async fn sample(
     params: Value,
     error: Option<&str>,
 ) -> Value {
-    let (frame, reply) = route.call(method, &params).await;
+    let (frame, mut reply) = route.call(method, &params).await;
     if let Some(code) = error {
         assert_eq!(frame, FrameType::Error, "{name}: {reply}");
         assert_eq!(reply["code"], code, "{name}: {reply}");
@@ -59,6 +59,23 @@ async fn sample(
         serde_json::to_string_pretty(&reply).unwrap().len() < 60_000,
         "{name} outgrew the sample fixture"
     );
+    if method == OP && error.is_none() {
+        // Apps use the absence of this flag to explain the old rule.
+        // Check the new page first, then compare every previously published field.
+        if name == "as-saved" {
+            if let Some(path) = std::env::var_os("CAPTURE_ORDERED_PAGE") {
+                std::fs::write(path, serde_json::to_vec_pretty(&reply).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(
+            reply["result"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ordered_keeps_account"),
+            Some(json!(true)),
+            "{name}"
+        );
+    }
     cases.insert(
         name.to_owned(),
         json!({
