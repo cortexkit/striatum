@@ -1534,6 +1534,15 @@ fn candidates_with_inputs(
         if cooling || pausing.contains(capacity as &dyn CapacityLookup) {
             soon.insert(PanelSubject::Route(route.to_owned_id()));
             soon.insert(PanelSubject::Capacity(capacity.to_owned_id()));
+        } else if snapshot
+            .unresolved_route_state(route)
+            .and_then(|state| state.cooldown_until)
+            .is_some_and(|until| until > snapshot.now)
+        {
+            // route_state prefers the entry keyed by provider, model and effort.
+            // A cooldown stored under the raw spelling still applies to the
+            // matching route, but not to the whole capacity.
+            soon.insert(PanelSubject::Route(route.to_owned_id()));
         }
         let fit = request
             .package_tokens
@@ -1705,6 +1714,10 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
 #[cfg(test)]
 #[path = "panel_identity_tests.rs"]
 mod panel_identity_tests;
+
+#[cfg(test)]
+#[path = "panel_recovery_tests.rs"]
+mod panel_recovery_tests;
 
 #[cfg(test)]
 mod in_memory_tests {
