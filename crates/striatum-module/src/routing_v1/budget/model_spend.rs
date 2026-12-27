@@ -76,7 +76,7 @@ fn may_go_on(record: &ModelSpendState, usable_none: bool) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Question {
     pub(super) generation: u64,
-    asked_at: u64,
+    pub(super) asked_at: u64,
     pub(super) declares_limits: bool,
 }
 

@@ -14,6 +14,7 @@ mod catalog_trust_tests;
 mod cause_tests;
 mod charge_basis_tests;
 mod credit_conversation_tests;
+mod kept_question_tests;
 mod owner_reply_fixtures_tests;
 mod paid_move_tests;
 mod prepaid_key_tests;
@@ -222,6 +223,17 @@ impl Provider {
                                                     miss
                                                 })
                                             }
+                                            Reply::StrictRepeat { previous, covered } => {
+                                                let calls = captured.lock().unwrap();
+                                                let read = |call: &Value| cortexkit_role_budget::decode_verdict_ask(&call["params"]).unwrap();
+                                                let current = read(calls.last().unwrap());
+                                                let previous = previous.map(|index| read(&calls[index]));
+                                                Some(if previous.as_ref().is_none_or(|previous| current.strict_placement_is_covered_by(Some(previous))) {
+                                                    covered
+                                                } else {
+                                                    json!({"decision":"placement_mismatch"})
+                                                })
+                                            }
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
                                             Reply::Wire(bytes) => {
@@ -297,6 +309,10 @@ enum Reply {
         previous: usize,
         hit: Value,
         miss: Value,
+    },
+    StrictRepeat {
+        previous: Option<usize>,
+        covered: Value,
     },
     Wait(tokio::sync::oneshot::Receiver<Value>),
     Never,

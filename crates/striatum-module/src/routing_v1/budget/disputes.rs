@@ -151,10 +151,11 @@ impl State {
         };
         in_use.placements.extend(self.pending_cards.placements());
         let questions = self.standing.iter().chain(&self.continuation_pending);
-        in_use.placements.extend(
-            questions
-                .map(|(admission, asked)| (admission.0.clone(), asked.request.request_id.clone())),
-        );
+        in_use
+            .placements
+            .extend(questions.map(|(admission, asked)| {
+                (admission.0.clone(), asked.terms.request.request_id.clone())
+            }));
         in_use
     }
 }

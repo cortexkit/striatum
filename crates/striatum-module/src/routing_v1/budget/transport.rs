@@ -107,16 +107,7 @@ pub(super) struct Observation {
 /// A question may have reached the owner even when Routing has no readable answer.
 pub(super) struct SentQuestion {
     pub(super) stamp: Question,
-    #[allow(
-        dead_code,
-        reason = "kept questions use the exact form and owner sent to"
-    )]
     pub(super) ask: VerdictAsk,
-    #[allow(
-        dead_code,
-        reason = "kept questions use the exact form and owner sent to"
-    )]
-    pub(super) endpoint: Endpoint,
 }
 
 impl Observation {
@@ -321,11 +312,7 @@ impl Endpoint {
             observation.superseded_before_send = true;
             return Err(Refused::new("selected_owner_changed"));
         };
-        observation.question = Some(SentQuestion {
-            stamp,
-            ask,
-            endpoint: self.clone(),
-        });
+        observation.question = Some(SentQuestion { stamp, ask });
         let reply = self.send(body, left, stamp.declares_limits).await;
         if reply.as_ref().is_err_and(never_forwarded) {
             observation.question = None;

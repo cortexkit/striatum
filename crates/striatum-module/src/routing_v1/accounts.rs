@@ -11,6 +11,8 @@ use cortexkit_role_routing::account::{
     parse_account_for_request_serving, Account, AccountForAnswer, AccountForRequest, AccountMode,
     AccountPin, AccountReason, AccountReasonCode, Admission,
 };
+use cortexkit_role_routing::account_continue::parse_continue_request;
+use cortexkit_role_routing::describe::RoleDescribe;
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
 };
@@ -518,12 +520,23 @@ async fn account_for_under(
             } else {
                 super::budget::Surface::RoutingV1
             };
+            // Matching an unanswered question only needs the parsed continuation request.
+            // The allocator still checks the full request, authority and live run.
+            let continuation_question = selection_id.and_then(|_| {
+                let describe = super::describe::capabilities()
+                    .iter()
+                    .fold(RoleDescribe::new(vec![], true), |describe, capability| {
+                        describe.with_capability(*capability)
+                    });
+                parse_continue_request(params, &describe).ok()
+            });
             return budget
                 .admit(
                     Question {
                         surface,
                         original,
                         selection: selection_id,
+                        continuation_question: continuation_question.as_ref(),
                         reassign: params["mode"] == "reassign",
                         caller,
                         card: requested_card(params)
