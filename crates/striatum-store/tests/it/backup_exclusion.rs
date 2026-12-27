@@ -15,8 +15,8 @@ use striatum_store::backup::{
 };
 use striatum_store::{
     dev_descriptor, AccountAdmissionRow, AccountDecisionRecord, AccountExclusionRow,
-    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, SqliteRouteStateStore,
-    DECISION_MODE_SERVE,
+    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, ModelSpendCatalog,
+    ModelSpendLimits, ModelSpendState, SqliteRouteStateStore, DECISION_MODE_SERVE,
 };
 
 static NEXT_RIG: AtomicU64 = AtomicU64::new(0);
@@ -364,7 +364,17 @@ fn populate_account_history(store: &SqliteRouteStateStore) -> AccountPinRow {
 #[test]
 fn a_store_restored_without_its_history_passes_the_foreign_key_check_and_keeps_serving() {
     let rig = Rig::new("restored-history");
-    let first_pin = populate_account_history(&rig.open());
+    let store = rig.open();
+    let first_pin = populate_account_history(&store);
+    let learned_limits = ModelSpendState {
+        catalog: Some(ModelSpendCatalog::LimitsKnown),
+        owner_module_id: Some("fixture-budget".into()),
+        limits: ModelSpendLimits::None,
+        multiple_owners: false,
+    };
+    store.put_model_spend_state(&learned_limits).unwrap();
+    drop(store);
+    assert_eq!(rig.count("model_spend_state"), 1);
     rig.restore_empty(&excludable());
     assert_eq!(rig.count("account_decision"), 0);
     assert_eq!(rig.count("account_observation"), 0);
@@ -375,6 +385,10 @@ fn a_store_restored_without_its_history_passes_the_foreign_key_check_and_keeps_s
     assert_eq!(rig.foreign_key_violations(), Vec::<String>::new());
 
     let store = rig.open();
+    assert_eq!(
+        store.model_spend_state().unwrap(),
+        ModelSpendState::default()
+    );
     let replayed = store
         .account_transaction(|tx| tx.admission(PRINCIPAL, "adm-1"))
         .unwrap()

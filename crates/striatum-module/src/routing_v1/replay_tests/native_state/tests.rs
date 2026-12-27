@@ -12,12 +12,16 @@ pub(super) fn audit_writes(harness: &Harness, label: &str) -> impl Drop {
     write_audit::begin(harness, label)
 }
 
-pub(super) const MODEL_RETIREMENT_TABLES: &[&str] = &["model_retired_block", "model_retired_event"];
+const NEWER_TABLES: &[&str] = &[
+    "model_retired_block",
+    "model_retired_event",
+    "model_spend_state",
+];
 
-pub(super) fn project_empty_retirement_tables(object: &mut serde_json::Map<String, Value>) {
-    // Older recordings predate retirement reports; only an empty table
-    // can be absent from their state comparison.
-    for &table in MODEL_RETIREMENT_TABLES {
+pub(super) fn project_empty_newer_tables(object: &mut serde_json::Map<String, Value>) {
+    // Older recordings predate these tables. Only an empty table can be
+    // absent from their state comparison.
+    for &table in NEWER_TABLES {
         if object
             .get(table)
             .and_then(Value::as_array)
@@ -59,6 +63,7 @@ pub(super) const INCLUDED_TABLES: &[&str] = &[
     "model_route_usage",
     "model_retired_block",
     "model_retired_event",
+    "model_spend_state",
     "pool_key_lease",
     "pool_key_state",
     "pool_session_affinity",
@@ -328,7 +333,11 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                             ValueRef::Real(value) => json!(value),
                             ValueRef::Text(value) => {
                                 let text = std::str::from_utf8(value).unwrap();
-                                serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+                                if *name == "model_spend_state" {
+                                    json!(text)
+                                } else {
+                                    serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+                                }
                             }
                             ValueRef::Blob(value) => json!(value),
                         };
@@ -432,7 +441,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (40, 24));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (41, 24));
     let captured = snapshot(&harness);
     assert_eq!(
         captured
@@ -450,6 +459,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
         "retirement_tombstone",
         "model_retired_block",
         "model_retired_event",
+        "model_spend_state",
     ] {
         assert!(
             captured[table].is_array(),
@@ -467,6 +477,39 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
         conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
     }
     check_tables(&conn, &history).unwrap();
+}
+
+#[test]
+fn replay_compares_all_model_spend_fields_except_an_absent_row_in_older_recordings() {
+    use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
+
+    let harness = Harness::new("replay-model-spend-state");
+    let mut empty = snapshot(&harness);
+    assert_eq!(empty["model_spend_state"], json!([]));
+    project_empty_newer_tables(empty.as_object_mut().unwrap());
+    assert!(empty.get("model_spend_state").is_none());
+
+    harness
+        .store()
+        .put_model_spend_state(&ModelSpendState {
+            catalog: Some(ModelSpendCatalog::LimitsKnown),
+            owner_module_id: Some("fixture-budget".into()),
+            limits: ModelSpendLimits::None,
+            multiple_owners: true,
+        })
+        .unwrap();
+    let mut populated = snapshot(&harness);
+    project_empty_newer_tables(populated.as_object_mut().unwrap());
+    assert_eq!(
+        populated["model_spend_state"],
+        json!([{
+            "singleton": 1,
+            "catalog": "limits_known",
+            "owner_module_id": "fixture-budget",
+            "limits": "none",
+            "multiple_owners": 1,
+        }]),
+    );
 }
 
 /// Preserve complete physical state while the historical wire-shape comparison
@@ -544,7 +587,7 @@ pub(super) fn capture_for_comparison(file: &str, observed: &Value) -> Option<Rep
     let historic = included
         .iter()
         .copied()
-        .filter(|table| !MODEL_RETIREMENT_TABLES.contains(table))
+        .filter(|table| !NEWER_TABLES.contains(table))
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     for state in expected.values() {
@@ -556,7 +599,7 @@ pub(super) fn capture_for_comparison(file: &str, observed: &Value) -> Option<Rep
         .collect::<BTreeSet<_>>();
     for state in captured.values_mut() {
         assert_eq!(columns(state), included);
-        project_empty_retirement_tables(state.as_object_mut().unwrap());
+        project_empty_newer_tables(state.as_object_mut().unwrap());
     }
     Some(ReplayStates {
         observed: captured,

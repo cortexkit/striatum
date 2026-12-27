@@ -49,6 +49,11 @@ pub const BACKUP_EXCLUDABLE_TABLES: &[(&str, &str)] = &[
         "Fusiform operator-grade cache; empty falls back to stored scores and suppresses \
          grade-coverage findings until the next catalog refresh repopulates the grades",
     ),
+    (
+        "model_spend_state",
+        "empty means unknown and grants nothing; restoring an older `none` could let paid \
+         work proceed past a limit set since the backup",
+    ),
 ];
 
 /// Tables every backup must carry, each with the reason.

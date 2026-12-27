@@ -1,0 +1,128 @@
+use crate::{err, RouteStateResult, SqliteRouteStateStore};
+use rusqlite::{params, OptionalExtension};
+
+/// A definite catalog answer. An incomplete list or disconnection is not a new answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSpendCatalog {
+    LimitsKnown,
+    CompleteWithoutProvider,
+    Legacy,
+}
+
+/// A bounded fact learned from a spending check. `Unknown` means no fact was
+/// learned. If the owner returned a valid verdict but supplied no recognized
+/// limits word, use `Set` so an outage cannot allow unchecked spending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelSpendLimits {
+    #[default]
+    Unknown,
+    None,
+    Set,
+}
+
+/// The last definite catalog answer and model limits fact. The owner is a
+/// module id, not a binding or process id. No request or ordering data survives
+/// the process. When several enabled modules can check spending, one module's
+/// `None` doesn't justify spending unchecked. Keep the word but mark the
+/// ambiguity so it also blocks unchecked spending after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelSpendState {
+    pub catalog: Option<ModelSpendCatalog>,
+    pub owner_module_id: Option<String>,
+    pub limits: ModelSpendLimits,
+    pub multiple_owners: bool,
+}
+
+impl SqliteRouteStateStore {
+    /// Load the model spend checkpoint at startup. A new or restored-empty
+    /// store knows neither the catalog answer nor the limits word.
+    pub fn model_spend_state(&self) -> RouteStateResult<ModelSpendState> {
+        let row = self
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT catalog, owner_module_id, limits, multiple_owners
+                     FROM model_spend_state WHERE singleton = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+            })
+            .map_err(err)?;
+        let Some((catalog, owner_module_id, limits, multiple_owners)) = row else {
+            return Ok(ModelSpendState::default());
+        };
+        let catalog = match catalog.as_deref() {
+            None => None,
+            Some("limits_known") => Some(ModelSpendCatalog::LimitsKnown),
+            Some("complete_without_provider") => Some(ModelSpendCatalog::CompleteWithoutProvider),
+            Some("legacy") => Some(ModelSpendCatalog::Legacy),
+            Some(_) => return Err(err("invalid model spend catalog answer")),
+        };
+        let limits = match limits.as_str() {
+            "unknown" => ModelSpendLimits::Unknown,
+            "none" => ModelSpendLimits::None,
+            "set" => ModelSpendLimits::Set,
+            _ => return Err(err("invalid model spend limits word")),
+        };
+        let multiple_owners = match multiple_owners {
+            0 => false,
+            1 => true,
+            _ => return Err(err("invalid model spend owner multiplicity")),
+        };
+        if owner_module_id.as_deref() == Some("")
+            || (owner_module_id.is_none() && limits != ModelSpendLimits::Unknown)
+        {
+            return Err(err("invalid model spend owner identity"));
+        }
+        Ok(ModelSpendState {
+            catalog,
+            owner_module_id,
+            limits,
+            multiple_owners,
+        })
+    }
+
+    /// Replace the whole checkpoint in a single committed statement. The caller
+    /// orders the writes and skips facts it has already confirmed durable.
+    pub fn put_model_spend_state(&self, state: &ModelSpendState) -> RouteStateResult<()> {
+        let catalog = state.catalog.map(|catalog| match catalog {
+            ModelSpendCatalog::LimitsKnown => "limits_known",
+            ModelSpendCatalog::CompleteWithoutProvider => "complete_without_provider",
+            ModelSpendCatalog::Legacy => "legacy",
+        });
+        let limits = match state.limits {
+            ModelSpendLimits::Unknown => "unknown",
+            ModelSpendLimits::None => "none",
+            ModelSpendLimits::Set => "set",
+        };
+        self.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO model_spend_state
+                        (singleton, catalog, owner_module_id, limits, multiple_owners)
+                     VALUES (1, ?1, ?2, ?3, ?4)
+                     ON CONFLICT(singleton) DO UPDATE SET
+                        catalog = excluded.catalog,
+                        owner_module_id = excluded.owner_module_id,
+                        limits = excluded.limits,
+                        multiple_owners = excluded.multiple_owners",
+                    params![
+                        catalog,
+                        state.owner_module_id,
+                        limits,
+                        state.multiple_owners
+                    ],
+                )
+                .map(|_| ())
+            })
+            .map_err(err)
+    }
+}

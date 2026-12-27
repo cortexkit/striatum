@@ -168,9 +168,10 @@ fn route_identity_empty_upgrade_matches_fresh_schema_and_rejects_the_older_chain
     let upgraded = Rig::new("empty-v116-upgrade");
     let descriptor = dev_descriptor("striatum", upgraded.db_path());
     drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 116).unwrap());
-    drop(upgraded.open());
+    drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 117).unwrap());
     let fresh = Rig::new("fresh-v117");
-    drop(fresh.open());
+    let fresh_descriptor = dev_descriptor("striatum", fresh.db_path());
+    drop(SqliteRouteStateStore::open_at_version_for_test(&fresh_descriptor, 117).unwrap());
     let read = |rig: &Rig| {
         let conn =
             Connection::open_with_flags(rig.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

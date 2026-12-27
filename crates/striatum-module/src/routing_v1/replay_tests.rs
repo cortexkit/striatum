@@ -606,7 +606,7 @@ fn project_additive_shape_members(value: &mut Value) {
         Value::Array(values) => values.iter_mut().for_each(project_additive_shape_members),
         Value::Object(object) => {
             remove_additive_pricing_members(object);
-            native_state::project_empty_retirement_tables(object);
+            native_state::project_empty_newer_tables(object);
             // Retry clocks and scoped success proofs are internal persistence,
             // checked by per-kind migration and admission tests. Do not rewrite
             // historical recordings merely to add their table/column census.
