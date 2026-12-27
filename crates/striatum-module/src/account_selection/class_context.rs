@@ -2191,6 +2191,7 @@ impl ClassContext {
             credentials: vec![CredentialRecord {
                 credential_id: row.id.clone(),
                 default_record: is_default_record(&row.id),
+                shared_copy: row.shared_copy == Some(true),
                 needs_reauth: false,
             }],
             model_reach,

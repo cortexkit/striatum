@@ -43,6 +43,7 @@ fn view(account: &str, quota: Option<QuotaReading>) -> AccountView {
         credentials: vec![CredentialRecord {
             credential_id: format!("credential-{account}"),
             default_record: true,
+            shared_copy: false,
             needs_reauth: false,
         }],
         model_reach: ModelReach::All,

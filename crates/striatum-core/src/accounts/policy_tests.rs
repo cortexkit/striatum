@@ -19,6 +19,7 @@ fn view(id: &str) -> AccountView {
         credentials: vec![CredentialRecord {
             credential_id: format!("credential-{id}"),
             default_record: true,
+            shared_copy: false,
             needs_reauth: false,
         }],
         model_reach: ModelReach::All,

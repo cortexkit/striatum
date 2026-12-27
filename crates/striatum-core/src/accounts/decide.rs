@@ -325,7 +325,7 @@ impl<'a> Allocator<'a> {
             let reason = match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
                     let Some(reason) = self.quota_probe_invalidation(affinity) else {
-                        return self.sticky_hit(affinity, degraded);
+                        return self.sticky_hit(affinity, degraded, true);
                     };
                     skipped_probe_account = Some(affinity.account_id.as_str());
                     reason
@@ -444,7 +444,7 @@ impl<'a> Allocator<'a> {
         // `plans_only` asks for a plan after the renewal itself was refused for
         // its cost. A renewal has nowhere else to go.
         if usable && !self.context.plans_only {
-            return self.sticky_hit(affinity, Vec::new());
+            return self.sticky_hit(affinity, Vec::new(), false);
         }
         self.explanation.affinity = AffinityNote::Invalidated {
             account_id: affinity.account_id.clone(),
@@ -467,7 +467,7 @@ impl<'a> Allocator<'a> {
         ) {
             match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
-                    return self.sticky_hit(affinity, degraded);
+                    return self.sticky_hit(affinity, degraded, false);
                 }
                 AffinityVerdict::Hold(hold) => return self.hold_affinity(affinity, hold),
                 AffinityVerdict::Leave(reason) => {
@@ -636,15 +636,62 @@ impl<'a> Allocator<'a> {
 
     /// Deterministic record binding: the default record first, then the
     /// smallest credential id in byte order.
-    fn bind_record(records: &[&CredentialRecord]) -> Option<String> {
+    fn bind_record<'b>(records: impl Iterator<Item = &'b CredentialRecord>) -> Option<&'b str> {
         records
-            .iter()
             .min_by(|a, b| {
                 (!a.default_record)
                     .cmp(&!b.default_record)
                     .then_with(|| a.credential_id.cmp(&b.credential_id))
             })
-            .map(|record| record.credential_id.clone())
+            .map(|record| record.credential_id.as_str())
+    }
+
+    /// Once the account is chosen, a local login avoids reaching another
+    /// vault for a token. Keep the original ranking and any login chosen to
+    /// spend expiring credit or to test a block.
+    fn prefer_local_record(
+        &mut self,
+        view: &'a AccountView,
+        credential_id: &str,
+    ) -> Option<&'a str> {
+        let bound = |id: &str| {
+            self.context.credential_probe_notes.contains_key(id)
+                || self.context.credit_expiry_by_credential.contains_key(id)
+        };
+        if self.context.mid_run
+            || self.context.finishes_work
+            || self.context.reassigning
+            || self.context.renewal_without_run
+            || bound(credential_id)
+            || self
+                .context
+                .due_quota_probe_fences
+                .iter()
+                .any(|fence| fence.account_id == view.account_id)
+            || !view
+                .credentials
+                .iter()
+                .any(|record| record.credential_id == credential_id && record.shared_copy)
+        {
+            return None;
+        }
+        let local = Self::bind_record(view.credentials.iter().filter(|record| {
+            let id = &record.credential_id;
+            !record.shared_copy
+                && !record.needs_reauth
+                && !bound(id)
+                && self.runner_lists(&view.account_id, id)
+                && !self.principal_excluded(id)
+        }))?;
+        if let Some(note) = self
+            .explanation
+            .accounts
+            .iter_mut()
+            .find(|note| note.account_id == view.account_id)
+        {
+            note.credential_id = Some(local.to_owned());
+        }
+        Some(local)
     }
 
     fn hard_filters(&self, view: &AccountView, only_credential: Option<&str>) -> Hard {
@@ -708,7 +755,7 @@ impl<'a> Allocator<'a> {
                                 .contains_key(&record.credential_id)
                         });
                     }
-                    credential_id = Self::bind_record(&usable);
+                    credential_id = Self::bind_record(usable.into_iter()).map(str::to_owned);
                 }
             }
         }
@@ -1332,6 +1379,7 @@ impl<'a> Allocator<'a> {
         mut self,
         affinity: &ConversationAffinity,
         degraded: Vec<ExclusionReason>,
+        new_turn: bool,
     ) -> Decision {
         self.explanation.affinity = AffinityNote::Retained {
             account_id: affinity.account_id.clone(),
@@ -1341,14 +1389,32 @@ impl<'a> Allocator<'a> {
         if let Some(view) = view {
             self.explanation.accounts = vec![self.evaluate_cold(view).note];
         }
-        self.admit(
-            &affinity.account_id,
-            &affinity.credential_id,
-            AdmitReason::StickyHit,
+        let local = view
+            .filter(|_| {
+                new_turn
+                    && !matches!(
+                        self.request.requested_account,
+                        Some(AccountRef::CredentialId(_))
+                    )
+            })
+            .and_then(|view| self.prefer_local_record(view, &affinity.credential_id));
+        let pin = if local.is_some() {
+            // The account stays, but the new credential needs its own pin.
+            AffinityOutcome::New {
+                previous: Some(previous_pin(affinity)),
+                pin_generation: affinity.pin_generation + 1,
+            }
+        } else {
             AffinityOutcome::Retained {
                 pin_id: affinity.pin_id.clone(),
                 pin_generation: affinity.pin_generation,
-            },
+            }
+        };
+        self.admit(
+            &affinity.account_id,
+            local.unwrap_or(&affinity.credential_id),
+            AdmitReason::StickyHit,
+            pin,
             view.and_then(|view| view.quota.as_ref()),
         )
     }
@@ -1413,9 +1479,13 @@ impl<'a> Allocator<'a> {
                     degraded,
                 };
                 self.explanation.accounts = vec![self.evaluate_cold(view).note];
+                let local = only_credential
+                    .is_none()
+                    .then(|| self.prefer_local_record(view, &credential_id))
+                    .flatten();
                 Ok(self.admit(
                     &view.account_id,
-                    &credential_id,
+                    local.unwrap_or(&credential_id),
                     AdmitReason::ImportedAffinity,
                     AffinityOutcome::New {
                         previous: None,
@@ -1486,6 +1556,12 @@ impl<'a> Allocator<'a> {
         self.explanation.operator_override = Some(OverrideNote::Applied {
             account_id: view.account_id.clone(),
         });
+        self.explanation.accounts = vec![eval.note];
+        let local = only_credential
+            .is_none()
+            .then(|| self.prefer_local_record(view, &credential_id))
+            .flatten();
+        let credential_id = local.unwrap_or(&credential_id);
         let affinity = match &self.state.affinity {
             Some(affinity)
                 if affinity.account_id == view.account_id
@@ -1516,10 +1592,9 @@ impl<'a> Allocator<'a> {
                 pin_generation: 1,
             },
         };
-        self.explanation.accounts = vec![eval.note];
         self.admit(
             &view.account_id,
-            &credential_id,
+            credential_id,
             reason,
             affinity,
             view.quota.as_ref(),
@@ -1888,9 +1963,17 @@ impl<'a> Allocator<'a> {
         if reason != AdmitReason::RequestedAccount {
             self.explanation.credit_expiry = credit_pick.map(|(_, credit)| credit.clone());
         }
+        let exact_request = reason == AdmitReason::RequestedAccount
+            && matches!(
+                self.request.requested_account,
+                Some(AccountRef::CredentialId(_))
+            );
+        let local = (!exact_request && self.explanation.credit_expiry.is_none())
+            .then(|| self.prefer_local_record(view, &credential_id))
+            .flatten();
         self.admit(
             &view.account_id,
-            &credential_id,
+            local.unwrap_or(&credential_id),
             reason,
             AffinityOutcome::New {
                 previous,

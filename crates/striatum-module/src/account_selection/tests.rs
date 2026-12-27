@@ -260,6 +260,46 @@ fn listing() -> ScopedCredentialListing {
     }
 }
 
+#[test]
+fn shared_copy_marks_reach_both_live_and_restored_quota_rosters() {
+    let fixture = fixture("shared-copy-roster");
+    let mut listing = listing();
+    let mut base = listing.credentials.remove(0);
+    base.provider_ids = vec!["anthropic".into()];
+    listing.credentials = [
+        ("oauth:anthropic:copy", Some(true)),
+        ("oauth:anthropic:false", Some(false)),
+        ("oauth:anthropic:unmarked", None),
+    ]
+    .map(|(id, shared_copy)| ListedCredential {
+        id: id.into(),
+        shared_copy,
+        ..base.clone()
+    })
+    .to_vec();
+    let mut live = account_quota::AccountQuotaState::default();
+    let saved = apply_roster_listing(&mut live, &listing, NOW).unwrap();
+    crate::account_writer::put_account_vault_roster(fixture.store(), &saved).unwrap();
+    let restored = account_quota::restore_account_state(fixture.store());
+    for state in [&live, &restored] {
+        let roster = allocator_roster(state, "anthropic", NOW).roster.unwrap();
+        assert_eq!(roster.accounts.len(), 1);
+        assert_eq!(roster.accounts[0].account_id, ACCOUNT_A);
+        assert_eq!(
+            roster.accounts[0]
+                .credentials
+                .iter()
+                .map(|record| (record.credential_id.as_str(), record.shared_copy))
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("oauth:anthropic:copy", true),
+                ("oauth:anthropic:false", false),
+                ("oauth:anthropic:unmarked", false),
+            ])
+        );
+    }
+}
+
 fn fixture(label: &str) -> Fixture {
     let id = NEXT_RIG.fetch_add(1, Ordering::Relaxed);
     let dir = cortexkit_test_support::scratch_root().join(format!(
