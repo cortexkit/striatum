@@ -3034,6 +3034,55 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
 }
 
 #[test]
+fn replacing_a_catalog_spelling_does_not_transfer_another_models_metadata() {
+    let rig = Rig::new("catalog-replacement");
+    let store = rig.open();
+    let literal = fact("p", "team/small");
+    store.upsert_fact(&literal, FactSource::Override).unwrap();
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE model_facts SET canonical_id='literal-id', named_only=1,
+            login_methods_documented=1, fusiform_present=1, excluded=1
+            WHERE route_key=?1",
+                [COLLIDING_ROUTE],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let read = || {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT canonical_id, named_only, login_methods_documented,
+            fusiform_present, excluded FROM model_facts WHERE route_key=?1",
+                    [COLLIDING_ROUTE],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, bool>(1)?,
+                            r.get::<_, bool>(2)?,
+                            r.get::<_, Option<bool>>(3)?,
+                            r.get::<_, bool>(4)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+    // Editing the same model must not wipe its catalog-only information.
+    store.upsert_fact(&literal, FactSource::Override).unwrap();
+    assert_eq!(
+        read(),
+        (Some("literal-id".into()), true, true, Some(true), true)
+    );
+    let mut effort = fact("p", "team");
+    effort.variant = Some("small".into());
+    store.upsert_fact(&effort, FactSource::Override).unwrap();
+    assert_eq!(read(), (None, false, false, None, false));
+}
+
+#[test]
 fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
     // Two providers serve the same model spelling: two rows, keyed on the
     // pair, never a bare-id merge.
