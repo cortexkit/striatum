@@ -44,6 +44,25 @@ pub(crate) fn paired(label: &str, mut after: Json, expected: Json, created_detai
     after
 }
 
+/// Compare response bytes, including member order and escaping. Remove only
+/// the exact field checked by `paired`, never re-encode the old reply.
+pub(crate) fn paired_bytes(
+    label: &str,
+    body: &[u8],
+    reply: Json,
+    expected: Json,
+) -> (Json, Vec<u8>) {
+    let legacy = paired(label, reply, expected.clone(), false);
+    let raw = std::str::from_utf8(body).unwrap();
+    let (field, replacement) = if legacy["detail"] == json!({}) {
+        (format!("{{\"causes\":{expected}}}"), "{}")
+    } else {
+        (format!("\"causes\":{expected},"), "")
+    };
+    assert_eq!(raw.matches(&field).count(), 1, "{label}: {raw}");
+    (legacy, raw.replacen(&field, replacement, 1).into_bytes())
+}
+
 #[test]
 fn common_entries_have_canonical_bytes_and_allowed_values() {
     for (definition, code, group) in [

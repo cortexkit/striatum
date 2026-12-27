@@ -520,31 +520,24 @@ impl Samples {
         let reply = harness.handle(frame).await;
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
         let added_cause = match (method, name) {
-            ("route.select", "missing-capability") => Some((
-                json!([{"code":"required_feature_missing","group":"input"}]),
-                false,
-            )),
-            ("route.account_for", "decision-caller-mismatch") => Some((
-                json!([{"code":"caller_not_allowed","group":"permission"}]),
-                true,
-            )),
+            ("route.select", "missing-capability") => {
+                Some(json!([{"code":"required_feature_missing","group":"input"}]))
+            }
+            ("route.select", "caller-direct" | "caller-not-owner" | "desktop-unstamped") => {
+                Some(json!([{"code":"task_not_allowed","group":"permission"}]))
+            }
+            ("route.select", "unknown-consumer") => {
+                Some(json!([{"code":"task_missing","group":"not_found"}]))
+            }
+            ("route.account_for", "decision-caller-mismatch") => {
+                Some(json!([{"code":"caller_not_allowed","group":"permission"}]))
+            }
             _ => None,
         };
-        let stripped;
-        let (value, reply_body) = if let Some((expected, was_empty_detail)) = added_cause {
-            let value = crate::causes::common::tests::paired(name, value, expected.clone(), false);
-            // Preserve the wire order and escaping of every archived member.
-            let raw = std::str::from_utf8(&reply.body).unwrap();
-            let (field, replacement) = if was_empty_detail {
-                (format!("{{\"causes\":{expected}}}"), "{}")
-            } else {
-                (format!("\"causes\":{expected},"), "")
-            };
-            assert_eq!(raw.matches(&field).count(), 1, "{name}: {raw}");
-            stripped = raw.replacen(&field, replacement, 1).into_bytes();
-            (value, stripped.as_slice())
+        let (value, reply_body) = if let Some(expected) = added_cause {
+            crate::causes::common::tests::paired_bytes(name, &reply.body, value, expected)
         } else {
-            (value, reply.body.as_slice())
+            (value, reply.body)
         };
         if let Some((code, detail)) = error {
             assert_eq!(reply.header.ty, FrameType::Error, "{name}: {value}");
@@ -556,7 +549,7 @@ impl Samples {
         } else {
             assert_eq!(reply.header.ty, FrameType::Response, "{name}: {value}");
         }
-        self.insert(name, &request, reply_body);
+        self.insert(name, &request, &reply_body);
         value
     }
 

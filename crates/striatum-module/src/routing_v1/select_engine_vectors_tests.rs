@@ -202,7 +202,11 @@ impl Samples {
                 let refused = route.call(method, &old).await;
                 assert_eq!(refused.0, FrameType::Error, "{name}: {refused:?}");
                 assert_eq!(refused.1["code"], "unknown_consumer", "{name}: {refused:?}");
-                assert_eq!(refused.1["detail"], json!({"consumer":"phone.media"}));
+                assert_eq!(
+                    refused.1["detail"],
+                    json!({"consumer":"phone.media",
+                    "causes":[{"code":"task_missing","group":"not_found"}]})
+                );
             }
         }
         // Keep both bodies verbatim, including the handler's object-member order.
@@ -237,33 +241,30 @@ impl Samples {
                 } else {
                     assert_eq!(kind, "future_kind");
                 }
-                Some((json!([expected]), false))
+                Some(json!([expected]))
+            } else if name == "unknown-consumer.json" {
+                Some(json!([{"code":"task_missing","group":"not_found"}]))
+            } else if matches!(
+                name.as_str(),
+                "caller-direct.json" | "caller-not-owner.json"
+            ) {
+                Some(json!([{"code":"task_not_allowed","group":"permission"}]))
             } else if name == "store-error.json" {
-                Some((
+                Some(
                     json!([{"code":"database_unavailable","group":"disk","module":"cortexkit-store",
                     "values":{"module":{"id":"striatum"}}}]),
-                    true,
-                ))
+                )
             } else {
                 None
             };
-            let bytes = if let Some((expected, only_field)) = added {
-                crate::causes::common::tests::paired(
+            let bytes = if let Some(expected) = added {
+                old_bytes = crate::causes::common::tests::paired_bytes(
                     name,
+                    bytes,
                     actual["reply"].clone(),
-                    expected.clone(),
-                    false,
-                );
-                // Removing the field in place keeps reply ordering and escaping
-                // under the archived byte check, rather than re-encoding JSON.
-                let body = std::str::from_utf8(bytes).unwrap();
-                let (field, replace) = if only_field {
-                    (format!("{{\"causes\":{expected}}}"), "{}")
-                } else {
-                    (format!("\"causes\":{expected},"), "")
-                };
-                assert_eq!(body.matches(&field).count(), 1, "{name}: {body}");
-                old_bytes = body.replacen(&field, replace, 1).into_bytes();
+                    expected,
+                )
+                .1;
                 &old_bytes
             } else {
                 bytes

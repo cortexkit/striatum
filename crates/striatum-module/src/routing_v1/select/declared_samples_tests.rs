@@ -323,19 +323,27 @@ async fn capture(stem: &str) -> [(String, Vec<u8>); 2] {
     if refusal {
         let _: cortexkit_role_routing::errors::Refusal =
             serde_json::from_value(body.clone()).unwrap();
-        if stem == "caller-runner-unresolved" {
+        let original = if stem == "caller-runner-unresolved" {
             assert_eq!(body["code"], "no_route", "{body}");
             assert_eq!(
                 body["detail"]["reason"], "caller_runner_unresolved",
                 "{body}"
             );
             assert!(body["detail"].get("reset_at_ms").is_none(), "{body}");
+            reply.body
         } else {
             assert_eq!(body["code"], "consumer_not_owned", "{body}");
-        }
+            crate::causes::common::tests::paired_bytes(
+                stem,
+                &reply.body,
+                body,
+                json!([{"code":"task_not_allowed","group":"permission"}]),
+            )
+            .1
+        };
         return [
             (format!("{stem}.request.json"), request),
-            (format!("{stem}.reply.json"), reply.body),
+            (format!("{stem}.reply.json"), original),
         ];
     }
     let answer = &body["result"];
