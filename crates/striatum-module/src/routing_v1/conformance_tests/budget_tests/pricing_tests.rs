@@ -221,7 +221,7 @@ async fn spending_outage_checks_a_renewal_only_when_the_same_key_is_not_covered(
     use super::wait_answer_tests::{assert_wait, capable, opted_in};
 
     let (subject, _) = setup_key_with_plan(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let mut stopped = capable();
     stopped[0]["state"] = json!("stopped");
     let owner = Provider::script(&subject.harness(), stopped, vec![]).await;

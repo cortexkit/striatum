@@ -496,7 +496,8 @@ pub(super) async fn handle_control_request_with_readiness(
                     .is_some_and(|caps| caps.iter().any(|cap| cap == name))
             };
             bound.account_final_on_resume = supports("account-final-on-resume/v1");
-            bound.spend_check_wait = supports(cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER);
+            bound.spend_check_wait = bound.account_final_on_resume
+                && supports(cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER);
             bound.spending_unsettled = bound.spend_check_wait
                 && supports(cortexkit_role_routing::SPENDING_UNSETTLED_CONSUMER);
             bound.reads_causes = supports("causes/v1");

@@ -215,11 +215,18 @@ async fn the_end_of_a_run_forgets_its_refusal() {
 async fn prior_spending_answers_stand_through_silence_disable_and_removal() {
     let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
     for continuation in [false, true] {
-        for carded in [false, true] {
+        for (carded, final_reader) in [(false, false), (true, false), (false, true), (true, true)] {
             let (subject, _) = setup(true, !continuation).await;
+            // Both initial requests and continuations must retain the refusal.
+            // Keep FINAL_ON_RESUME support constant across the two bindings:
+            // a reader without it cannot reopen a strict approval.
+            let mut capabilities = vec!["causes/v1"];
+            if final_reader {
+                capabilities.push(FINAL_ON_RESUME);
+            }
             let readers = [
-                opted_in(&subject, false).await,
-                bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await,
+                opted_in(&subject, final_reader).await,
+                bind_reader(&subject.harness(), fixture::RUNNER_ONE, &capabilities).await,
             ];
             let modules = capable();
             let verdict = if carded { card() } else { refusal() };
@@ -273,7 +280,7 @@ async fn prior_spending_answers_stand_through_silence_disable_and_removal() {
                     assert_eq!(
                         reader.call("route.account_for", &params).await,
                         (ty, answer.clone()),
-                        "{outage}, continuation={continuation}, carded={carded}, binding={i}"
+                        "{outage}, continuation={continuation}, carded={carded}, final_reader={final_reader}, binding={i}"
                     );
                 }
             }
@@ -289,10 +296,37 @@ async fn prior_spending_answers_stand_through_silence_disable_and_removal() {
 }
 
 #[tokio::test]
+async fn a_reader_without_final_answers_cannot_reopen_an_earlier_strict_card() {
+    let (subject, _) = setup(true, true).await;
+    let paired = opted_in(&subject, true).await;
+    let older = bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await;
+    let wait_only = opted_in(&subject, false).await;
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        capable(),
+        vec![Reply::Now(card()), SILENT],
+    )
+    .await;
+    let id = "fixture-older-reader-strict-card";
+    let params = request(id);
+    let first = paired.call("route.account_for", &params).await;
+    assert_eq!(first.1["detail"]["card_id"], "fixture-card");
+    for reader in [&older, &wait_only] {
+        let (ty, answer) = reader.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["detail"]["cause"], "runner_update_needed");
+        assert_eq!(owner.calls.lock().unwrap().len(), 1);
+    }
+    assert_eq!(paired.call("route.account_for", &params).await, first);
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+    no_admission(&subject, id);
+}
+
+#[tokio::test]
 async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
     let clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let (owner_replies, pending) = tokio::sync::oneshot::channel();
     let owner = Provider::script_tracking_bindings(
         &subject.harness(),
@@ -325,7 +359,7 @@ async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
 }
 
 #[tokio::test]
-async fn an_expired_card_does_not_make_a_new_question_require_strict_placement() {
+async fn an_expired_card_does_not_make_an_inconsistent_owner_safe() {
     let _clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
@@ -344,7 +378,15 @@ async fn an_expired_card_does_not_make_a_new_question_require_strict_placement()
     tracked(&subject).observe_catalog(&older, Some(true), &owner.consumer);
 
     let _later = crate::InjectedClock::set(EXPIRES);
-    assert_wait(runner.call("route.account_for", &params).await);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["detail"]["cause"], "spending_tracker_update_needed");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+    // An older owner declares neither limits-known nor strict placement.
+    // Its ordinary placement is still allowed after the card's period ends.
+    tracked(&subject).observe_catalog(&running_owner(), Some(true), &owner.consumer);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["params"]["strict_placement"], true);
@@ -359,7 +401,7 @@ async fn a_recorded_spending_hold_replays_after_expiry_and_reopening_but_an_outa
     let harness = subject.harness();
     harness.credentials().lock().unwrap().spending_tracker =
         crate::routing_v1::budget::Budget::restore(harness.store()).unwrap();
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let mut before = card();
     before["limit"]["resets_at_ms"] = json!(reset);
     let owner = Provider::script_tracking_bindings(
@@ -441,7 +483,7 @@ async fn a_recorded_spending_hold_replays_after_expiry_and_reopening_but_an_outa
         credentials.spending_tracker =
             crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
     }
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     assert_wait(runner.call("route.account_for", &admission).await);
     let _expired = crate::InjectedClock::set(reset);
     assert_eq!(runner.call("route.account_for", &params).await, held);

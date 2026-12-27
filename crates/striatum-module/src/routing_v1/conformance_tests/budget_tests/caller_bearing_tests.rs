@@ -94,8 +94,8 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
     for (mask, route) in routes.iter().enumerate() {
         let caller = Caller::for_route(harness.routes(), route.channel, route.epoch).unwrap();
         assert_eq!(caller.attested_module(), Some(fixture::RUNNER_ONE));
-        assert_eq!(caller.spend_check_wait, mask & 1 != 0, "binding {mask}");
-        assert_eq!(caller.spending_unsettled, mask & 9 == 9, "binding {mask}");
+        assert_eq!(caller.spend_check_wait, mask & 5 == 5, "binding {mask}");
+        assert_eq!(caller.spending_unsettled, mask & 13 == 13, "binding {mask}");
         assert_eq!(caller.reads_causes, mask & 2 != 0, "binding {mask}");
         assert_eq!(
             caller.account_final_on_resume,
@@ -104,7 +104,7 @@ async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
         );
     }
 
-    let bound = &routes[9];
+    let bound = &routes[13];
     let original = Caller::for_route(harness.routes(), bound.channel, bound.epoch).unwrap();
     let epoch = bound.epoch + 1;
     harness

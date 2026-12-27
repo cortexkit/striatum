@@ -16,12 +16,23 @@ async fn tracker(subject: &KitSubject, replies: Vec<Reply>) -> Provider {
     Provider::script_tracking_bindings(&subject.harness(), capable(), replies).await
 }
 
+// The service last reported an installed limits owner. An incomplete list
+// can show an older program without confirming removal of that installation.
+async fn older_tracker(subject: &KitSubject, replies: Vec<Reply>) -> Provider {
+    let owner = tracker(subject, replies).await;
+    let budget = tracked(subject);
+    budget.observe_catalog(&capable(), Some(true), &owner.consumer);
+    budget.observe_catalog(&searching_owner(), Some(false), &owner.consumer);
+    owner
+}
+
 #[tokio::test]
 async fn an_unsent_attempt_in_between_keeps_the_unpriced_placement() {
     let (subject, _) = setup_with_rates(true, [None; 2], &[]).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let modules = unpriced_tests::owner_with(&[
         cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY,
+        cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY,
         cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY,
     ]);
     let owner = Provider::script_tracking_bindings(
@@ -50,7 +61,7 @@ async fn an_unsent_attempt_in_between_keeps_the_unpriced_placement() {
 #[tokio::test]
 async fn an_unsent_attempt_in_between_keeps_the_extension() {
     let (subject, _) = setup(true, false).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let owner = tracker(
         &subject,
         vec![Reply::Now(allow()), UNANSWERED, Reply::Now(allow())],
@@ -77,7 +88,7 @@ async fn an_unsent_attempt_in_between_keeps_the_extension() {
 async fn a_repriced_extension_checks_the_old_question_then_retries_on_its_own_terms() {
     let (subject, _) = setup(true, false).await;
     price(&subject, 2.0);
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let owner = tracker(
         &subject,
         vec![
@@ -115,7 +126,7 @@ async fn a_repriced_extension_checks_the_old_question_then_retries_on_its_own_te
 #[tokio::test]
 async fn a_new_selection_neither_repeats_nor_retires_an_unanswered_extension() {
     let (subject, _) = setup(true, false).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let owner = tracker(
         &subject,
         vec![
@@ -148,11 +159,11 @@ async fn a_new_selection_neither_repeats_nor_retires_an_unanswered_extension() {
 async fn a_lost_placement_releases_the_old_hold_before_asking_with_a_new_login_or_price() {
     for changed_login in [true, false] {
         let (subject, _) = setup(true, !changed_login).await;
-        let runner = opted_in(&subject, false).await;
+        let runner = opted_in(&subject, true).await;
         price(&subject, 2.0);
         let mut fresh_hold = allow();
         fresh_hold["hold_id"] = json!("fixture-new-placement-hold");
-        let owner = tracker(
+        let owner = older_tracker(
             &subject,
             vec![
                 Reply::Never,
@@ -246,7 +257,7 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
     first_release: FirstRelease,
 ) {
     let (subject, _) = setup(true, !changed_login).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     price(&subject, 2.0);
     let mut fresh_hold = allow();
     fresh_hold["hold_id"] = json!("fixture-fresh-after-release");
@@ -264,7 +275,7 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
         ]);
     }
     replies.extend([Reply::Now(allow()), Reply::Now(fresh_hold.clone())]);
-    let owner = tracker(&subject, replies).await;
+    let owner = older_tracker(&subject, replies).await;
     let id = "fixture-obsolete-placement";
     let params = request(id);
     let (first, ()) = tokio::join!(
@@ -393,9 +404,9 @@ async fn release_claiming_success_does_not_let_a_higher_price_take_the_obsolete_
 async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
     for caller_bearing in [false, true] {
         let (subject, legacy) = setup(true, true).await;
-        let opted = opted_in(&subject, false).await;
+        let opted = opted_in(&subject, true).await;
         price(&subject, 2.0);
-        let owner = tracker(
+        let owner = older_tracker(
             &subject,
             vec![
                 UNANSWERED,
@@ -442,9 +453,9 @@ async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
 #[tokio::test]
 async fn a_replacement_owner_is_not_given_an_unresolved_hold_with_the_same_id() {
     let (subject, _) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     price(&subject, 2.0);
-    let issuer = tracker(
+    let issuer = older_tracker(
         &subject,
         vec![
             UNANSWERED,
@@ -488,12 +499,12 @@ async fn a_replacement_owner_is_not_given_an_unresolved_hold_with_the_same_id() 
 async fn expiry_lets_routing_ask_again_but_does_not_make_an_obsolete_id_usable() {
     let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
     let (subject, _) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     price(&subject, 2.0);
     let mut fresh = allow();
     fresh["hold_id"] = json!("fixture-fresh-after-expiry");
     fresh["hold_expires_at_ms"] = json!(EXPIRES + 60_000);
-    let owner = tracker(
+    let owner = older_tracker(
         &subject,
         vec![
             UNANSWERED,
@@ -537,7 +548,7 @@ async fn a_legacy_binding_does_not_inherit_the_unanswered_strict_question() {
 #[tokio::test]
 async fn ending_an_unanswered_admission_does_not_withdraw_an_unseen_card() {
     let (subject, _) = setup(true, true).await;
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let mut modules = capable();
     modules[0]["capabilities"]["provides"]
         .as_array_mut()
@@ -657,11 +668,11 @@ async fn strict_retries_compare_live_terms_before_and_after_reopening() {
 }
 
 #[tokio::test]
-async fn reopening_without_strict_placement_asks_for_current_terms() {
+async fn reopening_after_a_legacy_check_asks_for_strict_current_terms() {
     let (subject, _) = setup(true, true).await;
     price(&subject, 2.0);
-    let runner = opted_in(&subject, false).await;
-    let owner = tracker(&subject, vec![UNANSWERED, Reply::Now(allow())]).await;
+    let runner = opted_in(&subject, true).await;
+    let owner = older_tracker(&subject, vec![UNANSWERED, Reply::Now(allow())]).await;
     let params = request("fixture-unanswered-reopened-placement");
     assert_wait(runner.call("route.account_for", &params).await);
     reopen_spending(&subject, &owner);
@@ -684,7 +695,7 @@ async fn reopening_without_strict_placement_asks_for_current_terms() {
 async fn a_definite_owner_removal_ends_the_old_question() {
     let (subject, _) = setup(true, true).await;
     price(&subject, 2.0);
-    let runner = opted_in(&subject, false).await;
+    let runner = opted_in(&subject, true).await;
     let owner = tracker(&subject, vec![UNANSWERED, Reply::Now(allow())]).await;
     let budget = tracked(&subject);
     let params = request("fixture-unanswered-owner-removed");

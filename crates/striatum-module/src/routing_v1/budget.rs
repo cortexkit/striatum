@@ -1971,26 +1971,6 @@ impl Budget {
             None => proposal.run_id().unwrap_or(&original.1),
         }
         .to_owned();
-        if caller.spend_check_wait && !caller.account_final_on_resume && !renews {
-            let placement = match &previous {
-                Some(prior) => prior
-                    .request
-                    .hold_id
-                    .is_none()
-                    .then_some(&*prior.request.request_id),
-                None => extended.is_none().then_some(placement_id.as_str()),
-            };
-            if placement.is_some_and(|id| {
-                self.0.lock().unwrap().disputes.is_open(
-                    &(original.0.clone(), id.to_owned()),
-                    endpoint.as_ref().ok().map(transport::Endpoint::module),
-                )
-            }) {
-                // The runner needs an update to understand a permanent mismatch
-                // in spending terms, even when the owner is no longer listed.
-                return self.wait_for_update(Outdated::Runner, continuation, proposal, allocate);
-            }
-        }
         // Both sides have to know the strict form: the tracker to compare, and
         // the runner on this very route to stop for good on a mismatch.
         let outdated = endpoint.as_ref().ok().and_then(|owner| {
@@ -2004,6 +1984,11 @@ impl Budget {
         if let Ok(owner) = &endpoint {
             let wait = if allowed.is_some() {
                 None
+            } else if caller.spend_check_wait && owner.inconsistent_limits() {
+                // After a lost reply only the owner can tell whether a repeat
+                // would reuse another login's reservation. A limits-aware
+                // owner must also know how to compare the original terms.
+                Some(Outdated::SpendingTracker)
             } else if recovering && !owner.accepts_run_estimate() {
                 Some(Outdated::SpendingTracker)
             } else if kept_generation.is_some()
@@ -2479,21 +2464,6 @@ impl Budget {
             }
         };
         if mismatch {
-            if caller.spend_check_wait && !caller.account_final_on_resume {
-                if matches!(
-                    reply.as_ref().map(|reply| &reply.verdict),
-                    Some(Verdict::PlacementMismatch)
-                ) {
-                    self.remember_placement_dispute(
-                        &original,
-                        &request,
-                        placement_owner,
-                        moving.is_some(),
-                        continuation,
-                    );
-                }
-                return self.wait_for_update(Outdated::Runner, continuation, proposal, allocate);
-            }
             return self.refuse_placement(
                 &original,
                 &request,
