@@ -491,7 +491,7 @@ fn refresh(
 }
 
 #[cfg(test)]
-fn refresh_cache(
+pub(crate) fn refresh_cache(
     cache: &ProfileCache,
     store: &SqliteRouteStateStore,
     path: &Path,
