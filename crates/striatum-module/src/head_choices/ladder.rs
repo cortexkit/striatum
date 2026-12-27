@@ -61,7 +61,7 @@ pub(crate) fn ladder_choices(
     // mode rows. The pin parser prefers them over a generated variant suffix.
     let exact_ids: HashSet<_> = facts
         .iter()
-        .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
+        .map(|fact| fact.route_id().capacity().to_owned_id())
         .collect();
     facts.retain(|fact| fact.mode_of.is_none());
     config.apply(&mut facts);
@@ -147,9 +147,13 @@ pub(crate) fn ladder_choices(
                 None => capacity.clone(),
                 Some(variant) => {
                     let value = id.legacy_pin();
-                    // This is the suffix case of work_model_pin::parse_pin.
-                    // Validate the split without scanning all facts per choice.
-                    if exact_ids.contains(&value)
+                    // A pin has to round-trip through the settings parser. Check
+                    // its literal model spelling, including the effort suffix,
+                    // before offering it as an effort on the shorter model.
+                    let literal = striatum_core::CapacityId::from_legacy_key(&value)
+                        .expect("a formatted pin includes its provider");
+                    if exact_ids
+                        .contains(&literal as &dyn striatum_core::model_identity::CapacityLookup)
                         || catalog.model(&value).is_some()
                         || value.chars().any(char::is_whitespace)
                         || !RouteRef::parse_pin(&value).is_some_and(|pin| {

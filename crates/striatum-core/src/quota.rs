@@ -384,7 +384,7 @@ pub use crate::quota_poll;
 
 use std::collections::HashMap;
 
-use crate::model_facts::{make_capacity_key, ModelFact};
+use crate::model_facts::ModelFact;
 use crate::model_router::ModelRouteStateSnapshot;
 use crate::quota_extract::{extract_windows, ExtractedWindow, ModelPool, WindowScopeKind};
 use crate::quota_pace::{
@@ -845,16 +845,8 @@ fn quota_route_join_with<'a>(
     })
 }
 
-fn quota_join_matches_capacity(join: QuotaRouteJoin<'_>, capacity_key: &str) -> bool {
-    let Some((provider_id, model_id)) = capacity_key.split_once('/') else {
-        return false;
-    };
-    provider_id == join.provider_id
-        && (!join.antigravity_family_only
-            || model_id.starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix))
-}
-
-/// Capacity lookup for repeated quota readings against one resolved catalog.
+/// Index the strings needed by the quota log under each fact's serving provider.
+/// The log keeps the catalog's order, including repeated capacities.
 #[derive(Clone, Default)]
 pub struct QuotaCapacityIndex {
     by_provider: std::collections::HashMap<String, Vec<String>>,
@@ -873,19 +865,20 @@ impl QuotaCapacityIndex {
             ..Default::default()
         };
         for fact in facts {
-            let key = make_capacity_key(&fact.provider_id, &fact.model_id);
-            // Use the same split as the linear matcher, including model IDs with slashes.
-            let (provider, model) = key.split_once('/').expect("capacity key contains slash");
-            if model.starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix) {
+            let key = fact.route_id().capacity().legacy_capacity_key();
+            if fact
+                .model_id
+                .starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix)
+            {
                 index
                     .antigravity
-                    .entry(provider.to_owned())
+                    .entry(fact.provider_id.clone())
                     .or_default()
                     .push(key.clone());
             }
             index
                 .by_provider
-                .entry(provider.to_owned())
+                .entry(fact.provider_id.clone())
                 .or_default()
                 .push(key);
         }
@@ -916,10 +909,14 @@ pub fn quota_capacity_keys(entry: &ProviderUsage, facts: &[ModelFact]) -> Vec<St
     };
     facts
         .iter()
-        .filter_map(|fact| {
-            let capacity_key = make_capacity_key(&fact.provider_id, &fact.model_id);
-            quota_join_matches_capacity(join, &capacity_key).then_some(capacity_key)
+        .filter(|fact| {
+            fact.provider_id == join.provider_id
+                && (!join.antigravity_family_only
+                    || fact
+                        .model_id
+                        .starts_with(ANTIGRAVITY_QUOTA_JOIN.route_model_prefix))
         })
+        .map(|fact| fact.route_id().capacity().legacy_capacity_key())
         .collect()
 }
 
@@ -1910,7 +1907,7 @@ mod tests {
         let contest: Vec<ModelFact> = facts
             .into_iter()
             .filter(|fact| {
-                let key = make_capacity_key(&fact.provider_id, &fact.model_id);
+                let key = crate::model_facts::make_capacity_key(&fact.provider_id, &fact.model_id);
                 key == AG_GEMINI || key == ALTERNATIVE
             })
             .collect();
