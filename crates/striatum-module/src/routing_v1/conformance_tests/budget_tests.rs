@@ -417,7 +417,7 @@ async fn a_paid_side_question_gets_its_own_hold_and_replays_it() {
     );
     assert_eq!(
         answer["result"]["budget_hold"],
-        json!({"hold_id":"example-child","expires_at_ms":EXPIRES})
+        json!({"hold_id":"example-child","expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     assert_eq!(runner.call("route.account_for", &child).await.1, answer);
     let calls = owner.calls.lock().unwrap();
@@ -450,7 +450,7 @@ async fn paid_admission_returns_budget_hold_and_replays() {
     assert_eq!(answer["result"]["account"]["method"], "apikey", "{answer}");
     assert_eq!(
         answer["result"]["budget_hold"],
-        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let (_, replay) = runner.call("route.account_for", &request).await;
     assert_eq!(replay, answer);

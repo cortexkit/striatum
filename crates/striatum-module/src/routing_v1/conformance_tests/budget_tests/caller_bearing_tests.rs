@@ -147,7 +147,7 @@ async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent(
     assert_eq!(result["account"]["method"], "apikey");
     assert_eq!(
         result["budget_hold"],
-        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let _: AccountForAnswer = serde_json::from_value(result.clone()).unwrap();
     assert!(

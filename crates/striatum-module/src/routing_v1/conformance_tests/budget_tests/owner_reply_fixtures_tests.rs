@@ -46,7 +46,9 @@ async fn published_owner_verdict_replies_are_unwrapped_by_account_for() {
         assert_eq!(offer["account"]["method"], "apikey", "{name}: {answer}");
         assert_eq!(
             offer.get("budget_hold").cloned(),
-            hold.map(|hold| json!({"hold_id":hold,"expires_at_ms":HOLD_EXPIRES})),
+            hold.map(
+                |hold| json!({"hold_id":hold,"expires_at_ms":HOLD_EXPIRES,"owner":BUDGET_MODULE})
+            ),
             "{name}: {answer}"
         );
     }

@@ -651,6 +651,15 @@ pub(crate) fn continue_account_with_call(
             if tx.continuation_has_used_successor(principal,&request.admission_id,&request.run_id,&request.previous_decision_id)? {
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));
             }
+            if let Some(budget) = &budget {
+                let saved = |row: &striatum_store::AccountAdmissionRow| {
+                    crate::routing_v1::budget::saved_hold(&row.request_mode, &row.reply_json)
+                };
+                budget.note_saved_hold(|| saved(&admitted).or_else(|| saved(&current)), None);
+                if let Some(refusal) = budget.owner_refusal() {
+                    return Err(crate::routing_v1::accounts::AdmissionError::Refusal(refusal));
+                }
+            }
             let provider = &previous.provider;
             if tx.model_is_retired(provider, &previous.model)? {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("account_unservable",
@@ -757,9 +766,6 @@ pub(crate) fn continue_account_with_call(
                 }
                 _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
             };
-            if let Some(budget) = budget.as_ref().filter(|_| matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
-                budget.note_inherited_hold(tx, principal, &request.admission_id, None);
-            }
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();

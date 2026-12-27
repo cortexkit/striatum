@@ -7,6 +7,7 @@ use super::account_change_tests::{key_refused, started, under_pin};
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod issuer_tests;
 mod scoped_move_tests;
 mod strict_placement_tests;
 mod superseded_lookup_tests;

@@ -1133,11 +1133,9 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
                 json!({"reason": STALE_VAULT_ACCOUNT, "retry_after_s": 1}))
         }
         crate::routing_v1::accounts::AdmissionError::Store(error) => store_error(error),
-        crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => OpReply::typed(
-            refusal.code.as_str(),
-            refusal.message,
-            json!(refusal.detail),
-        ),
+        crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => {
+            <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal)
+        }
         crate::routing_v1::accounts::AdmissionError::Budget => OpReply::typed(
             "account_selection_unavailable",
             "The paid login must be checked before it can be admitted.",
@@ -2993,14 +2991,9 @@ pub(super) fn serve_with_details(
                                     && pin.account_id == admission.account_id,
                             })
                     });
-                    if let Some(run) = served
-                        .as_ref()
-                        .filter(|run| !run.stays && params.mode == RequestMode::Reassign)
-                    {
-                        budget.note_inherited_hold(
-                            tx,
-                            principal,
-                            &run.key,
+                    if let Some(run) = &served {
+                        budget.note_saved_hold(
+                            || tx.saved_budget_hold(principal, &run.key),
                             Some(&run.admission_id),
                         );
                     }
