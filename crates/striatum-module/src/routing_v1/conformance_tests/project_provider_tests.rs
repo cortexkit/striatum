@@ -297,7 +297,7 @@ async fn assert_overlap_retained(
     assert_eq!(
         daemon.report_attempts(),
         attempts,
-        "the daemon refused the acknowledgement"
+        "the daemon received the acknowledgement"
     );
     let path = harness.config_path_for_test();
     let view = crate::managed_settings::RequestViews::default()
@@ -305,12 +305,54 @@ async fn assert_overlap_retained(
         .await;
     assert!(
         matches!(view.delegated, DelegatedProject::Overlap { .. }),
-        "the acknowledgement refusal must leave both views"
+        "an unconfirmed acknowledgement must leave both views"
     );
     assert_eq!(
         daemon.gets(project),
         1,
         "the lookup used the same cached pair"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_acknowledgement_keeps_both_rules_until_the_service_confirms() {
+    let harness = setup();
+    let daemon = harness.project_daemon().await;
+    daemon.deliver(ID, overlap(ID, json!([A]), json!([B])));
+    daemon.drop_report_replies(true);
+    let route = harness.bind(reserved(fixture::CONSUMER), Some(ID)).await;
+    let params = request(MASON);
+    let filter = striatum_store::DecisionListFilter {
+        limit: 100,
+        ..Default::default()
+    };
+    let before = harness.store().list_decisions(&filter).unwrap().len();
+    tokio::time::pause();
+    let call = route.call("route.select", &params);
+    tokio::pin!(call);
+    tokio::select! {
+        answer = &mut call => panic!("the acknowledgement is still outstanding: {answer:?}"),
+        () = async {
+            while daemon.report_attempts() == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    // Cross the acknowledgement timer's tick, but not the outer request
+    // deadline. At exactly one second a paused clock can leave the timer pending.
+    tokio::time::advance(std::time::Duration::from_millis(1100)).await;
+    assert_waiting(&call.await);
+    assert_overlap_retained(&harness, &daemon, ID, 1).await;
+    assert_eq!(
+        harness.store().list_decisions(&filter).unwrap().len(),
+        before
+    );
+    daemon.drop_report_replies(false);
+    daemon.set(ID, json!({"delegated_providers":[B]}));
+    daemon.changed(ID).await;
+    assert_eq!(
+        answer(route.call("route.select", &params).await)["route"]["provider"],
+        B
     );
 }
 
