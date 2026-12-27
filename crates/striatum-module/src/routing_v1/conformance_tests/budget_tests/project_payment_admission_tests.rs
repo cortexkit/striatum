@@ -411,6 +411,18 @@ async fn project_payment_renewal_and_fork_never_draw_paid_extras_from_a_warm_log
 }
 
 fn kit_charge_basis(harness: &Harness, account_one: cortexkit_claustrum_client::ChargeBasis) {
+    kit_charge_basis_for(
+        harness,
+        &format!("fixture-charge-basis-{account_one:?}"),
+        |account| (account == "account-1").then_some(account_one),
+    );
+}
+
+fn kit_charge_basis_for(
+    harness: &Harness,
+    view: &str,
+    basis: impl Fn(&str) -> Option<cortexkit_claustrum_client::ChargeBasis>,
+) {
     use cortexkit_claustrum_client::ChargeBasis;
     let shared = harness.credentials();
     let mut credentials = shared.lock().unwrap();
@@ -419,15 +431,15 @@ fn kit_charge_basis(harness: &Harness, account_one: cortexkit_claustrum_client::
         .iter_mut()
         .filter(|row| row.auth_method.as_deref() == Some("apikey"))
     {
-        row.charge_basis = if row.account_id.as_deref() == Some("account-1") {
-            account_one
-        } else {
-            ChargeBasis::Unknown
-        };
+        row.charge_basis = row
+            .account_id
+            .as_deref()
+            .and_then(&basis)
+            .unwrap_or(ChargeBasis::Unknown);
     }
     credentials.apply_listing(
         &ScopedCredentialListing {
-            view: format!("fixture-charge-basis-{account_one:?}"),
+            view: view.into(),
             credentials: rows,
             ..Default::default()
         },
@@ -472,28 +484,157 @@ async fn project_payment_refuses_bought_credit_even_on_a_covered_key() {
         cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded,
     );
     let now = crate::account_selection::now_ms();
-    let reading = json!({"provider":QUOTA_SOURCE, "apiProvider":fixture::SUBSCRIPTION_PROVIDER,
-    "source":"vault", "account":"account-1", "credentialRef":"credential-1",
-    "fetchedAt":crate::account_selection::rfc3339(now), "spend":[
-        {"id":"granted", "label":"Granted balance", "funding":"granted", "basis":"reported",
-            "remaining":{"minor":0,"exponent":2,"unit":"USD"}},
-        {"id":"purchased", "label":"Purchased credits", "funding":"purchased", "basis":"reported",
-            "remaining":{"minor":1300,"exponent":2,"unit":"USD"}}
-    ]});
-    account_quota::apply_provider_reply(
-        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
-        QUOTA_SOURCE,
-        &serde_json::to_vec(&json!({"result":[reading]})).unwrap(),
-        now,
-    )
-    .unwrap();
+    publish_kit_credit_readings(now, &[kit_credit_reading(1, Some(1_300))]);
     let owner = Provider::register(&harness, running_owner(), vec![]).await;
     let reply = runner
         .call("route.account_for", &kit_admission("bought-credit", true))
         .await;
+    assert_credit_refusal(&reply, &[credit_exclusion(1, false, None)], None);
+    assert!(reply.1["message"]
+        .as_str()
+        .unwrap()
+        .contains("Bought credit would pay"));
+    assert_no_kit_grant(&harness, "bought-credit");
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
+
+fn kit_credit_reading(account: u32, balance: Option<u32>) -> Value {
+    let mut pool = json!({"id":"purchased", "label":"Purchased credits", "funding":"purchased", "basis":"reported"});
+    if let Some(balance) = balance {
+        pool["remaining"] = json!({"minor":balance,"exponent":2,"unit":"USD"});
+    }
+    json!({"provider":QUOTA_SOURCE, "apiProvider":fixture::SUBSCRIPTION_PROVIDER, "source":"vault",
+        "account":format!("account-{account}"), "credentialRef":format!("credential-{account}"), "spend":[pool]})
+}
+
+fn publish_kit_credit_readings(now: i64, readings: &[Value]) {
+    let stamp = crate::account_selection::rfc3339(now);
+    let mut readings = readings.to_vec();
+    for row in &mut readings {
+        row["fetchedAt"] = json!(stamp);
+    }
+    account_quota::apply_provider_reply(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        QUOTA_SOURCE,
+        &serde_json::to_vec(&json!({"result":readings})).unwrap(),
+        now,
+    )
+    .unwrap();
+}
+
+fn credit_exclusion(account: u32, unread: bool, reset: Option<i64>) -> Value {
+    let mut row = json!({"account_id":format!("account-{account}"), "credential_id":format!("credential-{account}"),
+        "reason":"bought_credit_withheld", "reset_at_ms":reset});
+    if unread {
+        row["quota"] = json!("unknown");
+    }
+    row
+}
+
+fn assert_credit_refusal(reply: &(FrameType, Value), exclusions: &[Value], retry: Option<i64>) {
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "account_pool_exhausted", "{}", reply.1);
-    assert_no_kit_grant(&harness, "bought-credit");
+    let detail = &reply.1["detail"];
+    assert_eq!(detail["exclusions"], json!(exclusions), "{}", reply.1);
+    assert_eq!(detail["decision_id"], Value::Null, "{}", reply.1);
+    assert_eq!(detail["reset_at_ms"], json!(retry), "{}", reply.1);
+    let retry_seconds = retry.map(|at| {
+        at.abs_diff(crate::account_selection::now_ms())
+            .div_ceil(1000)
+    });
+    assert_eq!(detail["retry_after_s"], json!(retry_seconds), "{}", reply.1);
+    let message = reply.1["message"].as_str().unwrap();
+    assert!(
+        message.contains("routing decision does not permit"),
+        "{}",
+        reply.1
+    );
+    assert!(!message.contains("change the setting"), "{}", reply.1);
+}
+
+fn offer_kit_keys(request: &mut Value, accounts: &[u32]) {
+    let rows = accounts
+        .iter()
+        .map(|account| {
+            json!({"account_id":format!("account-{account}"),
+        "credential_id":format!("credential-{account}")})
+        })
+        .collect::<Vec<_>>();
+    request["candidates"] = json!({"view_digest":"offered-keys", "accounts":rows});
+}
+
+#[tokio::test]
+async fn project_payment_credit_evidence_keeps_unknown_and_known_plan_recovery_separate() {
+    use cortexkit_claustrum_client::ChargeBasis;
+    let (subject, runner) = setup(true, false).await;
+    let harness = subject.harness();
+    kit_bind(&harness);
+    kit_charge_basis_for(&harness, "covered-fixture-keys", |account| {
+        matches!(account, "account-1" | "account-2").then_some(ChargeBasis::SubscriptionIncluded)
+    });
+    // Let the person's policy allow this task; the decision still cannot pay.
+    harness.edit_config(|config| {
+        config["purchased_credit_for"][fixture::SUBSCRIPTION_PROVIDER] =
+            json!(["prefrontal.example"]);
+    });
+    let now = (crate::account_selection::now_ms() / 1000 + 1) * 1000;
+    let _clock = crate::InjectedClock::set(now as u64);
+    let reset = now + 3_600_000;
+    let recheck = now + 15 * 60_000;
+    let reading = |used| {
+        let mut row = kit_credit_reading(1, Some(1_300));
+        row["usage"] = json!({"primary":{"usedPercent":used,"windowMinutes":300,
+            "resetsAt":crate::account_selection::rfc3339(reset)}});
+        row
+    };
+    let unknown = kit_credit_reading(2, None);
+    publish_kit_credit_readings(now - 1000, &[reading(10.0), unknown.clone()]);
+    let owner = Provider::register(&harness, running_owner(), vec![]).await;
+    let mut original = kit_admission("original", true);
+    offer_kit_keys(&mut original, &[1, 2]);
+    let first = start_kit_run(&runner, &original).await;
+    assert_eq!(first["account"]["credential_id"], "credential-1", "{first}");
+    publish_kit_credit_readings(now, &[reading(100.0), unknown]);
+
+    let mut unknown_only = kit_admission("unknown-credit", true);
+    offer_kit_keys(&mut unknown_only, &[2]);
+    let reply = runner.call("route.account_for", &unknown_only).await;
+    assert_credit_refusal(&reply, &[credit_exclusion(2, true, None)], None);
+    assert!(
+        reply.1["message"]
+            .as_str()
+            .unwrap()
+            .contains("no confirmed reading"),
+        "{}",
+        reply.1
+    );
+
+    let mut mixed = kit_admission("mixed-credit", true);
+    offer_kit_keys(&mut mixed, &[1, 2]);
+    assert_credit_refusal(
+        &runner.call("route.account_for", &mixed).await,
+        &[
+            credit_exclusion(1, false, Some(reset)),
+            credit_exclusion(2, true, None),
+        ],
+        Some(recheck),
+    );
+
+    let mut renew = account_change_tests::under_pin("credit-renewal", "renew", &first);
+    renew["decision_id"] = json!("restricted");
+    let mut fork = kit_admission("credit-fork", true);
+    fork["fork_of"] = json!({"admission_id":"original"});
+    fork["conversation_key"] = json!("credit-fork");
+    for (id, params) in [("credit-renewal", renew), ("credit-fork", fork)] {
+        assert_credit_refusal(
+            &runner.call("route.account_for", &params).await,
+            &[credit_exclusion(1, false, Some(reset))],
+            Some(recheck),
+        );
+        assert_no_kit_grant(&harness, id);
+    }
+    assert_no_kit_grant(&harness, "unknown-credit");
+    assert_no_kit_grant(&harness, "mixed-credit");
     assert!(owner.calls.lock().unwrap().is_empty());
 }
 

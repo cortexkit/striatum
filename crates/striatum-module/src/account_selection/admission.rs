@@ -1672,24 +1672,6 @@ pub(super) fn project_payment_unservable() -> OpReply {
     )
 }
 
-pub(super) fn project_credit_exhausted(
-    login: Option<(&str, &str)>,
-    reset: Option<i64>,
-    now: i64,
-) -> OpReply {
-    let retry = reset
-        .filter(|at| *at > now)
-        .map(|at| at.abs_diff(now).div_ceil(1000));
-    OpReply::typed(
-        "account_pool_exhausted",
-        "The account's plan has no included usage left for this model.",
-        json!({
-            "code": "account_pool_exhausted", "retry_after_s": retry, "reset_at_ms": reset,
-            "exclusions": login.into_iter().map(|(account, id)| json!({"account_id":account,"credential_id":id,"reason":"quota_exhausted","reset_at_ms":reset})).collect::<Vec<_>>(),
-        }),
-    )
-}
-
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
@@ -1713,11 +1695,6 @@ pub(super) fn prepare_roster(
             if project_nonpayable {
                 if let Some(fact) = classes.fact_for(&provider, &parsed.model) {
                     let route = classes.request_class(fact, priced, true);
-                    let offered = route
-                        .rows
-                        .iter()
-                        .copied()
-                        .filter(|row| parsed.offers_pair(classes.account_id(row), &row.id));
                     if route.rows.is_empty()
                         && classes
                             .credentials
@@ -1726,20 +1703,6 @@ pub(super) fn prepare_roster(
                             .any(|row| classes.serves_decision_class(row, fact, false))
                     {
                         return Err(project_payment_unservable());
-                    }
-                    if let Some(credit) = classes
-                        .only_bought_credit(offered.clone(), &provider, &parsed.model)
-                        .filter(|_| {
-                            offered
-                                .clone()
-                                .all(|row| classes.payable_bought_credit(row, fact).is_some())
-                        })
-                    {
-                        return Err(project_credit_exhausted(
-                            None,
-                            credit.plan_pays_again_at,
-                            ctx.now_ms,
-                        ));
                     }
                 }
             }
@@ -1759,6 +1722,20 @@ pub(super) fn prepare_roster(
         roster.skip_route_fenced(&route_fenced);
     }
     let bound_tier = BoundTier::prepare(parsed, ctx, &provider)?;
+    if project_nonpayable {
+        if let Some(refusal) = ctx.classes.as_ref().and_then(|classes| {
+            project_credit_roster_refusal(
+                classes,
+                &provider,
+                parsed,
+                priced,
+                bound_tier.as_ref(),
+                ctx.now_ms,
+            )
+        }) {
+            return Err(refusal);
+        }
+    }
     if let (Some(bound), Some(roster)) = (&bound_tier, &mut roster.roster) {
         for account in &mut roster.accounts {
             account

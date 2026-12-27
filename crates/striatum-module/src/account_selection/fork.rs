@@ -72,13 +72,9 @@ pub(super) fn project_login_refusal(
             Vec::new(),
         ));
     }
-    classes.payable_bought_credit(row, fact).map(|credit| {
-        admission::project_credit_exhausted(
-            Some((classes.account_id(row), credential)),
-            credit.plan_pays_again_at,
-            now,
-        )
-    })
+    classes
+        .payable_bought_credit(row, fact)
+        .map(|credit| project_credit_refusal([(classes.account_id(row), credential, credit)], now))
 }
 
 /// `None` when the renewed run has ended since `parsed` was judged to extend it.
