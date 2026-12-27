@@ -165,6 +165,55 @@ async fn startup_without_active_accounts_reports_confirmed_missing_logins() {
 }
 
 #[tokio::test]
+async fn account_sign_in_advice_requires_readable_grants_on_both_entrypoints() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("deepseek", false);
+    harness.set_credentials(BrocaCredentials::default());
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    let mut invalid = empty_listing();
+    invalid.grant_tuples.clear();
+    invalid.undecodable_grants.push("skipped-grant".into());
+    for (label, listing, failed_read, confirmed) in [
+        ("unreadable-grant", invalid, false, false),
+        ("grants-restored", empty_listing(), false, true),
+        ("failed-vault-read", empty_listing(), true, false),
+    ] {
+        {
+            let credentials = harness.credentials();
+            let mut cache = credentials.lock().unwrap();
+            cache.apply_listing(&listing, NOW);
+            if failed_read {
+                cache.note_failure("test vault unreachable");
+            }
+        }
+        for legacy in [false, true] {
+            let (ty, reply) = runner
+                .call(
+                    "route.account_for",
+                    &request(&format!("{label}-{legacy}"), legacy),
+                )
+                .await;
+            assert_eq!(ty, FrameType::Error, "{label}: {reply}");
+            let old = if confirmed {
+                paired(
+                    label,
+                    reply,
+                    json!([entry("logins_missing", "sign_in")]),
+                    false,
+                )
+            } else {
+                reply
+            };
+            assert_eq!(
+                old,
+                json!({"code":"auth_required", "message":"routing selects no accounts for provider `deepseek`", "detail":{}}),
+                "{label}, caller-bearing={legacy}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_selection_uses_the_old_retry_for_a_stale_login_listing() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup("synthetic", false);

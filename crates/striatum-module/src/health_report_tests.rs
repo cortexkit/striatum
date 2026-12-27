@@ -528,6 +528,187 @@ async fn login_health_distinguishes_unreadable_missing_and_stale_lists() {
     );
 }
 
+const BOTH_CHAT_GRANTS_WITHHELD: &str = concat!(
+    r#"[{"code":"keys_withheld","group":"permission","values":{"category":"llm-provider"}},"#,
+    r#"{"code":"keys_withheld","group":"permission","values":{"category":"llm-gateway"}}]"#,
+);
+
+fn media_only_listing() -> cortexkit_claustrum_client::ScopedCredentialListing {
+    use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
+
+    ScopedCredentialListing {
+        view: "media-only".into(),
+        credentials: vec![ListedCredential {
+            id: "apikey:example:media".into(),
+            categories: vec!["media-provider".into()],
+            credential_type: "apikey".into(),
+            provider_ids: vec!["example".into()],
+            state: "active".into(),
+            ..Default::default()
+        }],
+        grant_tuples: crate::broca_credentials::every_permission()
+            .into_iter()
+            .filter(|grant| grant.selector == "media-provider")
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn login_health_requires_a_complete_view_before_advising_sign_in() {
+    const NOW: u64 = 1_800_000_000_000;
+    const MISSING: &str = r#"[{"code":"logins_missing","group":"sign_in"}]"#;
+    const GATEWAY_WITHHELD: &str =
+        r#"[{"code":"keys_withheld","group":"permission","values":{"category":"llm-gateway"}}]"#;
+    let _clock = crate::InjectedClock::set(NOW);
+    let credentials = crate::tests::mapped_broca_credentials("example");
+    let quota = Default::default();
+    let mut listing = media_only_listing();
+    let all = crate::broca_credentials::every_permission();
+    for (label, missing, unreadable_grant, failed_read, expected) in [
+        (
+            "both-chat-grants-withheld",
+            &["llm-provider", "llm-gateway"][..],
+            false,
+            false,
+            Some(BOTH_CHAT_GRANTS_WITHHELD),
+        ),
+        (
+            "gateway-grant-withheld",
+            &["llm-gateway"][..],
+            false,
+            false,
+            Some(GATEWAY_WITHHELD),
+        ),
+        (
+            "unreadable-chat-grant",
+            &["llm-gateway"][..],
+            true,
+            false,
+            None,
+        ),
+        ("grants-restored", &[][..], false, false, Some(MISSING)),
+        ("failed-vault-read", &[][..], false, true, None),
+        ("vault-read-restored", &[][..], false, false, Some(MISSING)),
+    ] {
+        listing.grant_tuples = all
+            .iter()
+            .filter(|grant| !missing.contains(&grant.selector.as_str()))
+            .cloned()
+            .collect();
+        listing.undecodable_grants = unreadable_grant
+            .then(|| "skipped-grant".into())
+            .into_iter()
+            .collect();
+        {
+            let mut cache = credentials.lock().unwrap();
+            cache.apply_listing(&listing, NOW);
+            if failed_read {
+                cache.note_failure("test vault unreachable");
+            }
+        }
+        let report = health_check(&credentials, &quota, None, Vec::new()).await;
+        assert_eq!(report["status"], "degraded", "{label}");
+        assert_eq!(
+            report["detail"], "broca reachability unknown: no credentials map to catalog providers",
+            "{label}"
+        );
+        assert_eq!(
+            report["summary"],
+            "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
+            "{label}"
+        );
+        if let Some(expected) = expected {
+            assert_paired(label, &report, expected);
+        } else {
+            assert!(report.get("causes").is_none(), "{label}: {report}");
+        }
+    }
+
+    credentials.lock().unwrap().reread_listing();
+    let incomplete = health_check(&credentials, &quota, None, Vec::new()).await;
+    assert_eq!(incomplete["status"], "degraded");
+    assert!(incomplete.get("causes").is_none(), "{incomplete}");
+
+    listing.view = "fresh-empty".into();
+    listing.credentials.clear();
+    credentials.lock().unwrap().apply_listing(&listing, NOW);
+    let empty = health_check(&credentials, &quota, None, Vec::new()).await;
+    assert_eq!(empty["status"], "ok");
+    assert_eq!(empty["detail"], "no model sign-ins in the vault yet");
+    assert!(empty.get("summary").is_none(), "{empty}");
+    assert!(empty.get("causes").is_none(), "{empty}");
+}
+
+#[tokio::test]
+async fn login_health_keeps_both_withheld_causes_or_omits_the_whole_array() {
+    use cortexkit_causes::Value as Fact;
+
+    let credentials = crate::tests::mapped_broca_credentials("example");
+    credentials
+        .lock()
+        .unwrap()
+        .apply_listing(&media_only_listing(), crate::now_ms());
+    let quota = Default::default();
+    let check = |entries: Vec<Cause>| {
+        let problems = entries
+            .into_iter()
+            .map(|cause| Concern {
+                area: Area::Settings,
+                note: "fixture setting not delivered".into(),
+                summary: "AI Model Routing keeps its last settings.",
+                cause: Some(cause),
+            })
+            .collect();
+        health_check(&credentials, &quota, None, problems)
+    };
+    let extras = |count| (0..count).map(|i| Cause::new(format!("fixture_{i}"), "other"));
+    let withheld: Vec<Value> = serde_json::from_str(BOTH_CHAT_GRANTS_WITHHELD).unwrap();
+    let at_count = check(extras(6).collect()).await;
+    let accepted = at_count["causes"].as_array().unwrap();
+    assert_eq!(accepted.len(), 8);
+    assert_eq!(accepted[6..], withheld);
+    let over_count = check(extras(7).collect()).await;
+    assert!(over_count.get("causes").is_none());
+
+    let large: Vec<_> = extras(6)
+        .map(|cause| {
+            cause
+                .with_value("first", Fact::quote("é".repeat(100)))
+                .with_value("second", Fact::quote("é".repeat(100)))
+                .with_value("third", Fact::quote("a"))
+        })
+        .collect();
+    let combined = |extras: &[Cause]| {
+        extras
+            .iter()
+            .map(|cause| serde_json::to_value(cause).unwrap())
+            .chain(withheld.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    let needed = 4096 - serde_json::to_vec(&combined(&large)).unwrap().len();
+    for delta in [0, 1] {
+        let padding = needed + delta;
+        let entries: Vec<_> = large
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, cause)| {
+                let size = 1 + padding / large.len() + usize::from(i < padding % large.len());
+                cause.with_value("third", Fact::quote("a".repeat(size)))
+            })
+            .collect();
+        let expected = combined(&entries);
+        assert_eq!(serde_json::to_vec(&expected).unwrap().len(), 4096 + delta);
+        let report = check(entries).await;
+        if delta == 0 {
+            assert_eq!(report["causes"], json!(expected));
+        } else {
+            assert!(report.get("causes").is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn unreadable_entries_are_not_proof_that_the_person_needs_to_sign_in() {
     let credentials = crate::tests::mapped_broca_credentials("example");
