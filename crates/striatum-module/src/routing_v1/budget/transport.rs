@@ -310,7 +310,7 @@ impl Endpoint {
         }
         let Some(stamp) = transport.send_context(self, observation.expected_generation) else {
             observation.superseded_before_send = true;
-            return Err(Refused::new("owner_generation_changed"));
+            return Err(Refused::new("selected_owner_changed"));
         };
         observation.question = Some(SentQuestion {
             stamp,
@@ -455,11 +455,14 @@ impl Transport {
         expected_generation: Option<u64>,
     ) -> Option<Question> {
         // A catalog refresh can land between a hold lookup and an extension.
-        // Check the attempt generation at the same point as the binding
-        // declaration and the send stamp, not in an earlier preflight.
+        // Check the selected route and generation when stamping the send.
+        // Reachability can move to another module while both remain installed.
         let state = self.0.lock().unwrap();
-        let limits_known = state.still_routes_to(endpoint)
-            && state.owner.as_ref().is_some_and(|owner| owner.limits_known);
+        let current = state.still_routes_to(endpoint);
+        if expected_generation.is_some() && !current {
+            return None;
+        }
+        let limits_known = current && state.owner.as_ref().is_some_and(|owner| owner.limits_known);
         state
             .model_spend
             .question_for(expected_generation, limits_known)

@@ -12,9 +12,7 @@ fn provider(module: &str, state: &str) -> Value {
     json!({"module_id":module, "state":state, "capabilities":{"provides":[CONTRACT,LIMITS_KNOWN_CAPABILITY]}})
 }
 
-#[tokio::test]
-async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
-    let scratch = ScratchDir::new("budget-verdict-send-generation");
+async fn silent_consumer(scratch: &ScratchDir) -> (Arc<SubcConsumer>, tokio::net::TcpStream) {
     let path = scratch.path().join("connection.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = [7_u8; 32];
@@ -40,7 +38,13 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
             .await
             .unwrap(),
     );
-    let _stream = server.await.unwrap();
+    (consumer, server.await.unwrap())
+}
+
+#[tokio::test]
+async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
+    let scratch = ScratchDir::new("budget-verdict-send-generation");
+    let (consumer, _stream) = silent_consumer(&scratch).await;
     let transport = Transport::default();
     // Install a selector without starting a warm-up; the test only needs the
     // exact send context, not a responsive Spending Tracker.
@@ -84,6 +88,55 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
             generation,
         )
         .await;
+    assert!(owner.is_none() && reply.is_none());
+    assert!(observation.superseded_before_send);
+    assert!(observation.question.is_none());
+}
+
+#[tokio::test]
+async fn an_obsolete_endpoint_is_not_sent_a_verdict_at_the_same_generation() {
+    let scratch = ScratchDir::new("budget-verdict-send-endpoint");
+    let (consumer, _stream) = silent_consumer(&scratch).await;
+    let transport = Transport::default();
+    // The test observes the verdict send, not the independent warm-up calls.
+    transport.0.lock().unwrap().warming = true;
+    transport.replace_catalog(&json!([provider(A, "running")]), Some(true), &consumer);
+    let (endpoint, generation) = transport.verdict_endpoint(true);
+    assert_eq!(endpoint.as_ref().unwrap().module(), A);
+    assert!(generation.is_some());
+
+    transport.replace_catalog(
+        &json!([provider(A, "stopped"), provider(B, "running")]),
+        Some(true),
+        &consumer,
+    );
+    let (replacement, current_generation) = transport.verdict_endpoint(true);
+    assert_eq!(replacement.unwrap().module(), B);
+    assert_eq!(current_generation, generation, "A is still installed");
+    let legacy = transport
+        .send_context(endpoint.as_ref().unwrap(), None)
+        .unwrap();
+    assert!(
+        !legacy.declares_limits,
+        "legacy routing keeps its old send behavior"
+    );
+
+    let request = VerdictRequest::new("fixture-obsolete-endpoint", Kind::Model, 1);
+    let mut unpriced = false;
+    let attempt = transport.verdict(
+        endpoint,
+        &request,
+        &mut unpriced,
+        verdict_deadline(),
+        false,
+        generation,
+    );
+    tokio::pin!(attempt);
+    let Poll::Ready((owner, reply, observation)) =
+        poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx))).await
+    else {
+        panic!("the obsolete endpoint reached the SDK instead of being rejected before send");
+    };
     assert!(owner.is_none() && reply.is_none());
     assert!(observation.superseded_before_send);
     assert!(observation.question.is_none());
