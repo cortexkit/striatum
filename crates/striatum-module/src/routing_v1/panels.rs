@@ -1036,20 +1036,13 @@ fn field(
         .iter()
         .filter_map(|seat| {
             let route = &seat.answer.route;
-            // A stored pin can name a literal colon model. Otherwise the seat
-            // inherits the base row's ID, even when its served effort has no row.
-            let pin = route.pin();
-            CapacityId::from_legacy_key(&pin)
-                .and_then(|literal| {
-                    canonical_id(&stored_ids, aliases, RouteId::with_capacity(literal, None))
-                })
-                .or_else(|| {
-                    canonical_id(
-                        &stored_ids,
-                        aliases,
-                        RouteId::from_parts(route.provider.as_str(), route.model.as_str(), None),
-                    )
-                })
+            // Use the model without its served effort: appending the effort
+            // after a colon can spell another catalog model's name.
+            canonical_id(
+                &stored_ids,
+                aliases,
+                RouteId::from_parts(route.provider.as_str(), route.model.as_str(), None),
+            )
         })
         .filter(|id| !id.trim().is_empty())
         .collect();
@@ -1664,6 +1657,7 @@ mod panel_identity_tests;
 mod in_memory_tests {
     use super::super::{efforts, panels_tests, select};
     use super::*;
+    use cortexkit_role_routing::select::{RouteRef, RunnerRef};
     use cortexkit_role_routing_conformance::fixture;
     use striatum_core::ModelFact;
 
@@ -1785,6 +1779,110 @@ mod in_memory_tests {
         )
         .unwrap();
         (panel, rejected, catalog)
+    }
+
+    fn rank_with_standing_identity(
+        route: RouteRef,
+        facts: &[ModelFact],
+        ids: HashMap<RouteId, String>,
+        aliases: std::collections::BTreeMap<String, String>,
+    ) -> (scoring::SelectedPanel, Vec<Rejected>) {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let runner = &fixture.harness.operator_config().v1_runners()[0].module;
+        let models: Vec<_> = facts.iter().map(|fact| &fact.model_id).collect();
+        super::super::conformance_tests::publish_runner_serves(
+            &mut fixture.credentials.lock().unwrap(),
+            runner,
+            &json!({"generation":"standing-identity","entries":[
+                {"provider":"p","models":models,"login":"none"}
+            ]}),
+        );
+        let mut shared = inputs(&deps, facts);
+        shared.catalog_targets = aliases;
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let family = Some(route.model.clone());
+        assert!(facts.iter().all(|fact| fact.family != family));
+        let answer = SelectAnswer::new(
+            "standing",
+            route.clone(),
+            RunnerRef::new(runner.clone(), route),
+            200_000,
+            32_000,
+            1,
+            "standing fixture",
+        );
+        let mut seat = PanelSeat::new(0, PanelPhase::Top, answer);
+        seat.family = family;
+        let (panel, rejected, _) = rank_with_standing(
+            &request(),
+            &BTreeSet::new(),
+            &[&seat],
+            &deps,
+            &dry,
+            facts,
+            || Ok(ids),
+        );
+        (panel, rejected)
+    }
+
+    #[test]
+    fn standing_seat_without_id_does_not_exclude_literal_colon_model() {
+        let route = RouteRef {
+            provider: "p".into(),
+            model: "team".into(),
+            variant: Some("small".into()),
+        };
+        let facts = [panels_tests::in_memory_fact("p", "team:small", None)];
+        assert_eq!(route.pin(), facts[0].route_id().legacy_route_key());
+        let ids = HashMap::from([(facts[0].route_id().to_owned_id(), "literal-id".into())]);
+        let (panel, rejected) = rank_with_standing_identity(route, &facts, ids, Default::default());
+        assert!(
+            !rejected.iter().any(|r| r.cause.reason == "model_duplicate"),
+            "a seat without an ID must not inherit the literal model's ID"
+        );
+        assert_eq!(panel.members.len(), 1);
+        assert_eq!(panel.members[0].route_id.as_view(), facts[0].route_id());
+    }
+
+    #[test]
+    fn standing_seat_uses_real_canonical_id_through_provider_alias() {
+        let route = RouteRef {
+            provider: "p-alias".into(),
+            model: "team/Release:Preview".into(),
+            variant: Some("small".into()),
+        };
+        let facts = [
+            panels_tests::in_memory_fact("p", "team/Release:Preview:small", None),
+            panels_tests::in_memory_fact("p", "team/release:Preview", None),
+            panels_tests::in_memory_fact("p", "duplicate", None),
+        ];
+        let ids = HashMap::from([
+            (
+                RouteId::from_parts("p", route.model.as_str(), None).to_owned_id(),
+                "seat-id".into(),
+            ),
+            (facts[0].route_id().to_owned_id(), "literal-id".into()),
+            (
+                facts[1].route_id().to_owned_id(),
+                "different-case-id".into(),
+            ),
+            (facts[2].route_id().to_owned_id(), "seat-id".into()),
+        ]);
+        let aliases = [("p-alias".into(), "p".into())].into();
+        let (panel, rejected) = rank_with_standing_identity(route, &facts, ids, aliases);
+        let causes: Vec<_> = rejected
+            .iter()
+            .map(|r| (r.cause.model.as_str(), r.cause.reason.as_str()))
+            .collect();
+        assert_eq!(causes, [("p/duplicate", "model_duplicate")]);
+        let seated: BTreeSet<_> = panel.members.iter().map(|m| m.route_id.as_view()).collect();
+        assert_eq!(seated, facts[..2].iter().map(ModelFact::route_id).collect());
     }
 
     #[tokio::test]
