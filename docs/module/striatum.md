@@ -236,7 +236,7 @@ How routing chooses which of your accounts serves each conversation:
 - **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
 - **Fixed order** (`ordered`): Start new conversations on the first usable account in the order set by `/accounts/order` and `/accounts/ordered`. An existing conversation stays on its account while it can still serve the chat, even if an earlier account recovers or you reorder the list. A brief transient pause can make the chat wait on its account, but when a confirmed quota limit blocks the account, routing looks for another usable account in order instead of waiting for the reset. Keeping the same account lets the provider reuse its prompt cache.
 
-By default, routing keeps conversations on their account (`sticky`).
+By default, routing keeps conversations on their account (`sticky`). If the same account has a sign-in made on this computer and a shared copy from another computer, routing prefers the local sign-in when both are usable. The change can take effect on the next turn, never in the middle of a request. Both sign-ins share the account’s quota and limit on simultaneous requests.
 
 ### `/accounts/weekly_reserve_percent`
 
@@ -536,7 +536,12 @@ How far a model's reasoning score may exceed the target before the penalty start
 
 ### `/paid_keys`
 
-When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. When a plan's model that could do the job only pauses for a moment, after a rate limit or a failure, the caller is told when to ask again. When a plan has only models that the Model Catalog keeps from this kind of work, such as a large model for lookups, one of those takes the job. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
+`paid_keys` applies only to keys you allow routing to use automatically.
+
+- **Plans first** (`after_plans`, the default): Routing tries a suitable model on a plan before a pay-per-use key. If all suitable plans are busy, the job waits for a place. A panel can leave a seat empty rather than pay for a replacement. A brief pause after a rate limit or a failure can also make the job wait. For an ordinary job, routing can try a larger model on the plan before using a paid key.
+- **By price** (`by_price`): Routing compares the cost of the available models, including paid keys.
+
+A busy plan is different from one with no quota left. If no plan meets the requirements, or all suitable plans are out of quota or held back by a reserve, routing can use an allowed paid key. This setting does not override an explicit model choice or reorder a list in `/consumers/ladder`.
 
 ### `/panels`
 
