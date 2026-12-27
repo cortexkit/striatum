@@ -492,7 +492,7 @@ impl World {
                 let key = if draw == 5 {
                     json!([fixture::SUBSCRIPTION_PROVIDER])
                 } else {
-                    json!([subscription])
+                    json!([fixture::SUBSCRIPTION_PROVIDER, "model-c", null])
                 }
                 .to_string();
                 let clock_key = key.clone();
