@@ -86,6 +86,7 @@ fn record_answer(
     body_json: &str,
     answer: &ContinueAnswer,
     quota: Option<QuotaReplay>,
+    issuer: Option<&str>,
 ) -> serde_json::Result<V1Recorded> {
     let held = match answer {
         ContinueAnswer::Hold(hold) if hold.routing_code == "spend_limit_reached" => {
@@ -93,17 +94,24 @@ fn record_answer(
         }
         _ => None,
     };
-    if let Some(routing_held_nanos) = held {
+    let card_owner = issuer.filter(|_| {
+        matches!(answer,
+        ContinueAnswer::Hold(hold) if hold.detail["card_id"].is_string())
+    });
+    if held.is_some() || card_owner.is_some() {
         #[derive(serde::Serialize)]
         struct StoredQuestion<'a> {
             #[serde(flatten)]
             request: &'a ContinueRequest,
-            #[serde(flatten)]
-            replay: SpendingReplay,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            routing_held_nanos: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            routing_card_owner: Option<&'a str>,
         }
         let body_json = serde_json::to_string(&StoredQuestion {
             request,
-            replay: SpendingReplay { routing_held_nanos },
+            routing_held_nanos: held,
+            routing_card_owner: card_owner,
         })?;
         let mut stored = serde_json::to_value(answer)?;
         if let Some(limit) = stored["detail"]["limit"].as_object_mut() {
@@ -989,7 +997,8 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let recorded = record_answer(request, &body_json, &answer, quota_replay)
+        let issuer = budget.as_ref().and_then(|pass| pass.card_issuer());
+        let recorded = record_answer(request, &body_json, &answer, quota_replay, issuer)
             .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
         tx.record_continuation(principal,&request.selection_id,&recorded,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;

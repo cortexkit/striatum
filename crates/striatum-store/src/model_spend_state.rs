@@ -34,6 +34,41 @@ pub struct ModelSpendState {
 }
 
 impl SqliteRouteStateStore {
+    /// A fresh selection does not name the earlier selection ID, so look up
+    /// its outstanding spending pause by the started admission and run ID.
+    /// Start with the small started-run index, not all historical replies.
+    /// An intervening quota pause says nothing about an outstanding card.
+    pub fn pending_continuation_cards(
+        &self,
+    ) -> RouteStateResult<Vec<((String, String), crate::V1Recorded)>> {
+        self.store
+            .with_read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT a.principal, a.admission_id, c.request_json, c.answer_json
+                     FROM account_admission a CROSS JOIN account_continue c
+                     WHERE a.state = 'started' AND c.rowid = (
+                         SELECT x.rowid FROM account_continue x
+                         WHERE x.principal = a.principal AND x.admission_id = a.admission_id
+                           AND x.run_id = a.run_id
+                           AND (x.decision_id IS NOT NULL OR
+                                json_extract(x.answer_json, '$.routing_code') = 'spend_limit_reached')
+                         ORDER BY x.rowid DESC LIMIT 1
+                     ) AND json_type(c.answer_json, '$.detail.card_id') = 'text'",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        (row.get(0)?, row.get(1)?),
+                        crate::V1Recorded {
+                            body_json: row.get(2)?,
+                            answer_json: row.get(3)?,
+                        },
+                    ))
+                })?;
+                rows.collect()
+            })
+            .map_err(err)
+    }
+
     /// Load the model spend checkpoint at startup. A new or restored-empty
     /// store knows neither the catalog answer nor the limits word.
     pub fn model_spend_state(&self) -> RouteStateResult<ModelSpendState> {

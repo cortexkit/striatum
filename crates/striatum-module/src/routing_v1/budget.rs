@@ -114,6 +114,9 @@ struct State {
     /// Runs whose hold a reassignment is looking for right now.
     moving: EndWatches,
     continuation_pending: HashMap<Key, Standing>,
+    // A replayed pause identifies its issuer, not the terms of a fresh
+    // spending request. Never use these entries to approve or withdraw.
+    restored_cards: HashMap<Key, String>,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: PendingCards,
     disputes: Disputes,
@@ -196,6 +199,10 @@ impl State {
             || self.standings_for_run(run).any(|prior| {
                 (!spend_check_wait || prior.limit_resets_at_ms > now) && differs(&prior.owner)
             })
+            || self
+                .restored_cards
+                .get(run)
+                .is_some_and(|owner| differs(owner))
             || self.pending_cards.has_other_owner(run, &mut differs)
             || self.superseded_holds.has_other_owner(run, now, differs)
     }
@@ -266,7 +273,7 @@ enum Phase {
         changed: Arc<Mutex<Option<Refusal>>>,
     },
     /// What a continuation answers without offering a login.
-    Continue(ContinueAnswer),
+    Continue(ContinueAnswer, Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -880,7 +887,7 @@ impl Pass {
                 output.lock().unwrap().is_some() || self.owner_refusal().is_some()
             }
             Phase::Commit { changed, .. } => changed.lock().unwrap().is_some(),
-            Phase::Continue(_) => false,
+            Phase::Continue(..) => false,
         }
     }
 
@@ -942,7 +949,14 @@ impl Pass {
 
     pub(crate) fn continuation_answer(&self) -> Option<ContinueAnswer> {
         match &self.phase {
-            Phase::Continue(answer) => Some(answer.clone()),
+            Phase::Continue(answer, _) => Some(answer.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn card_issuer(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Continue(_, owner) => owner.as_deref(),
             _ => None,
         }
     }
@@ -1092,7 +1106,7 @@ impl Pass {
                     Ok(())
                 }
             }
-            Phase::Continue(_) => Err(AdmissionError::Budget),
+            Phase::Continue(..) => Err(AdmissionError::Budget),
         }
     }
 }
@@ -1103,8 +1117,24 @@ impl Budget {
     ) -> Result<Self, striatum_core::RouteStateStoreError> {
         let spend =
             model_spend::ModelSpend::restored(store.model_spend_state()?, Arc::clone(store));
+        let mut state = State::default();
+        for (run, saved) in store.pending_continuation_cards()? {
+            let question: Value = serde_json::from_str(&saved.body_json)
+                .map_err(|e| striatum_core::RouteStateStoreError::other(e.to_string()))?;
+            // Before issuers were recorded the only owner was astrocyte.
+            let owner = match question.get("routing_card_owner") {
+                None => "astrocyte",
+                Some(Value::String(owner)) if !owner.is_empty() => owner,
+                _ => {
+                    return Err(striatum_core::RouteStateStoreError::other(
+                        "invalid saved approval issuer",
+                    ))
+                }
+            };
+            state.restored_cards.insert(run, owner.to_owned());
+        }
         Ok(Self(
-            Default::default(),
+            Arc::new(Mutex::new(state)),
             transport::Transport::with_model_spend(spend),
         ))
     }
@@ -1271,6 +1301,7 @@ impl Budget {
                 }
             }
             state.continuation_pending.remove(&original);
+            state.restored_cards.remove(&original);
             state.refused.retain(|admission, refused| {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
@@ -2491,6 +2522,15 @@ impl Budget {
             }
             if continuation {
                 let mut state = self.0.lock().unwrap();
+                let issuer = pending_owner.clone().or_else(|| {
+                    state
+                        .continuation_pending
+                        .get(&original)
+                        .map(|prior| prior.owner.clone())
+                });
+                if has_answer {
+                    state.restored_cards.remove(&original);
+                }
                 if let Some(owner) = pending_owner {
                     state.continuation_pending.insert(
                         original,
@@ -2512,7 +2552,7 @@ impl Budget {
                 hold.until_ms = Some(limit.limit.resets_at_ms);
                 return Attempt::Answered(allocate(Pass {
                     decision_id: proposal.decision_id,
-                    phase: Phase::Continue(ContinueAnswer::Hold(hold)),
+                    phase: Phase::Continue(ContinueAnswer::Hold(hold), issuer),
                 }));
             }
             // Without a new answer nothing changes: the runner asks again soon,
@@ -2721,6 +2761,7 @@ impl Budget {
         let mut state = self.0.lock().unwrap();
         if continuation {
             state.continuation_pending.remove(&original);
+            state.restored_cards.remove(&original);
         } else {
             state.forget_standing(&original);
         }
@@ -2802,10 +2843,13 @@ impl Budget {
         Attempt::Answered(if continuation {
             allocate(Pass {
                 decision_id,
-                phase: Phase::Continue(ContinueAnswer::Refuse(ContinueRefusal::new(
-                    refusal.code.as_str(),
-                    json!(refusal.detail),
-                ))),
+                phase: Phase::Continue(
+                    ContinueAnswer::Refuse(ContinueRefusal::new(
+                        refusal.code.as_str(),
+                        json!(refusal.detail),
+                    )),
+                    None,
+                ),
             })
         } else {
             R::refused(causes::accounts::attach(
@@ -2865,7 +2909,7 @@ impl Budget {
         hold.until_ms = Some(crate::now_ms().saturating_add(UPDATE_RETRY_S * 1000));
         Attempt::Answered(allocate(Pass {
             decision_id: proposal.decision_id,
-            phase: Phase::Continue(ContinueAnswer::Hold(hold)),
+            phase: Phase::Continue(ContinueAnswer::Hold(hold), None),
         }))
     }
 

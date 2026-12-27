@@ -245,11 +245,16 @@ async fn only_a_confirmed_withdrawal_lets_new_settings_ask_another_owner() {
 
 #[tokio::test]
 async fn cached_card_replay_after_restart_does_not_ask_for_spending_or_cleanup() {
+    check_saved_card("astrocyte", true).await;
+    check_saved_card(BUDGET_MODULE, false).await;
+}
+
+async fn check_saved_card(issuer: &str, legacy: bool) {
     let (subject, _) = setup(true, false).await;
     let runner = opted_in(&subject, true).await;
     let (a, _) = tracker_as(
         &subject,
-        "astrocyte",
+        issuer,
         vec![Reply::Now(no_hold()), Reply::Now(card()), SILENT],
     )
     .await;
@@ -273,10 +278,27 @@ async fn cached_card_replay_after_restart_does_not_ask_for_spending_or_cleanup()
     assert!(calls(&b).is_empty());
 
     let copy = copied_store(&subject, "ownerless-pending-card");
+    let rows = subject
+        .harness()
+        .store()
+        .pending_continuation_cards()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let saved: Value = serde_json::from_str(&rows[0].1.body_json).unwrap();
+    assert_eq!(saved["routing_card_owner"], issuer);
+    assert!(!rows[0].1.answer_json.contains("routing_card_owner"));
+    if legacy {
+        let db = rusqlite::Connection::open(copy.join("store.db")).unwrap();
+        assert_eq!(db.execute("UPDATE account_continue SET request_json=json_remove(request_json, '$.routing_card_owner') WHERE json_extract(request_json, '$.routing_card_owner') = ?1", [issuer]).unwrap(), 1);
+    }
     let reopened = Harness::from_template("ownerless-pending-card", &copy.join("store.db"));
     let (subject, _) = setup_with_harness(reopened, true, false).await;
+    let harness = subject.harness();
+    harness.credentials().lock().unwrap().spending_tracker =
+        crate::routing_v1::budget::Budget::restore(harness.store()).unwrap();
     let runner = opted_in(&subject, true).await;
-    let (b, _) = tracker_as(&subject, REPLACEMENT, vec![Reply::Now(allow())]).await;
+    let other = if legacy { REPLACEMENT } else { "astrocyte" };
+    let (b, _) = tracker_as(&subject, other, vec![Reply::Now(allow())]).await;
     assert_eq!(runner.call("route.account_for", &params).await, held);
     let mut changed = params.clone();
     changed["exhausted"]["credential_id"] = json!("different-login");
@@ -284,10 +306,22 @@ async fn cached_card_replay_after_restart_does_not_ask_for_spending_or_cleanup()
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "invalid_request", "{answer}");
     assert!(calls(&b).is_empty());
+    let fresh = again(Continue, &params, 2);
+    let retry = runner.call("route.account_for", &fresh).await;
+    assert!(calls(&b).is_empty(), "replacement saw {:?}", calls(&b));
+    assert_wait(retry);
     let grant = granted(&runner, Reassign, &unanswered).await;
-    assert_eq!(grant["budget_hold"]["owner"], REPLACEMENT);
+    assert_eq!(grant["budget_hold"]["owner"], other);
     assert_eq!(calls(&b).len(), 1);
     assert_eq!(calls(&b)[0]["params"]["request_id"], unanswered_id);
+    let (same, _) = tracker_as(
+        &subject,
+        issuer,
+        vec![Reply::Now(no_hold()), Reply::Now(allow())],
+    )
+    .await;
+    granted(&runner, Continue, &fresh).await;
+    assert!(!calls(&same).is_empty());
 }
 
 fn copied_store(subject: &KitSubject, label: &str) -> cortexkit_test_support::ScratchDir {

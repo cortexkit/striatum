@@ -419,6 +419,37 @@ async fn an_open_strict_card_waits_out_a_downgrade_and_keeps_its_question() {
 }
 
 #[tokio::test]
+async fn restart_finds_the_open_card_until_the_move_is_answered() {
+    let (subject, old_runner) = setup(true, false).await;
+    let (runner, owner) = strict_pair(
+        &subject,
+        [no_hold(), no_hold(), card(), allow()]
+            .map(Reply::Now)
+            .into(),
+    )
+    .await;
+    let (_, params) = start(&runner, Continue).await;
+    let harness = subject.harness();
+    let pending = || harness.store().pending_continuation_cards().unwrap();
+    assert!(pending().is_empty());
+    let detail = refused(&runner, Continue, &params).await;
+    assert_eq!(detail["card_id"], "fixture-card");
+    let rows = pending();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, (principal(), RUN.to_owned()));
+    let recorded: Value = serde_json::from_str(&rows[0].1.answer_json).unwrap();
+    assert_eq!(recorded["detail"]["card_id"], detail["card_id"]);
+    let wait = old_runner
+        .call("route.account_for", &again(Continue, &params, 2))
+        .await;
+    waits_for(OLD_RUNNER, Continue, &wait);
+    assert_eq!(pending().len(), 1, "a program update is not a card answer");
+    granted(&runner, Continue, &again(Continue, &params, 3)).await;
+    assert_eq!(calls(&owner).len(), 4);
+    assert!(pending().is_empty(), "the move now has an offer");
+}
+
+#[tokio::test]
 async fn an_open_strict_card_of_a_move_waits_out_a_downgrade() {
     for form in FORMS {
         let (subject, old_runner) = setup(true, false).await;
