@@ -311,7 +311,9 @@ impl Selection<'_> {
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
         let (usable, available) = (self.usable, self.available);
-        let (project_pin, continuing) = (self.project_pin, self.continuing.as_ref());
+        let automatic = self.pins == run::Pins::Automatic;
+        let project_pin = self.project_pin.filter(|_| !automatic);
+        let continuing = self.continuing.as_ref();
         let classifier = self.classifier_order.is_some();
         let mut request_pin_exempt = self.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
@@ -325,9 +327,10 @@ impl Selection<'_> {
         let mut request_pin = request
             .pin
             .clone()
-            .or_else(|| self.slot_pin.map(str::to_owned));
+            .or_else(|| self.slot_pin.map(str::to_owned))
+            .filter(|_| !automatic);
         let mut pin_reason = None;
-        if request.pin_slot.is_some() && request_pin.is_none() {
+        if !automatic && request.pin_slot.is_some() && request_pin.is_none() {
             if request.pin_fallback == Some(PinFallback::Route) {
                 pin_reason = Some("unknown_slot".into());
             } else {
@@ -344,7 +347,7 @@ impl Selection<'_> {
                 }));
             }
         }
-        if request.pin_fallback == Some(PinFallback::Route) {
+        if self.pins == run::Pins::Normal && request.pin_fallback == Some(PinFallback::Route) {
             if let Some(Err(refusal)) = request_pin
                 .as_deref()
                 .map(|pin| self.pin(pin, available, request_pin_exempt, false))

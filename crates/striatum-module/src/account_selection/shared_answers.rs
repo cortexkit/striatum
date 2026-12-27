@@ -437,6 +437,8 @@ impl ClassContext {
             media_route,
             probe_scope,
             probe_owner,
+            selection_nonpayable: _,
+            nonpayable_routes: _,
         } = self;
         AnswerInputs {
             credentials: credentials.snapshot(),

@@ -1,4 +1,5 @@
 use super::*;
+use striatum_core::model_identity::CapacityLookup;
 
 /// A comparison runs the real request and stops at the choice, unlike a
 /// what-if query which can substitute a demand or an account snapshot.
@@ -13,6 +14,10 @@ pub(super) enum Purpose<'a, 'view> {
 pub(super) struct Run<'a, 'view> {
     pub(super) providers: project::Providers<'a>,
     pub(super) purpose: Purpose<'a, 'view>,
+    pub(super) nonpayable: bool,
+    pub(super) nonpayable_routes: Option<&'a std::sync::Arc<HashSet<CapacityId>>>,
+    pub(super) pins: Pins,
+    pub(super) named_payment: Option<(&'a RouteId, Basis)>,
     account_snapshot: Option<&'a std::sync::Arc<crate::account_state::AccountState>>,
 }
 
@@ -21,6 +26,10 @@ impl<'a, 'view> Run<'a, 'view> {
         Self {
             providers,
             purpose: Purpose::Live,
+            nonpayable: false,
+            nonpayable_routes: None,
+            pins: Pins::Normal,
+            named_payment: None,
             account_snapshot: None,
         }
     }
@@ -29,6 +38,10 @@ impl<'a, 'view> Run<'a, 'view> {
         Self {
             providers: Default::default(),
             purpose: Purpose::Preview(view),
+            nonpayable: false,
+            nonpayable_routes: None,
+            pins: Pins::Normal,
+            named_payment: None,
             account_snapshot: Some(&view.accounts.initial),
         }
     }
@@ -40,12 +53,24 @@ impl<'a, 'view> Run<'a, 'view> {
         Self {
             providers,
             purpose: Purpose::Compare,
+            nonpayable: false,
+            nonpayable_routes: None,
+            pins: Pins::Normal,
+            named_payment: None,
             account_snapshot: Some(accounts),
         }
     }
 
     pub(super) fn account_snapshot(self) -> Option<&'a crate::account_state::AccountState> {
         self.account_snapshot.map(std::sync::Arc::as_ref)
+    }
+
+    pub(super) fn compared_accounts(
+        self,
+    ) -> Option<std::sync::Arc<crate::account_state::AccountState>> {
+        self.account_snapshot
+            .filter(|_| self.is_comparison())
+            .cloned()
     }
 
     pub(super) fn comparison_state(
@@ -76,9 +101,66 @@ impl<'a, 'view> Run<'a, 'view> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pins {
+    Normal,
+    Automatic,
+}
+
+impl Run<'_, '_> {
+    pub(super) fn limits_payment(self) -> bool {
+        self.nonpayable
+            || self
+                .nonpayable_routes
+                .is_some_and(|routes| !routes.is_empty())
+    }
+
+    pub(super) fn blocks_payment(self, route: RouteId<&str>) -> bool {
+        self.nonpayable
+            || self
+                .nonpayable_routes
+                .is_some_and(|routes| routes.contains(route.capacity() as &dyn CapacityLookup))
+    }
+
+    pub(super) fn constrain(self, classes: &mut account_selection::ClassContext) {
+        if self.nonpayable {
+            classes.select_without_payment();
+        } else if let Some(routes) = self.nonpayable_routes {
+            classes.limit_selection_payments(routes);
+        }
+    }
+
+    pub(super) fn can_run(
+        self,
+        registry: &super::super::runners::Registry,
+        runner: &RunnerPolicy,
+        route: RouteId<&str>,
+        accounts_enabled: bool,
+    ) -> bool {
+        !self.blocks_payment(route)
+            || registry.get(runner).is_some_and(|runner| {
+                runner.keyless(route) || (accounts_enabled && runner.follows_account_choice)
+            })
+    }
+}
+
+pub(super) struct Compared {
+    pub(super) route: RouteId,
+    pub(super) basis: Basis,
+    pub(super) payment: Payment,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Payment {
+    Nonpayable,
+    Payable,
+    ZeroRateKey,
+    Unknown,
+}
+
 pub(super) enum Answer {
     Wire(Value),
-    Compared(RouteId),
+    Compared(Compared),
 }
 
 impl Answer {

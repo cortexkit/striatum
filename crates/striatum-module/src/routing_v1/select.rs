@@ -1580,7 +1580,10 @@ async fn select_at_tier_attempt(
         service_tier,
         configured_tiers,
     );
-    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| at_tier.runs(runner, route);
+    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| {
+        at_tier.runs(runner, route)
+            && run.can_run(registry, runner, route, live_config.account_flags().enabled)
+    };
 
     // Operator score targets allow fractions; keep them in the internal demand
     // rather than sending them through the integer-only request validator.
@@ -1818,10 +1821,12 @@ async fn select_at_tier_attempt(
         runs,
         private_accounts: evaluation
             .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
-            .map(|view| view.accounts.state()),
+            .map(|view| view.accounts.state())
+            .or_else(|| run.compared_accounts()),
         preview: None,
-        live_reply: !panel_seat && run.is_live(),
+        live_reply: !panel_seat && evaluation.is_none(),
         providers,
+        pins: run.pins,
         efforts: &shared.efforts,
         workload: inputs.workload,
         effort_diagnostics: evaluation
@@ -1830,7 +1835,10 @@ async fn select_at_tier_attempt(
         without_paid: Default::default(),
         plan_waits_at_other_tier: Default::default(),
         panel_seat,
-        opened: (run.is_live() && !panel_seat && (service_tier.is_none() || inputs.judges_used_up))
+        opened: (run.is_live()
+            && run.named_payment.is_none()
+            && !panel_seat
+            && (service_tier.is_none() || inputs.judges_used_up))
             .then_some(&inputs.opened),
         policy_memo: &shared.policy_memo,
         concurrency: &concurrency,
@@ -1963,6 +1971,12 @@ async fn select_at_tier_attempt(
     let (catalog_choice, selected_fact) =
         selection.catalog_choice(&selected, basis, explicit_variant.as_deref());
     catalog_choice.apply_selection(&mut selected);
+    if run
+        .named_payment
+        .is_some_and(|(pin, named_by)| selected.route_id != *pin || basis != named_by)
+    {
+        return Err(project::charge_denied(None, None));
+    }
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
     let chosen_tier =
         service_tier.or_else(|| configured_tiers.get(selected.route_id.capacity()).copied());
@@ -2012,8 +2026,23 @@ async fn select_at_tier_attempt(
     }
 
     if run.is_comparison() {
+        let payment = project::payment(
+            keyless,
+            registry
+                .get(runner)
+                .is_some_and(|runner| runner.follows_account_choice),
+            &selected,
+            selected_fact,
+            priced.classes.as_ref(),
+            priced_per_token,
+            selection.conversation_key,
+        );
         return Ok(SelectionAttempt::Selected(Answer::Compared(
-            selected.route_id,
+            run::Compared {
+                route: selected.route_id,
+                basis,
+                payment,
+            },
         )));
     }
     if evaluation.is_some() {
@@ -2259,7 +2288,7 @@ async fn select_at_tier_attempt(
         // The account admission owns the lease of a runner that admits keys
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
-        if !runner_admits_keys {
+        if !runner_admits_keys && !run.blocks_payment(selected.route_id.as_view()) {
             let allowed_credentials = priced
                 .classes
                 .as_ref()
@@ -2360,7 +2389,7 @@ async fn select_at_tier_attempt(
         }),
         login_not_required: keyless,
         respects_keep_free,
-        project_nonpayable: false,
+        project_nonpayable: run.blocks_payment(selected.route_id.as_view()),
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()
@@ -2483,6 +2512,7 @@ enum MarksLifted {
 /// Everything one select's automatic and pinned attempts share.
 struct Selection<'a> {
     providers: project::Providers<'a>,
+    pins: run::Pins,
     scale_only: &'a RouteSet,
     request: &'a SelectRequest,
     panel_pin: Option<RouteId<&'a str>>,

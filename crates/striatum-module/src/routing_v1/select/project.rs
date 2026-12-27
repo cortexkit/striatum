@@ -123,6 +123,42 @@ pub(in crate::routing_v1) fn denied(pin: Option<&str>, provider: Option<&str>) -
     )
 }
 
+pub(super) fn charge_denied(pin: Option<&str>, provider: Option<&str>) -> Refusal {
+    let mut refusal = denied(pin, provider);
+    refusal.message = "A choice permitted by delegated_providers in .cortexkit/striatum.jsonc could add a charge.".into();
+    refusal
+}
+
+pub(super) fn payment(
+    keyless: bool,
+    follows_account_choice: bool,
+    selected: &SelectedModelRoute,
+    fact: &ModelFact,
+    classes: Option<&account_selection::ClassContext>,
+    priced: bool,
+    conversation: &str,
+) -> run::Payment {
+    use run::Payment;
+
+    if keyless {
+        return Payment::Nonpayable;
+    }
+    // A selected plan can represent a place in a queue rather than an account
+    // that will admit new work now. A wait authorizes no payment.
+    if choose::queues(selected) {
+        return Payment::Unknown;
+    }
+    match classes.and_then(|classes| classes.selection_payment(fact, priced, conversation)) {
+        Some((false, _)) => Payment::Nonpayable,
+        Some((true, true)) if fact.states_free_rates() => Payment::ZeroRateKey,
+        // A runner that chooses its own login need not use the particular
+        // covered login that the allocator predicts will draw credits.
+        Some((true, false)) if !follows_account_choice => Payment::Unknown,
+        Some((true, _)) => Payment::Payable,
+        None => Payment::Unknown,
+    }
+}
+
 pub(super) fn is_project_refusal(refusal: &Refusal) -> bool {
     refusal.detail.get("reason").and_then(Value::as_str) == Some(REASON)
 }
@@ -279,79 +315,7 @@ pub(super) async fn choose(
     project: Option<&DelegatedProject>,
 ) -> Result<Value, Refusal> {
     let providers = policies(project);
-    let mut restriction = None;
-    if !providers.unrestricted() {
-        let accounts = crate::account_state::snapshot(deps.store).map_err(store_refusal)?;
-        let overlap = providers.pending.is_some();
-        let choice = box_choice(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            request,
-            layers,
-            status.clone(),
-            panel_seat,
-            shared,
-            inputs,
-            Run::compare(providers, &accounts),
-        )
-        .await;
-        if let Err(refusal) = choice {
-            if overlap {
-                for rule in [providers.active, providers.pending].into_iter().flatten() {
-                    if *rule != DelegatedProviders::Unusable
-                        && box_choice(
-                            params,
-                            caller,
-                            deps,
-                            profile_lookup,
-                            request,
-                            layers,
-                            status.clone(),
-                            panel_seat,
-                            shared,
-                            inputs,
-                            Run::compare(Providers::one(rule), &accounts),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return Err(waiting());
-                    }
-                }
-                if providers.unusable() {
-                    return Err(unusable());
-                }
-            }
-            if can_be_project_restriction(&refusal) {
-                let baseline = box_choice(
-                    params,
-                    caller,
-                    deps,
-                    profile_lookup,
-                    request,
-                    layers,
-                    status.clone(),
-                    panel_seat,
-                    shared,
-                    inputs,
-                    Run::compare(Providers::default(), &accounts),
-                )
-                .await;
-                restriction = match baseline {
-                    Ok(Answer::Compared(route)) => Some((refusal, Some(route))),
-                    Err(other) if can_compare(&other) && !same_reason(&other, &refusal) => {
-                        Some((refusal, None))
-                    }
-                    Err(_) => None,
-                    Ok(Answer::Wire(_)) => unreachable!("an evaluation must not commit a decision"),
-                };
-            }
-        }
-    }
-    reserve_probes(inputs, deps, providers)?;
-    let result = box_choice(
+    let selection = ChoiceRequest {
         params,
         caller,
         deps,
@@ -361,52 +325,249 @@ pub(super) async fn choose(
         status,
         panel_seat,
         shared,
-        inputs,
-        Run::live(providers),
-    )
-    .await;
+    };
+    let mut live = Run::live(providers);
+    if providers.unrestricted() {
+        reserve_probes(inputs, deps, live)?;
+        return selection.pick(inputs, live).await.map(Answer::wire);
+    }
+
+    let accounts = crate::account_state::snapshot(deps.store).map_err(store_refusal)?;
+    let baseline_run = Run::compare(Default::default(), &accounts);
+    let baseline = selection.compare(inputs, baseline_run).await;
+    let automatic_limits = baseline
+        .as_ref()
+        .is_ok_and(|pick| pick.payment == run::Payment::Payable)
+        .then(|| automatic_payment_limits(inputs, &shared.operator_config));
+    let (trial, choice) = selection
+        .restricted(
+            inputs,
+            Run::compare(providers, &accounts),
+            &baseline,
+            automatic_limits.as_ref(),
+        )
+        .await;
+    live.nonpayable = trial.nonpayable;
+    live.nonpayable_routes = trial.nonpayable_routes;
+    live.named_payment = trial.named_payment;
+    let mut restriction = None;
+    if let Err(refusal) = choice {
+        if providers.pending.is_some() {
+            for rule in [providers.active, providers.pending].into_iter().flatten() {
+                if *rule != DelegatedProviders::Unusable
+                    && selection
+                        .restricted(
+                            inputs,
+                            Run::compare(Providers::one(rule), &accounts),
+                            &baseline,
+                            automatic_limits.as_ref(),
+                        )
+                        .await
+                        .1
+                        .is_ok()
+                {
+                    return Err(waiting());
+                }
+            }
+            if providers.unusable() {
+                return Err(unusable());
+            }
+        }
+        let provider = baseline
+            .as_ref()
+            .ok()
+            .map(|pick| pick.route.capacity().provider())
+            .filter(|provider| !providers.permits(provider));
+        if trial.limits_payment()
+            && can_compare(&refusal)
+            && !is_project_refusal(&refusal)
+            && !is_ordinary_wait(&refusal)
+        {
+            match selection
+                .compare(inputs, Run::compare(providers, &accounts))
+                .await
+            {
+                Ok(_) => {
+                    let pin = (inputs.request.pin_fallback != Some(PinFallback::Route))
+                        .then(|| {
+                            inputs
+                                .request
+                                .pin_slot
+                                .as_deref()
+                                .or(inputs.request.pin.as_deref())
+                                .or(inputs.project_pin.as_deref())
+                        })
+                        .flatten();
+                    return Err(charge_denied(pin, provider));
+                }
+                Err(permitted)
+                    if is_ordinary_wait(&permitted)
+                        && baseline
+                            .as_ref()
+                            .is_err_and(|before| same_reason(before, &permitted)) =>
+                {
+                    // This is still only a refusal. Its timing came from
+                    // permitted routes, so it cannot authorize a charge or
+                    // request a reset on a denied route.
+                    return Err(permitted);
+                }
+                Err(_) => {}
+            }
+        }
+        if can_be_project_restriction(&refusal)
+            && match &baseline {
+                Ok(_) => true,
+                Err(other) => can_compare(other) && !same_reason(other, &refusal),
+            }
+        {
+            restriction = Some((refusal, provider));
+        }
+    }
+
+    reserve_probes(inputs, deps, live)?;
+    let result = selection.pick(inputs, live).await;
     match (result, restriction) {
-        (Err(live), Some((compared, baseline)))
+        (Err(live), Some((compared, provider)))
             if same_reason(&live, &compared) && can_be_project_restriction(&live) =>
         {
-            let provider = baseline
-                .as_ref()
-                .map(|route| route.capacity().provider())
-                .filter(|provider| !providers.permits(provider));
             Err(denied(None, provider))
         }
         (result, _) => result.map(Answer::wire),
     }
 }
 
-// The choice future holds a catalog and account snapshot across awaits.
-async fn box_choice(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    profile_lookup: &ProfileLookup,
-    request: &SelectRequest,
-    layers: &crate::tier_settings::Layers,
+struct ChoiceRequest<'a, 'deps> {
+    params: &'a Value,
+    caller: &'a Caller,
+    deps: &'a Deps<'deps>,
+    profile_lookup: &'a ProfileLookup,
+    request: &'a SelectRequest,
+    layers: &'a crate::tier_settings::Layers,
     status: Option<ProjectSettings>,
     panel_seat: bool,
-    shared: &RequestInputs,
-    inputs: &mut SelectionInputs,
-    run: Run<'_, '_>,
-) -> Result<Answer, Refusal> {
-    Box::pin(select_with_tier_fallback(
-        params,
-        caller,
-        deps,
-        profile_lookup,
-        request,
-        layers,
-        status,
-        panel_seat,
-        shared,
-        inputs,
-        run,
-    ))
-    .await
+    shared: &'a RequestInputs,
+}
+
+impl ChoiceRequest<'_, '_> {
+    async fn pick(
+        &self,
+        inputs: &mut SelectionInputs,
+        run: Run<'_, '_>,
+    ) -> Result<Answer, Refusal> {
+        // The choice future holds its account and catalog views across awaits.
+        Box::pin(select_with_tier_fallback(
+            self.params,
+            self.caller,
+            self.deps,
+            self.profile_lookup,
+            self.request,
+            self.layers,
+            self.status.clone(),
+            self.panel_seat,
+            self.shared,
+            inputs,
+            run,
+        ))
+        .await
+    }
+
+    async fn compare(
+        &self,
+        inputs: &mut SelectionInputs,
+        run: Run<'_, '_>,
+    ) -> Result<run::Compared, Refusal> {
+        match self.pick(inputs, run).await? {
+            Answer::Compared(pick) => Ok(pick),
+            Answer::Wire(_) => unreachable!("a comparison must not commit a decision"),
+        }
+    }
+
+    async fn restricted<'a, 'view>(
+        &self,
+        inputs: &mut SelectionInputs,
+        mut trial: Run<'a, 'view>,
+        baseline: &'a Result<run::Compared, Refusal>,
+        automatic_limits: Option<&'a std::sync::Arc<HashSet<CapacityId>>>,
+    ) -> (Run<'a, 'view>, Result<run::Compared, Refusal>) {
+        if trial.providers.unrestricted() {
+            return (trial, self.compare(inputs, trial).await);
+        }
+        let paid = baseline
+            .as_ref()
+            .ok()
+            .filter(|pick| pick.payment == run::Payment::Payable);
+        trial.nonpayable = paid.is_none();
+        if let Some(paid_pin) = paid.filter(|pick| {
+            matches!(
+                pick.basis,
+                Basis::RequestPin | Basis::ConsumerPin | Basis::ProjectPin
+            )
+        }) {
+            if inputs.request.pin_fallback == Some(PinFallback::Route) {
+                if trial
+                    .providers
+                    .permits(paid_pin.route.capacity().provider())
+                {
+                    if let Ok(pick) = self.compare(inputs, trial).await {
+                        if pick.basis == paid_pin.basis && pick.route == paid_pin.route {
+                            trial.named_payment = Some((&paid_pin.route, paid_pin.basis));
+                            return (trial, Ok(pick));
+                        }
+                    }
+                }
+                let mut automatic = trial;
+                automatic.providers = Default::default();
+                automatic.pins = run::Pins::Automatic;
+                // A second named route cannot spend the first pin's authority.
+                trial.nonpayable = inputs.fallback_pin.is_some()
+                    || inputs.project_pin.is_some()
+                    || self
+                        .compare(inputs, automatic)
+                        .await
+                        .ok()
+                        .is_none_or(|pick| pick.payment != run::Payment::Payable);
+                trial.nonpayable_routes = automatic_limits;
+            }
+        } else if paid.is_some() {
+            trial.nonpayable_routes = automatic_limits;
+        }
+        let choice = self.compare(inputs, trial).await;
+        (trial, choice)
+    }
+}
+
+fn automatic_payment_limits(
+    inputs: &SelectionInputs,
+    config: &crate::config_overrides::LiveConfig,
+) -> std::sync::Arc<HashSet<CapacityId>> {
+    let policy = &inputs.consumer_policy;
+    let ladder: Vec<_> = policy
+        .ladder
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|_| policy.operator_ladder())
+        .filter_map(|entry| select_policy::LadderEntry::resolve(entry, &inputs.facts, true, false))
+        .collect();
+    std::sync::Arc::new(
+        inputs
+            .facts
+            .iter()
+            .filter_map(|fact| {
+                let route = fact.route_id();
+                let named = ladder.iter().any(|entry| entry.target.names_route(route));
+                // Payment authorized by a different route does not authorize this
+                // route's metered credential when the person only allows it named.
+                (!config.route_allowed_with_default(
+                    &inputs.request.consumer,
+                    &route.legacy_route_key(),
+                    named,
+                    RouteCost::PayPerUse,
+                ))
+                .then(|| route.capacity().to_owned_id())
+            })
+            .collect(),
+    )
 }
 
 fn can_compare(refusal: &Refusal) -> bool {
@@ -456,16 +617,31 @@ fn same_reason(a: &Refusal, b: &Refusal) -> bool {
 fn reserve_probes(
     inputs: &mut SelectionInputs,
     deps: &Deps<'_>,
-    providers: Providers<'_>,
+    run: Run<'_, '_>,
 ) -> Result<(), Refusal> {
     if let Some(classes) = inputs.priced.classes.as_mut() {
+        run.constrain(classes);
         let keyless_models =
             keyless::models_without_logins(&inputs.facts, &inputs.registry, &inputs.runners);
+        let accounts_enabled = classes.config.account_flags().enabled;
         classes
             .reserve_selection_probes_where(deps.store, deps.broca_credentials, |fact| {
-                providers.permits(&fact.provider_id)
+                run.providers.permits(&fact.provider_id)
+                    && run.named_payment.is_none_or(|(pin, _)| {
+                        pin.as_view().capacity() == fact.route_id().capacity()
+                    })
                     && !keyless_models
                         .contains(&(fact.provider_id.as_str(), fact.model_id.as_str()))
+                    && (!run.blocks_payment(fact.route_id())
+                        || inputs.runners.iter().any(|runner| {
+                            inputs.registry.runs(runner, fact.route_id())
+                                && run.can_run(
+                                    &inputs.registry,
+                                    runner,
+                                    fact.route_id(),
+                                    accounts_enabled,
+                                )
+                        }))
             })
             .map_err(store_refusal)?;
     }
