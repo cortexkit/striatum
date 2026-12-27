@@ -47,6 +47,39 @@ pub fn decide_with_context(
     now: EpochMs,
     context: &AllocationContext,
 ) -> Decision {
+    decide_internal(request, state, now, context, None)
+}
+
+/// A read-only probe of a single account for a new conversation. Returns
+/// `None` if the account is ineligible even without the chat reserve, otherwise
+/// reports whether the chat reserve would keep that account from serving.
+pub fn probe_cold_account_kept_share(
+    request: &AccountRequest,
+    state: &AllocatorState,
+    now: EpochMs,
+    context: &AllocationContext,
+    keep_free_percent: f64,
+) -> Option<bool> {
+    debug_assert!(state.affinity.is_none());
+    debug_assert!(state.roster.as_ref().is_some_and(|r| r.accounts.len() == 1));
+    let kept = std::cell::Cell::new(false);
+    let decision = decide_internal(
+        request,
+        state,
+        now,
+        context,
+        Some((keep_free_percent, &kept)),
+    );
+    matches!(decision.outcome, Outcome::Admit(_)).then(|| kept.get())
+}
+
+fn decide_internal(
+    request: &AccountRequest,
+    state: &AllocatorState,
+    now: EpochMs,
+    context: &AllocationContext,
+    kept_share_probe: Option<(f64, &std::cell::Cell<bool>)>,
+) -> Decision {
     let policy = &state.policy;
     let provider = normalize_provider(&request.provider);
     // Model names arrive in the catalog's spelling and are compared exactly.
@@ -113,6 +146,7 @@ pub fn decide_with_context(
         context,
         credit_mode: false,
         reserve_credit_mode: false,
+        kept_share_probe,
         now,
         model,
         affinity_model,
@@ -224,6 +258,7 @@ struct Allocator<'a> {
     /// some account, not because every plan is exhausted. Only prepaid credits
     /// count then.
     reserve_credit_mode: bool,
+    kept_share_probe: Option<(f64, &'a std::cell::Cell<bool>)>,
     now: EpochMs,
     model: String,
     affinity_model: String,
@@ -1036,7 +1071,10 @@ impl<'a> Allocator<'a> {
     /// keeps for their own chats. Never asked when credit is decided: that the
     /// plan's last part is kept is no reason to pay.
     fn inside_kept_share(&self, view: &AccountView) -> bool {
-        let kept = self.context.keep_free_percent;
+        self.inside_weekly_share(view, self.context.keep_free_percent)
+    }
+
+    fn inside_weekly_share(&self, view: &AccountView, kept: f64) -> bool {
         // A run in progress uses this account already, also under a strategy
         // that places every request anew.
         let runs_here = self.context.mid_run
@@ -1079,7 +1117,16 @@ impl<'a> Allocator<'a> {
             matches!(reason, ExclusionReason::BelowReserve { windows }
                 if windows.contains(&ApplicableWindow::SevenDay))
         });
-        if !held_by_routing && self.inside_kept_share(view) {
+        let kept = self
+            .kept_share_probe
+            .map_or(self.context.keep_free_percent, |(kept, _)| kept);
+        if !held_by_routing && self.inside_weekly_share(view, kept) {
+            // A probe reports the reserve separately so the same eligibility
+            // result also describes a request that is exempt from the reserve.
+            if let Some((_, inside_share)) = self.kept_share_probe {
+                inside_share.set(true);
+                return eval;
+            }
             let reason = kept_share_reason();
             quota.reserve.push(reason.clone());
             // Usage only grows until the reset, so an old reading that is

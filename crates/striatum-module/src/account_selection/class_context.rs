@@ -3148,9 +3148,30 @@ impl ClassContext {
         model: &str,
         priced: bool,
     ) -> Vec<String> {
+        self.select_accounts_by_kept_share(provider, model, priced, false)
+            .into_iter()
+            .map(|(account, _)| account)
+            .collect()
+    }
+
+    /// Concurrency also needs to know which otherwise eligible accounts a new
+    /// automatic choice would leave for chats. A general listing still includes
+    /// these accounts because a chat or an operator pin can use them.
+    pub(crate) fn select_accounts_by_kept_share(
+        &self,
+        provider: &str,
+        model: &str,
+        priced: bool,
+        check_keep_free: bool,
+    ) -> Vec<(String, bool)> {
         #[cfg(test)]
         SELECT_ELIGIBILITY_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.allocator_eligible_accounts(provider, model, priced, |account| {
+        let kept = if check_keep_free && !priced {
+            self.config.pricing().keep_free_percent(provider)
+        } else {
+            0.0
+        };
+        self.allocator_eligible_accounts(provider, model, priced, kept, |account| {
             Some(account.account_id.clone())
         })
     }
@@ -3160,8 +3181,9 @@ impl ClassContext {
         provider: &str,
         model: &str,
         priced: bool,
+        kept: f64,
         consider: impl Fn(&AccountView) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> Vec<(T, bool)> {
         let Some(roster) = self.roster_for(provider, model, priced).roster else {
             return Vec::new();
         };
@@ -3175,25 +3197,40 @@ impl ClassContext {
                 let result = consider(account)?;
                 let mut only = roster.clone();
                 only.accounts = vec![account.clone()];
-                let decision = striatum_core::accounts::decide_with_context(
-                    &request,
-                    &AllocatorState {
-                        roster: Some(only),
-                        affinity: None,
-                        fences: self.probe_fences(
-                            provider,
-                            model,
-                            self.fences.get(provider).cloned().unwrap_or_default(),
-                        ),
-                        principal_exclusions: Vec::new(),
-                        admissions: Vec::new(),
-                        operator_override: None,
-                        policy: self.config.allocator_policy_ref(provider).clone(),
-                    },
-                    self.now_ms,
-                    &inputs,
-                );
-                matches!(decision.outcome, Outcome::Admit(_)).then_some(result)
+                let state = AllocatorState {
+                    roster: Some(only),
+                    affinity: None,
+                    fences: self.probe_fences(
+                        provider,
+                        model,
+                        self.fences.get(provider).cloned().unwrap_or_default(),
+                    ),
+                    principal_exclusions: Vec::new(),
+                    admissions: Vec::new(),
+                    operator_override: None,
+                    policy: self.config.allocator_policy_ref(provider).clone(),
+                };
+                let kept_share = if kept > 0.0 {
+                    striatum_core::accounts::decide::probe_cold_account_kept_share(
+                        &request,
+                        &state,
+                        self.now_ms,
+                        &inputs,
+                        kept,
+                    )?
+                } else {
+                    let decision = striatum_core::accounts::decide_with_context(
+                        &request,
+                        &state,
+                        self.now_ms,
+                        &inputs,
+                    );
+                    if !matches!(decision.outcome, Outcome::Admit(_)) {
+                        return None;
+                    }
+                    false
+                };
+                Some((result, kept_share))
             })
             .collect()
     }
@@ -3204,7 +3241,7 @@ impl ClassContext {
         model: &str,
     ) -> BTreeSet<Option<String>> {
         self.shared_tiers(provider, model, || {
-            self.allocator_eligible_accounts(provider, model, false, |account| {
+            self.allocator_eligible_accounts(provider, model, false, 0.0, |account| {
                 account.quota.is_none().then(|| {
                     account
                         .credentials
@@ -3220,7 +3257,7 @@ impl ClassContext {
                 })
             })
             .into_iter()
-            .flatten()
+            .flat_map(|(tiers, _)| tiers)
             .collect()
         })
     }

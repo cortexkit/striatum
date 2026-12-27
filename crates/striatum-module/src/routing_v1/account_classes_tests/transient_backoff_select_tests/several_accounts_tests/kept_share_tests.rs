@@ -15,10 +15,14 @@ fn keep(harness: &Harness, percent: u32) {
 /// Accounts tried in the order of their names.
 async fn ordered(count: usize) -> Fixture {
     let logins = [LOGINS[0], LOGINS[1], THIRD_LOGIN];
-    let harness = accounts_with_models(&logins[..count], &MODELS);
+    ordered_logins(&logins[..count], &logins.map(|(account, _)| account)).await
+}
+
+async fn ordered_logins(logins: &[(&str, &str)], order: &[&str]) -> Fixture {
+    let harness = accounts_with_models(logins, &MODELS);
     harness.edit_config(|config| {
         config["providers"]["openai"]["accounts"] = json!({
-            "strategy":"ordered", "order":logins.map(|(account, _)| account)
+            "strategy":"ordered", "order":order
         });
     });
     Fixture {
@@ -113,7 +117,7 @@ async fn automatic_selection_waits_when_the_only_unreserved_account_is_busy() {
             json!({"enforcement_enabled":true,"providers":{"openai":{"limit":1}}});
     });
     keep(&fixture.harness, 15);
-    let _pools = fixture.weeks(&[40.0, 91.0]);
+    let pools = fixture.weeks(&[40.0, 91.0]);
     let (ty, selected) = fixture.owner.call("route.select", &body).await;
     assert_eq!(ty, FrameType::Response, "{selected}");
     let selected = &selected["result"];
@@ -122,12 +126,96 @@ async fn automatic_selection_waits_when_the_only_unreserved_account_is_busy() {
 
     let (ty, admission) = fixture.ask(selected, "next").await;
     assert_eq!(ty, FrameType::Error, "{admission}");
-    assert_eq!(admission["detail"]["reason"], "concurrency_full", "{admission}");
+    assert_eq!(
+        admission["detail"]["reason"], "concurrency_full",
+        "{admission}"
+    );
 
     let (ty, refused) = fixture.owner.call("route.select", &body).await;
     assert_eq!(ty, FrameType::Error, "{refused}");
     assert_eq!(refused["detail"]["reason"], "concurrency_full", "{refused}");
     assert_eq!(refused["detail"]["reset_at_ms"], NOW + 30_000);
+
+    drop(pools);
+    let _all_reserved = fixture.weeks(&[90.0, 91.0]);
+    let (ty, refused) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_ne!(refused["detail"]["reason"], "concurrency_full", "{refused}");
+    assert!(
+        refused.to_string().contains("subscription_reserve"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn exempt_pin_and_automatic_fallback_see_different_room_on_the_same_plan() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered_logins(
+        &[LOGINS[0], LOGINS[1], ("key-account", "apikey:openai:k")],
+        &[LOGINS[0].0, LOGINS[1].0],
+    )
+    .await;
+    let first = format!("openai/{}", MODELS[0]);
+    let second = format!("openai/{}", MODELS[1]);
+    fixture
+        .harness
+        .attach_reasoning_catalog(striatum_store::ReasoningCatalog {
+            models: [(
+                first.clone(),
+                striatum_store::PublishedEfforts::Published(vec!["medium".into()]),
+            )]
+            .into_iter()
+            .collect(),
+        });
+    fixture.harness.edit_config(|config| {
+        config["pin_origin_callers"] = json!(["reserved:prefrontal"]);
+        config["providers"]["openai"]["accounts"]["metered_fallback"] = json!(true);
+        config["concurrency"] = json!({"enforcement_enabled":true,
+            "providers":{"openai":{"limit":1,"scope":"account_model"}}});
+    });
+    keep(&fixture.harness, 15);
+    let _pools = fixture.weeks(&[40.0, 91.0]);
+    let mut body = select();
+    body["available_routes"] = json!([first]);
+    body["hold_wait_max_s"] = json!(0);
+    let (ty, selected) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    assert_eq!(
+        fixture.served(&selected["result"], "holder").await,
+        LOGINS[0].0
+    );
+    fixture.start("holder").await;
+
+    body["pin"] = json!(first);
+    body["pin_origin"] = json!("user");
+    let (ty, pinned) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Response, "{pinned}");
+
+    body["pin"] = json!(format!("{first}:unsupported"));
+    let (ty, refused) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"]["reason"], "invalid_variant", "{refused}");
+    body["pin_fallback"] = json!("route");
+    let (ty, refused) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"]["reason"], "concurrency_full", "{refused}");
+
+    body["available_routes"] = json!([first, second]);
+    body["prefer"] = json!([first]);
+    let (ty, selected) = fixture.owner.call("route.select", &body).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    assert_eq!(
+        selected["result"]["route"]["model"], MODELS[1],
+        "{selected}"
+    );
+    assert_eq!(
+        fixture.served(&selected["result"], "fallback").await,
+        LOGINS[0].0
+    );
+    assert_eq!(
+        fixture.served(&pinned["result"], "pinned").await,
+        LOGINS[1].0
+    );
 }
 
 #[tokio::test]
