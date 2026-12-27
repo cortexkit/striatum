@@ -12,6 +12,7 @@ use crate::DEFAULT_MODULE_ID;
 
 pub(crate) mod accounts;
 pub(crate) mod common;
+pub(crate) mod picker;
 pub(crate) mod selection;
 pub(crate) mod spending;
 #[cfg(test)]
@@ -20,9 +21,10 @@ mod tests;
 const DOMAINS: &[&[StaticCauseDefinition]] = &[
     accounts::DEFINITIONS,
     common::DEFINITIONS,
-    spending::PLACEMENT_DEFINITIONS,
+    picker::DEFINITIONS,
     selection::DEFINITIONS,
     spending::DEFINITIONS,
+    spending::PLACEMENT_DEFINITIONS,
 ];
 pub(crate) const MAX_ENCODED_CAUSE_BYTES: usize = 4_096;
 
