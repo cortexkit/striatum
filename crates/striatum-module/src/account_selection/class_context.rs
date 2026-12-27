@@ -91,7 +91,7 @@ pub(crate) struct ClassContext {
     pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
     pub(super) continuation_credential: Option<String>,
     pub(super) selection_nonpayable: bool,
-    pub(super) nonpayable_routes: Option<std::sync::Arc<std::collections::HashSet<CapacityId>>>,
+    pub(super) nonpayable_routes: Option<std::sync::Arc<striatum_core::RouteSet>>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
         std::sync::Weak<std::sync::Mutex<crate::broca_credentials::BrocaCredentials>>,
