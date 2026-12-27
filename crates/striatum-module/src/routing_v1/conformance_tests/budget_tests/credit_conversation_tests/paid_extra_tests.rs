@@ -408,6 +408,47 @@ async fn an_approved_extra_does_not_admit_work_that_the_plan_covers() {
     assert_eq!(asked(&owner).len(), 3);
 }
 
+/// A strict question is compared before it is repeated. The card is about credit,
+/// so nobody asks about it again once the plan pays, and it stays as it is:
+/// routing neither withdraws it nor gives anything back.
+#[tokio::test]
+async fn a_strict_card_about_an_extra_ends_when_the_plan_is_reset() {
+    for caller_bearing in [false, true] {
+        let (subject, _) = setup(false, false).await;
+        let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
+        // The stand-in has no second answer, so a second call would fail.
+        let (runner, owner) = strict_pair(&subject, vec![card]).await;
+        plans(100.0, 100.0);
+        let id = "fixture-strict-card";
+        let params = in_form(caller_bearing, request(id));
+        let (ty, paused) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{paused}");
+        assert_eq!(paused["detail"]["card_id"], "fixture-card", "{paused}");
+        assert_eq!(asked(&owner)[0]["params"]["strict_placement"], true);
+
+        plans(10.0, 100.0);
+        let (ty, stopped) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{stopped}");
+        assert_eq!(stopped["code"], "account_unservable", "{stopped}");
+        let reason = json!({"reason":"spending_placement_changed"});
+        assert_eq!(stopped["detail"], reason, "{stopped}");
+        no_admission(&subject, id);
+        for _ in 0..2 {
+            let (ty, ended) = runner
+                .call("route.account_release", &json!({"admission_id":id}))
+                .await;
+            assert_eq!(ty, FrameType::Response, "{ended}");
+        }
+
+        let fresh = in_form(caller_bearing, request("fixture-after-the-reset"));
+        let plan = granted(&runner, &fresh).await;
+        assert_eq!(plan["account"]["account_id"], CREDIT_ACCOUNT, "{plan}");
+        assert!(!is_marked(&plan), "{plan}");
+        assert!(plan.get("budget_hold").is_none(), "{plan}");
+        assert_eq!(asked(&owner).len(), 1);
+    }
+}
+
 /// The request that moves [`RUN`] away from the login of `from`, which it was
 /// given under `decision`.
 pub(super) fn moves_on(from: &Value) -> Value {

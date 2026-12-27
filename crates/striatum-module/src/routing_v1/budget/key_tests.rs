@@ -368,11 +368,12 @@ fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
 /// The same for an open card. The questions are alike in everything that the
 /// contract compares.
 #[test]
-fn an_open_card_doesnt_cover_a_plans_extra_that_it_didnt_name() {
+fn an_open_card_covers_no_other_source_of_payment() {
     for (asked, now, covered) in [
         ("unknown", "unknown", true),
         ("unknown", "oauth", false),
         ("oauth", "oauth", true),
+        ("oauth", "unknown", false),
     ] {
         let mut request = VerdictRequest::new("run", Kind::Model, estimate::UNPRICED_MINIMUM_NANOS)
             .with_strict_placement();

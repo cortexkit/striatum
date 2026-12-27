@@ -400,10 +400,10 @@ impl Proposal {
         request.credential_id = Some(self.credential_id.clone());
         request.agent_id = agent_id.map(str::to_owned);
         request.project_id = project_id.map(str::to_owned);
-        // The contract's terms don't say what pays, so an equal amount alone
-        // would let an approval cover a charge that nobody was asked about.
-        let newly_paid = self.paid_extra && !card.proposal.paid_extra;
-        Ok(!newly_paid
+        // The contract's terms don't say what pays. An approval of a plan's extra
+        // is none for a key or for the plan itself, and the other way round, also
+        // where the amount is the same or lower.
+        Ok(self.paid_extra == card.proposal.paid_extra
             && transport::as_sent(&request, nanos.is_none() && !named_minimum)
                 .strict_placement_is_covered_by(Some(&transport::as_sent(
                     &card.request,
