@@ -487,7 +487,7 @@ impl ChoiceRequest<'_, '_> {
         inputs: &mut SelectionInputs,
         mut trial: Run<'a, 'view>,
         baseline: &'a Result<run::Compared, Refusal>,
-        automatic_limits: Option<&'a std::sync::Arc<HashSet<CapacityId>>>,
+        automatic_limits: Option<&'a std::sync::Arc<RouteSet>>,
     ) -> (Run<'a, 'view>, Result<run::Compared, Refusal>) {
         if trial.providers.unrestricted() {
             return (trial, self.compare(inputs, trial).await);
@@ -539,7 +539,7 @@ impl ChoiceRequest<'_, '_> {
 fn automatic_payment_limits(
     inputs: &SelectionInputs,
     config: &crate::config_overrides::LiveConfig,
-) -> std::sync::Arc<HashSet<CapacityId>> {
+) -> std::sync::Arc<RouteSet> {
     let policy = &inputs.consumer_policy;
     let ladder: Vec<_> = policy
         .ladder
@@ -549,25 +549,31 @@ fn automatic_payment_limits(
         .filter(|_| policy.operator_ladder())
         .filter_map(|entry| select_policy::LadderEntry::resolve(entry, &inputs.facts, true, false))
         .collect();
-    std::sync::Arc::new(
-        inputs
-            .facts
-            .iter()
-            .filter_map(|fact| {
-                let route = fact.route_id();
-                let named = ladder.iter().any(|entry| entry.target.names_route(route));
-                // Payment authorized by a different route does not authorize this
-                // route's metered credential when the person only allows it named.
-                (!config.route_allowed_with_default(
-                    &inputs.request.consumer,
-                    &route.legacy_route_key(),
-                    named,
-                    RouteCost::PayPerUse,
-                ))
-                .then(|| route.capacity().to_owned_id())
-            })
-            .collect(),
-    )
+    // Naming permission belongs to a catalog row. Only restrict the shared
+    // account lookup when every row on that capacity has the same limit.
+    let mut limits = RouteSet::default();
+    let mut payable = RouteSet::default();
+    for fact in inputs.facts.iter() {
+        let route = fact.route_id();
+        let named = ladder.iter().any(|entry| entry.target.names_route(route));
+        if config.route_allowed_with_default(
+            &inputs.request.consumer,
+            &route.legacy_route_key(),
+            named,
+            RouteCost::PayPerUse,
+        ) {
+            payable.insert_capacity(*route.capacity());
+        } else {
+            limits.insert_exact(route);
+        }
+    }
+    for fact in inputs.facts.iter() {
+        let capacity = *fact.route_id().capacity();
+        if !payable.contains_capacity(capacity) {
+            limits.insert_capacity(capacity);
+        }
+    }
+    std::sync::Arc::new(limits)
 }
 
 fn can_compare(refusal: &Refusal) -> bool {

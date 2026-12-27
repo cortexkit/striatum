@@ -1,5 +1,4 @@
 use super::*;
-use striatum_core::model_identity::CapacityLookup;
 
 impl ClassContext {
     pub(crate) fn for_project_comparison(&self) -> Self {
@@ -17,7 +16,7 @@ impl ClassContext {
 
     pub(crate) fn limit_selection_payments(
         &mut self,
-        routes: &std::sync::Arc<std::collections::HashSet<CapacityId>>,
+        routes: &std::sync::Arc<striatum_core::RouteSet>,
     ) {
         if self.nonpayable_routes.is_none() && !routes.is_empty() {
             self.nonpayable_routes = Some(routes.clone());
@@ -28,7 +27,7 @@ impl ClassContext {
     pub(super) fn selection_limits_payment(&self, provider: &str, model: &str) -> bool {
         self.selection_nonpayable
             || self.nonpayable_routes.as_ref().is_some_and(|routes| {
-                routes.contains(&CapacityId::from_parts(provider, model) as &dyn CapacityLookup)
+                routes.contains_capacity(CapacityId::from_parts(provider, model))
             })
     }
 
@@ -53,7 +52,11 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         credential: &str,
     ) -> bool {
-        !self.selection_limits_payment(&fact.provider_id, &fact.model_id)
+        !(self.selection_nonpayable
+            || self
+                .nonpayable_routes
+                .as_ref()
+                .is_some_and(|routes| routes.contains_exact(fact.route_id())))
             || self
                 .nonpayable_class(fact, false)
                 .rows

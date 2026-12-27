@@ -1,5 +1,4 @@
 use super::*;
-use striatum_core::model_identity::CapacityLookup;
 
 /// A comparison runs the real request and stops at the choice, unlike a
 /// what-if query which can substitute a demand or an account snapshot.
@@ -15,7 +14,7 @@ pub(super) struct Run<'a, 'view> {
     pub(super) providers: project::Providers<'a>,
     pub(super) purpose: Purpose<'a, 'view>,
     pub(super) nonpayable: bool,
-    pub(super) nonpayable_routes: Option<&'a std::sync::Arc<HashSet<CapacityId>>>,
+    pub(super) nonpayable_routes: Option<&'a std::sync::Arc<RouteSet>>,
     pub(super) pins: Pins,
     pub(super) named_payment: Option<(&'a RouteId, Basis)>,
     account_snapshot: Option<&'a std::sync::Arc<crate::account_state::AccountState>>,
@@ -119,7 +118,7 @@ impl Run<'_, '_> {
         self.nonpayable
             || self
                 .nonpayable_routes
-                .is_some_and(|routes| routes.contains(route.capacity() as &dyn CapacityLookup))
+                .is_some_and(|routes| routes.contains_exact(route))
     }
 
     pub(super) fn constrain(self, classes: &mut account_selection::ClassContext) {

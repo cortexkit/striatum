@@ -234,12 +234,60 @@ async fn project_payment_allows_a_personal_paid_ladder_but_not_an_unlisted_paid_
 }
 
 #[tokio::test]
+async fn project_payment_an_excluded_sibling_does_not_veto_the_allowed_base() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = two_providers(false);
+    let mut key = classes::account_fact(KEY);
+    key.auth_methods = Some(vec!["apikey".into()]);
+    let mut sibling = key.clone();
+    sibling.variant = Some("high".into());
+    harness.install_facts(&[classes::account_fact(PLAN), key, sibling]);
+    harness.edit_config(|config| {
+        config["providers"][KEY]["pin_only"] = json!(false);
+        config["models"]["example-metered/model/high"] = json!({"pin_only":true});
+    });
+    let daemon = harness.project_daemon().await;
+    daemon.set(ID, json!({"delegated_providers":[KEY]}));
+    let ordinary = harness.bind(reserved(classes::OWNER), None).await;
+    let narrowed = harness.bind(reserved(classes::OWNER), Some(ID)).await;
+    let mut request = demand();
+    request["prefer"] = json!([KEY_PIN]);
+    let baseline = result(ordinary.call("route.select", &request).await);
+    assert_eq!(baseline["route"]["provider"], KEY);
+    let selected = result(narrowed.call("route.select", &request).await);
+    assert_eq!(selected["route"], baseline["route"]);
+    assert!(!limit_bit(&harness, &selected));
+}
+
+#[tokio::test]
 async fn project_payment_paid_baseline_cannot_authorize_a_winners_pin_only_key() {
+    check_covered_base(false).await;
+}
+
+#[tokio::test]
+async fn project_payment_a_paid_sibling_cannot_authorize_the_covered_base() {
+    check_covered_base(true).await;
+}
+
+async fn check_covered_base(with_paid_sibling: bool) {
     use cortexkit_claustrum_client::ScopedCredentialListing;
+    use striatum_core::route_state_store::{FactSource, RouteStateStore};
 
     let _clock = crate::InjectedClock::set(classes::NOW);
     let harness = two_providers(false);
+    if with_paid_sibling {
+        let mut sibling = classes::account_fact(PLAN);
+        sibling.variant = Some("high".into());
+        sibling.scores.elo = 1.0;
+        harness
+            .store()
+            .upsert_fact(&sibling, FactSource::Override)
+            .unwrap();
+    }
     harness.edit_config(|config| {
+        if with_paid_sibling {
+            config["models"]["synthetic/model/high"] = json!({"pin_only":false});
+        }
         // The plan is automatic, but its uncovered API key needs a pin.
         config["providers"][PLAN]
             .as_object_mut()

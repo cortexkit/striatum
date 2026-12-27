@@ -595,6 +595,7 @@ pub(super) fn prepare(
             windows: Default::default(),
         };
         let used_up_keys = std::cell::OnceCell::new();
+        let covered_only = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)
                 || (run.blocks_payment(fact.route_id())
@@ -602,6 +603,22 @@ pub(super) fn prepare(
             {
                 continue;
             }
+            // A sibling may use a paid key. Do not reuse the paid-key result
+            // for a variant that must wait for a place on the plan instead.
+            let classes = if run.nonpayable_routes.is_some_and(|limits| {
+                let route = fact.route_id();
+                limits.contains_exact(route) && !limits.contains_capacity(*route.capacity())
+            }) {
+                covered_only
+                    .get_or_init(|| {
+                        let mut view = classes.clone();
+                        view.select_without_payment();
+                        Box::new(view)
+                    })
+                    .as_ref()
+            } else {
+                classes
+            };
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
             let withheld = walls.purchased_credit.withholds(fact).then(|| {
                 let class = classes.class(fact, priced_per_token);
