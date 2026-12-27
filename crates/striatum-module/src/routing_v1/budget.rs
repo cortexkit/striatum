@@ -34,6 +34,7 @@ use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
+use crate::causes;
 use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
 use crate::request_settings::RequestSettings;
 use crate::route_binding::AttributedAgent;
@@ -431,40 +432,20 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     })
 }
 
-fn spending_causes(detail: &SpendLimitReached) -> cortexkit_causes::Causes {
-    use cortexkit_causes::{Cause, Group, Value as Fact, MAX_SAFE_INTEGER};
-    use cortexkit_role_budget::RefuseReason;
-    let cause = match &detail.limit.reason {
-        _ if detail.card_id.is_some() => Cause::new("spending_approval_pending", Group::WAIT),
-        Some(RefuseReason::TotalsUnsynced) => {
-            Cause::new("spending_totals_unavailable", Group::CONNECTION)
-        }
-        None | Some(RefuseReason::LimitReached) => {
-            let cause = Cause::new("spending_limit", Group::LIMIT);
-            // This is the period boundary, not a promise to resume. A hold
-            // might end sooner, or a replay might outlive the period.
-            let until = detail.limit.resets_at_ms;
-            if until > crate::now_ms() && until <= MAX_SAFE_INTEGER {
-                cause.with_value("until", Fact::time(until))
-            } else {
-                cause
-            }
-        }
-        Some(_) => Cause::new("spending_check_refused", Group::OTHER),
-    };
-    // The spending decision is known, not a lost reply. Only the runner can
-    // say whether the whole turn started, so leave `started` to its entry.
-    cause.into()
-}
-
-fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> SpendLimitReached {
+fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> Value {
     // Older runners discard the whole detail if either object contains a field
     // they don't recognize. A runner may know one extension but not the other.
     if !caller.reads_open_spend_limit {
         detail.limit.held_nanos = None;
     }
-    detail.causes = caller.reads_causes.then(|| json!(spending_causes(&detail)));
-    detail
+    detail.causes = None;
+    let causes = if caller.reads_causes {
+        causes::merge(causes::spending::for_limit(&detail), None)
+    } else {
+        None
+    };
+    causes::attach_to_detail(Some(json!(detail)), causes.as_ref())
+        .expect("spending detail is always present")
 }
 
 fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
@@ -481,7 +462,7 @@ pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
     if answer["kind"] == "hold" && answer["routing_code"] == CODE {
         if let Ok(limit) = <SpendLimitReached as serde::Deserialize>::deserialize(&answer["detail"])
         {
-            answer["detail"] = json!(for_reader(limit, caller));
+            answer["detail"] = for_reader(limit, caller);
         }
     }
 }

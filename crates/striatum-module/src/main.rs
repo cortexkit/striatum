@@ -30,6 +30,7 @@ mod baseline_tests;
 mod broca_credentials;
 mod catalog_targets;
 mod catalog_trust;
+mod causes;
 mod clock_watch;
 mod concurrency_caps;
 mod config_overrides;
@@ -255,15 +256,24 @@ fn storage_descriptor(
 
 fn main() -> std::process::ExitCode {
     // `ck` decides whether `ck striatum ...` is a command domain by running
-    // `ck-striatum --ck-domain` once: one headline line and exit 0. Answer
-    // before logging, settings or a daemon connection, which the probe has
-    // none of.
+    // `ck-striatum --ck-domain` once: one headline line and exit 0. The
+    // domain and cause-list probes need no logging, settings or connection.
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--ck-domain") => {
             println!("AI Model Routing: lift a block on a key or a model and preview model picks");
             return std::process::ExitCode::SUCCESS;
         }
+        Some("--causes") => match causes::published_json() {
+            Ok(list) => {
+                print!("{list}");
+                return std::process::ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        },
         Some("doctor") => return doctor::run(&args.collect::<Vec<_>>()),
         _ => {}
     }

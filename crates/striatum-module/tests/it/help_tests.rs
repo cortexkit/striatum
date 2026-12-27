@@ -235,3 +235,46 @@ fn ck_domain_probe_prints_one_headline_offline() {
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("AI Model Routing"), "{text}");
 }
+
+#[test]
+fn causes_probe_prints_canonical_definitions_offline() {
+    let binary =
+        cortexkit_test_support::stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
+    let home = cortexkit_test_support::ScratchDir::new("causes-probe");
+    let config = home.join("config/cortexkit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("striatum.jsonc"), "{ invalid").unwrap();
+
+    let run = |missing_home: bool| {
+        let mut command = cortexkit_test_support::fenced_command(&binary, &home);
+        command
+            .current_dir(home.path())
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("APPDATA", home.join("config"))
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path());
+        if missing_home {
+            for name in ["XDG_CONFIG_HOME", "APPDATA", "HOME", "USERPROFILE"] {
+                command.env_remove(name);
+            }
+        }
+        let output = command.arg("--causes").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        output.stdout
+    };
+
+    let bytes = run(true);
+    assert_eq!(bytes, run(false));
+    let list = cortexkit_causes::CauseList::parse(&bytes).unwrap();
+    assert_eq!(list.owner, "striatum");
+    assert_eq!(bytes, list.to_json().as_bytes());
+
+    let trial = cortexkit_causes::CauseList::parse(include_bytes!(
+        "../../src/routing_v1/budget/spending-causes.json"
+    ))
+    .unwrap();
+    for definition in trial.causes {
+        assert!(list.causes.contains(&definition), "{definition:?}");
+    }
+}

@@ -1,0 +1,51 @@
+use cortexkit_causes::{Cause, StaticCauseDefinition, StaticValueSpec, ValueType};
+use cortexkit_role_budget::{RefuseReason, SpendLimitReached};
+
+use super::{exact_time, local_cause};
+
+const UNTIL: StaticValueSpec = StaticValueSpec::new("until", ValueType::Time).optional();
+
+const APPROVAL_PENDING: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_approval_pending",
+    "wait",
+    "A spending limit stopped this request and a decision is pending. Review the existing approval request.",
+);
+const CHECK_REFUSED: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_check_refused",
+    "other",
+    "The spending check refused the request for a reason this version cannot identify. Check the spending settings.",
+);
+const LIMIT: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_limit",
+    "limit",
+    "A spending limit prevents this request. The next period begins at the stated time, but money on hold may become available sooner.",
+)
+.with_values(&[UNTIL]);
+const TOTALS_UNAVAILABLE: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_totals_unavailable",
+    "connection",
+    "Spending on other computers could not be checked. This does not mean the spending limit has been reached.",
+);
+
+pub(super) const DEFINITIONS: &[StaticCauseDefinition] =
+    &[APPROVAL_PENDING, CHECK_REFUSED, LIMIT, TOTALS_UNAVAILABLE];
+
+pub(crate) fn for_limit(detail: &SpendLimitReached) -> Option<Cause> {
+    if detail.card_id.is_some() {
+        return local_cause(&APPROVAL_PENDING, []);
+    }
+    match &detail.limit.reason {
+        Some(RefuseReason::TotalsUnsynced) => local_cause(&TOTALS_UNAVAILABLE, []),
+        None | Some(RefuseReason::LimitReached) => {
+            // This is the period boundary, not a promise to resume. A hold
+            // might end sooner, or a replay might outlive the period.
+            let until = detail.limit.resets_at_ms;
+            let value = (until > crate::now_ms())
+                .then(|| exact_time(until))
+                .flatten()
+                .map(|value| (UNTIL.name, value));
+            local_cause(&LIMIT, value)
+        }
+        Some(_) => local_cause(&CHECK_REFUSED, []),
+    }
+}
