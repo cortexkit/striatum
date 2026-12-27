@@ -84,6 +84,19 @@ impl FenceRecheck {
         }
     }
 
+    pub fn is_base_cooldown(&self, provider: &str, model: &str) -> bool {
+        self.kind == "route"
+            && matches!(
+                serde_json::from_str::<(Option<f64>, Option<f64>, Option<i64>)>(&self.evidence),
+                Ok((Some(_), None, _))
+            )
+            && crate::route_identity::RouteIdentity::decode(&self.origin_key).is_ok_and(|id| {
+                id.typed().is_some_and(|typed| {
+                    typed == striatum_core::RouteId::from_parts(provider, model, None)
+                })
+            })
+    }
+
     fn route_quota_deadline(&self) -> Option<f64> {
         // A route's consolidated evidence records [cooldown, quota, stamp].
         // The lifetime class is deliberately non-quota without an account,

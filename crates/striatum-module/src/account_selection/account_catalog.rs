@@ -81,8 +81,17 @@ impl AccountCatalog {
     /// The first row for this provider and model, as
     /// `facts.iter().find(..)` would return it.
     pub(super) fn fact(&self, provider: &str, model: &str) -> Option<&ModelFact> {
-        let position = *self.by_model.get(provider)?.get(model)?;
-        self.facts.get(position)
+        let position = self.by_model.get(provider)?.get(model)?;
+        self.facts.get(position.first)
+    }
+
+    /// A direct chat can test the base model's cooldown only when the catalog
+    /// has exactly that route, not a choice between different variants.
+    pub(super) fn only_base(&self, provider: &str, model: &str) -> bool {
+        self.by_model
+            .get(provider)
+            .and_then(|rows| rows.get(model))
+            .is_some_and(|entry| entry.only_base)
     }
 
     /// The providers with rows here, own or borrowed.
