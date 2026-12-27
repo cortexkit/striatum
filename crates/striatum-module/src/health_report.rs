@@ -49,9 +49,27 @@ impl Health {
     }
 
     pub(crate) fn add(&mut self, concern: Concern) {
-        self.notes.push(concern.note);
-        self.concerns
-            .push((concern.area, concern.summary, concern.cause));
+        self.add_with_additional_causes(concern, []);
+    }
+
+    pub(crate) fn add_with_additional_causes(
+        &mut self,
+        concern: Concern,
+        additional: impl IntoIterator<Item = Option<Cause>>,
+    ) {
+        let Concern {
+            area,
+            note,
+            summary,
+            cause,
+        } = concern;
+        self.notes.push(note);
+        // All causes of one concern share its priority without repeating its note.
+        self.concerns.extend(
+            std::iter::once(cause)
+                .chain(additional)
+                .map(|cause| (area, summary, cause)),
+        );
     }
 
     pub(crate) fn report(mut self, metrics: Value) -> HealthAnswer {

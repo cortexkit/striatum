@@ -20,7 +20,7 @@ pub(crate) const PROVIDER_VERIFICATION: Definition = Definition::new(
 pub(crate) const QUOTA_EXHAUSTED: Definition = Definition::new(
     "quota_exhausted",
     "limit",
-    "No eligible account has allowance left. Wait for a reset or choose another service.",
+    "An account has reached its usage limit. Wait for a reset or choose another service.",
 )
 .with_values(&[PROVIDER, WHEN]);
 pub(crate) const QUOTA_RESERVED: Definition = Definition::new(
@@ -58,7 +58,7 @@ pub(crate) const REQUIRED_FEATURE: Definition = Definition::new(
 pub(crate) const PROMPT_TOO_LARGE: Definition = Definition::new(
     "prompt_too_large",
     "limit",
-    "The input does not fit an available model. Reduce it or choose a model with more room.",
+    "The available models do not have enough room for this request.",
 );
 pub(crate) const NO_SUITABLE_MODEL: Definition = Definition::new(
     "no_suitable_model",
@@ -91,7 +91,7 @@ pub(crate) const EFFORT_UNAVAILABLE: Definition = Definition::new(
 pub(crate) const MODEL_CHOICE_INVALID: Definition = Definition::new(
     "model_choice_invalid",
     "settings",
-    "The saved model choice cannot be used. Review the selection rule.",
+    "The requested model choice is invalid or unavailable. Check the model or the named choice.",
 )
 .with_values(&[StaticValueSpec::choice("field", &["pin", "pin_slot"]).optional()]);
 pub(crate) const MODEL_PAUSED: Definition = Definition::new(

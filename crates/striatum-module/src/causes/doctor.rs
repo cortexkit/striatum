@@ -5,7 +5,7 @@ use cortexkit_causes::{StaticCauseDefinition as Definition, StaticValueSpec};
 pub(crate) const SETTINGS_UNREADABLE: Definition = Definition::new(
     "settings_unreadable",
     "disk",
-    "The settings file could not be read. Check access to the file.",
+    "The settings file could not be read. Check its location and whether it can be opened.",
 );
 pub(crate) const SETTINGS_CHECK_FAILED: Definition = Definition::new(
     "settings_check_failed",

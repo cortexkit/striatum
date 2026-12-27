@@ -8,7 +8,7 @@ const UNTIL: StaticValueSpec = StaticValueSpec::new("until", ValueType::Time).op
 const APPROVAL_PENDING: StaticCauseDefinition = StaticCauseDefinition::new(
     "spending_approval_pending",
     "wait",
-    "A spending limit stopped this request and a decision is pending. Review the existing approval request.",
+    "This request needed permission to spend more. Check its status in Approvals.",
 );
 const CHECK_REFUSED: StaticCauseDefinition = StaticCauseDefinition::new(
     "spending_check_refused",
@@ -18,7 +18,7 @@ const CHECK_REFUSED: StaticCauseDefinition = StaticCauseDefinition::new(
 const LIMIT: StaticCauseDefinition = StaticCauseDefinition::new(
     "spending_limit",
     "limit",
-    "A spending limit prevents this request. The next period begins at the stated time, but money on hold may become available sooner.",
+    "A spending limit stopped this request. Money on hold may become available before the next period.",
 )
 .with_values(&[UNTIL]);
 const TOTALS_UNAVAILABLE: StaticCauseDefinition = StaticCauseDefinition::new(

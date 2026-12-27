@@ -93,7 +93,7 @@ pub(crate) const ADMISSION_CONFLICT: Definition = Definition::new(
     "The caller reused an account request identifier for different work.",
 );
 const ACCOUNT_CHOICE_CHANGED: Definition = Definition::new(
-    "account_choice_changed", "wait", "The conversation's account changed while the caller was asking. The caller needs a fresh choice.",
+    "account_choice_changed", "wait", "The account choice for this chat is no longer valid. The caller needs a fresh choice.",
 );
 
 pub(crate) fn unservable(reason: &AccountUnservableReason) -> Option<Cause> {

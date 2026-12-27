@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use cortexkit_causes::Cause;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 #[cfg(test)]
 use striatum_core::make_route_key;
@@ -417,6 +418,7 @@ pub struct CredentialData {
     pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
     model_list_granted: bool,
+    grants_unreadable: bool,
     gateway_grant_warned: bool,
     /// The groups of keys that routing may not list. A person can take such a
     /// permission back; the vault then only leaves the keys out.
@@ -504,11 +506,7 @@ pub(crate) struct ServingMethod {
 
 const NOT_LISTED: &str = "credential listing unavailable";
 
-fn unknown_reach(
-    reason: &str,
-    summary: &'static str,
-    cause: &cortexkit_causes::StaticCauseDefinition,
-) -> Concern {
+fn unknown_reach(reason: &str, summary: &'static str, cause: Option<Cause>) -> Concern {
     // Answers in the older request format say from this listing whether the
     // Broca runner can be reached, so the note names that runner.
     let runner = crate::legacy_wire::BROCA;
@@ -516,7 +514,7 @@ fn unknown_reach(
         area: Area::Logins,
         note: format!("{runner} reachability unknown: {reason}"),
         summary,
-        cause: causes::local_cause(cause, []),
+        cause,
     }
 }
 
@@ -527,7 +525,7 @@ pub(crate) fn lost_health() -> (Health, serde_json::Value) {
     health.add(unknown_reach(
         NOT_LISTED,
         "After an internal error, AI Model Routing can't read the list of your logins, so new requests can fail; to repair this, run `ck module restart striatum`.",
-        &causes::health::LOGIN_CHECK_FAILED,
+        causes::local_cause(&causes::health::LOGIN_CHECK_FAILED, []),
     ));
     (health, CredentialData::default().health_metrics())
 }
@@ -1316,12 +1314,19 @@ impl CredentialData {
             .collect()
     }
 
-    pub(crate) fn can_confirm_missing_login(&self, now_ms: u64) -> bool {
+    fn login_listing_is_current_and_readable(&self, now_ms: u64) -> bool {
         self.listing_is_fresh(now_ms)
             && self.last_error.is_none()
             && !self.listing_incomplete
             && self.unreadable == 0
-            && self.withheld_chat_groups().is_empty()
+            && !self.grants_unreadable
+    }
+
+    pub(crate) fn can_confirm_missing_login(&self, now_ms: u64) -> bool {
+        // Older vaults never name grants. Keep using their readable lists,
+        // but named grants must allow listing both provider and gateway keys.
+        self.login_listing_is_current_and_readable(now_ms)
+            && (self.model_list_granted || !self.permissions_named)
     }
 
     pub(crate) fn confirmed_empty_model_listing(&self, now_ms: u64) -> bool {
@@ -1373,14 +1378,15 @@ impl CredentialData {
             self.gateway_grant_warned = true;
         }
         self.media_list_granted = may_list(listing, MEDIA_KEYS);
-        self.model_list_granted = listing.undecodable_grants.is_empty()
+        self.grants_unreadable = !listing.undecodable_grants.is_empty();
+        self.model_list_granted = !self.grants_unreadable
             && may_list(listing, MODEL_KEYS)
             && may_list(listing, GATEWAY_KEYS);
         self.permissions_named |= !listing.grant_tuples.is_empty();
         // A list that never named a permission says nothing about them, and nor
         // does one with a permission that couldn't be read.
         self.withheld_groups.clear();
-        if self.permissions_named && listing.undecodable_grants.is_empty() {
+        if self.permissions_named && !self.grants_unreadable {
             self.withheld_groups.extend(
                 KEY_GROUPS
                     .into_iter()
@@ -1920,39 +1926,51 @@ impl CredentialData {
     }
 
     /// Why the listing doesn't tell which providers have a login.
-    fn fallback_reason(&self, now_ms: u64) -> Option<Concern> {
+    fn fallback_reason(&self, now_ms: u64) -> Option<(Concern, Vec<Option<Cause>>)> {
+        let mut additional_causes = Vec::new();
         let (reason, summary, cause) = if self.reached_at_ms.is_none() {
             (
                 NOT_LISTED,
                 "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.",
-                &common::LOGINS_LOADING,
+                causes::local_cause(&common::LOGINS_LOADING, []),
             )
         } else if !self.listing_is_fresh(now_ms) {
+            // Health flags the delay before routing stops using the old list.
+            let definition = if self.listing_serves_selection(now_ms) {
+                &causes::health::LOGINS_REFRESH_DELAYED
+            } else {
+                &common::LOGINS_STALE
+            };
             (
                 "credential listing stale (over 15 minutes)",
                 "AI Model Routing has had no answer from the Credential Vault about your logins for over 15 minutes; it uses the last list for up to a day and keeps asking by itself.",
-                // This concern starts earlier than the cutoff for new work.
-                if self.listing_serves_selection(now_ms) {
-                    &causes::health::LOGINS_REFRESH_DELAYED
-                } else {
-                    &common::LOGINS_STALE
-                },
+                causes::local_cause(definition, []),
             )
         } else if self.providers.is_empty() {
+            let cause = if self.unreadable > 0 {
+                causes::local_cause(&causes::health::LOGINS_UNREADABLE, [])
+            } else if self.can_confirm_missing_login(now_ms) {
+                causes::local_cause(&common::LOGINS_MISSING, [])
+            } else if self.login_listing_is_current_and_readable(now_ms) {
+                let mut withheld = self
+                    .withheld_chat_groups()
+                    .into_iter()
+                    .map(common::keys_withheld);
+                let first = withheld.next().flatten();
+                additional_causes.extend(withheld);
+                first
+            } else {
+                None
+            };
             (
                 "no credentials map to catalog providers",
                 "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
-                // An unreadable row might be the only usable sign-in.
-                if self.unreadable > 0 {
-                    &causes::health::LOGINS_UNREADABLE
-                } else {
-                    &common::LOGINS_MISSING
-                },
+                cause,
             )
         } else {
             return None;
         };
-        Some(unknown_reach(reason, summary, cause))
+        Some((unknown_reach(reason, summary, cause), additional_causes))
     }
 
     pub(crate) fn health(&self, now_ms: u64) -> (Health, serde_json::Value) {
@@ -1963,8 +1981,8 @@ impl CredentialData {
         // map to no catalog provider still degrade health below.
         if self.listing_is_fresh(now_ms) && self.listed.is_empty() && self.unreadable == 0 {
             health.note("no model sign-ins in the vault yet");
-        } else if let Some(concern) = self.fallback_reason(now_ms) {
-            health.add(concern);
+        } else if let Some((concern, additional_causes)) = self.fallback_reason(now_ms) {
+            health.add_with_additional_causes(concern, additional_causes);
         } else if self.unreadable > 0 {
             health.add(Concern {
                 area: Area::Logins,
@@ -2034,7 +2052,7 @@ impl CredentialData {
             })
             .map(|fact| make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref()))
             .collect();
-        (routes, fallback.map(|concern| concern.note))
+        (routes, fallback.map(|(concern, _)| concern.note))
     }
 }
 

@@ -208,8 +208,9 @@ async fn held_amount_and_spending_cause_follow_independent_readers_even_on_repla
     }
     assert_eq!(owner.calls.lock().unwrap().len(), readers.len() + 2);
 
-    // AI Model Routing 0.1.1 reads the normalized question and returns the stored
-    // answer verbatim after an undo. It cannot filter fields for a runner.
+    // The 0.1.1 replay path checks the saved question and returns the saved
+    // answer without projecting it for the reader. Check these stored shapes
+    // with the shared routing decoder, not a running 0.1.1 module.
     let principal = format!("reserved:{}", fixture::RUNNER_ONE);
     let stored = harness
         .store()
@@ -225,6 +226,111 @@ async fn held_amount_and_spending_cause_follow_independent_readers_even_on_repla
         json!({"kind":"hold","routing_code":"spend_limit_reached",
         "detail":expected(false, false),"until_ms":EXPIRES})
     );
+}
+
+#[tokio::test]
+async fn replaying_a_malformed_spending_hold_only_hides_unnegotiated_fields() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    let (subject, old) = setup(true, false).await;
+    let harness = subject.harness();
+    let amount = "open-spend-limit/v1";
+    let causes = "causes/v1";
+    let both = bind_reader(&harness, fixture::RUNNER_ONE, &[amount, causes]).await;
+    let cause_only = bind_reader(&harness, fixture::RUNNER_ONE, &[causes]).await;
+    let amount_only = bind_reader(&harness, fixture::RUNNER_ONE, &[amount]).await;
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let (_, params) = start_continuation(&old, "fixture-malformed-hold").await;
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    let mut total = limit();
+    total["reason"] = json!(17);
+    total["future_limit"] = json!("opaque limit metadata");
+    let opaque = json!({"causes": ["opaque nested value"], "held_nanos": 11});
+    let existing_cause = json!([{"code":"spending_approval_pending","group":"wait"}]);
+    for (id, legacy_detail, saved_causes, saved_amount) in [
+        (
+            "fixture-malformed-limit",
+            json!({"limit":total,"opaque":opaque}),
+            Some(existing_cause.clone()),
+            Some(600_000),
+        ),
+        (
+            "fixture-missing-limit",
+            json!({"card_id":"fixture-card","opaque":opaque}),
+            Some(existing_cause),
+            None,
+        ),
+        (
+            "fixture-scalar-limit",
+            json!({"limit":"opaque limit"}),
+            None,
+            None,
+        ),
+        ("fixture-scalar-detail", json!("opaque detail"), None, None),
+    ] {
+        let hold = |show_amount, show_causes| {
+            let mut detail = legacy_detail.clone();
+            if let Some(held) = saved_amount.filter(|_| show_amount) {
+                detail["limit"]["held_nanos"] = json!(held);
+            }
+            if let Some(causes) = saved_causes.as_ref().filter(|_| show_causes) {
+                detail["causes"] = causes.clone();
+            }
+            json!({"kind":"hold","routing_code":"spend_limit_reached",
+                "detail":detail,"until_ms":EXPIRES})
+        };
+        let saved = hold(true, true);
+        serde_json::from_value::<ContinueAnswer>(saved.clone()).unwrap();
+        assert!(serde_json::from_value::<SpendLimitReached>(saved["detail"].clone()).is_err());
+
+        let mut params = params.clone();
+        params["selection_id"] = json!(id);
+        let question: ContinueRequest = serde_json::from_value(params.clone()).unwrap();
+        let row = striatum_store::V1Recorded {
+            body_json: serde_json::to_string(&question).unwrap(),
+            answer_json: serde_json::to_string(&saved).unwrap(),
+        };
+        crate::account_writer::execute(
+            harness.store(),
+            striatum_store::AccountCommandKind::Repair,
+            {
+                let row = row.clone();
+                let principal = principal.clone();
+                move |tx| {
+                    tx.record_continuation(
+                        &principal,
+                        id,
+                        &row,
+                        &question.run_id,
+                        &question.admission_id,
+                        &question.previous_decision_id,
+                        None,
+                    )
+                }
+            },
+        )
+        .unwrap();
+
+        for (route, amount, causes) in [
+            (&old, false, false),
+            (&cause_only, false, true),
+            (&amount_only, true, false),
+            (&both, true, true),
+        ] {
+            assert_eq!(
+                route.call("route.account_for", &params).await,
+                (FrameType::Response, json!({"result":hold(amount, causes)})),
+                "{id}, amount={amount}, causes={causes}"
+            );
+        }
+        assert_eq!(
+            harness
+                .store()
+                .account_read(|tx| tx.continuation(&principal, id))
+                .unwrap(),
+            Some(row),
+        );
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
