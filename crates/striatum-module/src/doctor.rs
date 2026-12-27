@@ -5,16 +5,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cortexkit_causes::{Cause, Causes, StaticCauseDefinition as Definition, Value};
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::store::{NotRead, Store, READ_PRAGMAS};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
+use striatum_core::StoreErrorKind;
 use striatum_store::{
     has_stray_journal, history_leftovers, probe_database, probe_pair, store_is_refused,
-    DatabaseKind, PairProbe,
+    DatabaseKind, DatabaseProbe, PairProbe,
 };
 
+use crate::causes::{doctor as explanation, local_cause, merge};
 use crate::config_overrides::{load_offline_config, OfflineConfigError};
 use crate::DEFAULT_MODULE_ID;
 
@@ -45,8 +48,8 @@ fn home(variable: &str) -> Result<PathBuf, CheckError> {
 fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding>, CheckError> {
     let mut findings = Vec::new();
     let config = config_home.join("cortexkit/striatum.jsonc");
-    if let Some(code) = settings_error(config_home, &config) {
-        findings.push(finding(
+    if let Some((code, definition)) = settings_error(config_home, &config) {
+        findings.push(with_explanations(finding(
             "settings.invalid",
             Severity::Error,
             "AI Model Routing can't use a value in its settings file. Run `ck config status` to see which one.",
@@ -54,7 +57,7 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
                 path_evidence("path", PathCategory::Config, &config)?,
                 code_evidence(code),
             ],
-        ));
+        ), local_cause(definition, []), None));
     }
     let data = data_home.join("cortexkit/striatum");
     let mut not_read = Vec::new();
@@ -64,17 +67,19 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
     ] {
         let path = data.join(format!("{name}.db"));
         let probed = read(data_home, &path, |uri| {
-            uri.map(|uri| probe_database(uri, READ_PRAGMAS, kind, mode == Mode::Full))
+            uri.map(|uri| {
+                probe_database(
+                    uri,
+                    READ_PRAGMAS,
+                    kind,
+                    mode == Mode::Full,
+                    DEFAULT_MODULE_ID,
+                )
+            })
         })?;
         match probed {
             Ok(None) => {}
-            Ok(Some(probe)) => database_findings(
-                &mut findings,
-                name,
-                &path,
-                probe.newer_version,
-                probe.integrity_error,
-            )?,
+            Ok(Some(probe)) => database_findings(&mut findings, name, &path, probe)?,
             Err(reason) => not_read.push((name, reason)),
         }
     }
@@ -91,8 +96,8 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
         match read(data_home, &store, |uri| {
             store_is_refused(&store, uri, READ_PRAGMAS)
         })? {
-            Ok(true) => pair_findings(&mut findings, &data, PairProbe::StoreRefused)?,
-            Ok(false) => {}
+            Ok(Some(refusal)) => pair_findings(&mut findings, &data, refusal)?,
+            Ok(None) => {}
             Err(reason) => not_read.insert(0, ("store", reason)),
         }
     }
@@ -133,7 +138,13 @@ fn read_pair(
     let (store, history) = (data.join("store.db"), data.join("history.db"));
     let pair = read(data_home, &store, |store_uri| {
         read(data_home, &history, |history_uri| {
-            probe_pair(&store, store_uri, history_uri, READ_PRAGMAS)
+            probe_pair(
+                &store,
+                store_uri,
+                history_uri,
+                READ_PRAGMAS,
+                DEFAULT_MODULE_ID,
+            )
         })
     })?;
     Ok(match pair {
@@ -142,35 +153,36 @@ fn read_pair(
     })
 }
 
-/// Say which files weren't read, and why. Finding ids are unique in an answer,
-/// so files with the same id share a finding, with the first one's reason.
+/// Files with the same id share a finding and the first file's summary.
+/// Keep the causes of the other files too: they can require different remedies.
 fn not_read_findings(
     findings: &mut Vec<Finding>,
     data: &Path,
     not_read: &[(&str, NotRead)],
 ) -> Result<(), CheckError> {
-    let mut shared: Vec<(Finding, String, Vec<Evidence>)> = Vec::new();
+    let mut shared: Vec<(Finding, String, Vec<Evidence>, Vec<Cause>)> = Vec::new();
     for (name, reason) in not_read {
         let file = data.join(format!("{name}.db"));
         // For the shared check, a journal always means that the last write is
         // undone at the next start.
         if matches!(reason, NotRead::InterruptedWrite) && has_stray_journal(&file) {
             let described = described(name);
-            findings.push(finding(
+            findings.push(with_explanations(finding(
                 &format!("{name}.old_journal"),
                 Severity::Info,
                 &format!("An old journal beside AI Model Routing's {described} isn't part of it, so the {described} wasn't checked. The next start moves the journal aside and keeps the {described}. Nothing has to be done."),
                 vec![path_evidence("path", PathCategory::Data, &file)?],
-            ));
+            ), local_cause(&explanation::UNRELATED_JOURNAL, [("file", Value::choice(*name))]), None));
             continue;
         }
         let told = reason.finding();
         let path = path_evidence(&format!("{name}_path"), PathCategory::Data, &file)?;
-        if let Some((.., paths)) = shared
+        if let Some((.., paths, causes)) = shared
             .iter_mut()
             .find(|(first, ..)| first.id() == told.id())
         {
             paths.push(path);
+            causes.extend_from_slice(told.causes());
             continue;
         }
         let ours = format!("AI Model Routing's {}", described(name));
@@ -178,10 +190,15 @@ fn not_read_findings(
             .summary()
             .replace("The store", &ours)
             .replace("the store", &ours);
-        shared.push((told, summary, vec![path]));
+        let causes = told.causes().to_vec();
+        shared.push((told, summary, vec![path], causes));
     }
-    for (told, summary, paths) in shared {
-        let unread = finding(told.id().as_str(), told.severity(), &summary, paths);
+    for (told, summary, paths, causes) in shared {
+        let unread = with_explanations(
+            finding(told.id().as_str(), told.severity(), &summary, paths),
+            None,
+            origin(cortexkit_doctor::causes::LIST.owner, causes),
+        );
         findings.push(if told.id().as_str() == "store.in_use" {
             check_while_stopped(unread)
         } else {
@@ -223,29 +240,47 @@ fn pair_findings(
     };
     match pair {
         PairProbe::Fits => {}
-        PairProbe::StoreRefused if !reported(findings, "store.") => {
-            findings.push(start_empty(finding(
+        PairProbe::StoreRefused(cause) if !reported(findings, "store.") => {
+            findings.push(with_store_causes(start_empty(finding(
                 "store.refused",
                 Severity::Error,
                 "AI Model Routing can't start with its store as it is. Stop routing, move `store.db` and the files that belong to it out of its data folder, and start it again. Your settings and logins stay.",
                 vec![path_evidence("path", PathCategory::Data, &store)?],
-            )));
+            )), None, cause.map(|cause| *cause)));
         }
-        PairProbe::HistoryRefused if !reported(findings, "history.") => findings.push(finding(
-            "history.unreadable",
-            Severity::Error,
-            "AI Model Routing can't read its history file, so it can't start. Check that the file and its folder can be read.",
-            vec![path_evidence("path", PathCategory::Data, &history)?],
-        )),
-        PairProbe::HistoryReplaced(code) if !reported(findings, "history.") => findings.push(finding(
-            "history.unusable",
-            Severity::Info,
-            "AI Model Routing can't use its history file. It starts an empty one by itself the next time it starts. Nothing has to be done.",
-            vec![
-                path_evidence("path", PathCategory::Data, &history)?,
-                code_evidence(code),
-            ],
-        )),
+        PairProbe::HistoryRefused { kind, cause } if !reported(findings, "history.") => {
+            let local = (kind == StoreErrorKind::ReadOnly && cause.is_none())
+                .then(|| local_cause(&explanation::HISTORY_ACCESS, []))
+                .flatten();
+            findings.push(with_store_causes(finding(
+                "history.unreadable",
+                Severity::Error,
+                "AI Model Routing can't read its history file, so it can't start. Check that the file and its folder can be read.",
+                vec![path_evidence("path", PathCategory::Data, &history)?],
+            ), local, cause.map(|cause| *cause)));
+        }
+        PairProbe::HistoryReplaced { code, cause } => {
+            let local = local_cause(&explanation::HISTORY_REPAIR_PENDING, []);
+            // A failed full check alone does not say what the next start will do.
+            // Keep the full finding if there is one, and explain what the startup check proved.
+            if let Some(integrity) = findings
+                .iter_mut()
+                .find(|f| f.id().as_str() == "history.corrupt")
+            {
+                let shared = integrity.causes().iter().cloned().chain(cause);
+                *integrity = with_store_causes(integrity.clone(), local, shared);
+            } else if !reported(findings, "history.") {
+                findings.push(with_store_causes(finding(
+                    "history.unusable",
+                    Severity::Info,
+                    "AI Model Routing can't use its history file. It starts an empty one by itself the next time it starts. Nothing has to be done.",
+                    vec![
+                        path_evidence("path", PathCategory::Data, &history)?,
+                        code_evidence(code),
+                    ],
+                ), local, cause));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -256,7 +291,7 @@ fn pair_findings(
 fn leftover_findings(findings: &mut Vec<Finding>, data: &Path) -> Result<(), CheckError> {
     let leftovers = history_leftovers(&data.join("store.db")).map_err(|_| CheckError)?;
     if leftovers.check_due {
-        findings.push(finding(
+        findings.push(with_explanations(finding(
             "history.check_due",
             Severity::Info,
             "AI Model Routing found damage in its history file. It works without the file and repairs this the next time it starts. Nothing has to be done.",
@@ -265,32 +300,39 @@ fn leftover_findings(findings: &mut Vec<Finding>, data: &Path) -> Result<(), Che
                 PathCategory::Data,
                 &data.join("history.db"),
             )?],
-        ));
+        ), local_cause(&explanation::HISTORY_CHECK_DUE, []), None));
     }
     if let Some(copy) = leftovers.set_aside {
-        findings.push(finding(
+        findings.push(with_explanations(finding(
             "history.set_aside",
             Severity::Info,
             "AI Model Routing couldn't use an old history file, kept it under a new name and started an empty one. Nothing has to be done. You can delete the old file.",
             vec![path_evidence("path", PathCategory::Data, &copy)?],
-        ));
+        ), local_cause(&explanation::HISTORY_COPY_FOUND, []), None));
     }
     Ok(())
 }
 
-fn settings_error(home: &Path, path: &Path) -> Option<&'static str> {
+fn settings_error(home: &Path, path: &Path) -> Option<(&'static str, &'static Definition)> {
+    let unreadable = ("read_failed", &explanation::SETTINGS_UNREADABLE);
     let file = match regular_file_in(home, path) {
         Ok(Some(file)) => file,
         Ok(None) => return None,
-        Err(_) => return Some("read_failed"),
+        Err(_) => return Some(unreadable),
     };
     // Share validation with --check-config without printing settings warnings
     // or asking SQLite for the counts shown by the interactive CLI.
     match load_offline_config(&file, DEFAULT_MODULE_ID, |_| {}) {
         Ok(_) => None,
-        Err(OfflineConfigError::Read(_)) => Some("read_failed"),
-        Err(OfflineConfigError::Routing(_)) => Some("invalid_routing_config"),
-        Err(OfflineConfigError::Managed(_)) => Some("invalid_managed_settings"),
+        Err(OfflineConfigError::Read(_)) => Some(unreadable),
+        Err(OfflineConfigError::Routing(_)) => Some((
+            "invalid_routing_config",
+            &explanation::SETTINGS_CHECK_FAILED,
+        )),
+        Err(OfflineConfigError::Managed(_)) => Some((
+            "invalid_managed_settings",
+            &explanation::SETTINGS_CHECK_FAILED,
+        )),
     }
 }
 
@@ -341,12 +383,11 @@ fn database_findings(
     findings: &mut Vec<Finding>,
     name: &str,
     path: &Path,
-    newer_version: Option<(u32, u32)>,
-    integrity_error: Option<&str>,
+    probe: DatabaseProbe,
 ) -> Result<(), CheckError> {
     let file = described(name);
-    if let Some((recorded, supported)) = newer_version {
-        findings.push(finding(
+    if let Some((recorded, supported, cause)) = probe.newer_version {
+        findings.push(with_store_causes(finding(
             &format!("{name}.newer_than_build"),
             Severity::Error,
             &format!("AI Model Routing's {file} was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."),
@@ -355,28 +396,57 @@ fn database_findings(
                 count_evidence("store_version", recorded),
                 count_evidence("build_version", supported),
             ],
-        ));
+        ), None, [cause]));
     }
-    if let Some(code) = integrity_error {
-        // Routing works without the history file and replaces a damaged one, but
-        // the store holds what it needs to work.
-        findings.push(if name == "store" {
+    if let Some(error) = probe.integrity_error {
+        let legacy = if name == "store" {
             start_empty(finding(
                 "store.corrupt",
                 Severity::Error,
                 "AI Model Routing's store is damaged. Stop routing, move `store.db` and the files that belong to it out of its data folder, and start it again. Your settings and logins stay.",
-                vec![code_evidence(code)],
+                vec![code_evidence(error.code)],
             ))
         } else {
             finding(
                 &format!("{name}.corrupt"),
                 Severity::Info,
                 "AI Model Routing's history file failed its integrity check. Routing works without it and replaces it by itself. Nothing has to be done.",
-                vec![code_evidence(code)],
+                vec![code_evidence(error.code)],
             )
-        });
+        };
+        findings.push(with_store_causes(legacy, None, error.cause));
     }
     Ok(())
+}
+
+fn origin(owner: &str, entries: Vec<Cause>) -> Option<(&str, Causes)> {
+    Causes::new(entries).ok().map(|causes| (owner, causes))
+}
+
+fn with_store_causes(
+    finding: Finding,
+    local: Option<Cause>,
+    shared: impl IntoIterator<Item = Cause>,
+) -> Finding {
+    with_explanations(
+        finding,
+        local,
+        origin("cortexkit-store", shared.into_iter().collect()),
+    )
+}
+
+fn with_explanations(
+    finding: Finding,
+    local: Option<Cause>,
+    shared: Option<(&str, Causes)>,
+) -> Finding {
+    let Some(causes) = merge(local, shared) else {
+        return finding;
+    };
+    finding
+        .clone()
+        .with_causes(causes.into_vec())
+        .unwrap_or(finding)
 }
 
 fn finding(id: &str, severity: Severity, summary: &str, evidence: Vec<Evidence>) -> Finding {

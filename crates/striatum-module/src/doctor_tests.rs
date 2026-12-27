@@ -134,6 +134,36 @@ fn single<'a>(findings: &'a [Finding], id: &str, severity: Severity) -> &'a Find
     finding
 }
 
+const DAMAGED_DATABASE: &str = r#"{"code":"database_damaged","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}"#;
+const NEWER_DATABASE: &str = r#"{"code":"database_newer","group":"update","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}"#;
+const HISTORY_REPAIR: &str = r#"{"code":"history_repair_pending","group":"disk"}"#;
+
+fn assert_causes(finding: &Finding, expected: &[&str]) {
+    let bytes: Vec<_> = finding
+        .causes()
+        .iter()
+        .map(|cause| {
+            cause.check().unwrap();
+            match cause.module.as_deref() {
+                None => crate::causes::registered_list().allows(cause).unwrap(),
+                Some("cortexkit-doctor") => cortexkit_doctor::causes::LIST
+                    .to_list()
+                    .allows(cause)
+                    .unwrap(),
+                Some("cortexkit-store") => cortexkit_causes::CauseList::parse(
+                    SqliteRouteStateStore::shared_causes_json_for_test(),
+                )
+                .unwrap()
+                .allows(cause)
+                .unwrap(),
+                owner => panic!("unexpected cause owner: {owner:?}"),
+            }
+            serde_json::to_string(cause).unwrap()
+        })
+        .collect();
+    assert_eq!(bytes, expected, "{}", finding.id());
+}
+
 fn path_value(category: PathCategory, path: &Path) -> EvidenceValue {
     EvidenceValue::Path {
         category,
@@ -185,6 +215,23 @@ fn settings_invalid_reports_only_path_and_validation_kind() {
     assert!(!serde_json::to_string(finding)
         .unwrap()
         .contains("private-setting-value"));
+    assert_causes(
+        finding,
+        &[r#"{"code":"settings_check_failed","group":"settings"}"#],
+    );
+}
+
+#[test]
+fn a_settings_path_that_cannot_be_read_has_an_access_cause() {
+    let homes = Homes::new();
+    fs::create_dir(homes.settings()).unwrap();
+    let findings = homes.check(Mode::Quick);
+    let finding = single(&findings, "settings.invalid", Severity::Error);
+    assert_eq!(finding.evidence()[1], code_evidence("read_failed"));
+    assert_causes(
+        finding,
+        &[r#"{"code":"settings_unreadable","group":"disk"}"#],
+    );
 }
 
 #[test]
@@ -216,6 +263,7 @@ fn reports_newer_schema_for_each_migration_namespace() {
                         .unwrap(),
                 ]
             );
+            assert_causes(finding, &[NEWER_DATABASE]);
         }
     }
 }
@@ -408,6 +456,10 @@ fn a_running_routing_has_both_databases_in_use_until_it_is_killed() {
             finding.summary().starts_with("AI Model Routing's store "),
             "{}",
             finding.summary()
+        );
+        assert_causes(
+            finding,
+            &[r#"{"code":"not_checked_in_use","group":"wait","module":"cortexkit-doctor"}"#],
         );
     }
 
@@ -626,6 +678,10 @@ fn an_old_journal_beside_a_restored_database_is_told_from_an_interrupted_write()
                 [Evidence::new("path", path_value(PathCategory::Data, &file)).unwrap()]
             );
             assert!(!finding.summary().contains("undone"));
+            let cause = format!(
+                r#"{{"code":"unrelated_journal","group":"disk","values":{{"file":"{name}"}}}}"#
+            );
+            assert_causes(finding, &[&cause]);
         }
 
         // The start does what the finding promised.
@@ -670,7 +726,8 @@ fn full_check_reports_damage_to_either_database() {
     damage_table_page(&homes.database("history.db"), "history_binding");
     // A start reads the binding as well, so the quick check meets that damage.
     let findings = homes.check(Mode::Quick);
-    single(&findings, "history.unusable", Severity::Info);
+    let quick_history = single(&findings, "history.unusable", Severity::Info);
+    assert_causes(quick_history, &[HISTORY_REPAIR, DAMAGED_DATABASE]);
     let findings = homes.check(Mode::Full);
     assert_eq!(findings.len(), 2);
     for (finding, (id, severity, advice)) in findings.iter().zip([
@@ -691,6 +748,20 @@ fn full_check_reports_damage_to_either_database() {
         assert!(matches!(evidence.value(), EvidenceValue::Code(code)
             if code == "integrity_errors" || code == "quick_check_failed"));
     }
+    assert_causes(&findings[0], &[DAMAGED_DATABASE]);
+    assert_causes(&findings[1], &[HISTORY_REPAIR, DAMAGED_DATABASE]);
+}
+
+#[test]
+fn damage_found_only_by_the_integrity_check_does_not_prove_history_replacement() {
+    let homes = Homes::with_migrated_store();
+    damage_table_page(&homes.database("history.db"), "account_hold");
+    assert!(homes.check(Mode::Quick).is_empty());
+    let findings = homes.check(Mode::Full);
+    assert_causes(
+        single(&findings, "history.corrupt", Severity::Info),
+        &[DAMAGED_DATABASE],
+    );
 }
 
 #[test]
@@ -761,8 +832,49 @@ fn a_store_that_a_start_refuses_is_an_error() {
         .unwrap()
         .execute_batch("DROP TABLE history_layout")
         .unwrap();
-    single(&homes.check(Mode::Quick), "store.refused", Severity::Error);
+    let findings = homes.check(Mode::Quick);
+    let refused = single(&findings, "store.refused", Severity::Error);
+    assert_causes(refused, &[]);
     assert!(open_store(&homes).is_err());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_store_denied_by_the_filesystem_does_not_get_a_damage_cause() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let homes = Homes::with_migrated_store();
+    let store = homes.database("store.db");
+    let permissions = store.metadata().unwrap().permissions();
+    let before = snapshot(&homes.scratch);
+    fs::set_permissions(&store, fs::Permissions::from_mode(0)).unwrap();
+    let opened = fs::File::open(&store);
+    let quick = check(&homes.data, &homes.config, Mode::Quick);
+    let full = check(&homes.data, &homes.config, Mode::Full);
+    fs::set_permissions(&store, permissions).unwrap();
+    assert_eq!(snapshot(&homes.scratch), before);
+
+    let (quick, full) = (quick.unwrap(), full.unwrap());
+    match opened {
+        Ok(_) => {
+            // A privileged reader can still open the healthy store.
+            assert!(quick.is_empty());
+            assert!(full.is_empty());
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            for findings in [quick, full] {
+                let finding = single(&findings, "store.not_checked", Severity::Info);
+                assert_eq!(finding.evidence(), unread(&homes, &["store"]));
+                assert_causes(
+                    finding,
+                    &[
+                        r#"{"code":"not_checked_unreadable","group":"disk","module":"cortexkit-doctor"}"#,
+                    ],
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -791,13 +903,16 @@ fn a_store_that_a_start_refuses_is_an_error_although_the_history_file_was_not_re
         assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
         assert_eq!(findings[0].severity(), Severity::Error);
         assert_eq!(findings[1].evidence(), unread(&homes, &["history"]));
+        assert_causes(&findings[0], &[]);
     }
     not_a_database(&homes);
     let findings = homes.check(Mode::Quick);
     assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
+    assert_causes(&findings[0], &[DAMAGED_DATABASE]);
     // The integrity check has reported the same file already.
     let findings = homes.check(Mode::Full);
     assert_eq!(ids(&findings), ["store.corrupt", "store.in_use"]);
+    assert_causes(&findings[0], &[DAMAGED_DATABASE]);
     drop(sqlite);
 
     // The same if the history file can't be read for another reason.
@@ -818,8 +933,41 @@ fn a_history_file_that_a_start_cannot_judge_is_an_error() {
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(&lost, homes.database("history.db")).unwrap();
     let findings = check(&homes.data, &homes.config, Mode::Quick).unwrap();
-    single(&findings, "history.unreadable", Severity::Error);
+    let finding = single(&findings, "history.unreadable", Severity::Error);
+    assert_causes(finding, &[r#"{"code":"history_access","group":"disk"}"#]);
     assert!(open_store(&homes).is_err());
+}
+
+#[test]
+fn a_check_marker_is_not_a_promise_of_history_replacement() {
+    let homes = Homes::with_migrated_store();
+    fs::write(homes.database("history.db.check-at-start"), b"").unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        assert_causes(
+            single(&findings, "history.check_due", Severity::Info),
+            &[r#"{"code":"history_check_due","group":"disk"}"#],
+        );
+    }
+    drop(open_store(&homes).unwrap());
+    assert!(homes.check(Mode::Full).is_empty());
+}
+
+#[test]
+fn an_old_history_copy_does_not_prove_a_replacement_started() {
+    let homes = Homes::with_migrated_store();
+    fs::copy(
+        homes.database("history.db"),
+        homes.database("history.db.set-aside-1"),
+    )
+    .unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        assert_causes(
+            single(&findings, "history.set_aside", Severity::Info),
+            &[r#"{"code":"history_copy_found","group":"disk"}"#],
+        );
+    }
 }
 
 #[test]
