@@ -18,6 +18,10 @@ fn readings(other: f64) {
 
 /// The same from an earlier time, or marked as a value from before a failure.
 fn readings_from(other: f64, age_ms: i64, stale: bool) {
+    readings_with_plan(other, age_ms, stale, None);
+}
+
+fn readings_with_plan(other: f64, age_ms: i64, stale: bool, plan_with_room: Option<&str>) {
     let now = crate::account_selection::now_ms();
     let stamp = |ms: i64| crate::account_selection::rfc3339(now + ms);
     let reading = |account: &str, used: f64| {
@@ -30,11 +34,18 @@ fn readings_from(other: f64, age_ms: i64, stale: bool) {
         }
         reading
     };
-    let mut paid = reading(CREDIT_ACCOUNT, 100.0);
+    let used = |account, default| {
+        if plan_with_room == Some(account) {
+            10.0
+        } else {
+            default
+        }
+    };
+    let mut paid = reading(CREDIT_ACCOUNT, used(CREDIT_ACCOUNT, 100.0));
     paid["spend"] = json!([{"id":"credits","spendable":true,
         "remaining":{"minor":5_000,"exponent":2,"unit":"USD"}}]);
     let mut rows = vec![paid, reading(FREE_ACCOUNT, other)];
-    rows.extend(USED_UP.map(|account| reading(account, 100.0)));
+    rows.extend(USED_UP.map(|account| reading(account, used(account, 100.0))));
     account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
         QUOTA_SOURCE,
@@ -193,10 +204,9 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
     for (expires, plan_room) in [(false, false), (false, true), (true, false), (true, true)] {
         let (subject, _) = setup(false, false).await;
         let runner = opted_in(&subject, false).await;
-        let modules = capable();
         let owner = Provider::script_with_binding_trace(
             &subject.harness(),
-            modules.clone(),
+            capable(),
             vec![Reply::Now(allow()), Reply::Never],
             Some(BindingTrace::default()),
         )
@@ -217,9 +227,7 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
             );
             answer
         } else {
-            let mut stopped = modules;
-            stopped[0]["state"] = json!("stopped");
-            tracked(&subject).observe_catalog(&stopped, Some(true), &owner.consumer);
+            tracked(&subject).clear_consumer();
             runner.call("route.account_for", &params).await
         };
         if plan_room {
@@ -243,4 +251,45 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
             if expires { 2 } else { 1 }
         );
     }
+}
+
+#[tokio::test]
+async fn credit_outage_does_not_try_plans_during_a_continuation() {
+    use super::wait_answer_tests::{assert_wait, capable, opted_in};
+
+    let (subject, _) = setup(false, false).await;
+    let runner = opted_in(&subject, false).await;
+    let (owner_replies, pending) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        capable(),
+        vec![Reply::Wait(pending)],
+    )
+    .await;
+    readings(10.0);
+    let (first, params) = start_continuation(&runner, "fixture-credit-continuation").await;
+    assert_eq!(first["account"]["account_id"], FREE_ACCOUNT, "{first}");
+    assert!(first.get("budget_hold").is_none());
+
+    // The only alternative uses credit until another plan becomes available
+    // during the spending check.
+    readings(100.0);
+    let plan_account = CREDIT_ACCOUNT;
+    let checking = runner.call("route.account_for", &params);
+    tokio::pin!(checking);
+    tokio::select! {
+        answer = &mut checking => panic!("continuation did not ask about credit: {answer:?}"),
+        () = owner.received.notified() => {}
+    }
+    readings_with_plan(100.0, 0, false, Some(plan_account));
+    owner_replies.send(json!({"invalid":"verdict"})).unwrap();
+    assert_wait(checking.await);
+
+    // The runner can ask again with the same selection; no second owner call
+    // is needed now that the ordinary allocation finds a plan.
+    let (ty, offered) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    assert_eq!(offered["result"]["kind"], "offer", "{offered}");
+    assert_eq!(offered["result"]["account"], plan_account, "{offered}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
 }

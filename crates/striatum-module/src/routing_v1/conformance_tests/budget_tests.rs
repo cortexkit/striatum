@@ -93,6 +93,15 @@ impl Provider {
         Self::script_with_binding_trace(harness, modules, answers, None).await
     }
 
+    async fn script_tracking_bindings(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Reply>,
+    ) -> Self {
+        Self::script_with_binding_trace(harness, modules, answers, Some(BindingTrace::default()))
+            .await
+    }
+
     async fn script_with_binding_trace(
         harness: &Harness,
         modules: Value,
@@ -336,10 +345,14 @@ async fn strict_runner(subject: &KitSubject) -> Route {
 }
 
 async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
+    setup_with_harness(Harness::new("spend-limit"), paid, one).await
+}
+
+async fn setup_with_harness(harness: Arc<Harness>, paid: bool, one: bool) -> (KitSubject, Route) {
     let subject = KitSubject {
         observe_blocks: Mutex::new(false),
         media: Mutex::new(Default::default()),
-        harness: Mutex::new(Harness::new("spend-limit")),
+        harness: Mutex::new(harness),
     };
     subject
         .configure_consumers(&fixture::consumers())

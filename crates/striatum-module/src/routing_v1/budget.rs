@@ -158,6 +158,7 @@ struct Standing {
     proposal: Proposal,
     request: VerdictRequest,
     owner: String,
+    limit_resets_at_ms: u64,
     /// The question went out without the estimate that `request` holds.
     unpriced: bool,
     estimate: Estimate,
@@ -1372,12 +1373,19 @@ impl Budget {
 
     /// What the Spending Tracker last said about this admission, if that was a
     /// refusal. Its silence is no permission: it holds for the run whatever
-    /// login, price or model the run asks for now, because only the Spending
-    /// Tracker knows whether the person or a new period changed the answer.
-    fn last_refusal(&self, original: &Key, now: u64) -> Option<SpendLimitReached> {
+    /// login, price or model the run asks for now, until the limit's next period.
+    fn last_refusal(
+        &self,
+        original: &Key,
+        now: u64,
+        spend_check_wait: bool,
+    ) -> Option<SpendLimitReached> {
         let (limit, first) = {
             let mut state = self.0.lock().unwrap();
-            let refused = state.refused.get_mut(original)?;
+            let refused = state.refused.get_mut(original).filter(|refused| {
+                // The period can end while the owner question is in flight.
+                !spend_check_wait || refused.limit.limit.resets_at_ms > now
+            })?;
             refused.asked_at_ms = now;
             let first = !std::mem::replace(&mut refused.logged, true);
             let mut limit = refused.limit.clone();
@@ -1466,6 +1474,7 @@ impl Budget {
                 } else {
                     state.standing.get(&original)
                 }
+                .filter(|prior| !caller.spend_check_wait || prior.limit_resets_at_ms > now)
                 .cloned(),
                 state.holds.get(&original).cloned(),
             )
@@ -1657,6 +1666,32 @@ impl Budget {
         // names the price of the current step, not the terms of the first
         // question, so comparing them would stop a healthy run.
         let renews = moving.is_none() && proposal.run.is_some();
+        let placement_id = match &moving {
+            Some((run, _)) => run.1.as_str(),
+            None => proposal.run_id().unwrap_or(&original.1),
+        }
+        .to_owned();
+        if caller.spend_check_wait && !caller.account_final_on_resume && !renews {
+            let placement = match &previous {
+                Some(prior) => prior
+                    .request
+                    .hold_id
+                    .is_none()
+                    .then_some(&*prior.request.request_id),
+                None => extended.is_none().then_some(placement_id.as_str()),
+            };
+            if placement.is_some_and(|id| {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .disputes
+                    .is_open(&(original.0.clone(), id.to_owned()))
+            }) {
+                // The runner needs an update to understand a permanent mismatch
+                // in spending terms, even when the owner is no longer listed.
+                return self.wait_for_update(Outdated::Runner, continuation, proposal, allocate);
+            }
+        }
         // Both sides have to know the strict form: the tracker to compare, and
         // the runner on this very route to stop for good on a mismatch.
         let outdated = endpoint.as_ref().ok().and_then(|owner| {
@@ -1748,12 +1783,7 @@ impl Budget {
                 // So a renewal that keeps its sign-in repeats the run's own
                 // question and adds nothing. A move whose run has no hold asks
                 // under the run's id too, where the run's spend is matched.
-                let request_id = match &moving {
-                    Some((run, _)) => run.1.clone(),
-                    None => proposal
-                        .run_id()
-                        .map_or_else(|| original.1.clone(), str::to_owned),
-                };
+                let request_id = placement_id;
                 // A known hold gets a framed move id instead of this run id.
                 if extended.is_none()
                     && (request_id.is_empty()
@@ -2049,6 +2079,20 @@ impl Budget {
             }
         };
         if mismatch {
+            if caller.spend_check_wait && !caller.account_final_on_resume {
+                if matches!(
+                    reply.as_ref().map(|reply| &reply.verdict),
+                    Some(Verdict::PlacementMismatch)
+                ) {
+                    self.remember_placement_dispute(
+                        &original,
+                        &request,
+                        moving.is_some(),
+                        continuation,
+                    );
+                }
+                return self.wait_for_update(Outdated::Runner, continuation, proposal, allocate);
+            }
             return self.refuse_placement(
                 &original,
                 &request,
@@ -2210,7 +2254,7 @@ impl Budget {
         } else if has_answer {
             None
         } else {
-            self.last_refusal(&original, crate::now_ms())
+            self.last_refusal(&original, crate::now_ms(), caller.spend_check_wait)
         };
         if !has_answer && limit.is_none() {
             // The period of a card's limit is over, so its question is a first
@@ -2239,6 +2283,7 @@ impl Budget {
                             proposal: proposal.clone(),
                             request,
                             owner,
+                            limit_resets_at_ms: limit.limit.resets_at_ms,
                             unpriced,
                             estimate,
                             recovery: recovering,
@@ -2286,6 +2331,7 @@ impl Budget {
                         proposal,
                         request,
                         owner,
+                        limit_resets_at_ms: limit.limit.resets_at_ms,
                         unpriced,
                         estimate,
                         recovery: recovering,
@@ -2478,22 +2524,7 @@ impl Budget {
         continuation: bool,
         allocate: impl Fn(Pass) -> R,
     ) -> Attempt<R> {
-        {
-            let mut state = self.0.lock().unwrap();
-            state.refused.remove(original);
-            state.pending_cards.remove(original, &request.request_id);
-            if continuation {
-                state.continuation_pending.remove(original);
-            } else {
-                state.forget_standing(original);
-            }
-            state.dispute(
-                (original.0.clone(), request.request_id.clone()),
-                request.hold_id.clone(),
-                for_live_run,
-                crate::now_ms(),
-            );
-        }
+        self.remember_placement_dispute(original, request, for_live_run, continuation);
         let refusal = placement_changed();
         Attempt::Answered(if continuation {
             allocate(Pass {
@@ -2509,6 +2540,29 @@ impl Budget {
                 causes::accounts::unservable(&AccountUnservableReason::SpendingPlacementChanged),
             ))
         })
+    }
+
+    fn remember_placement_dispute(
+        &self,
+        original: &Key,
+        request: &VerdictRequest,
+        for_live_run: bool,
+        continuation: bool,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.refused.remove(original);
+        state.pending_cards.remove(original, &request.request_id);
+        if continuation {
+            state.continuation_pending.remove(original);
+        } else {
+            state.forget_standing(original);
+        }
+        state.dispute(
+            (original.0.clone(), request.request_id.clone()),
+            request.hold_id.clone(),
+            for_live_run,
+            crate::now_ms(),
+        );
     }
 
     /// Have paid work wait until the modules can check it safely.
