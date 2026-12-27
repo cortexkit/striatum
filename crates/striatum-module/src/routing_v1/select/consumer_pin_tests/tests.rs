@@ -28,13 +28,21 @@ async fn capture(stem: &str) -> [(String, Vec<u8>); 2] {
     let request_bytes = frame.body.clone();
     let reply = harness.handle(frame).await;
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    if stem == "pin-unavailable" {
+    let reply_body = if stem == "pin-unavailable" {
         assert_eq!(reply.header.ty, FrameType::Error, "{body}");
         let _: cortexkit_role_routing::errors::Refusal =
             serde_json::from_value(body.clone()).unwrap();
         assert_eq!(body["code"], "pin_unavailable", "{body}");
         assert_eq!(body["detail"]["reason"], "unknown_model", "{body}");
         assert_eq!(body["detail"]["pin"], "anthropic/missing:medium", "{body}");
+        let expected = json!([{"code":"model_missing","group":"not_found","values":{"provider":{"id":"anthropic"}}}]);
+        crate::causes::common::tests::paired(stem, body, expected.clone(), false);
+
+        // Remove only the causes member so the other fields keep their wire bytes.
+        let raw = std::str::from_utf8(&reply.body).unwrap();
+        let field = format!("\"causes\":{expected},");
+        assert_eq!(raw.matches(&field).count(), 1, "{stem}: {raw}");
+        raw.replacen(&field, "", 1).into_bytes()
     } else {
         assert_eq!(reply.header.ty, FrameType::Response, "{body}");
         let parsed = parse_select_request_serving(&params, describe::CAPABILITIES).unwrap();
@@ -50,10 +58,11 @@ async fn capture(stem: &str) -> [(String, Vec<u8>); 2] {
             );
             assert!(body["result"].get("pin_outcome").is_none(), "{body}");
         }
-    }
+        reply.body
+    };
     [
         (format!("{stem}.request.json"), request_bytes),
-        (format!("{stem}.reply.json"), reply.body),
+        (format!("{stem}.reply.json"), reply_body),
     ]
 }
 
