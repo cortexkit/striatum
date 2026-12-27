@@ -71,10 +71,21 @@ struct SpendingReplay {
     routing_held_nanos: u64,
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct QuotaReplay {
+    routing_quota_wait: QuotaWait,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct QuotaWait {
+    provider_reset_at_ms: Option<i64>,
+}
+
 fn record_answer(
     request: &ContinueRequest,
     body_json: &str,
     answer: &ContinueAnswer,
+    quota: Option<QuotaReplay>,
 ) -> serde_json::Result<V1Recorded> {
     let held = match answer {
         ContinueAnswer::Hold(hold) if hold.routing_code == "spend_limit_reached" => {
@@ -103,10 +114,45 @@ fn record_answer(
             answer_json: serde_json::to_string(&stored)?,
         });
     }
+    let body_json = if let Some(replay) = quota {
+        #[derive(serde::Serialize)]
+        struct StoredQuestion<'a> {
+            #[serde(flatten)]
+            request: &'a ContinueRequest,
+            #[serde(flatten)]
+            replay: QuotaReplay,
+        }
+        serde_json::to_string(&StoredQuestion { request, replay })?
+    } else {
+        body_json.to_owned()
+    };
     Ok(V1Recorded {
-        body_json: body_json.to_owned(),
+        body_json,
         answer_json: serde_json::to_string(answer)?,
     })
+}
+
+fn project_account_cause(answer: &mut Value, quota: Option<QuotaReplay>, now: u64) {
+    use crate::causes::{accounts, local_cause, selection};
+    let cause = match (answer["kind"].as_str(), answer["routing_code"].as_str()) {
+        (Some("hold"), Some("account_pool_exhausted"))
+            if answer["detail"]["waiting_for"] == crate::saved_resets::WAITING_FOR =>
+        {
+            local_cause(&selection::RESET_IN_PROGRESS, [])
+        }
+        (Some("hold"), Some("account_pool_exhausted")) => quota.and_then(|quota| {
+            selection::quota_exhausted(None, quota.routing_quota_wait.provider_reset_at_ms, now)
+        }),
+        (Some("refuse"), Some("account_unservable")) => {
+            serde_json::from_value(answer["detail"]["reason"].clone())
+                .ok()
+                .and_then(|reason| accounts::unservable(&reason))
+        }
+        _ => None,
+    };
+    if let Some(fields) = answer.get_mut("detail").and_then(Value::as_object_mut) {
+        crate::causes::attach_to_fields(fields, crate::causes::merge(cause, None).as_ref());
+    }
 }
 
 fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refusal> {
@@ -136,6 +182,14 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
                 answer["detail"]["limit"]["held_nanos"] = json!(held);
             }
         }
+    }
+    if answer.get("detail").is_some_and(Value::is_object) {
+        let quota = (answer["kind"] == "hold"
+            && answer["routing_code"] == "account_pool_exhausted"
+            && answer["detail"]["waiting_for"] != crate::saved_resets::WAITING_FOR)
+            .then(|| serde_json::from_str(&record.body_json).ok())
+            .flatten();
+        project_account_cause(&mut answer, quota, crate::now_ms());
     }
     Ok(answer)
 }
@@ -522,6 +576,7 @@ pub(crate) fn continue_account_with_call(
             return Ok(standing(first, request));
         }
         let mut reservation = None;
+        let mut quota_replay = None;
         let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
             let Some(admitted) = tx.admission(principal, &request.admission_id)? else { return Ok(refuse("unknown_decision", "admission is unknown")); };
             if matches!(admitted.state.as_str(), "finished" | "released") {
@@ -649,7 +704,10 @@ pub(crate) fn continue_account_with_call(
             let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
                 Some(Err(OpReply::Error { code, detail, .. })) if RoutingRefusalCode::parse(&code).is_known() => {
-                    let detail = detail.unwrap_or_else(|| json!({}));
+                    let mut detail = detail.unwrap_or_else(|| json!({}));
+                    if let Some(fields) = detail.as_object_mut() {
+                        fields.remove("causes");
+                    }
                     // A permanent preparation refusal cannot offer a switch for
                     // this pause. Only a pending cause asks the runner to wake again.
                     match retry_class(&code, &detail) {
@@ -869,6 +927,15 @@ pub(crate) fn continue_account_with_call(
                     if code == "account_pool_exhausted" && signed_out.is_empty() {
                         if let Some(window) = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == until)) {
                             hold_detail = json!({"message":"no compatible account is available", "limit_window":window});
+                            // Only the run's confirmed exhaustion names a reset here.
+                            // Other deadlines can be probe times or routine rechecks.
+                            if still_exhausted && reported_pool.is_some()
+                                && limit_window::runner_window(&request.exhausted.limit_window) == Some(window)
+                            {
+                                quota_replay = Some(QuotaReplay { routing_quota_wait: QuotaWait {
+                                    provider_reset_at_ms: own_reset.filter(|at| Some(*at) == until && *at > ctx.now_ms),
+                                }});
+                            }
                         }
                     }
                     let mut hold=ContinueHold::new(code,hold_detail);
@@ -877,11 +944,14 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let recorded = record_answer(request, &body_json, &answer)
+        let recorded = record_answer(request, &body_json, &answer, quota_replay)
             .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
         tx.record_continuation(principal,&request.selection_id,&recorded,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
-        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable))
+        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable).map(|mut reply| {
+            project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);
+            reply
+        }))
     }).map_err(|error| match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,

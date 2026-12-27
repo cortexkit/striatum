@@ -3035,6 +3035,11 @@ pub(super) fn serve_with_details(
             if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
                 detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
             }
+            if !params.moves_a_run() {
+                use crate::causes::accounts;
+                let delay = u64::try_from(hold.reset_at_ms.saturating_sub(now)).ok();
+                detail = accounts::detail(detail, accounts::wait(&accounts::ACCOUNT_PAUSED, delay));
+            }
             Ok(OpReply::typed(
                 "account_hold",
                 format!(
@@ -3081,7 +3086,7 @@ pub(super) fn serve_with_details(
                     "auth_required"
                 };
             }
-            let reset = pool_recovery_reset(
+            let (reset, provider_reset) = pool_recovery(
                 &decision,
                 state.roster.as_ref(),
                 &state.fences,
@@ -3138,6 +3143,29 @@ pub(super) fn serve_with_details(
                     reset,
                 ) {
                     detail["limit_window"] = json!(window);
+                }
+                use striatum_core::accounts::decision::ExclusionReason;
+                let quota = decision.explanation.accounts.iter().any(|note| {
+                    !note.exclusions.is_empty()
+                        && note.exclusions.iter().all(|reason| {
+                            matches!(
+                                reason,
+                                ExclusionReason::ConfirmedFence { .. }
+                                    | ExclusionReason::BelowReserve { .. }
+                                    | ExclusionReason::ScopeExhausted { .. }
+                            )
+                        })
+                });
+                if quota && !params.moves_a_run() {
+                    use crate::causes::{accounts, selection};
+                    detail = accounts::detail(
+                        detail,
+                        selection::quota_exhausted(
+                            Some(provider),
+                            provider_reset,
+                            now.max(0) as u64,
+                        ),
+                    );
                 }
             }
             Ok(OpReply::typed(

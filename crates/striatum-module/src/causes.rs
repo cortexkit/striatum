@@ -10,6 +10,7 @@ use serde_json::Value as JsonValue;
 
 use crate::DEFAULT_MODULE_ID;
 
+pub(crate) mod accounts;
 pub(crate) mod common;
 pub(crate) mod selection;
 pub(crate) mod spending;
@@ -17,6 +18,7 @@ pub(crate) mod spending;
 mod tests;
 
 const DOMAINS: &[&[StaticCauseDefinition]] = &[
+    accounts::DEFINITIONS,
     common::DEFINITIONS,
     selection::DEFINITIONS,
     spending::DEFINITIONS,

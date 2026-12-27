@@ -200,7 +200,11 @@ fn attested_runner<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Option<&'a str> {
 /// The contract answers any caller that is not an attested runner module as
 /// `account_not_authorized`. It has no other code for a caller that may not ask.
 fn not_authorized(message: &str) -> Refusal {
-    Refusal::new(RefusalCode::AccountNotAuthorized, message)
+    use crate::causes::{accounts, local_cause};
+    accounts::attach(
+        Refusal::new(RefusalCode::AccountNotAuthorized, message),
+        local_cause(&accounts::CALLER_NOT_ALLOWED, []),
+    )
 }
 
 /// The refusal for a caller that is no runner as far as routing knows. Runners
@@ -1254,9 +1258,13 @@ fn continue_account(
 fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal> {
     checking("admission_replay");
     if first.body_json != body_json {
-        return Err(Refusal::new(
-            RefusalCode::AdmissionConflict,
-            "this admission_id was already used with a different body",
+        use crate::causes::{accounts, local_cause};
+        return Err(accounts::attach(
+            Refusal::new(
+                RefusalCode::AdmissionConflict,
+                "this admission_id was already used with a different body",
+            ),
+            local_cause(&accounts::ADMISSION_CONFLICT, []),
         ));
     }
     serde_json::from_str(&first.answer_json).map_err(|error| {
@@ -1692,10 +1700,14 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
     refusal.message = message;
     // The allocator's added explanations are built from typed facts. Its
     // legacy detail mapping above still decides every old field independently.
-    if refusal.code != RefusalCode::InvalidRequest {
-        if let Some(causes) = detail.and_then(|detail| detail.get("causes")) {
-            refusal.detail.insert("causes".into(), causes.clone());
-        }
+    if refusal.code != RefusalCode::InvalidRequest && detail.is_none_or(Value::is_object) {
+        let deadline = if code == "concurrency_full" {
+            detail.and_then(|detail| detail["reset_at_ms"].as_u64())
+        } else {
+            refusal.wait_until_ms()
+        };
+        let causes = crate::causes::accounts::allocator(code, detail, deadline, now_ms());
+        crate::causes::attach_to_fields(&mut refusal.detail, causes.as_ref());
     }
     account_selection::limit_window::attach(
         refusal,
@@ -2036,6 +2048,10 @@ pub(crate) fn account_refusal_for_test_detail(
 }
 
 #[cfg(test)]
+#[path = "../causes/accounts_tests.rs"]
+mod account_cause_tests;
+
+#[cfg(test)]
 mod tests {
     mod quota_retry_tests;
     use super::*;
@@ -2123,12 +2139,16 @@ mod tests {
             Some(&json!({"code": "account_hold", "retry_after_s": 30, "decision_id": "x"})),
         );
         assert!(hold.wait_until_ms().is_some_and(|until| until > now_ms()));
-        let conflict = account_refusal(
+        let mut conflict = account_refusal(
             "admission_conflict",
             "conflict".into(),
             Some(&json!({"code": "admission_conflict", "decision_id": "x", "exclusions": []})),
         );
         assert_eq!(conflict.code, RefusalCode::AdmissionConflict);
+        assert_eq!(
+            conflict.detail.remove("causes"),
+            Some(json!([{"code":"admission_conflict","group":"defect"}]))
+        );
         assert!(conflict.detail.is_empty());
     }
 

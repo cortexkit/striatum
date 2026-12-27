@@ -485,6 +485,20 @@ pub(super) fn route_fence_refusal(
         )
     }) {
         detail["limit_window"] = json!(window);
+        // The fence's deadline is a recheck, even when a quota window is known.
+        let cause = if window == "credit" {
+            crate::causes::selection::for_provider(
+                &crate::causes::accounts::CREDIT_EXHAUSTED,
+                Some(&params.provider),
+            )
+        } else {
+            crate::causes::selection::quota_exhausted(
+                Some(&params.provider),
+                None,
+                now.max(0) as u64,
+            )
+        };
+        detail = crate::causes::accounts::detail(detail, cause);
     }
     let unoffered: Vec<_> = roster
         .roster
@@ -806,6 +820,7 @@ fn empty_roster_refusal_scoped(
     let mut withheld_credit = Vec::new();
     let mut row_resets: Vec<Option<i64>> = Vec::new();
     let mut windows = Vec::new();
+    let mut credential_causes = Vec::new();
     for row in &rows {
         if let Some(credit) = classes.withheld_credit.get(&row.id) {
             withheld_credit.push(credit);
@@ -876,6 +891,21 @@ fn empty_roster_refusal_scoped(
                 })
         }) {
             fenced_cause = true;
+            if params.is_some_and(|params| !params.moves_a_run()) {
+                use crate::causes::{accounts, selection};
+                let definition = if refusal.code == "ENTITLEMENT_ERROR" {
+                    Some(&accounts::MODEL_NOT_IN_PLAN)
+                } else if row.auth_method.as_deref() == Some("apikey")
+                    && crate::credential_fences::is_billing_code(&refusal.code)
+                {
+                    Some(&accounts::CREDIT_EXHAUSTED)
+                } else {
+                    None
+                };
+                credential_causes.extend(
+                    definition.and_then(|def| selection::for_provider(def, Some(provider))),
+                );
+            }
             // Only a billing refusal can inherit a quota reset. Entitlement
             // recovery depends on a successful request, not utilization.
             let quota_reset = crate::credential_fences::is_billing_code(&refusal.code)
@@ -946,7 +976,29 @@ fn empty_roster_refusal_scoped(
         // resets remain excluded while another account can recover.
         let earliest = row_resets.into_iter().flatten().min();
         let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
-        return exhausted(earliest, &exclusions, window);
+        let mut reply = exhausted(earliest, &exclusions, window);
+        if let Some(OpReply::Error {
+            detail: Some(detail),
+            ..
+        }) = &mut reply
+        {
+            if let Some(window) = window {
+                use crate::causes::{accounts, selection};
+                let first = if window == "credit" {
+                    selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider))
+                } else {
+                    selection::quota_exhausted(Some(provider), None, now.max(0) as u64)
+                };
+                *detail = accounts::detail(
+                    std::mem::take(detail),
+                    first.into_iter().chain(credential_causes),
+                );
+            } else if !credential_causes.is_empty() {
+                *detail =
+                    crate::causes::accounts::detail(std::mem::take(detail), credential_causes);
+            }
+        }
+        return reply;
     }
     if !withheld_credit.is_empty() {
         checking("bought_credit_withheld");
@@ -984,9 +1036,24 @@ pub(super) fn pool_recovery_reset(
     model: &str,
     now: i64,
 ) -> Option<i64> {
+    pool_recovery(decision, roster, fences, policy, model, now).0
+}
+
+/// A provider reset and the allocator's next check need not be the same time.
+pub(super) fn pool_recovery(
+    decision: &Decision,
+    roster: Option<&Roster>,
+    fences: &[Fence],
+    policy: &AllocatorPolicy,
+    model: &str,
+    now: i64,
+) -> (Option<i64>, Option<i64>) {
     use striatum_core::accounts::recovery::{account_reset_at, ask_again_at};
     let family = policy.family_for_model(model);
-    let accounts = &roster?.accounts;
+    let Some(roster) = roster else {
+        return (None, None);
+    };
+    let accounts = &roster.accounts;
     decision
         .explanation
         .accounts
@@ -1001,6 +1068,15 @@ pub(super) fn pool_recovery_reset(
             });
             account_reset_at(&note.exclusions, account, applicable, model)
         })
-        .map(|reset| ask_again_at(reset, now, policy))
-        .min()
+        .fold((None, None), |(retry, provider_reset), reset| {
+            let ask = ask_again_at(reset, now, policy);
+            (
+                Some(retry.map_or(ask, |at: i64| at.min(ask))),
+                if reset > now {
+                    Some(provider_reset.map_or(reset, |at: i64| at.min(reset)))
+                } else {
+                    provider_reset
+                },
+            )
+        })
 }
