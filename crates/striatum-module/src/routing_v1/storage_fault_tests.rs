@@ -9,10 +9,76 @@ use subc_protocol::FrameType;
 
 use super::account_classes_tests::setup;
 use super::conformance_tests::{reserved, Harness, Route};
+use crate::causes::common::tests::paired;
 
 const DISK_FULL: &str = "The disk is full, so routing can't save its decision.";
 const LOCKED: &str =
     "Routing's database is locked or busy, so routing can't read or save its data.";
+
+fn database_cause(code: &str, group: &str) -> Value {
+    json!({"code":code,"group":group,"module":"cortexkit-store","values":{"module":{"id":"striatum"}}})
+}
+
+#[tokio::test]
+async fn legacy_store_error_extends_only_a_proven_sqlite_fault() {
+    let (harness, _) = setup("synthetic", false);
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    harness
+        .store()
+        .with_writer_for_test(|conn| conn.execute_batch("DROP TABLE model_route_decisions"))
+        .unwrap();
+    let (ty, reply) = operator
+        .call("route.explain", &json!({"decisionID":"fixture-choice"}))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    let old = paired(
+        "legacy-store-error",
+        reply,
+        json!([database_cause("database_unavailable", "disk")]),
+        true,
+    );
+    assert_eq!(
+        old,
+        json!({"code":"store_error",
+        "message":"route.explain decisionID lookup: route-state store: storage backend: no such table: model_route_decisions"})
+    );
+}
+
+#[test]
+fn identical_storage_text_is_not_evidence_of_a_sqlite_fault() {
+    use crate::storage_answers::StoreFailure;
+    let (harness, _) = setup("synthetic", false);
+    let typed = harness
+        .store()
+        .with_writer_for_test(|_| {
+            Err::<(), _>(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("synthetic damage".into()),
+            ))
+        })
+        .unwrap_err();
+    let bare = striatum_core::RouteStateStoreError::new(typed.kind, typed.text.clone());
+    assert_eq!(typed, bare);
+    assert!(typed.cause.is_some());
+    assert!(bare.cause.is_none());
+    let typed = StoreFailure::from(typed);
+    let bare = StoreFailure::from(bare);
+    assert_eq!(typed, bare);
+    let bare = serde_json::to_value(bare.body()).unwrap();
+    assert!(bare.get("detail").is_none());
+    let shared = typed.cause().unwrap();
+    assert_eq!(
+        serde_json::to_string(shared).unwrap(),
+        r#"{"code":"database_damaged","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}"#
+    );
+    let checked = paired(
+        "typed-damage",
+        serde_json::to_value(typed.body()).unwrap(),
+        json!([database_cause("database_damaged", "disk")]),
+        true,
+    );
+    assert_eq!(checked, bare);
+}
 
 /// Another program holds the write lock.
 fn lock(harness: &Harness) -> rusqlite::Connection {
@@ -191,6 +257,42 @@ async fn health(harness: &Harness) -> Value {
 }
 
 #[tokio::test]
+async fn health_relays_the_shared_cause_of_the_latest_typed_write_failure() {
+    let _clock = crate::InjectedClock::set(super::account_classes_tests::NOW);
+    let (harness, _) = setup("synthetic", false);
+    for (sqlite_code, label, expected, note) in [
+        (
+            rusqlite::ffi::SQLITE_CORRUPT,
+            "health-write-damaged",
+            r#"[{"code":"database_damaged","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+            "its database is damaged",
+        ),
+        (
+            rusqlite::ffi::SQLITE_READONLY,
+            "health-write-unavailable",
+            r#"[{"code":"database_unavailable","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+            "its database files can't be opened or changed",
+        ),
+    ] {
+        harness
+            .store()
+            .with_writer_for_test(|_| {
+                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(sqlite_code),
+                    Some("synthetic driver detail".into()),
+                ))
+            })
+            .unwrap_err();
+        let report = health(&harness).await;
+        assert!(
+            report["detail"].as_str().unwrap().contains(note),
+            "{report}"
+        );
+        crate::health_report::tests::assert_paired(label, &report, expected);
+    }
+}
+
+#[tokio::test]
 async fn health_names_the_last_failed_write_until_one_succeeds() {
     let (harness, _) = setup("synthetic", false);
     let consumer = harness.bind(reserved("class-owner"), None).await;
@@ -215,11 +317,17 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
     );
     let summary = full["summary"].as_str().unwrap();
     assert!(summary.starts_with("The disk is full"), "{summary}");
+    crate::health_report::tests::assert_paired(
+        "health-serving-disk-full",
+        &full,
+        r#"[{"code":"disk_full","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
+    );
     free_disk(&harness);
     ok(&consumer, "route.select", &select()).await;
     let freed = health(&harness).await;
     assert_eq!(freed["detail"], healthy["detail"]);
     assert_eq!(freed["summary"], healthy["summary"]);
+    assert!(freed.get("causes").is_none(), "{freed}");
 
     // The account writer commits on its own thread.
     let other = lock(&harness);
@@ -230,6 +338,11 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
             .to_string()
             .contains("because its database is locked or busy"),
         "{locked}"
+    );
+    crate::health_report::tests::assert_paired(
+        "health-serving-database-in-use",
+        &locked,
+        r#"[{"code":"database_in_use","group":"wait","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
     );
     drop(other);
     // Nobody asks for anything, so only the background check can notice.

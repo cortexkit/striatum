@@ -6,6 +6,7 @@ fn synthetic_state(value: f64) -> BlockState {
     let real = SqlReal::from(value);
     let mut state = BlockState {
         enabled: true,
+        structured_routes: false,
         tables: vec![Table::default(); TABLES.len()],
     };
     let mut source = StoredBlock::from_origin(ViewOrigin {
@@ -51,8 +52,11 @@ fn synthetic_state(value: f64) -> BlockState {
         Some(Arc::new(Record::Route {
             provider: "float-provider".into(),
             row: RouteTelemetry {
+                identity: None,
                 route_key: "float-provider/model".into(),
                 capacity_key: "float-provider/model".into(),
+                model_id: "model".into(),
+                variant: None,
                 quota_pressure: Some(real),
                 latency_ema_ms: Some(real),
                 success_ema: Some(real),

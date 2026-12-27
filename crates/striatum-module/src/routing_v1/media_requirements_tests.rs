@@ -386,7 +386,13 @@ async fn media_requirements_select_engine_retains_legacy_filter_and_refusal() {
     let reply = route.call("route.select_engine", &params).await;
     assert_eq!(reply.0, FrameType::Error);
     assert_eq!(reply.1["code"], "no_engine");
-    assert_eq!(reply.1["detail"], json!({"filter":"requirements"}));
+    let legacy = crate::causes::common::tests::paired(
+        "legacy select_engine requirements filter",
+        reply.1,
+        json!([{"code":"engine_unavailable","group":"other","values":{"kind":"transcribe"}}]),
+        false,
+    );
+    assert_eq!(legacy["detail"], json!({"filter":"requirements"}));
     params["requirements"] = json!({"metric_limit":{"metric":"wer","at_least":0.8}});
     let reply = route.call("route.select_engine", &params).await;
     assert_eq!(reply.0, FrameType::Error);

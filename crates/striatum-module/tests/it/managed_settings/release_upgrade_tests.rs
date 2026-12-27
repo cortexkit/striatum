@@ -67,6 +67,15 @@ async fn upgrade_from_previous_public_release() {
     std::fs::write(&config, settings).unwrap();
     let scratch = run_once(scratch, &previous).await;
     let (identity, before) = store_identity(&scratch);
+    // Preserve the stopped pair, including any committed pages still in the WAL.
+    // An undo must never let a newer journal replay against the restored pair.
+    let backup = ScratchDir::new("routing-package-undo");
+    let files = ["store.db", "store.db-wal", "history.db", "history.db-wal"];
+    for file in files {
+        if scratch.join(file).exists() {
+            std::fs::copy(scratch.join(file), backup.join(file)).unwrap();
+        }
+    }
     let scratch = run_once(scratch, &candidate).await;
     let (after_id, after) = store_identity(&scratch);
     assert_eq!(identity, after_id, "the upgrade replaced the database pair");
@@ -75,6 +84,26 @@ async fn upgrade_from_previous_public_release() {
         after,
         striatum_store::SqliteRouteStateStore::latest_migration_version_for_test()
     );
-    assert_eq!(std::fs::read_to_string(config).unwrap(), settings);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), settings);
     eprintln!("Upgrade kept both stores and settings: schema {before} to {after}");
+
+    if after > before {
+        for name in ["store.db", "history.db"] {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let path = scratch.join(format!("{name}{suffix}"));
+                if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        for file in files {
+            if backup.join(file).exists() {
+                std::fs::copy(backup.join(file), scratch.join(file)).unwrap();
+            }
+        }
+    }
+    let scratch = run_once(scratch, &previous).await;
+    assert_eq!(store_identity(&scratch), (identity, before));
+    assert_eq!(std::fs::read_to_string(config).unwrap(), settings);
+    eprintln!("Undo opened both stores and settings on the previous program: schema {before}");
 }

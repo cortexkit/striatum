@@ -269,10 +269,20 @@ async fn sweep(
     );
     publish_kimi_state(state);
     let lookup = kimi_lookup("prefrontal.mason", fixture);
-    let with_grok = move |workload: &str, iq: f64, facts: &[striatum_core::ModelFact]| {
-        let mut prices = lookup(workload, iq, facts);
-        if let Some(profile) = prices.profiles.get(KIMI_ROUTE).cloned() {
-            prices.profiles.insert(GROK_ROUTE.into(), profile);
+    let base_id = |key| {
+        striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(key)
+                .unwrap()
+                .to_owned_id(),
+            None,
+        )
+    };
+    let kimi = base_id(KIMI_ROUTE);
+    let grok = base_id(GROK_ROUTE);
+    let with_grok = move |workload: &str, iq: f64, routes: &[striatum_core::RouteId<&str>]| {
+        let mut prices = lookup(workload, iq, routes);
+        if let Some(profile) = prices.profiles.get(&kimi).cloned() {
+            prices.profiles.insert(grok.clone(), profile);
         }
         prices
     };

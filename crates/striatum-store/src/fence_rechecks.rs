@@ -61,6 +61,93 @@ impl QuotaSuccessScope {
 }
 
 impl FenceRecheck {
+    /// A capacity alone does not prove which route is being tested. An
+    /// admission without a route can transfer its decision's existing probe
+    /// claim on the same origin and generation, but cannot create a new claim.
+    pub fn applies_to_probe_route(&self, route: Option<striatum_core::RouteId<&str>>) -> bool {
+        use crate::route_identity::RouteIdentity;
+        if !matches!(self.kind.as_str(), "route" | "failure") {
+            return true;
+        }
+        let Some(route) = route else {
+            return false;
+        };
+        match RouteIdentity::decode(&self.origin_key) {
+            Ok(RouteIdentity::Typed(source)) => {
+                source.as_view() == route
+                    || (self.kind == "route"
+                        && self.route_quota_deadline().is_some()
+                        && source.capacity().as_view() == *route.capacity())
+            }
+            Ok(RouteIdentity::Spelling(spelling)) => spelling == route.legacy_route_key(),
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_base_cooldown(&self, provider: &str, model: &str) -> bool {
+        self.kind == "route"
+            && matches!(
+                serde_json::from_str::<(Option<f64>, Option<f64>, Option<i64>)>(&self.evidence),
+                Ok((Some(_), None, _))
+            )
+            && crate::route_identity::RouteIdentity::decode(&self.origin_key).is_ok_and(|id| {
+                id.typed().is_some_and(|typed| {
+                    typed == striatum_core::RouteId::from_parts(provider, model, None)
+                })
+            })
+    }
+
+    fn route_quota_deadline(&self) -> Option<f64> {
+        // A route's consolidated evidence records [cooldown, quota, stamp].
+        // The lifetime class is deliberately non-quota without an account,
+        // even when this route reported a capacity-wide quota deadline.
+        if self.kind != "route" {
+            return None;
+        }
+        let (_, exhausted, _): (Option<f64>, Option<f64>, Option<i64>) =
+            serde_json::from_str(&self.evidence).ok()?;
+        exhausted
+    }
+
+    /// Capacity-wide quota can delay an admission without identifying the
+    /// admitted reasoning variant or authorizing its claim to a probe.
+    pub fn holds_capacity_quota(
+        &self,
+        capacity: striatum_core::CapacityId<&str>,
+        now: i64,
+    ) -> bool {
+        if !self.route_quota_deadline().is_some_and(|deadline| {
+            let due = self.due_at() as f64;
+            let horizon = if self
+                .last_claimed_at
+                .is_some_and(|at| at >= self.evidence_at)
+            {
+                due
+            } else {
+                deadline.min(due)
+            };
+            horizon > now as f64
+        }) {
+            return false;
+        }
+        crate::route_identity::RouteIdentity::decode(&self.origin_key).is_ok_and(|identity| {
+            identity
+                .typed()
+                .is_some_and(|route| *route.capacity() == capacity)
+        })
+    }
+
+    /// External effects retain the historical spelling, not the internal join key.
+    pub fn boundary_origin_key(&self) -> RouteStateResult<std::borrow::Cow<'_, str>> {
+        if matches!(self.kind.as_str(), "route" | "failure") {
+            let identity =
+                crate::route_identity::RouteIdentity::decode(&self.origin_key).map_err(err)?;
+            Ok(std::borrow::Cow::Owned(identity.boundary_key()))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.origin_key))
+        }
+    }
+
     pub fn origin(&self) -> Origin<'_> {
         Origin {
             kind: &self.kind,
@@ -799,7 +886,7 @@ pub(crate) fn derive_block(
 /// claim generation with no other owner, or, for an admission's own
 /// authorization (`admission_owned`), is claimed by that admission. The
 /// SQL form is [`current_test_join`].
-fn test_is_current(
+pub(crate) fn test_is_current(
     blocks: &crate::BlockState,
     row: &crate::block_state::ProbeAuthorization,
     admission_owned: bool,
@@ -3437,12 +3524,10 @@ mod tests {
             .unwrap());
     }
 
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_model_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("route");
     }
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_provider_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("provider");
@@ -3501,7 +3586,6 @@ mod tests {
         let clocks = store.fence_rechecks().unwrap();
         assert!(clocks.iter().any(|f|f.kind=="route" && f.model.as_deref()==Some("other") && f.evidence_at==now+1 && f.next_recheck_at==now+10_000),"provider fanout must not replace an independent model's refusal generation: {clocks:?}");
     }
-    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[test]
     fn migrated_failure_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("failure");
@@ -3532,9 +3616,39 @@ mod tests {
             Ok(())
         }).unwrap();
         drop(old);
-        let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
+        let unsplit = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
+        let (evidence, evidence_at, next_recheck_at): (String, i64, i64) = unsplit
+            .with_writer_for_test(|conn| {
+                // Migration 96 copies the live clock into block. The split
+                // refuses nonempty legacy archive tables, so save that duplicate
+                // in a separate scratch database before reopening the same state.
+                let clock = conn.query_row(
+                    "SELECT r.evidence, r.evidence_at, r.next_recheck_at
+                     FROM fence_recheck r JOIN block b USING (kind, origin_key)
+                     WHERE r.kind=?1 AND b.managed=1 AND b.source_present=1
+                       AND b.evidence=r.evidence AND b.evidence_at=r.evidence_at
+                       AND b.next_recheck_at=r.next_recheck_at",
+                    [kind],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let archive = scratch.path().join("pre-split-clocks.db");
+                conn.execute("ATTACH DATABASE ?1 AS legacy", [archive.to_str().unwrap()])?;
+                conn.execute_batch(
+                    "CREATE TABLE legacy.fence_recheck AS SELECT * FROM main.fence_recheck;",
+                )?;
+                assert_eq!(conn.execute("DELETE FROM main.fence_recheck", [])?, 1);
+                conn.execute_batch("DETACH DATABASE legacy")?;
+                Ok(clock)
+            })
+            .unwrap();
+        drop(unsplit);
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
         let origins = store.fence_rechecks().unwrap();
         assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].kind, kind);
+        assert_eq!(origins[0].evidence, evidence);
+        assert_eq!(origins[0].evidence_at, evidence_at);
+        assert_eq!(origins[0].next_recheck_at, next_recheck_at);
         let at = origins[0].due_at() + 1;
         assert!(store
             .account_transaction(|tx| tx.grant_fence_rechecks(&origins, at - 1, Some(&decision)))
@@ -3767,7 +3881,7 @@ mod tests {
             .unwrap();
         store.store.with_conn(|conn| {
             let inherited: (i64, bool) = conn.query_row(
-                "SELECT m.wall_observed_at,b.wall_unscoped FROM model_route_state m JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.source_present=1 WHERE m.route_key='p/telemetry'",
+                "SELECT m.wall_observed_at,b.wall_unscoped FROM model_route_state m JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key AND b.source_present=1 WHERE m.route_key='p/telemetry'",
                 [], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             assert_eq!(inherited, (now - 100, false), "telemetry-only discovery still inherits provider provenance");

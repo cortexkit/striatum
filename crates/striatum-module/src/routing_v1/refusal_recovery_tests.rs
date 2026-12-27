@@ -131,6 +131,18 @@ fn fingerprint(body: &[u8]) -> (usize, String) {
     (body.len(), format!("{:x}", Sha256::digest(body)))
 }
 
+fn original_fingerprint(body: &[u8], expected: Value) -> (usize, String) {
+    let reply: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(reply["detail"]["causes"], expected);
+    // Remove just the new member from the frame, without normalizing or
+    // reordering a single byte of the original reply.
+    let original =
+        std::str::from_utf8(body)
+            .unwrap()
+            .replacen(&format!(r#""causes":{expected},"#), "", 1);
+    fingerprint(original.as_bytes())
+}
+
 #[tokio::test]
 async fn walled_many_provider_refusals_keep_their_exact_bytes() {
     let _clock = crate::InjectedClock::set(FIXTURE_NOW);
@@ -146,9 +158,19 @@ async fn walled_many_provider_refusals_keep_their_exact_bytes() {
         String::from_utf8_lossy(&cooling)
     );
 
-    // On a mismatch, the bodies printed above show what changed.
+    // Provider zero recovers first. If it is cooling, the first account
+    // recovery that can actually serve the task belongs to provider one.
+    let quota = |provider| {
+        json!({"code":"quota_exhausted","group":"limit",
+        "values":{"provider":{"id":format!("cpu-provider-{provider}")},"when":provider_reset(provider)}})
+    };
+    let paused = json!({"code":"model_paused","group":"wait",
+        "values":{"provider":{"id":"cpu-provider-0"},"delay":3_600_001}});
     assert_eq!(
-        [fingerprint(&all_walled), fingerprint(&cooling)],
+        [
+            original_fingerprint(&all_walled, json!([quota(0)])),
+            original_fingerprint(&cooling, json!([quota(1), paused]))
+        ],
         [
             (ALL_WALLED.0, ALL_WALLED.1.to_owned()),
             (ONE_PROVIDER_COOLING.0, ONE_PROVIDER_COOLING.1.to_owned())
@@ -194,6 +216,74 @@ async fn an_all_walled_refusal_checks_one_walled_route_to_name_the_account_block
     // block, so the first one checked settles the reason; checking each
     // walled route would count 320, each a full scoring pass.
     assert_eq!(super::select::account_block_checks(&config) - before, 1);
+}
+
+#[tokio::test]
+async fn walled_cause_selection_only_records_the_legacy_failed_decision() {
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let fixture = walled_fixture(FACTS, CREDENTIALS, None);
+    let route = bind(&fixture).await;
+    let store = fixture.store();
+    // The first selection hydrates the account snapshot from SQLite. Measure
+    // the next request, when the existing state is already available in memory.
+    let warmup = refusal_bytes(&fixture, &route).await;
+    let before = super::what_if_tests::rows(&fixture.harness);
+    let reads = store.trace_account_reads_for_test().unwrap();
+    let body = refusal_bytes(&fixture, &route).await;
+    let reads = reads.take();
+    assert!(
+        reads.reader.is_empty() && reads.writer.is_empty() && reads.checks.is_empty(),
+        "refusal must use the published account snapshot: {reads:?}"
+    );
+    assert_eq!(body, warmup);
+
+    let original = original_fingerprint(
+        &body,
+        json!([{
+            "code":"quota_exhausted", "group":"limit",
+            "values":{"provider":{"id":"cpu-provider-0"},"when":provider_reset(0)}
+        }]),
+    );
+    assert_eq!(original, (ALL_WALLED.0, ALL_WALLED.1.to_owned()));
+
+    let mut after = super::what_if_tests::rows(&fixture.harness);
+    let ledger = "model_route_decisions";
+    let prior = &before[ledger];
+    let [warm_row] = prior.as_slice() else {
+        panic!("expected one failed decision from the warm-up request");
+    };
+    let decisions = after.get_mut(ledger).unwrap();
+    assert_eq!(decisions.len(), prior.len() + 1);
+    let insert = decisions
+        .iter()
+        .position(|row| !prior.contains(row))
+        .unwrap();
+    let added = decisions.remove(insert);
+    assert!(before.keys().eq(after.keys()), "schema changed on refusal");
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|(table, rows)| after.get(*table) != Some(*rows))
+        .map(|(table, _)| table)
+        .collect();
+    assert!(changed.is_empty(), "other changes on refusal: {changed:?}");
+
+    let rusqlite::types::Value::Text(id) = &added[0] else {
+        panic!("expected a decision id in the new ledger row");
+    };
+    let rusqlite::types::Value::Text(warm_id) = &warm_row[0] else {
+        panic!("expected a decision id in the warm-up ledger row");
+    };
+    let decision = store.get_decision_by_id(id).unwrap().unwrap();
+    let first = store.get_decision_by_id(warm_id).unwrap().unwrap();
+    assert_eq!(decision.target_agent, fixture::SUMMARY);
+    assert!(decision.selected_route_key.is_none());
+    assert_eq!(decision.requirements_json, first.requirements_json);
+    assert_eq!(decision.rejected_json, first.rejected_json);
+    assert_eq!(decision.explanation_json, first.explanation_json);
+    let explanation: Value =
+        serde_json::from_str(decision.explanation_json.as_deref().unwrap()).unwrap();
+    assert!(explanation["failureReason"].is_string());
+    assert!(explanation.get("causes").is_none());
 }
 
 /// Process CPU of one all-walled refusal on the production-sized fixture that

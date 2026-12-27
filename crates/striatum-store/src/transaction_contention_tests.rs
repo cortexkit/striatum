@@ -3,6 +3,7 @@ use crate::model_fact_fixture_tests::fixture_model_fact;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
+use striatum_core::fact_route_key;
 
 #[derive(Debug)]
 enum Progress {
@@ -121,7 +122,7 @@ fn prune_unserved_unpicked_facts_waits_for_the_writer() {
     let (scratch, store) = test_store("prune-facts-contention");
     let fact = fixture_model_fact("test-provider", "prune-model");
     store.upsert_fact(&fact, FactSource::Seed).unwrap();
-    let route = fact_to_route(&fact).route_key;
+    let route = fact_route_key(&fact);
     store
         .store
         .with_conn(|connection| {
@@ -145,7 +146,7 @@ fn upsert_fact_waits_for_the_writer() {
     let mut fact = fixture_model_fact("test-provider", "upsert-model");
     store.upsert_fact(&fact, FactSource::Seed).unwrap();
     fact.context_window = Some(123456.0);
-    let route = fact_to_route(&fact).route_key;
+    let route = fact_route_key(&fact);
     let store = assert_writer_waits(store, &scratch.path().join("store.db"), move |store| {
         store.upsert_fact(&fact, FactSource::Override)
     });
@@ -164,7 +165,7 @@ fn clear_operator_fact_fields_waits_for_the_writer() {
     let (scratch, store) = test_store("clear-fields-contention");
     let fact = fixture_model_fact("test-provider", "clear-model");
     store.upsert_fact(&fact, FactSource::Seed).unwrap();
-    let route = fact_to_route(&fact).route_key;
+    let route = fact_route_key(&fact);
     store
         .mark_operator_fact_fields(&route, &[CatalogFactField::ContextWindow])
         .unwrap();

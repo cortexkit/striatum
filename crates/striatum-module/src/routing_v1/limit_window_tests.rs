@@ -333,8 +333,33 @@ async fn handler_samples_regenerate_byte_for_byte() {
         ("credit-exhausted", credit_exhausted().await),
         ("concurrency", concurrency().await),
     ] {
+        let expected = match stem {
+            "pin-five-hour" => json!([{"code":"quota_exhausted","group":"limit",
+                "values":{"provider":{"id":"synthetic"},"when":LATER}}]),
+            "accounts-blocked" => json!([{"code":"quota_exhausted","group":"limit",
+                "values":{"provider":{"id":"synthetic"},"when":EARLIER}}]),
+            "weekly-reading" => json!([{"code":"quota_exhausted","group":"limit",
+                "values":{"provider":{"id":"synthetic"}}}]),
+            "credit-exhausted" => json!([{"code":"credit_exhausted","group":"limit",
+                "values":{"provider":{"id":"synthetic"}}}]),
+            "concurrency" => json!([{"code":"concurrent_limit","group":"limit",
+                "values":{"delay":12_000}}]),
+            _ => unreachable!("unknown limit-window sample {stem}"),
+        };
+        crate::causes::common::tests::paired(
+            stem,
+            serde_json::from_slice(&sample.reply).unwrap(),
+            expected.clone(),
+            false,
+        );
+        // Compare the original packet bytes after removing exactly the
+        // checked member, without reserializing the legacy body.
+        let wire = String::from_utf8(sample.reply).unwrap();
+        let extension = format!("\"causes\":{expected},");
+        assert_eq!(wire.matches(&extension).count(), 1, "{wire}");
+        let legacy = wire.replacen(&extension, "", 1).into_bytes();
         samples.insert(format!("{stem}.request.json"), sample.request);
-        samples.insert(format!("{stem}.reply.json"), sample.reply);
+        samples.insert(format!("{stem}.reply.json"), legacy);
     }
     verify_samples(
         samples,

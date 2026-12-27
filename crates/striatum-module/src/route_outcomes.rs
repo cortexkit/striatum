@@ -103,8 +103,8 @@ pub(super) fn record_cooldown_update(
 /// that capacity. A capacity that is not the route's own would therefore move the
 /// route's walls and pressure onto another model. Routing builds both keys with
 /// `make_route_key` and `make_capacity_key`, so a route's capacity is the route
-/// key itself or a prefix of it that ends at a `/`. Provider-wide writes are
-/// checked by the store, which requires both keys to name the same provider.
+/// key itself or a prefix of it that ends at a `/`. A provider-wide report
+/// only needs matching providers, unless it actually names a login to pause.
 /// Quota pressure is a 0..=1 score that selection adds to a route's cost, so a
 /// value outside that range is refused rather than stored.
 fn record_cooldown_params_error(params: &RecordCooldownParams) -> Option<String> {
@@ -115,7 +115,13 @@ fn record_cooldown_params_error(params: &RecordCooldownParams) -> Option<String>
             ));
         }
     }
-    if !params.provider_wide {
+    if params.provider_wide {
+        let provider = derive_provider_key(&params.route_key);
+        if provider.is_none() || provider != derive_provider_key(&params.capacity_key) {
+            return Some("provider cooldown route/provider keys do not match".into());
+        }
+    }
+    if !params.provider_wide || params.credential_id.is_some() {
         let capacity = params.capacity_key.as_str();
         let paired = !capacity.is_empty()
             && params
@@ -380,6 +386,7 @@ pub(super) async fn handle_set_decision_outcome(
             .await;
         }
     }
+    let mut audit_recorded = false;
     // Only the credential that actually served the completed run is healed.
     if outcome == RouteOutcome::Completed {
         if let Some(credential) = provider_outcome
@@ -408,32 +415,57 @@ pub(super) async fn handle_set_decision_outcome(
                             let model = model.to_owned();
                             let credential = credential.to_owned();
                             let identity = identity.clone();
-                            account_writer::execute(
+                            let last_error = params.last_error.clone();
+                            audit_recorded = account_writer::execute(
                                 store,
                                 striatum_store::AccountCommandKind::Report,
                                 move |tx| {
                                     let provider = provider.as_str();
                                     let model = model.as_str();
                                     let credential = credential.as_str();
-                                    tx.heal_authorized_probe(
-                                        &decision_id,
-                                        provider,
-                                        model,
-                                        observed_at_ms,
-                                    )?;
                                     let size = tx.size_admission_for_model_decision(
                                         &decision_id,
                                         provider,
                                         credential,
                                         model,
                                     )?;
+                                    let admitted_at =
+                                        size.map_or(decision.created_at as i64, |(_, at)| at);
+                                    let size = size.map(|(class, _)| class);
+                                    let first = tx.record_first_routing_completion(
+                                        &decision_id,
+                                        last_error.as_deref(),
+                                        observed_at_ms,
+                                    )?;
+                                    // A duplicate must not bypass a proof the first report
+                                    // retired. Check ordinary recovery before probe settlement.
+                                    if first {
+                                        tx.heal_report_selected_route(
+                                            decision.selected_route_key.clone(),
+                                            decision.selected_provider_id.clone(),
+                                            decision.selected_model_id.clone(),
+                                            striatum_core::CapacityId::from_parts(provider, model),
+                                            &identity.account_ref,
+                                            credential,
+                                            size,
+                                            admitted_at,
+                                            observed_at_ms,
+                                            &decision_id,
+                                        )?;
+                                    }
+                                    tx.heal_authorized_probe(
+                                        &decision_id,
+                                        provider,
+                                        model,
+                                        observed_at_ms,
+                                    )?;
                                     tx.heal_serving_fences_in_scope(
                                         provider,
                                         &identity.account_ref,
                                         credential,
                                         model,
-                                        size.map(|(class, _)| class),
-                                        size.map_or(decision.created_at as i64, |(_, at)| at),
+                                        size,
+                                        admitted_at,
                                         observed_at_ms,
                                         Some(&scope),
                                     )?;
@@ -444,7 +476,7 @@ pub(super) async fn handle_set_decision_outcome(
                                         observed_at_ms,
                                         decision.created_at as i64,
                                     )?;
-                                    Ok(())
+                                    Ok(first)
                                 },
                             )
                             .map_err(|e| ModuleError::Message(e.to_string()))?;
@@ -563,6 +595,9 @@ pub(super) async fn handle_set_decision_outcome(
                 .map_err(|error| ModuleError::Message(error.to_string()))?;
             }
         }
+    }
+    if audit_recorded {
+        return send_ok(writer, ver, channel, epoch, corr).await;
     }
     match store.record_routing_outcome(
         &params.decision_id,

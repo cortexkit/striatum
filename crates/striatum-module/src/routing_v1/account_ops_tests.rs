@@ -14,6 +14,7 @@ mod model_retired_tests;
 mod renewal_tests;
 mod session_continue_tests;
 mod shadow_lines_tests;
+mod shared_copy_tests;
 mod sticky_full_tests;
 mod thalamus_chatgpt_usage_limit_tests;
 
@@ -173,7 +174,12 @@ async fn nonrunners_cannot_admit_or_observe_even_with_a_decision_or_body_identit
                 // `unscoped_caller` code.
                 let reply = route.call("route.account_for", &body).await;
                 assert_eq!(reply.1["code"], "account_not_authorized", "{}", reply.1);
-                assert_eq!(reply.1["detail"], json!({}), "{}", reply.1);
+                assert_eq!(
+                    reply.1["detail"],
+                    json!({"causes":[{"code":"caller_not_allowed","group":"permission"}]}),
+                    "{}",
+                    reply.1
+                );
                 let mut observed = json!({"event_id":"refused","kind":"account_limit_exhausted","admission_id":"refused"});
                 if let Some(extra) = extra {
                     observed[extra] = json!("agent-host/v1");
@@ -375,7 +381,12 @@ async fn v1_members_are_validated_on_the_live_handler_and_token_size_reaches_the
     // The size refusal filtered every account in the class for this input.
     let refused = runner.call("route.account_for", &large).await;
     assert_eq!(refused.1["code"], "account_not_authorized", "{}", refused.1);
-    assert_eq!(refused.1["detail"], json!({}), "{}", refused.1);
+    assert_eq!(
+        refused.1["detail"],
+        json!({"causes":[{"code":"account_unavailable","group":"other"}]}),
+        "{}",
+        refused.1
+    );
     let mut small = request("small");
     small["request_input_tokens"] = json!(1_000);
     response(&runner.call("route.account_for", &small).await);

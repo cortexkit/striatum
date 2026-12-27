@@ -1,8 +1,9 @@
 //! One report claim and all its durable effects share the connection transaction.
 
 use super::*;
+use crate::route_identity::RouteIdentity;
 use crate::usage_measurements::{floored_i64, stored_output_tokens, stored_token_count};
-use striatum_core::{route_state_store::CredentialRefusal, RouteOutcome};
+use striatum_core::{route_state_store::CredentialRefusal, CapacityId, RouteId, RouteOutcome};
 
 #[derive(Clone, Default)]
 pub struct V1ReportEffects {
@@ -344,6 +345,24 @@ pub struct ContradictedLimit {
     pub used: Option<serde_json::Value>,
 }
 
+struct ReportSelection {
+    model: String,
+    provider_identity_json: Option<String>,
+    created_at: i64,
+    ledger: bool,
+    route_key: Option<String>,
+    provider: Option<String>,
+}
+
+fn report_admission_owner(admission: &AccountAdmissionRow) -> String {
+    serde_json::json!([
+        "account_admission",
+        admission.principal,
+        admission.admission_id
+    ])
+    .to_string()
+}
+
 impl AccountTx<'_> {
     /// The selected model, recorded provider identity and launch clock of a
     /// decision, and whether they came from the decision ledger. A backup may
@@ -353,14 +372,17 @@ impl AccountTx<'_> {
     fn report_decision_selection(
         &self,
         decision: &str,
-    ) -> RouteStateResult<Option<(String, Option<String>, i64, bool)>> {
+    ) -> RouteStateResult<Option<ReportSelection>> {
         let ledger = self
             .conn
             .query_row(
-                "SELECT selected_model_id,provider_identity_json,COALESCE((SELECT created_at_ms FROM routing_v1_decision
-                 WHERE decision_id=?1),created_at) FROM model_route_decisions WHERE id=?1",
+                "SELECT d.selected_model_id,d.provider_identity_json,COALESCE(v.created_at_ms,d.created_at),
+                   CASE WHEN v.provider=d.selected_provider_id AND v.model=d.selected_model_id THEN d.selected_route_key END,
+                   d.selected_provider_id
+                 FROM model_route_decisions d LEFT JOIN routing_v1_decision v ON v.decision_id=d.id WHERE d.id=?1",
                 [decision],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, true)),
+                |row| Ok(ReportSelection { model: row.get(0)?, provider_identity_json: row.get(1)?,
+                    created_at: row.get(2)?, ledger: true, route_key: row.get(3)?, provider: row.get(4)? }),
             )
             .optional()
             .map_err(err)?;
@@ -371,7 +393,16 @@ impl AccountTx<'_> {
             .query_row(
                 "SELECT model,created_at_ms FROM routing_v1_decision WHERE decision_id=?1",
                 [decision],
-                |row| Ok((row.get(0)?, None, row.get(1)?, false)),
+                |row| {
+                    Ok(ReportSelection {
+                        model: row.get(0)?,
+                        provider_identity_json: None,
+                        created_at: row.get(1)?,
+                        ledger: false,
+                        route_key: None,
+                        provider: None,
+                    })
+                },
             )
             .optional()
             .map_err(err)
@@ -393,12 +424,7 @@ impl AccountTx<'_> {
         if !crate::fence_rechecks::enabled(self.conn).map_err(err)? {
             return Ok(Vec::new());
         }
-        let owner = serde_json::json!([
-            "account_admission",
-            admission.principal,
-            admission.admission_id
-        ])
-        .to_string();
+        let owner = report_admission_owner(admission);
         let origins: Vec<_> = self
             .fence_rechecks()?
             .into_iter()
@@ -461,6 +487,7 @@ impl AccountTx<'_> {
             .into_iter()
             .filter(|origin| {
                 origin.principal.is_none()
+                    && origin.applies_to_probe_route(None)
                     && origin.evidence_at < admission.committed_at
                     && origins.iter().any(|scoped| {
                         scoped.kind == origin.kind
@@ -490,6 +517,96 @@ impl AccountTx<'_> {
             .collect())
     }
 
+    /// Recover ordinary route evidence only when the full ledger selection
+    /// names the proved serving capacity. The caller must verify the credential.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heal_report_selected_route(
+        &self,
+        route_key: Option<String>,
+        selected_provider: Option<String>,
+        selected_model: Option<String>,
+        serving: CapacityId<&str>,
+        account: &str,
+        credential: &str,
+        size: Option<u32>,
+        admitted_at: i64,
+        now: i64,
+        decision: &str,
+    ) -> RouteStateResult<()> {
+        if let Some(route) = RouteIdentity::selected_for_capacity(
+            route_key,
+            selected_provider,
+            selected_model,
+            serving,
+        ) {
+            self.heal_report_serving_route(
+                route.as_view(),
+                account,
+                credential,
+                size,
+                admitted_at,
+                now,
+                decision,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heal_report_serving_route(
+        &self,
+        route: RouteId<&str>,
+        account: &str,
+        credential: &str,
+        size: Option<u32>,
+        admitted_at: i64,
+        now: i64,
+        decision: &str,
+        admission_owner: Option<&str>,
+    ) -> RouteStateResult<()> {
+        let key = RouteIdentity::Typed(route).key();
+        let (provider, model) = (route.capacity().provider(), route.capacity().model());
+        let origins = self.fence_rechecks()?;
+        let Some(origin) = origins.iter().find(|origin| {
+            origin.kind == "route"
+                && origin.origin_key == key
+                && origin.applies(provider, account, credential, model)
+                && origin.evidence_at < admitted_at
+                && origin.principal.is_none()
+                && origin
+                    .size_class
+                    .is_none_or(|class| Some(class as u32) == size)
+        }) else {
+            return Ok(());
+        };
+        let blocks = self.current_blocks()?;
+        // An existing authorization, even a stale one, must go through
+        // probe settlement, which checks both evidence and claim generation.
+        if origin.claim_owner.is_some()
+            || blocks.authorizations().any(|proof| {
+                proof.kind == "route"
+                    && proof.origin_key == key
+                    && (proof.owner == decision
+                        || admission_owner == Some(proof.owner.as_str())
+                        || (proof.evidence == origin.evidence
+                            && proof.evidence_at == origin.evidence_at
+                            && crate::fence_rechecks::test_is_current(&blocks, proof, false)))
+            })
+        {
+            return Ok(());
+        }
+        drop(blocks);
+        self.heal_origins(
+            std::slice::from_ref(origin),
+            model,
+            admitted_at,
+            now,
+            None,
+            false,
+        )
+    }
+
     fn heal_report_run(
         &self,
         decision: &str,
@@ -510,7 +627,7 @@ impl AccountTx<'_> {
             );
             return Ok(());
         }
-        if let Some((admission, size)) = admissions.into_iter().next() {
+        if let Some((admission, size, route)) = admissions.into_iter().next() {
             if effects
                 .reported_credential
                 .as_deref()
@@ -523,6 +640,18 @@ impl AccountTx<'_> {
                 );
                 return Ok(());
             }
+            if let Some(route) = &route {
+                self.heal_report_serving_route(
+                    route.as_view(),
+                    &admission.account_id,
+                    &admission.credential_id,
+                    size,
+                    admission.committed_at,
+                    now,
+                    decision,
+                    Some(&report_admission_owner(&admission)),
+                )?;
+            }
             self.heal_admission_success(
                 &admission,
                 size,
@@ -534,8 +663,7 @@ impl AccountTx<'_> {
             // A decision without an account admission still owns its selection
             // probe. The decision clock is the conservative launch bound when
             // no admission supplies a run-specific clock.
-            let Some((model, identity, at, ledger)) = self.report_decision_selection(decision)?
-            else {
+            let Some(selection) = self.report_decision_selection(decision)? else {
                 tracing::warn!(
                     decision,
                     run,
@@ -543,6 +671,14 @@ impl AccountTx<'_> {
                 );
                 return Ok(());
             };
+            let ReportSelection {
+                model,
+                provider_identity_json,
+                created_at: at,
+                ledger,
+                route_key,
+                provider: selected_provider,
+            } = selection;
             if self.probe_report_matches(decision, effects.reported_credential.as_deref(), false)? {
                 let authorized = !self
                     .current_blocks()?
@@ -581,7 +717,7 @@ impl AccountTx<'_> {
                     );
                     return Ok(());
                 }
-                let identity = identity.and_then(|raw| {
+                let identity = provider_identity_json.and_then(|raw| {
                     serde_json::from_str::<striatum_core::route_state_store::ProviderOutcome>(&raw)
                         .ok()
                 });
@@ -594,6 +730,18 @@ impl AccountTx<'_> {
                         let account = identity.as_ref().map_or(credential.as_str(), |identity| {
                             identity.account_ref.as_str()
                         });
+                        self.heal_report_selected_route(
+                            route_key,
+                            selected_provider,
+                            Some(model.clone()),
+                            CapacityId::from_parts(provider.as_str(), model.as_str()),
+                            account,
+                            credential,
+                            None,
+                            at,
+                            now,
+                            decision,
+                        )?;
                         self.heal_serving_fences_in_scope(
                             provider,
                             account,

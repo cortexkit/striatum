@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection};
-use striatum_core::RouteStateResult;
+use rusqlite::{params, Connection, OptionalExtension};
+use striatum_core::{RouteId, RouteStateResult};
 
 #[cfg(test)]
 use crate::transactions::write_transaction;
@@ -11,8 +11,14 @@ use crate::{err, SqliteRouteStateStore};
 
 struct PrunePlan {
     unserved: Vec<String>,
-    candidates: Vec<String>,
+    candidates: Vec<PruneCandidate>,
     last_decision_rowid: i64,
+}
+
+#[derive(Clone)]
+struct PruneCandidate {
+    spelling: String,
+    id: RouteId,
 }
 
 const RECENT_PICKS_SQL: &str = "SELECT DISTINCT selected_route_key FROM model_route_decisions
@@ -39,21 +45,26 @@ fn plan_unserved_prune(connection: &Connection) -> rusqlite::Result<PrunePlan> {
         [],
         |row| row.get::<_, i64>(0),
     )?;
-    let absent = {
+    let (unserved, mut candidates) = {
         let mut statement = connection.prepare(
-            "SELECT route_key, source FROM model_facts WHERE fusiform_present = 0 ORDER BY route_key",
+            "SELECT route_key, source, provider_id, model_id, variant
+             FROM model_facts WHERE fusiform_present = 0 ORDER BY route_key",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+        let mut rows = statement.query([])?;
+        let mut unserved = Vec::new();
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next()? {
+            let spelling: String = row.get(0)?;
+            if row.get::<_, String>(1)? != "override" {
+                candidates.push(PruneCandidate {
+                    spelling: spelling.clone(),
+                    id: RouteId::from_parts(row.get(2)?, row.get(3)?, row.get(4)?),
+                });
+            }
+            unserved.push(spelling);
+        }
+        (unserved, candidates)
     };
-    let unserved = absent.iter().map(|(route, _)| route.clone()).collect();
-    let mut candidates: Vec<_> = absent
-        .into_iter()
-        .filter(|(_, source)| source != "override")
-        .map(|(route, _)| route)
-        .collect();
     if !candidates.is_empty() {
         // The retention index covers both fields, so the time-range scan
         // doesn't read the much wider decision rows.
@@ -63,7 +74,7 @@ fn plan_unserved_prune(connection: &Connection) -> rusqlite::Result<PrunePlan> {
                 row.get::<_, String>(0)
             })?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
-        candidates.retain(|route| !picked.contains(route));
+        candidates.retain(|route| !picked.contains(&route.spelling));
     }
     if let Some(tx) = tx {
         tx.commit()?;
@@ -102,37 +113,62 @@ impl SqliteRouteStateStore {
 }
 
 impl crate::AccountTx<'_> {
-    fn prune_unserved_batch(&self, batch: &[String], watermark: i64) -> RouteStateResult<()> {
+    fn prune_unserved_batch(
+        &self,
+        batch: &[PruneCandidate],
+        watermark: i64,
+    ) -> RouteStateResult<()> {
         self.command_sql(|tx| {
-            for route in batch {
+            for PruneCandidate { spelling, id } in batch {
+                // A replacement can keep the same spelling without naming the
+                // route that was eligible for deletion in the read snapshot.
+                //
                 // Timestamps are assigned before writer acquisition, so
                 // a queued selection may predate the reader snapshot.
                 // Rowids are assigned at insertion; retention removes old
                 // rows, not the recent high-water mark. Scan only the tail.
-                let eligible = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM model_facts
-                         WHERE route_key=?1 AND fusiform_present=0 AND source<>'override')
+                let eligible = tx
+                    .query_row(
+                        "SELECT 1 FROM model_facts
+                         WHERE route_key=?1 AND fusiform_present=0 AND source<>'override'
+                         AND provider_id=?3 AND model_id=?4 AND variant IS ?5
                          AND NOT EXISTS(SELECT 1 FROM model_route_decisions
                           WHERE rowid > ?2 AND selected_route_key=?1)",
-                    params![route, watermark],
-                    |row| row.get::<_, bool>(0),
-                )?;
+                        params![
+                            spelling,
+                            watermark,
+                            id.capacity().provider(),
+                            id.capacity().model(),
+                            id.variant(),
+                        ],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
                 if eligible {
                     // Mark the route's `route` and `failure` blocks absent before
                     // deleting `model_route_state` so rediscovery cannot revive
                     // the refusals. `block_clock_drop` resets their claim state.
-                    let key = serde_json::json!([route]).to_string();
-                    for kind in ["route", "failure"] {
-                        crate::block_storage::remove_source(
-                            tx,
-                            kind,
-                            &key,
-                            crate::now_ms(),
-                            "catalogue prune",
+                    use crate::route_identity::RouteIdentity;
+                    for key in [
+                        RouteIdentity::Typed(id.as_view()).key(),
+                        RouteIdentity::Spelling(spelling).key(),
+                    ] {
+                        for kind in ["route", "failure"] {
+                            crate::block_storage::remove_source(
+                                tx,
+                                kind,
+                                &key,
+                                crate::now_ms(),
+                                "catalogue prune",
+                            )?;
+                        }
+                        tx.execute(
+                            "DELETE FROM model_route_state WHERE identity_key=?1",
+                            [&key],
                         )?;
                     }
-                    tx.execute("DELETE FROM model_route_state WHERE route_key=?1", [route])?;
-                    tx.execute("DELETE FROM model_facts WHERE route_key=?1", [route])?;
+                    tx.execute("DELETE FROM model_facts WHERE route_key=?1", [spelling])?;
                 }
             }
             Ok(())

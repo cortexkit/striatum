@@ -91,22 +91,20 @@ impl Rule<'_> {
 /// which the settings keep from this request.
 pub(in crate::routing_v1) fn is_withheld(
     snapshot: &ModelRouteStateSnapshot,
-    capacity_key: &str,
+    capacity: striatum_core::CapacityId<&str>,
 ) -> bool {
     snapshot
-        .by_capacity
-        .get(capacity_key)
+        .capacity_state(capacity)
         .is_some_and(|state| state.needs_purchased_credit)
 }
 
 /// Whether [`is_withheld`] holds because no reading says what the keys hold.
 pub(in crate::routing_v1) fn is_unread(
     snapshot: &ModelRouteStateSnapshot,
-    capacity_key: &str,
+    capacity: striatum_core::CapacityId<&str>,
 ) -> bool {
     snapshot
-        .by_capacity
-        .get(capacity_key)
+        .capacity_state(capacity)
         .is_some_and(|state| state.needs_purchased_credit && state.purchased_credit_unread)
 }
 
@@ -124,7 +122,7 @@ pub(super) fn close_route(
     );
     let state = snapshot
         .by_capacity
-        .entry(fact_route_keys(fact).capacity_key)
+        .entry(fact.route_id().capacity().to_owned_id())
         .or_default();
     state.quota_exhausted_until = Some(
         state

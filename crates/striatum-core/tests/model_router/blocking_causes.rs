@@ -1,5 +1,101 @@
 use super::*;
 
+fn collision_state_key(model: &str, variant: Option<&str>) -> striatum_core::RouteId {
+    striatum_core::RouteId::from_parts("p", model, variant).to_owned_id()
+}
+
+#[test]
+fn snapshot_exact_block_does_not_close_a_slash_collision() {
+    for (blocked, effort, open) in [
+        ("team", Some("small"), "team/small"),
+        ("team/small", None, "team"),
+    ] {
+        let mut effort_row = current_route("team");
+        effort_row.variant = Some("small".into());
+        let snapshot = ModelRouteStateSnapshot {
+            now: 1_000.0,
+            by_route: HashMap::from([(
+                collision_state_key(blocked, effort),
+                RouteRuntimeState {
+                    failure_backoff_until: Some(5_000.0),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let selected = select_model_route(input(
+            vec![effort_row, current_route("team/small")],
+            req(20.0, 10.0),
+            Extra {
+                runtime_snapshot: Some(snapshot),
+                ..Default::default()
+            },
+        ))
+        .expect("the colliding, unfenced route is still selectable");
+        assert_eq!(selected.model.model_id, open);
+    }
+}
+
+#[test]
+fn snapshot_recovery_lifts_a_synthetic_pins_unresolved_wall_only_in_its_copy() {
+    use striatum_core::model_router::{
+        earliest_admissible_recovery, resolve_legacy_route_states, LegacyRouteState,
+    };
+    let mut synthetic = current_route("team");
+    synthetic.variant = Some("small".into());
+    let mut snapshot = ModelRouteStateSnapshot {
+        now: 1_000.0,
+        legacy_routes: HashMap::from([(
+            "p/team/small".into(),
+            LegacyRouteState {
+                capacity_key: "p".into(),
+                provider_id: "p".into(),
+                model_id: "different".into(),
+                variant: None,
+                state: RouteRuntimeState {
+                    failure_backoff_until: Some(5_000.0),
+                    ..Default::default()
+                },
+            },
+        )]),
+        ..Default::default()
+    };
+    resolve_legacy_route_states(&mut snapshot, &[current_route("team")]);
+    let request = |snapshot| {
+        input(
+            vec![synthetic.clone()],
+            req(20.0, 10.0),
+            Extra {
+                runtime_snapshot: Some(snapshot),
+                ..Default::default()
+            },
+        )
+    };
+    let attempt = request(snapshot.clone());
+    assert_eq!(
+        select_model_route(request(snapshot.clone()))
+            .unwrap_err()
+            .rejected[0]
+            .reason,
+        "backoff_active"
+    );
+    assert_eq!(
+        earliest_admissible_recovery(
+            &attempt,
+            &DEFAULT_ROUTING_CONFIG,
+            &[],
+            &Default::default(),
+            &HashMap::new(),
+            false,
+        ),
+        (Some(5_000.0), Some(synthetic.route_id().to_owned_id()))
+    );
+    assert_eq!(attempt.runtime_snapshot.as_ref().unwrap(), &snapshot);
+    assert!(snapshot.by_route.is_empty());
+    snapshot.now = 5_000.0;
+    assert!(select_model_route(request(snapshot)).is_ok());
+}
+
 #[test]
 fn blocking_causes_identify_only_adequate_routes_and_effective_wall_expiries() {
     use striatum_core::model_router::CredentialRefusalMark;
@@ -27,14 +123,14 @@ fn blocking_causes_identify_only_adequate_routes_and_effective_wall_expiries() {
         now: 1_000.0,
         by_route: HashMap::from([
             (
-                "p/quota".into(),
+                striatum_core::RouteId::from_parts("p", "quota", None).to_owned_id(),
                 RouteRuntimeState {
                     quota_exhausted_until: Some(2_000.0),
                     ..Default::default()
                 },
             ),
             (
-                "p/cooldown".into(),
+                striatum_core::RouteId::from_parts("p", "cooldown", None).to_owned_id(),
                 RouteRuntimeState {
                     cooldown_until: Some(3_000.0),
                     quota_exhausted_until: Some(4_000.0),
@@ -42,7 +138,7 @@ fn blocking_causes_identify_only_adequate_routes_and_effective_wall_expiries() {
                 },
             ),
             (
-                "p/backoff".into(),
+                striatum_core::RouteId::from_parts("p", "backoff", None).to_owned_id(),
                 RouteRuntimeState {
                     failure_backoff_until: Some(5_000.0),
                     failure_backoff_reason: Some("three failed sends".into()),
@@ -50,7 +146,7 @@ fn blocking_causes_identify_only_adequate_routes_and_effective_wall_expiries() {
                 },
             ),
             (
-                "p/unentitled".into(),
+                striatum_core::RouteId::from_parts("p", "unentitled", None).to_owned_id(),
                 RouteRuntimeState {
                     credential_refusal: Some(CredentialRefusalMark {
                         reason: "credential_unentitled",
@@ -152,7 +248,7 @@ fn blocking_causes_put_adequate_unavailable_routes_before_retired_catalog_rows()
             .into_iter()
             .map(|model| {
                 (
-                    format!("p/{model}"),
+                    striatum_core::RouteId::from_parts("p", model, None).to_owned_id(),
                     RouteRuntimeState {
                         statically_routable: Some(true),
                         ..Default::default()
@@ -166,7 +262,7 @@ fn blocking_causes_put_adequate_unavailable_routes_before_retired_catalog_rows()
         facts,
         req(70.0, 0.0),
         Extra {
-            available_models: Some(HashSet::new()),
+            available_models: Some(Default::default()),
             runtime_snapshot: Some(snapshot),
             ..Default::default()
         },
@@ -202,14 +298,14 @@ fn quota_cooldown_refusal_lists_adequate_causes_first_and_keeps_alphabetical_tie
         now: 1_000.0,
         by_route: HashMap::from([
             (
-                "p/cooldown".into(),
+                striatum_core::RouteId::from_parts("p", "cooldown", None).to_owned_id(),
                 RouteRuntimeState {
                     cooldown_until: Some(2_000.0),
                     ..Default::default()
                 },
             ),
             (
-                "p/quota".into(),
+                striatum_core::RouteId::from_parts("p", "quota", None).to_owned_id(),
                 RouteRuntimeState {
                     quota_exhausted_until: Some(3_000.0),
                     ..Default::default()
@@ -227,7 +323,10 @@ fn quota_cooldown_refusal_lists_adequate_causes_first_and_keeps_alphabetical_tie
         ],
         req(100.0, 100.0),
         Extra {
-            available_models: Some(HashSet::from(["p/cooldown".into(), "p/quota".into()])),
+            available_models: Some(striatum_core::RouteSet::from_capacities(
+                ["cooldown", "quota"]
+                    .map(|model| striatum_core::CapacityId::from_parts("p", model).to_owned_id()),
+            )),
             runtime_snapshot: Some(snapshot),
             ..Default::default()
         },
@@ -269,7 +368,7 @@ fn below_bar_refusal_names_adequate_blockers_before_unavailable_counts() {
     ]);
     let snapshot = ModelRouteStateSnapshot {
         by_capacity: HashMap::from([(
-            make_capacity_key("anthropic", "claude-opus-5-5"),
+            striatum_core::CapacityId::from_parts("anthropic", "claude-opus-5-5").to_owned_id(),
             RouteRuntimeState {
                 subscription_pool: Some(std::sync::Arc::new(
                     striatum_core::subscription::SubscriptionPool {
@@ -293,7 +392,9 @@ fn below_bar_refusal_names_adequate_blockers_before_unavailable_counts() {
             ..Default::default()
         },
     );
-    selection.available_models.remove("p/offline");
+    selection
+        .available_models
+        .remove_row(striatum_core::RouteId::from_parts("p", "offline", None));
     selection.exclude_route_keys = vec!["openai".into()];
     selection.operator_exclude_keys = vec!["fenced".into()];
     let error = select_model_route_with_config(
@@ -368,7 +469,7 @@ fn a_plan_nobody_can_read_is_refused_with_the_missing_reading() {
         let snapshot = ModelRouteStateSnapshot {
             by_capacity: HashMap::from([
                 (
-                    make_capacity_key("acme", "claude-opus"),
+                    striatum_core::CapacityId::from_parts("acme", "claude-opus").to_owned_id(),
                     RouteRuntimeState {
                         subscription_pool: Some(std::sync::Arc::new(
                             striatum_core::subscription::SubscriptionPool {
@@ -382,7 +483,7 @@ fn a_plan_nobody_can_read_is_refused_with_the_missing_reading() {
                     },
                 ),
                 (
-                    make_capacity_key("p", "paused"),
+                    striatum_core::CapacityId::from_parts("p", "paused").to_owned_id(),
                     RouteRuntimeState {
                         cooldown_until: Some(5_000.0),
                         ..Default::default()
@@ -414,7 +515,7 @@ fn a_plan_nobody_can_read_is_refused_with_the_missing_reading() {
         let row = error
             .rejected
             .iter()
-            .find(|row| row.route_key == "acme/claude-opus")
+            .find(|row| row.route_id.legacy_route_key() == "acme/claude-opus")
             .unwrap();
         assert_eq!(row.reason, "subscription_reserve");
         serde_json::from_str(row.detail.as_deref().unwrap()).unwrap()

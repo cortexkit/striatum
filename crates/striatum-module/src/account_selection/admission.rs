@@ -2,6 +2,7 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
+use striatum_core::make_capacity_key;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
 /// Each accepted request field is classified here:
@@ -122,10 +123,9 @@ pub(super) fn admission_probe_owner(principal: &str, admission: &str) -> String 
 /// Use the caller's explicit quota pool, or the known pool for this model route if mapped.
 pub(super) fn request_pool(named: Option<&str>, provider: &str, model: &str) -> Option<String> {
     named.map(str::to_string).or_else(|| {
-        striatum_core::quota_extract::antigravity_pool_for_capacity(&format!(
-            "{}/{}",
-            normalize(provider),
-            model
+        striatum_core::quota_extract::antigravity_pool_for_capacity(&make_capacity_key(
+            &normalize(provider),
+            model,
         ))
         .map(str::to_string)
     })
@@ -871,7 +871,7 @@ impl AccountForParams {
     }
 }
 
-pub(super) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
+pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
     if !params["card"].is_null() && crate::routing_v1::accounts::requested_card(params).is_none() {
         return Err(OpReply::typed(
             "invalid_request",
@@ -1156,7 +1156,10 @@ pub(crate) fn needs_rekey_retry(reply: &OpReply) -> bool {
 fn retired_model_refusal(provider: &str, model: &str) -> OpReply {
     OpReply::typed(
         "account_unservable",
-        format!("{provider}/{model} is deprecated upstream"),
+        format!(
+            "{} is deprecated upstream",
+            make_capacity_key(provider, model)
+        ),
         json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}),
     )
 }
@@ -1773,7 +1776,10 @@ pub(crate) fn preflight_model_for_class_with_reset(
         if ctx.classes.is_some() {
             return Err(PreflightRefusal {
                 code: "no_eligible_account".into(),
-                message: format!("{provider}/{model}: no eligible account"),
+                message: format!(
+                    "{}: no eligible account",
+                    make_capacity_key(provider, model)
+                ),
                 reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
                     classes
                         .blocked_reset(provider, model, priced_per_token)
@@ -1869,7 +1875,8 @@ pub(crate) fn preflight_model_for_class_with_reset(
         Outcome::Hold(hold) => Err(PreflightRefusal {
             code: "quota_exhausted".into(),
             message: format!(
-                "{provider}/{model}: quota_exhausted until {}",
+                "{}: quota_exhausted until {}",
+                make_capacity_key(provider, model),
                 rfc3339(hold.reset_at_ms)
             ),
             reset_at_ms: Some(hold.reset_at_ms),
@@ -1935,7 +1942,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
                 String::new()
             };
             Err(PreflightRefusal {
-                message: format!("{provider}/{model}: {code}{clearing}"),
+                message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
                 reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
                     classes
@@ -2174,6 +2181,7 @@ pub(super) fn serve_with_details(
     inputs.hold_ok = params.hold_ok;
     inputs.renewal = renewal;
     inputs.renewal_without_run = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
+    inputs.reassigning = params.mode == RequestMode::Reassign;
     inputs.continuation_pin_view = continuation_pin_view;
     inputs.last_percent.clone_from(&params.opened.last_percent);
     inputs.at_limit.clone_from(&params.opened.at_limit);
@@ -2187,9 +2195,49 @@ pub(super) fn serve_with_details(
     let blocks = load_blocks(tx, provider)?;
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
-    let fork_retry = fork_parent
-        .as_mut()
-        .and_then(|parent| fork::apply_blocking_origins(parent, &origins, provider, params, now));
+    let owns_route_probe = |origin: &striatum_store::FenceRecheck| {
+        params
+            .model_decision_id
+            .as_ref()
+            .is_some_and(|id| origin.claim_owner.as_ref() == Some(id))
+    };
+    let passive_capacity_quota = |origin: &striatum_store::FenceRecheck| {
+        !owns_route_probe(origin)
+            && origin.holds_capacity_quota(
+                striatum_core::CapacityId::from_parts(provider, params.model.as_str()),
+                now,
+            )
+    };
+    // A direct chat has no selecting decision to reserve its recovery test.
+    // Only the catalog's sole base route can corroborate that cooldown.
+    // A previous decision or a run already in progress may have selected
+    // a different variant before the catalog changed.
+    let direct_cooldown = |origin: &striatum_store::FenceRecheck| {
+        origin.kind == "route"
+            && params.model_decision_id.is_none()
+            && params.mode == RequestMode::Admit
+            && params.fork_of.is_none()
+            && ctx.classes.as_ref().is_some_and(|classes| {
+                classes.engine_fact.is_none() && classes.catalog.only_base(provider, &params.model)
+            })
+            && origin.is_base_cooldown(provider, &params.model)
+    };
+    origins.retain(|origin| {
+        origin.applies_to_probe_route(None)
+            || owns_route_probe(origin)
+            || passive_capacity_quota(origin)
+            || direct_cooldown(origin)
+    });
+    let fork_retry = fork_parent.as_mut().and_then(|parent| {
+        // The decision's own exact claim permits the fork to test its source.
+        // Keep the passive capacity wall for a different or unnamed decision.
+        let blocking: Vec<_> = origins
+            .iter()
+            .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
+            .cloned()
+            .collect();
+        fork::apply_blocking_origins(parent, &blocking, provider, params, now)
+    });
     inputs.fork_parent = fork_parent;
     origins.retain(|origin| {
         origin.kind != "account"
@@ -2446,11 +2494,9 @@ pub(super) fn serve_with_details(
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
             // runs needs a place again, and it never tries another account.
-            if let Outcome::Admit(admission) = &decision.outcome {
-                gate.check(
-                    tx, ctx, params, principal, &hash, provider, admission, &mut state,
-                );
-            }
+            gate.check(
+                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+            );
             break decision;
         }
         let Outcome::Admit(admission) = &decision.outcome else {
@@ -2507,7 +2553,7 @@ pub(super) fn serve_with_details(
             .collect();
         if applicable.is_empty() {
             match gate.check(
-                tx, ctx, params, principal, &hash, provider, admission, &mut state,
+                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
             ) {
                 concurrency_gate::Check::Next => continue,
                 concurrency_gate::Check::Room | concurrency_gate::Check::Full => break decision,
@@ -2565,7 +2611,7 @@ pub(super) fn serve_with_details(
         // Before the probe claim: a full account consumes no probe. After the
         // short hold above, which is the allocator's own answer and comes first.
         match gate.check(
-            tx, ctx, params, principal, &hash, provider, admission, &mut state,
+            tx, ctx, params, principal, &hash, provider, &decision, &mut state,
         ) {
             concurrency_gate::Check::Room => {}
             concurrency_gate::Check::Next => continue,
@@ -2576,6 +2622,9 @@ pub(super) fn serve_with_details(
         }
         let claim = || {
             let ready = applicable.iter().all(|origin| {
+                if passive_capacity_quota(origin) {
+                    return false;
+                }
                 if origin.quota {
                     let fresh = binding_reading(origin, &admission.account_id);
                     return !fresh
@@ -2781,7 +2830,7 @@ pub(super) fn serve_with_details(
             };
             return Ok(because(
                 "route_fence",
-                limit_window::pool_reply(reply, window),
+                limit_window::pool_reply(reply, window, provider, now),
             ));
         }
     }
@@ -3037,6 +3086,11 @@ pub(super) fn serve_with_details(
             if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
                 detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
             }
+            if !params.moves_a_run() {
+                use crate::causes::accounts;
+                let delay = u64::try_from(hold.reset_at_ms.saturating_sub(now)).ok();
+                detail = accounts::detail(detail, accounts::wait(&accounts::ACCOUNT_PAUSED, delay));
+            }
             Ok(OpReply::typed(
                 "account_hold",
                 format!(
@@ -3083,14 +3137,21 @@ pub(super) fn serve_with_details(
                     "auth_required"
                 };
             }
-            let reset = pool_recovery_reset(
+            let timed = matches!(
+                code,
+                "account_pool_exhausted" | "account_pool_reserve_limited"
+            );
+            let explain_quota = timed && !params.moves_a_run();
+            let recovery = pool_recovery(
                 &decision,
                 state.roster.as_ref(),
                 &state.fences,
                 &ctx.policy,
                 &params.model,
                 now,
+                explain_quota,
             );
+            let reset = recovery.retry_at;
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
@@ -3101,10 +3162,6 @@ pub(super) fn serve_with_details(
                     json!(exclusions()),
                 ));
             }
-            let timed = matches!(
-                code,
-                "account_pool_exhausted" | "account_pool_reserve_limited"
-            );
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
@@ -3140,6 +3197,23 @@ pub(super) fn serve_with_details(
                     reset,
                 ) {
                     detail["limit_window"] = json!(window);
+                }
+            }
+            if explain_quota {
+                use crate::causes::{accounts, local_cause, selection};
+                if limit_window::detail_window(&detail) == Some("credit") {
+                    detail = accounts::detail(
+                        detail,
+                        selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider)),
+                    );
+                } else {
+                    let entries = recovery.blocks.into_iter().filter_map(|block| match block {
+                        QuotaBlock::Reserved => local_cause(&selection::QUOTA_RESERVED, []),
+                        QuotaBlock::Exhausted(when) => {
+                            selection::quota_exhausted(Some(provider), when, now.max(0) as u64)
+                        }
+                    });
+                    detail = accounts::detail(detail, entries);
                 }
             }
             Ok(OpReply::typed(

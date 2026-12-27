@@ -408,8 +408,10 @@ impl World {
                 .unwrap()
                 .route_state_snapshot(now)
                 .unwrap(),
-            route,
-            route,
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None,
+            ),
             now,
         )
     }
@@ -490,7 +492,7 @@ impl World {
                 let key = if draw == 5 {
                     json!([fixture::SUBSCRIPTION_PROVIDER])
                 } else {
-                    json!([subscription])
+                    json!([fixture::SUBSCRIPTION_PROVIDER, "model-c", null])
                 }
                 .to_string();
                 let clock_key = key.clone();
@@ -763,8 +765,10 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // case adds another 55 comparisons. Each seed also compares the three
         // steps that admit, report and clear a model retirement. The catalogue
         // group runs 14 times and each time also stores or clears the mark that
-        // the model catalog was withdrawn, adding 14 comparisons.
-        assert_eq!((seeds, groups, states), (6, 264, 6_515));
+        // the model catalog was withdrawn, adding 14 comparisons. Selecting a
+        // run before delivering an older route wall adds one comparison in
+        // each of the 12 outside-state worlds.
+        assert_eq!((seeds, groups, states), (6, 264, 6_527));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };

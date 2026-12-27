@@ -576,7 +576,11 @@ impl AccountWriter {
                                 .iter()
                                 .filter_map(|queued| queued.command.store_error());
                             for error in failure.iter().chain(commands) {
-                                store.note_failed_write(error.kind, &error.text);
+                                store.note_failed_write(
+                                    error.kind,
+                                    &error.text,
+                                    error.cause.as_deref(),
+                                );
                             }
                             for queued in batch {
                                 queued.command.publish(failure.as_ref(), timing);

@@ -1,8 +1,6 @@
 //! Settlement prices use catalog rates and task tokens, never the quota-scarcity
 //! adjustment used to rank routes.
 
-use std::collections::BTreeMap;
-
 use cortexkit_role_routing::{
     errors::{NoRouteReason, Refusal, RefusalCode},
     price::{Price, RatesPerMtok},
@@ -33,7 +31,7 @@ pub(super) enum PriceRefusal {
 }
 
 /// The routes refused for their final price, by route key.
-pub(super) type Unpriceable = BTreeMap<String, PriceRefusal>;
+pub(super) type Unpriceable = std::collections::HashMap<striatum_core::RouteId, PriceRefusal>;
 
 impl PriceRefusal {
     /// The reason listed for a rejected route.
@@ -81,7 +79,8 @@ pub(super) fn apply_max_cost(
             .zip(cap)
             .map(|(price, cap)| within_cap(price, input_tokens, cap));
         if otherwise_capable(fact) {
-            let final_price_over_cap = unpriceable.get(&striatum_core::fact_route_key(fact))
+            let final_price_over_cap = unpriceable
+                .get(&fact.route_id() as &dyn striatum_core::model_identity::RouteLookup)
                 == Some(&PriceRefusal::OverCap);
             if price == Some(0.0) && !final_price_over_cap {
                 any_free = true;
@@ -127,9 +126,12 @@ pub(super) fn record_rejections(rejected: &mut Vec<RejectedRoute>, unpriceable: 
     }
     // The generic availability filter marks excluded candidates as unavailable.
     // Preserve the specific reason even when an ordered pass omits those rows.
-    rejected.retain(|row| !unpriceable.contains_key(&row.route_key));
-    rejected.extend(unpriceable.iter().map(|(key, refused)| RejectedRoute {
-        route_key: key.clone(),
+    let mut ordered: Vec<_> = unpriceable.iter().collect();
+    ordered
+        .sort_by(|(a, _), (b, _)| striatum_core::model_identity::compare_legacy_route_keys(a, b));
+    rejected.retain(|row| !unpriceable.contains_key(&row.route_id));
+    rejected.extend(ordered.into_iter().map(|(route, refused)| RejectedRoute {
+        route_id: route.clone(),
         reason: refused.reason().into(),
         detail: None,
         credential_ids: Vec::new(),
@@ -187,18 +189,17 @@ pub(super) fn for_selection(
     }
     // Tier ranking can scale subscription rates by quota draw. Start with the
     // pre-tier catalog plane instead, then resolve the class that actually served.
+    let admitted = selected.route_id.as_view();
     let mut model = facts
         .iter()
-        .filter(|fact| {
-            fact.provider_id == selected.model.provider_id
-                && fact.model_id == selected.model.model_id
-        })
-        .min_by_key(|fact| u8::from(fact.variant != selected.model.variant))?
+        .filter(|fact| fact.route_id().capacity() == admitted.capacity())
+        .min_by_key(|fact| fact.route_id() != admitted)?
         .clone();
     model.variant = selected.prompt_params.variant.clone();
-    let profile = lookup(&request.consumer, iq, std::slice::from_ref(&model))
+    let served = model.route_id();
+    let profile = lookup(&request.consumer, iq, &[served])
         .profiles
-        .remove(&striatum_core::fact_route_key(&model));
+        .remove(&served as &dyn striatum_core::model_identity::RouteLookup);
     // A caller with a cap needs a price to keep it, and refuses to send without
     // one. For a plan without a measured value or prices of its own, that is the
     // price the catalog states, which the cap itself was checked with.
@@ -242,7 +243,7 @@ pub(super) fn for_selection(
             // Resolve each route's tier on its own billing plane, falling back
             // to catalog modes only when the page carries none. These prices
             // are separate from a plan's extra quota consumption.
-            let key = format!("{}/{}", model.provider_id, model.model_id);
+            let key = model.route_id().capacity().legacy_capacity_key();
             for fact in [&mut model, &mut metered] {
                 if let Some(plane) = &mut fact.billing_plane {
                     classes.credentials.billing_catalog.attach_mode_rates(

@@ -25,6 +25,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::causes::{self, common};
 use crate::health_report::{Area, Concern};
 use crate::{BrocaCredentials, SharedBrocaCredentials};
 
@@ -101,6 +102,20 @@ enum Refused {
 }
 
 impl Refused {
+    fn typed_causes(self) -> Option<cortexkit_causes::Causes> {
+        common::single(self.definition())
+    }
+
+    fn definition(self) -> &'static cortexkit_causes::StaticCauseDefinition {
+        match self {
+            Self::Withdrawn => &common::CATALOG_WITHDRAWN,
+            Self::Unknown => &common::CATALOG_UNREADABLE,
+            Self::Changed => &common::CATALOG_RELOADING,
+            Self::Pending => &common::CATALOG_NOT_CONFIRMED,
+            Self::Unchecked => &common::CATALOG_UNREACHABLE,
+        }
+    }
+
     fn concern(self) -> Concern {
         let (note, summary) = match self {
             Self::Withdrawn => (
@@ -128,6 +143,7 @@ impl Refused {
             area: Area::ModelList,
             note: note.into(),
             summary,
+            cause: crate::causes::local_cause(self.definition(), []),
         }
     }
 }
@@ -576,7 +592,13 @@ pub(crate) async fn check(
         return Ok(());
     }
     let verdict = judge(credentials).await.0;
-    verdict.map_err(|refused| refusal(refused, method, params))
+    verdict.map_err(|refused| {
+        let mut reply = refusal(refused, method, params);
+        if crate::routing_v1::early_cause_allowed(method, params) {
+            causes::attach_to_fields(&mut reply.detail, refused.typed_causes().as_ref());
+        }
+        reply
+    })
 }
 
 /// Whether the loaded catalog may be used, with the credentials it was judged

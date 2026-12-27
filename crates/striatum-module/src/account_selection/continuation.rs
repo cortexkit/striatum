@@ -63,6 +63,107 @@ fn invalid_stored_state() -> ContinueAnswer {
     ))
 }
 
+// After an undo, AI Model Routing 0.1.1 forwards answer_json verbatim but reads
+// only known fields in request_json. Keep the optional breakdown alongside the
+// normalized question, not in the answer that an older runner has to read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpendingReplay {
+    routing_held_nanos: u64,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct QuotaReplay {
+    routing_quota_wait: QuotaWait,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct QuotaWait {
+    provider_reset_at_ms: Option<i64>,
+}
+
+fn record_answer(
+    request: &ContinueRequest,
+    body_json: &str,
+    answer: &ContinueAnswer,
+    quota: Option<QuotaReplay>,
+) -> serde_json::Result<V1Recorded> {
+    let held = match answer {
+        ContinueAnswer::Hold(hold) if hold.routing_code == "spend_limit_reached" => {
+            hold.detail["limit"]["held_nanos"].as_u64()
+        }
+        _ => None,
+    };
+    if let Some(routing_held_nanos) = held {
+        #[derive(serde::Serialize)]
+        struct StoredQuestion<'a> {
+            #[serde(flatten)]
+            request: &'a ContinueRequest,
+            #[serde(flatten)]
+            replay: SpendingReplay,
+        }
+        let body_json = serde_json::to_string(&StoredQuestion {
+            request,
+            replay: SpendingReplay { routing_held_nanos },
+        })?;
+        let mut stored = serde_json::to_value(answer)?;
+        if let Some(limit) = stored["detail"]["limit"].as_object_mut() {
+            limit.remove("held_nanos");
+        }
+        return Ok(V1Recorded {
+            body_json,
+            answer_json: serde_json::to_string(&stored)?,
+        });
+    }
+    let body_json = if let Some(replay) = quota {
+        #[derive(serde::Serialize)]
+        struct StoredQuestion<'a> {
+            #[serde(flatten)]
+            request: &'a ContinueRequest,
+            #[serde(flatten)]
+            replay: QuotaReplay,
+        }
+        serde_json::to_string(&StoredQuestion { request, replay })?
+    } else {
+        body_json.to_owned()
+    };
+    Ok(V1Recorded {
+        body_json,
+        answer_json: serde_json::to_string(answer)?,
+    })
+}
+
+fn project_account_cause(answer: &mut Value, quota: Option<QuotaReplay>, now: u64) {
+    use crate::causes::{accounts, local_cause, selection};
+    let cause = match (answer["kind"].as_str(), answer["routing_code"].as_str()) {
+        (Some("hold"), Some("account_selection_unavailable")) => answer["detail"]
+            .get("cause")
+            .and_then(Value::as_str)
+            .and_then(crate::causes::spending::update_cause),
+        (Some("hold"), Some("account_pool_exhausted"))
+            if answer["detail"]["waiting_for"] == crate::saved_resets::WAITING_FOR =>
+        {
+            local_cause(&selection::RESET_IN_PROGRESS, [])
+        }
+        (Some("hold"), Some("account_pool_exhausted"))
+            if limit_window::detail_window(&answer["detail"]) == Some("credit") =>
+        {
+            local_cause(&accounts::CREDIT_EXHAUSTED, [])
+        }
+        (Some("hold"), Some("account_pool_exhausted")) => quota.and_then(|quota| {
+            selection::quota_exhausted(None, quota.routing_quota_wait.provider_reset_at_ms, now)
+        }),
+        (Some("refuse"), Some("account_unservable")) => {
+            serde_json::from_value(answer["detail"]["reason"].clone())
+                .ok()
+                .and_then(|reason| accounts::unservable(&reason))
+        }
+        _ => None,
+    };
+    if let Some(fields) = answer.get_mut("detail").and_then(Value::as_object_mut) {
+        crate::causes::attach_to_fields(fields, crate::causes::merge(cause, None).as_ref());
+    }
+}
+
 fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refusal> {
     let Ok(first) = serde_json::from_str::<ContinueRequest>(&record.body_json) else {
         return Ok(json!(invalid_stored_state()));
@@ -73,13 +174,53 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
             "selection_id already names a different request",
         ));
     }
-    let Ok(answer) = serde_json::from_str::<Value>(&record.answer_json) else {
+    let Ok(mut answer) = serde_json::from_str::<Value>(&record.answer_json) else {
         return Ok(json!(invalid_stored_state()));
     };
     if serde_json::from_value::<ContinueAnswer>(answer.clone()).is_err() {
         return Ok(json!(invalid_stored_state()));
     }
+    if answer["kind"] == "hold" && answer["routing_code"] == "spend_limit_reached" {
+        // A missing breakdown is normal for answers from an earlier version.
+        if let Ok(replay) = serde_json::from_str::<SpendingReplay>(&record.body_json) {
+            let held = replay.routing_held_nanos;
+            if answer["detail"]["limit"]["spent_nanos"]
+                .as_u64()
+                .is_some_and(|spent| held <= spent)
+            {
+                answer["detail"]["limit"]["held_nanos"] = json!(held);
+            }
+        }
+    }
+    if answer.get("detail").is_some_and(Value::is_object) {
+        let quota = (answer["kind"] == "hold"
+            && answer["routing_code"] == "account_pool_exhausted"
+            && answer["detail"]["waiting_for"] != crate::saved_resets::WAITING_FOR)
+            .then(|| serde_json::from_str(&record.body_json).ok())
+            .flatten();
+        project_account_cause(&mut answer, quota, crate::now_ms());
+    }
     Ok(answer)
+}
+
+#[cfg(test)]
+#[test]
+fn a_stored_credit_wait_never_projects_a_quota_reset() {
+    let now = 1_800_000_000_000;
+    let retry = now + 60_000;
+    let mut answer = json!({"kind":"hold","routing_code":"account_pool_exhausted","until_ms":retry,
+        "detail":{"message":"no compatible account is available","limit_window":"credit"}});
+    let unrelated = QuotaReplay {
+        routing_quota_wait: QuotaWait {
+            provider_reset_at_ms: Some(retry as i64),
+        },
+    };
+    project_account_cause(&mut answer, Some(unrelated), now);
+    assert_eq!(
+        answer["detail"]["causes"],
+        json!([{"code":"credit_exhausted","group":"limit"}])
+    );
+    assert_eq!(answer["until_ms"], retry);
 }
 
 /// Whether the credential still has a block from a refusal that its reading
@@ -464,6 +605,7 @@ pub(crate) fn continue_account_with_call(
             return Ok(standing(first, request));
         }
         let mut reservation = None;
+        let mut quota_replay = None;
         let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
             let Some(admitted) = tx.admission(principal, &request.admission_id)? else { return Ok(refuse("unknown_decision", "admission is unknown")); };
             if matches!(admitted.state.as_str(), "finished" | "released") {
@@ -528,18 +670,23 @@ pub(crate) fn continue_account_with_call(
             let reported_at = request.exhausted.observed_at_ms as i64;
             let reported_reset = request.exhausted.resets_at_ms.map(|at| at as i64).filter(|at| *at > reported_at);
             let same_refusal_at = reported_at.min(ctx.now_ms);
-            // The runner may have sent the reset in its bound observation even
-            // if it does not repeat the timestamp in the continuation request.
-            let observed_reset = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
-                load_fences(tx, provider)?.iter().filter(|fence| {
-                    fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
-                         && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
-                }).filter_map(|fence| fence.reset.at_ms().filter(|at| *at > reported_at)).max()
-            } else { None };
-            let own_reset = reported_reset.or(observed_reset);
             let reported_pool = striatum_core::accounts::PoolKey::for_report(
                 Some(&request.exhausted.limit_window), request.exhausted.pool.as_deref(), family,
             ).filter(|pool| pool.window_minutes.is_some());
+            // The runner may have sent the reset in its bound observation even
+            // if it does not repeat the timestamp in the continuation request.
+            let (observed_reset, same_pool_reset) = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
+                load_fences(tx, provider)?.iter().filter(|fence| {
+                    fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
+                         && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
+                }).fold((None, None), |(latest, same_pool), fence| {
+                    let at = fence.reset.at_ms().filter(|at| *at > reported_at);
+                    let matching = (reported_pool.is_some() && reported_pool == fence.pool).then_some(at).flatten();
+                    (latest.max(at), same_pool.max(matching))
+                })
+            } else { (None, None) };
+            let own_reset = reported_reset.or(observed_reset);
+            let provider_reset = reported_reset.or(same_pool_reset);
             // A later reading with the window at most half used proves that the
             // limit was set back, by a saved reset or by itself. With a single
             // account it's this one that the run waits for.
@@ -591,7 +738,10 @@ pub(crate) fn continue_account_with_call(
             let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
                 Some(Err(OpReply::Error { code, detail, .. })) if RoutingRefusalCode::parse(&code).is_known() => {
-                    let detail = detail.unwrap_or_else(|| json!({}));
+                    let mut detail = detail.unwrap_or_else(|| json!({}));
+                    if let Some(fields) = detail.as_object_mut() {
+                        fields.remove("causes");
+                    }
                     // A permanent preparation refusal cannot offer a switch for
                     // this pause. Only a pending cause asks the runner to wake again.
                     match retry_class(&code, &detail) {
@@ -660,6 +810,7 @@ pub(crate) fn continue_account_with_call(
             let mut all_held = !compatible.is_empty();
             let mut until: Option<i64> = None;
             let mut windows = Vec::new();
+            let mut reported_wait = None;
             for (account,credential) in compatible {
                 let own_held = still_exhausted && account.account_id == current.account_id;
                 let account_hold = account_holds.get(account.account_id.as_str());
@@ -681,7 +832,15 @@ pub(crate) fn continue_account_with_call(
                 }
                 all_held &= own_held || account_hold.is_some() || wake_at.is_some();
                 let window = if own_held && own_reset == wake_at {
-                    limit_window::runner_window(&request.exhausted.limit_window)
+                    let window = limit_window::runner_window(&request.exhausted.limit_window);
+                    if let Some(window) = window.filter(|_| saved_reset::is_usage_window(
+                        Some(&request.exhausted.limit_window), reported_pool.as_ref(),
+                    )) {
+                        // Keep the witness tied to this eligible account and
+                        // window, not any other blocker with the same deadline.
+                        reported_wait = Some((wake_at, window));
+                    }
+                    window
                 } else if let Some(at) = wake_at {
                     (account_hold == Some(&Some(at))).then(|| {
                         limit_window::earliest(fence_windows.get(account.account_id.as_str()).into_iter().flatten().copied().filter(|(reset, _)| *reset == Some(at)))
@@ -811,6 +970,11 @@ pub(crate) fn continue_account_with_call(
                     if code == "account_pool_exhausted" && signed_out.is_empty() {
                         if let Some(window) = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == until)) {
                             hold_detail = json!({"message":"no compatible account is available", "limit_window":window});
+                            if reported_wait == Some((until, window)) {
+                                quota_replay = Some(QuotaReplay { routing_quota_wait: QuotaWait {
+                                    provider_reset_at_ms: provider_reset.filter(|at| Some(*at) == until && *at > ctx.now_ms),
+                                }});
+                            }
                         }
                     }
                     let mut hold=ContinueHold::new(code,hold_detail);
@@ -819,10 +983,14 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let answer_json=serde_json::to_string(&answer).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
-        tx.record_continuation(principal,&request.selection_id,&V1Recorded {body_json:body_json.clone(),answer_json:answer_json.clone()},
+        let recorded = record_answer(request, &body_json, &answer, quota_replay)
+            .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
+        tx.record_continuation(principal,&request.selection_id,&recorded,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
-        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::from_str(&answer_json).map_err(unavailable))
+        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable).map(|mut reply| {
+            project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);
+            reply
+        }))
     }).map_err(|error| match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,

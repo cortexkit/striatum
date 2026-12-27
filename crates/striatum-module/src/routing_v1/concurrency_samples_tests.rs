@@ -340,6 +340,12 @@ fn refusal(sample: &Sample) -> Value {
 async fn select_refusal_is_concurrency_full_with_rejections() {
     let sample = capture("select").await;
     let body = refusal(&sample);
+    crate::causes::common::tests::paired(
+        "selection_concurrency",
+        body.clone(),
+        concurrent_causes(),
+        false,
+    );
     let rejected = body["detail"]["rejected"].as_array().unwrap();
     let full: Vec<_> = rejected
         .iter()
@@ -349,10 +355,16 @@ async fn select_refusal_is_concurrency_full_with_rejections() {
     assert_eq!(full[0]["routeKey"], "synthetic/model", "{body}");
 }
 
+fn concurrent_causes() -> Value {
+    json!([{"code":"concurrent_limit","group":"limit","values":{"delay":RESET - REFUSED_AT}}])
+}
+
 #[tokio::test]
 async fn account_for_refusal_preserves_allocator_reset_without_is_wait() {
     let sample = capture("account-for").await;
     let body = refusal(&sample);
+    let body =
+        crate::causes::common::tests::paired("account-for", body, concurrent_causes(), false);
     assert_eq!(
         body["detail"],
         json!({"reason":"concurrency_full","reset_at_ms":RESET})
@@ -413,8 +425,18 @@ pub(super) fn verify_samples(samples: BTreeMap<String, Vec<u8>>, set: &str, upda
 async fn handler_samples_regenerate_byte_for_byte() {
     let mut samples = BTreeMap::new();
     for stem in ["select", "account-for", "basal-flow-select"] {
-        let sample = capture(stem).await;
-        refusal(&sample);
+        let mut sample = capture(stem).await;
+        let body = refusal(&sample);
+        {
+            let expected = concurrent_causes();
+            crate::causes::common::tests::paired(stem, body, expected.clone(), false);
+            // Remove exactly the additive member, leaving every original byte
+            // (including the ordering and escaping) for verify_samples below.
+            let body = String::from_utf8(sample.reply).unwrap();
+            let added = format!("\"causes\":{expected},");
+            assert_eq!(body.matches(&added).count(), 1, "{body}");
+            sample.reply = body.replacen(&added, "", 1).into_bytes();
+        }
         // Keep the handler's bytes, not a parsed and reserialized equivalent.
         assert!(samples
             .insert(format!("{stem}.request.json"), sample.request)

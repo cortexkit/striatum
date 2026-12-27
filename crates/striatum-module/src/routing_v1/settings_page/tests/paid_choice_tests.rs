@@ -229,6 +229,14 @@ async fn one_answer_opens_the_jobs_and_the_other_closes_the_question() {
     assert_eq!(page["paid_choice"], question(&[NOVA], true));
     let reply = refused(&module, job(MASON)).await;
     assert_eq!(reply["detail"]["paid_choice"], json!({"plans": [NOVA]}));
+    let reply = crate::causes::common::tests::paired(
+        "paid_only",
+        reply,
+        json!([
+            {"code":"paid_use_not_allowed","group":"permission","values":{"provider":{"id":NOVA}}}
+        ]),
+        false,
+    );
     let message = reply["message"].as_str().unwrap();
     assert!(
         message.starts_with("no route meets the request: ")
@@ -258,6 +266,14 @@ async fn one_answer_opens_the_jobs_and_the_other_closes_the_question() {
 
     save(&harness, &no);
     let declined = refused(&module, job(MASON)).await;
+    let declined = crate::causes::common::tests::paired(
+        "paid_declined",
+        declined,
+        json!([
+            {"code":"no_suitable_model","group":"other"}
+        ]),
+        false,
+    );
     assert!(
         declined["detail"].get("paid_choice").is_none(),
         "{declined}"
@@ -274,6 +290,78 @@ async fn one_answer_opens_the_jobs_and_the_other_closes_the_question() {
     for task in [MASON, LOOKUP] {
         assert_eq!(picked(&module, job(task)).await["provider"], NOVA, "{task}");
     }
+}
+
+#[tokio::test]
+async fn paid_alone_does_not_explain_a_missing_requirement() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (_, _, module) = computer(&[PAID_ONE], &[]).await;
+    for (field, value) in [
+        ("context_window", json!(900_000)),
+        ("tool_capabilities", json!(["test:absent/v1"])),
+    ] {
+        let mut request = job(MASON);
+        request["requirements"][field] = value;
+        let reply = refused(&module, request).await;
+        assert!(
+            reply["detail"].get("paid_choice").is_none(),
+            "{field}: {reply}"
+        );
+        assert_ne!(
+            reply["detail"]["causes"][0]["code"], "paid_use_not_allowed",
+            "{field}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsuitable_paid_alternative_does_not_change_the_proved_remedy() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _, module) = computer(&[PAID_ONE, PAID_TWO], &[]).await;
+    harness
+        .store()
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE model_facts SET context_window = 1000 WHERE provider_id = ?1",
+                [ATLAS],
+            )
+        })
+        .unwrap();
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let mut models = serde_json::Map::new();
+        for login in [PAID_ONE, PAID_TWO] {
+            for name in login.models {
+                models.insert(
+                    format!("{}/{name}", login.provider),
+                    json!({
+                        "existence":"present", "capability.tool_call":true,
+                        "limit.context":if login.provider == NOVA { 200_000 } else { 1_000 },
+                        "limit.output":1_000,
+                    }),
+                );
+            }
+        }
+        let catalog = json!({"catalog_version":8,"resolved_at_ms":NOW,"models":models});
+        credentials.catalog_snapshot = Some(
+            crate::fusiform_catalog::decode_catalog_get(serde_json::to_vec(&catalog).unwrap())
+                .unwrap(),
+        );
+        credentials.stamp_trust(Some("example-context-catalog"));
+    }
+    let mut request = job(MASON);
+    request["requirements"]["context_window"] = json!(2_000);
+    let reply = refused(&module, request).await;
+    let old = crate::causes::common::tests::paired(
+        "paid_with_unsuitable_alternative",
+        reply,
+        json!([
+            {"code":"paid_use_not_allowed","group":"permission","values":{"provider":{"id":NOVA}}}
+        ]),
+        false,
+    );
+    assert_eq!(old["detail"]["paid_choice"], json!({"plans":[NOVA]}));
 }
 
 #[tokio::test]

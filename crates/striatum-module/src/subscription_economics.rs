@@ -32,7 +32,7 @@ use striatum_core::{
         quota_now::{reading_now, StatedWindow},
         AllocatorPolicy, ResetTime,
     },
-    model_facts::{make_capacity_key, RoutePricing},
+    model_facts::RoutePricing,
     model_router::ModelRouteStateSnapshot,
     quota_extract::parse_rfc3339_ms,
     subscription::{
@@ -1052,7 +1052,7 @@ fn overlay_pools_with_values(
     for fact in facts {
         let state = snapshot
             .by_capacity
-            .entry(make_capacity_key(&fact.provider_id, &fact.model_id))
+            .entry(fact.route_id().capacity().to_owned_id())
             .or_default();
         state.subscription_pool = shared.get(&fact.provider_id).map(|pool| {
             let pool = scope_family_for_model(&fact.model_id).map_or_else(
@@ -1819,9 +1819,12 @@ mod tests {
             requirements: striatum_core::ModelRequirements { iq: 70.0, eq: 0.0 },
             facts: vec![fact],
             runtime_snapshot: Some(snapshot),
-            available_models: [format!("{provider}/fixture")].into(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_parts(provider, "fixture").to_owned_id(),
+            ]),
             is_subscription_route: Some(Box::new(|_| true)),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             min_best_effort_adequacy: None,
@@ -2145,7 +2148,10 @@ mod tests {
                     NOW + minutes * 60_000,
                     &RoutePricing::default(),
                 );
-                snapshot.by_capacity["anthropic/claude-fable-5"]
+                snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+                    "anthropic".to_owned(),
+                    "claude-fable-5".to_owned(),
+                )]
                     .subscription_pool
                     .as_ref()
                     .unwrap()
@@ -2209,7 +2215,9 @@ mod tests {
                 &pricing,
             );
             ["anthropic/claude-opus-5", "anthropic/claude-fable-5"].map(|key| {
-                let pool = snapshot.by_capacity[key]
+                let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_legacy_key(key)
+                    .unwrap()
+                    .to_owned_id()]
                     .subscription_pool
                     .as_ref()
                     .unwrap();
@@ -2610,9 +2618,12 @@ mod tests {
                     requirements: striatum_core::ModelRequirements { iq: 70.0, eq: 0.0 },
                     facts: vec![fact],
                     runtime_snapshot: Some(snapshot),
-                    available_models: [format!("{provider}/fixture")].into(),
+                    available_models: striatum_core::RouteSet::from_capacities([
+                        striatum_core::CapacityId::from_parts(provider, "fixture").to_owned_id(),
+                    ]),
                     is_subscription_route: Some(Box::new(|_| true)),
                     exclude_route_keys: Vec::new(),
+                    computed_operator_exclusions: Vec::new(),
                     operator_exclude_keys: Vec::new(),
                     required_capabilities: None,
                     min_best_effort_adequacy: None,
@@ -2877,7 +2888,10 @@ mod tests {
 
         overlay_pools(pools, &mut snapshot, &facts, NOW, &pricing);
 
-        let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
+        let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "claude-opus-5-5".to_owned(),
+        )]
             .subscription_pool
             .as_ref()
             .unwrap();
@@ -2903,7 +2917,10 @@ mod tests {
         let applied_with = |pricing: &RoutePricing| {
             let mut snapshot = ModelRouteStateSnapshot::default();
             overlay_economics(&economics, &mut snapshot, &[claude_fact()], NOW, pricing);
-            let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
+            let pool = snapshot.by_capacity[&striatum_core::CapacityId::from_parts(
+                "anthropic".to_owned(),
+                "claude-opus-5-5".to_owned(),
+            )]
                 .subscription_pool
                 .clone()
                 .unwrap();
@@ -3127,10 +3144,9 @@ mod tests {
                     ..Default::default()
                 }
             };
-            snapshot.by_capacity.insert(
-                make_capacity_key(&fact.provider_id, &fact.model_id),
-                runtime,
-            );
+            snapshot
+                .by_capacity
+                .insert(fact.route_id().capacity().to_owned_id(), runtime);
         }
         select_model_route(SelectModelRouteInput {
             target_agent: "mason".into(),
@@ -3138,14 +3154,15 @@ mod tests {
             requirements: striatum_core::model_facts::ModelRequirements { iq: 70.0, eq: 0.0 },
             available_models: facts
                 .iter()
-                .map(|f| make_capacity_key(&f.provider_id, &f.model_id))
+                .map(striatum_core::ModelFact::route_id)
                 .collect(),
             facts,
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
-            is_subscription_route: Some(Box::new(|r| r.provider_id != "xai")),
+            is_subscription_route: Some(Box::new(|r| r.id().capacity().provider() != "xai")),
             min_best_effort_adequacy: None,
             prefer_prompt_cache: false,
             providers_without_prompt_cache: Default::default(),
@@ -3156,11 +3173,12 @@ mod tests {
     #[test]
     fn realistic_outage_snapshot_leaves_iq70_worker_route_without_spending_saved_resets() {
         let selected = outage_selection().expect("pooled quota can serve a worker");
-        assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+        assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
         assert!(selected
             .rejected
             .iter()
-            .any(|r| r.route_key == "xai/grok-4.7" && r.reason == "quota_exhausted"));
+            .any(|r| r.route_id.legacy_route_key() == "xai/grok-4.7"
+                && r.reason == "quota_exhausted"));
         let pricing = selected.score.objective.subscription_pricing.unwrap();
         // Neither provider has a measured or operator value, so both use M = 1.
         // Sol wins with unmeasured value; saved resets remain unused.
@@ -3172,7 +3190,7 @@ mod tests {
         assert!(!selected
             .rejected
             .iter()
-            .any(|r| r.route_key == "anthropic/claude-opus-5-5"));
+            .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus-5-5"));
 
         // The five Claude accounts contribute 60 + 60 + 70 + 0 + 5
         // points after their per-account margin, but still lose on price.

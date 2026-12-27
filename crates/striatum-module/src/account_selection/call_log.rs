@@ -161,10 +161,7 @@ impl AccountCall {
         let caps = &ctx.concurrency_caps;
         // Retained affinity can use capacity reserved against new conversations.
         // Judge its account alone: a free sibling cannot hide pressure there.
-        let retained = matches!(
-            admission.affinity,
-            striatum_core::accounts::AffinityOutcome::Retained { .. }
-        );
+        let retained = decision.retains_account();
         // An accepted import skips cold scoring entirely, but is only a
         // preference, not an established affinity. Include its free siblings.
         let cold;

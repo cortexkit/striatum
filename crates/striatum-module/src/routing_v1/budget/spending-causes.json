@@ -1,0 +1,33 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "striatum",
+  "causes": [
+    {
+      "code": "spending_approval_pending",
+      "group": "wait",
+      "about": "This request needed permission to spend more. Check its status in Approvals."
+    },
+    {
+      "code": "spending_check_refused",
+      "group": "other",
+      "about": "The spending check refused the request for a reason this version cannot identify. Check the spending settings."
+    },
+    {
+      "code": "spending_limit",
+      "group": "limit",
+      "about": "A spending limit stopped this request. Money on hold may become available before the next period.",
+      "values": [
+        {
+          "name": "until",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "spending_totals_unavailable",
+      "group": "connection",
+      "about": "Spending on other computers could not be checked. This does not mean the spending limit has been reached."
+    }
+  ]
+}

@@ -47,6 +47,39 @@ pub fn decide_with_context(
     now: EpochMs,
     context: &AllocationContext,
 ) -> Decision {
+    decide_internal(request, state, now, context, None)
+}
+
+/// A read-only probe of a single account for a new conversation. Returns
+/// `None` if the account is ineligible even without the chat reserve, otherwise
+/// reports whether the chat reserve would keep that account from serving.
+pub fn probe_cold_account_kept_share(
+    request: &AccountRequest,
+    state: &AllocatorState,
+    now: EpochMs,
+    context: &AllocationContext,
+    keep_free_percent: f64,
+) -> Option<bool> {
+    debug_assert!(state.affinity.is_none());
+    debug_assert!(state.roster.as_ref().is_some_and(|r| r.accounts.len() == 1));
+    let kept = std::cell::Cell::new(false);
+    let decision = decide_internal(
+        request,
+        state,
+        now,
+        context,
+        Some((keep_free_percent, &kept)),
+    );
+    matches!(decision.outcome, Outcome::Admit(_)).then(|| kept.get())
+}
+
+fn decide_internal(
+    request: &AccountRequest,
+    state: &AllocatorState,
+    now: EpochMs,
+    context: &AllocationContext,
+    kept_share_probe: Option<(f64, &std::cell::Cell<bool>)>,
+) -> Decision {
     let policy = &state.policy;
     let provider = normalize_provider(&request.provider);
     // Model names arrive in the catalog's spelling and are compared exactly.
@@ -113,6 +146,7 @@ pub fn decide_with_context(
         context,
         credit_mode: false,
         reserve_credit_mode: false,
+        kept_share_probe,
         now,
         model,
         affinity_model,
@@ -214,6 +248,7 @@ enum AffinityVerdict {
     Leave(InvalidationReason),
 }
 
+#[derive(Clone)]
 struct Allocator<'a> {
     request: &'a AccountRequest,
     state: &'a AllocatorState,
@@ -224,6 +259,7 @@ struct Allocator<'a> {
     /// some account, not because every plan is exhausted. Only prepaid credits
     /// count then.
     reserve_credit_mode: bool,
+    kept_share_probe: Option<(f64, &'a std::cell::Cell<bool>)>,
     now: EpochMs,
     model: String,
     affinity_model: String,
@@ -236,7 +272,8 @@ struct Allocator<'a> {
 impl<'a> Allocator<'a> {
     // Precedence: hard filters always win; then the operator override; then
     // existing affinity; then a one-time import; then `requested_account`;
-    // then scoring.
+    // then scoring. Under a fixed order, a valid `requested_account` comes
+    // before existing affinity. One that is ignored changes no placement.
     fn run(mut self) -> Decision {
         // Only accounts this request could use if they had free quota decide
         // whether paid credits are needed. An account the runner didn't
@@ -317,21 +354,54 @@ impl<'a> Allocator<'a> {
         let mut previous = None;
         let mut skipped_probe_account = None;
         if let Some(affinity) = &self.state.affinity {
-            if self.policy.strategy == AccountStrategy::Ordered
-                || self.policy.strategy == AccountStrategy::RoundRobin
-            {
+            if self.policy.strategy == AccountStrategy::RoundRobin {
                 return self.cold(Some(previous_pin(affinity)), None);
+            }
+            let mut exact_login = false;
+            // A caller without permission cannot change the choice. Avoid
+            // ranking the whole roster just to record that its hint was ignored.
+            if self.request.requested_account.is_some() && !self.may_request_account() {
+                self.explanation.requested_account = Some(RequestedAccountNote::Ignored {
+                    reason: RequestedAccountIgnored::NotGranted,
+                });
+            } else if let Some(requested) = &self.request.requested_account {
+                // Check an explicit choice as for a new chat. It needs
+                // permission, a usable login, and a score close to the best.
+                let placed = self.clone().cold(Some(previous_pin(affinity)), None);
+                let note = placed.explanation.requested_account.clone().unwrap_or(
+                    RequestedAccountNote::Ignored {
+                        reason: RequestedAccountIgnored::NotEligible,
+                    },
+                );
+                if matches!(note, RequestedAccountNote::Ignored { .. }) {
+                    self.explanation.requested_account = Some(note);
+                } else if self.policy.strategy == AccountStrategy::Ordered {
+                    return self.honour_request(affinity, placed);
+                } else if match requested {
+                    AccountRef::AccountId(id) => *id == affinity.account_id,
+                    AccountRef::CredentialId(id) => *id == affinity.credential_id,
+                } {
+                    // Existing affinity outranks the request, but here both
+                    // name the same.
+                    exact_login = matches!(requested, AccountRef::CredentialId(_));
+                    self.explanation.requested_account = Some(note);
+                }
             }
             let reason = match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
                     let Some(reason) = self.quota_probe_invalidation(affinity) else {
-                        return self.sticky_hit(affinity, degraded);
+                        return self.sticky_hit(affinity, degraded, !exact_login);
                     };
                     skipped_probe_account = Some(affinity.account_id.as_str());
                     reason
                 }
                 AffinityVerdict::Hold(hold) => return self.hold_affinity(affinity, hold),
-                AffinityVerdict::Leave(reason) => reason,
+                AffinityVerdict::Leave(reason) => {
+                    if let Some((login, degraded)) = self.replacement_login(affinity, &reason) {
+                        return self.retain(affinity, degraded, &login, AdmitReason::StickyHit);
+                    }
+                    reason
+                }
             };
             self.explanation.affinity = AffinityNote::Invalidated {
                 account_id: affinity.account_id.clone(),
@@ -444,7 +514,7 @@ impl<'a> Allocator<'a> {
         // `plans_only` asks for a plan after the renewal itself was refused for
         // its cost. A renewal has nowhere else to go.
         if usable && !self.context.plans_only {
-            return self.sticky_hit(affinity, Vec::new());
+            return self.sticky_hit(affinity, Vec::new(), false);
         }
         self.explanation.affinity = AffinityNote::Invalidated {
             account_id: affinity.account_id.clone(),
@@ -457,17 +527,13 @@ impl<'a> Allocator<'a> {
         refuse(self.explanation, RefusalCode::AccountReauthRequired, None)
     }
 
-    /// Nothing runs on the pin any more, so a renewal gets no more than a new
-    /// request would: the same rules decide, about the pin's own login only.
+    /// Once the run ends, account limits apply again. A renewal can still
+    /// neither switch accounts nor change the login on the pin.
     fn renew_without_run(mut self, affinity: &ConversationAffinity) -> Decision {
-        // These strategies place every run anew and never look at the pin.
-        if !matches!(
-            self.policy.strategy,
-            AccountStrategy::Ordered | AccountStrategy::RoundRobin
-        ) {
+        if self.policy.strategy != AccountStrategy::RoundRobin {
             match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
-                    return self.sticky_hit(affinity, degraded);
+                    return self.sticky_hit(affinity, degraded, false);
                 }
                 AffinityVerdict::Hold(hold) => return self.hold_affinity(affinity, hold),
                 AffinityVerdict::Leave(reason) => {
@@ -636,15 +702,49 @@ impl<'a> Allocator<'a> {
 
     /// Deterministic record binding: the default record first, then the
     /// smallest credential id in byte order.
-    fn bind_record(records: &[&CredentialRecord]) -> Option<String> {
+    fn bind_record<'b>(records: impl Iterator<Item = &'b CredentialRecord>) -> Option<&'b str> {
         records
-            .iter()
             .min_by(|a, b| {
                 (!a.default_record)
                     .cmp(&!b.default_record)
                     .then_with(|| a.credential_id.cmp(&b.credential_id))
             })
-            .map(|record| record.credential_id.clone())
+            .map(|record| record.credential_id.as_str())
+    }
+
+    /// Once the account is chosen, a local login avoids reaching another
+    /// vault for a token. Keep the original ranking and any login chosen to
+    /// spend expiring credit or to test a block.
+    fn prefer_local_record(&self, view: &'a AccountView, credential_id: &str) -> Option<&'a str> {
+        let bound = |id: &str| {
+            self.context.credential_probe_notes.contains_key(id)
+                || self.context.credit_expiry_by_credential.contains_key(id)
+        };
+        if self.context.mid_run
+            || self.context.finishes_work
+            || self.context.reassigning
+            || self.context.renewal_without_run
+            || bound(credential_id)
+            || self
+                .context
+                .due_quota_probe_fences
+                .iter()
+                .any(|fence| fence.account_id == view.account_id)
+            || !view
+                .credentials
+                .iter()
+                .any(|record| record.credential_id == credential_id && record.shared_copy)
+        {
+            return None;
+        }
+        Self::bind_record(view.credentials.iter().filter(|record| {
+            let id = &record.credential_id;
+            !record.shared_copy
+                && !record.needs_reauth
+                && !bound(id)
+                && self.runner_lists(&view.account_id, id)
+                && !self.principal_excluded(id)
+        }))
     }
 
     fn hard_filters(&self, view: &AccountView, only_credential: Option<&str>) -> Hard {
@@ -708,7 +808,7 @@ impl<'a> Allocator<'a> {
                                 .contains_key(&record.credential_id)
                         });
                     }
-                    credential_id = Self::bind_record(&usable);
+                    credential_id = Self::bind_record(usable.into_iter()).map(str::to_owned);
                 }
             }
         }
@@ -990,7 +1090,10 @@ impl<'a> Allocator<'a> {
     /// keeps for their own chats. Never asked when credit is decided: that the
     /// plan's last part is kept is no reason to pay.
     fn inside_kept_share(&self, view: &AccountView) -> bool {
-        let kept = self.context.keep_free_percent;
+        self.inside_weekly_share(view, self.context.keep_free_percent)
+    }
+
+    fn inside_weekly_share(&self, view: &AccountView, kept: f64) -> bool {
         // A run in progress uses this account already, also under a strategy
         // that places every request anew.
         let runs_here = self.context.mid_run
@@ -1033,7 +1136,16 @@ impl<'a> Allocator<'a> {
             matches!(reason, ExclusionReason::BelowReserve { windows }
                 if windows.contains(&ApplicableWindow::SevenDay))
         });
-        if !held_by_routing && self.inside_kept_share(view) {
+        let kept = self
+            .kept_share_probe
+            .map_or(self.context.keep_free_percent, |(kept, _)| kept);
+        if !held_by_routing && self.inside_weekly_share(view, kept) {
+            // A probe reports the reserve separately so the same eligibility
+            // result also describes a request that is exempt from the reserve.
+            if let Some((_, inside_share)) = self.kept_share_probe {
+                inside_share.set(true);
+                return eval;
+            }
             let reason = kept_share_reason();
             quota.reserve.push(reason.clone());
             // Usage only grows until the reset, so an old reading that is
@@ -1328,29 +1440,145 @@ impl<'a> Allocator<'a> {
             })
     }
 
+    /// Retains the pin. `may_switch_login` lets a new turn move from a shared
+    /// copy to a local login of the same account.
     fn sticky_hit(
+        self,
+        affinity: &ConversationAffinity,
+        degraded: Vec<ExclusionReason>,
+        may_switch_login: bool,
+    ) -> Decision {
+        let login = self
+            .view_for(&affinity.account_id)
+            .filter(|_| may_switch_login)
+            .and_then(|view| self.prefer_local_record(view, &affinity.credential_id))
+            .unwrap_or(&affinity.credential_id);
+        self.retain(affinity, degraded, login, AdmitReason::StickyHit)
+    }
+
+    /// Keeps the conversation on its account, on `login`.
+    fn retain(
         mut self,
         affinity: &ConversationAffinity,
         degraded: Vec<ExclusionReason>,
+        login: &str,
+        reason: AdmitReason,
     ) -> Decision {
         self.explanation.affinity = AffinityNote::Retained {
             account_id: affinity.account_id.clone(),
             degraded,
         };
         let view = self.view_for(&affinity.account_id);
-        if let Some(view) = view {
+        if let Some(view) = view.filter(|_| self.explanation.accounts.is_empty()) {
             self.explanation.accounts = vec![self.evaluate_cold(view).note];
         }
-        self.admit(
-            &affinity.account_id,
-            &affinity.credential_id,
-            AdmitReason::StickyHit,
+        let pin = if login == affinity.credential_id {
             AffinityOutcome::Retained {
                 pin_id: affinity.pin_id.clone(),
                 pin_generation: affinity.pin_generation,
-            },
+            }
+        } else {
+            // The account stays, but the new credential needs its own pin.
+            AffinityOutcome::New {
+                previous: Some(previous_pin(affinity)),
+                pin_generation: affinity.pin_generation + 1,
+            }
+        };
+        self.admit(
+            &affinity.account_id,
+            login,
+            reason,
+            pin,
             view.and_then(|view| view.quota.as_ref()),
         )
+    }
+
+    /// Under a fixed order, starting over would move a conversation to an
+    /// earlier account and lose its prompt cache, although only its login is
+    /// gone. Another login of the same account goes on with it when a new
+    /// conversation could start on that login and no other rule makes the
+    /// conversation leave. Work that has begun doesn't change its login here.
+    fn replacement_login(
+        &self,
+        affinity: &ConversationAffinity,
+        reason: &InvalidationReason,
+    ) -> Option<(String, Vec<ExclusionReason>)> {
+        let login_lost = matches!(
+            reason,
+            InvalidationReason::IdentityWithdrawn
+                | InvalidationReason::CredentialRebound
+                | InvalidationReason::NotInRunnerCandidates
+                | InvalidationReason::PrincipalExcluded
+                | InvalidationReason::ReauthRequired
+        );
+        if !login_lost
+            || self.policy.strategy != AccountStrategy::Ordered
+            || self.context.mid_run
+            || self.context.finishes_work
+            || self.context.reassigning
+            || !self.roster_usable()
+        {
+            return None;
+        }
+        let view = self.view_for(&affinity.account_id)?;
+        let eval = self.evaluate_placement(view);
+        let login = eval.hard.credential_id.as_deref().filter(|login| {
+            eval.eligible() && !self.context.credential_probe_notes.contains_key(*login)
+        })?;
+        let next = ConversationAffinity {
+            credential_id: login.to_owned(),
+            ..affinity.clone()
+        };
+        let AffinityVerdict::Retain { degraded } = self.evaluate_affinity(&next, true) else {
+            return None;
+        };
+        if self.quota_probe_invalidation(&next).is_some() {
+            return None;
+        }
+        let login = self.prefer_local_record(view, login).unwrap_or(login);
+        Some((login.to_owned(), degraded))
+    }
+
+    /// Under a fixed order, a valid request outranks the pin. `placed` is the
+    /// placement that honours it as for a new conversation. A request for the
+    /// pin's own account moves nothing, so the conversation stays retained:
+    /// otherwise a full account would send it to another one.
+    fn honour_request(mut self, affinity: &ConversationAffinity, placed: Decision) -> Decision {
+        let Some(admission) = placed
+            .admission()
+            .filter(|admission| admission.account_id == affinity.account_id)
+        else {
+            return placed;
+        };
+        let exact = matches!(
+            self.request.requested_account,
+            Some(AccountRef::CredentialId(_))
+        );
+        let wanted = if exact {
+            ConversationAffinity {
+                credential_id: admission.credential_id.clone(),
+                ..affinity.clone()
+            }
+        } else {
+            affinity.clone()
+        };
+        let (login, degraded) = match self.evaluate_affinity(&wanted, true) {
+            AffinityVerdict::Retain { degraded } => {
+                let local = self
+                    .view_for(&affinity.account_id)
+                    .filter(|_| !exact)
+                    .and_then(|view| self.prefer_local_record(view, &wanted.credential_id))
+                    .map(str::to_owned);
+                (local.unwrap_or(wanted.credential_id), degraded)
+            }
+            AffinityVerdict::Leave(reason) => match self.replacement_login(affinity, &reason) {
+                Some(replacement) if !exact => replacement,
+                _ => return placed,
+            },
+            AffinityVerdict::Hold(_) => return placed,
+        };
+        self.explanation = placed.explanation;
+        self.retain(affinity, degraded, &login, AdmitReason::RequestedAccount)
     }
 
     // ---- import --------------------------------------------------------
@@ -1413,9 +1641,13 @@ impl<'a> Allocator<'a> {
                     degraded,
                 };
                 self.explanation.accounts = vec![self.evaluate_cold(view).note];
+                let local = only_credential
+                    .is_none()
+                    .then(|| self.prefer_local_record(view, &credential_id))
+                    .flatten();
                 Ok(self.admit(
                     &view.account_id,
-                    &credential_id,
+                    local.unwrap_or(&credential_id),
                     AdmitReason::ImportedAffinity,
                     AffinityOutcome::New {
                         previous: None,
@@ -1486,6 +1718,12 @@ impl<'a> Allocator<'a> {
         self.explanation.operator_override = Some(OverrideNote::Applied {
             account_id: view.account_id.clone(),
         });
+        self.explanation.accounts = vec![eval.note];
+        let local = only_credential
+            .is_none()
+            .then(|| self.prefer_local_record(view, &credential_id))
+            .flatten();
+        let credential_id = local.unwrap_or(&credential_id);
         let affinity = match &self.state.affinity {
             Some(affinity)
                 if affinity.account_id == view.account_id
@@ -1516,10 +1754,9 @@ impl<'a> Allocator<'a> {
                 pin_generation: 1,
             },
         };
-        self.explanation.accounts = vec![eval.note];
         self.admit(
             &view.account_id,
-            &credential_id,
+            credential_id,
             reason,
             affinity,
             view.quota.as_ref(),
@@ -1888,9 +2125,17 @@ impl<'a> Allocator<'a> {
         if reason != AdmitReason::RequestedAccount {
             self.explanation.credit_expiry = credit_pick.map(|(_, credit)| credit.clone());
         }
+        let exact_request = reason == AdmitReason::RequestedAccount
+            && matches!(
+                self.request.requested_account,
+                Some(AccountRef::CredentialId(_))
+            );
+        let local = (!exact_request && self.explanation.credit_expiry.is_none())
+            .then(|| self.prefer_local_record(view, &credential_id))
+            .flatten();
         self.admit(
             &view.account_id,
-            &credential_id,
+            local.unwrap_or(&credential_id),
             reason,
             AffinityOutcome::New {
                 previous,
@@ -1898,6 +2143,12 @@ impl<'a> Allocator<'a> {
             },
             view.quota.as_ref(),
         )
+    }
+
+    fn may_request_account(&self) -> bool {
+        self.policy
+            .account_request_principals
+            .contains(&self.request.principal)
     }
 
     /// `requested_account` is honoured only for principals granted
@@ -1911,11 +2162,7 @@ impl<'a> Allocator<'a> {
         best_score: f64,
     ) -> (RequestedAccountNote, Option<(&'a AccountView, String)>) {
         let ignored = |reason| (RequestedAccountNote::Ignored { reason }, None);
-        if !self
-            .policy
-            .account_request_principals
-            .contains(&self.request.principal)
-        {
+        if !self.may_request_account() {
             return ignored(RequestedAccountIgnored::NotGranted);
         }
         let Some((view, only_credential)) = self.resolve(requested) else {
@@ -2037,6 +2284,17 @@ impl<'a> Allocator<'a> {
             .credential_probe_notes
             .get(credential_id)
             .cloned();
+        // An account is evaluated with the login a new conversation would get.
+        // A pin, an exact request or the preference for a local login can bind
+        // another one, and the note names the login that is really used.
+        let notes = &mut self.explanation.accounts;
+        if !notes.iter().any(|note| {
+            note.account_id == account_id && note.credential_id.as_deref() == Some(credential_id)
+        }) {
+            if let Some(note) = notes.iter_mut().find(|note| note.account_id == account_id) {
+                note.credential_id = Some(credential_id.to_owned());
+            }
+        }
         let uses_paid_credits = self.charges_credit(account_id);
         let reason = if self.explanation.credential_fence_probe.is_some() {
             AdmitReason::CredentialFenceProbe

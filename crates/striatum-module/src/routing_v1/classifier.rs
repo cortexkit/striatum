@@ -7,11 +7,11 @@ pub(crate) use cortexkit_role_classifier::describe::ModelEntry as ServedModel;
 use cortexkit_role_routing::select::{Modality, Requirements};
 use serde_json::Value;
 use striatum_core::model_facts::CLASSIFIER_SERVING_KINDS;
-use striatum_core::{fact_route_key, fact_route_keys, ModelFact};
+use striatum_core::{fact_route_keys, ModelFact, RouteId};
 
 use crate::account_refusal_log::LogLimiter;
 use crate::broca_credentials::BrocaCredentials;
-use crate::select_policy::names_route;
+use crate::select_policy::{LadderEntry, RouteTarget};
 
 const LAST_GOOD_MS: i64 = 5 * 60_000;
 pub(crate) const DESCRIBE_REQUEST: &[u8] = br#"{"method":"role.describe","params":{}}"#;
@@ -227,14 +227,20 @@ pub(crate) fn meets_capabilities(
     requirements: &Requirements,
     now: i64,
 ) -> bool {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let route = fact.route_id();
+    let capacity = *route.capacity();
     let Some(model) = credentials
         .classifier_models
         .get(module)
-        .and_then(|models| models.iter().find(|model| model.model == key))
+        .and_then(|models| {
+            models.iter().find(|model| {
+                striatum_core::CapacityId::from_legacy_key(&model.model) == Some(capacity)
+            })
+        })
     else {
         return false;
     };
+    let key = capacity.legacy_capacity_key();
     let Some(catalog) = credentials.catalog_snapshot.as_ref() else {
         dropped(module, &key, "missing_catalog_row", now);
         return false;
@@ -302,42 +308,35 @@ pub(crate) fn input_price_at(
 /// The routes of one difficulty, in the order they are tried.
 #[derive(Clone, PartialEq)]
 pub(super) struct RankedRoutes {
-    ladder: Vec<String>,
-    automatic: Vec<String>,
+    ladder: Vec<RouteTarget>,
+    automatic: Vec<RouteTarget>,
     graded: bool,
 }
 
 impl RankedRoutes {
     // Only automatic graded picks require exact keys: a variant that can't be
     // used has no grade, and its model must not bring it along.
-    pub(super) fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.ladder
-            .iter()
-            .map(|key| (key.as_str(), false))
-            .chain(self.automatic.iter().map(|key| (key.as_str(), self.graded)))
+    pub(super) fn entries(&self) -> impl Iterator<Item = &RouteTarget> {
+        self.ladder.iter().chain(&self.automatic)
     }
 
-    pub(super) fn permits_recovery(&self, route_key: &str, capacity_key: &str) -> bool {
-        !self.graded || self.tries(route_key, capacity_key)
+    pub(super) fn permits_recovery(&self, route: RouteId<&str>) -> bool {
+        !self.graded || self.tries(route)
     }
 
-    pub(super) fn tries(&self, route_key: &str, capacity_key: &str) -> bool {
-        self.entries().any(|(key, exact)| {
-            key == route_key || (!exact && names_route(key, route_key, capacity_key))
-        })
+    pub(super) fn tries(&self, route: RouteId<&str>) -> bool {
+        self.entries().any(|target| target.names_route(route))
     }
 
     /// Whether the task's order names this route, rather than its price.
-    pub(super) fn named(&self, route_key: &str, capacity_key: &str) -> bool {
-        self.ladder
-            .iter()
-            .any(|entry| names_route(entry, route_key, capacity_key))
+    pub(super) fn named(&self, route: RouteId<&str>) -> bool {
+        self.ladder.iter().any(|entry| entry.names_route(route))
     }
 }
 
 /// The decision models one task may use, ready to be ordered for any difficulty.
 pub(super) struct OrderableRoutes {
-    ladder: Vec<String>,
+    ladder: Vec<RouteTarget>,
     /// Cheapest input first.
     automatic: Vec<AutomaticRoute>,
     /// The highest grade, `None` when no model has one.
@@ -345,7 +344,7 @@ pub(super) struct OrderableRoutes {
 }
 
 struct AutomaticRoute {
-    key: String,
+    id: RouteId,
     grade: Option<f64>,
 }
 
@@ -353,9 +352,20 @@ impl OrderableRoutes {
     pub(super) fn new(
         credentials: Option<&BrocaCredentials>,
         mut facts: Vec<&ModelFact>,
-        ladder: Vec<String>,
+        ordered: &[Option<LadderEntry>],
         eligible_for_bar: impl Fn(&ModelFact) -> bool,
     ) -> Self {
+        let mut named_exact = std::collections::HashSet::new();
+        let ladder = ordered
+            .iter()
+            .flatten()
+            .map(|entry| {
+                if let RouteTarget::ClassifierOrder { exact, .. } = &entry.target {
+                    named_exact.extend(exact.iter().cloned());
+                }
+                entry.target.clone()
+            })
+            .collect();
         let Some(credentials) = credentials else {
             return Self {
                 ladder,
@@ -372,21 +382,27 @@ impl OrderableRoutes {
                 let grade = credentials
                     .catalog_snapshot
                     .as_ref()?
-                    .media_grade("decision", &route.capacity_key)?;
-                Some((route.route_key, grade))
+                    .media_grade("decision", &route.id.capacity().legacy_capacity_key())?;
+                Some((route.id, grade))
             })
             .collect();
         facts.sort_by(|a, b| {
             let price = |fact| input_price(credentials, fact).unwrap_or(f64::INFINITY);
-            price(a)
-                .total_cmp(&price(b))
-                .then_with(|| fact_route_key(a).cmp(&fact_route_key(b)))
+            price(a).total_cmp(&price(b)).then_with(|| {
+                striatum_core::model_identity::compare_legacy_route_keys(
+                    &a.route_id(),
+                    &b.route_id(),
+                )
+            })
         });
         let mut automatic: Vec<AutomaticRoute> = Vec::new();
-        for key in facts.into_iter().map(|fact| fact_route_key(fact)) {
-            if !ladder.contains(&key) && !automatic.iter().any(|known| known.key == key) {
-                let grade = grades.get(&key).copied();
-                automatic.push(AutomaticRoute { key, grade });
+        for id in facts.into_iter().map(ModelFact::route_id) {
+            if named_exact.insert(id.to_owned_id()) {
+                let grade = grades.get(&id).copied();
+                automatic.push(AutomaticRoute {
+                    id: id.to_owned_id(),
+                    grade,
+                });
             }
         }
         Self {
@@ -408,31 +424,48 @@ impl OrderableRoutes {
         })
     }
 
+    pub(super) fn operator_names_exact(&self, route: RouteId<&str>) -> bool {
+        self.ladder.iter().any(|entry| match entry {
+            RouteTarget::ClassifierOrder {
+                exact,
+                operator: true,
+                ..
+            } => exact.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+            _ => false,
+        })
+    }
+
     pub(super) fn at(&self, iq: f64) -> RankedRoutes {
+        let graded = self.judged_by(iq).is_some();
         RankedRoutes {
             ladder: self.ladder.clone(),
             automatic: self
                 .automatic
                 .iter()
                 .filter(|route| self.good_enough(route, iq))
-                .map(|route| route.key.clone())
+                .map(|route| {
+                    if graded {
+                        RouteTarget::Exact(route.id.clone())
+                    } else {
+                        RouteTarget::Automatic(route.id.clone())
+                    }
+                })
                 .collect(),
-            graded: self.judged_by(iq).is_some(),
+            graded,
         }
     }
 
     /// The highest whole difficulty the model is good enough for. A model that
     /// the task's order names is used at every difficulty. `None` for a model
     /// the task can't use.
-    pub(super) fn reach(&self, route_key: &str, capacity_key: &str) -> Option<u8> {
-        if self
-            .ladder
-            .iter()
-            .any(|entry| names_route(entry, route_key, capacity_key))
-        {
+    pub(super) fn reach(&self, id: RouteId<&str>) -> Option<u8> {
+        if self.ladder.iter().any(|entry| entry.names_route(id)) {
             return Some(100);
         }
-        let route = self.automatic.iter().find(|route| route.key == route_key)?;
+        let route = self
+            .automatic
+            .iter()
+            .find(|route| route.id.as_view() == id)?;
         (0..=100)
             .rev()
             .find(|iq| self.good_enough(route, f64::from(*iq)))

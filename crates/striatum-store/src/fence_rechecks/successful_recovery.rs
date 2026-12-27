@@ -3,6 +3,7 @@
 //! evidence and claim generation, separate from granting a probe.
 
 use super::*;
+use crate::route_identity::RouteIdentity;
 
 impl AccountTx<'_> {
     /// The durable launch authorization, not a reported credential or guessed
@@ -283,6 +284,7 @@ impl AccountTx<'_> {
                     && origin
                         .size_class
                         .is_none_or(|class| Some(class as u32) == size)
+                    && origin.applies_to_probe_route(None)
             })
             .collect();
         self.heal_origins(&origins, model, admitted_at, now, scope, false)
@@ -506,10 +508,17 @@ impl AccountTx<'_> {
                 }
             }
             "route" => {
+                if RouteIdentity::decode(&origin.origin_key)
+                    .map_err(err)?
+                    .typed()
+                    .is_none()
+                {
+                    return Ok(());
+                }
                 if let Some(held) = blocks.source_origin("route", &origin.origin_key) {
                     let changed = self.conn.execute("UPDATE block SET source_present=0,cleared_at=?3,cleared_by='removed',claim_owner=NULL
-                        WHERE kind='route' AND origin_key=json_array(?1) AND source_present=1 AND evidence=?2",
-                        params![key[0].as_str(),held.evidence,now]).map_err(err)?;
+                         WHERE kind='route' AND origin_key=?1 AND source_present=1 AND evidence=?2",
+                         params![origin.origin_key,held.evidence,now]).map_err(err)?;
                     expect_changes(changed, 1, &what).map_err(err)?;
                 }
             }
@@ -517,10 +526,17 @@ impl AccountTx<'_> {
                 provider_healing::heal_provider(self, &blocks, origin, admitted_at, now, &what)?;
             }
             "failure" => {
+                if RouteIdentity::decode(&origin.origin_key)
+                    .map_err(err)?
+                    .typed()
+                    .is_none()
+                {
+                    return Ok(());
+                }
                 if let Some(held) = blocks.source_origin("failure", &origin.origin_key) {
                     let changed = self.conn.execute("UPDATE block SET source_present=0,cleared_at=?3,cleared_by='removed',claim_owner=NULL
-                        WHERE kind='failure' AND origin_key=json_array(?1) AND source_present=1 AND evidence=?2",
-                        params![key[0].as_str(),held.evidence,now]).map_err(err)?;
+                         WHERE kind='failure' AND origin_key=?1 AND source_present=1 AND evidence=?2",
+                         params![origin.origin_key,held.evidence,now]).map_err(err)?;
                     expect_changes(changed, 1, &what).map_err(err)?;
                 }
             }

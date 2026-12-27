@@ -3,34 +3,59 @@
 use striatum_core::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
 use striatum_core::model_router::{NoRouteError, RouteFailureReason};
 
-pub(crate) fn pin_capacity(pin: &str, facts: &[striatum_core::ModelFact]) -> String {
+#[derive(Default)]
+pub(crate) struct CapacityViews {
+    exempt: ConcurrencyAvailability,
+    // Both attempts share one map until a full route has an eligible account
+    // inside the reserve. Without a reserve there is no second map to build.
+    respecting: Option<ConcurrencyAvailability>,
+}
+
+impl CapacityViews {
+    pub(crate) fn has_limits_in_effect(&self) -> bool {
+        !self.exempt.full_routes.is_empty() || !self.for_attempt(true).full_routes.is_empty()
+    }
+
+    pub(crate) fn for_attempt(&self, respects_keep_free: bool) -> &ConcurrencyAvailability {
+        if respects_keep_free {
+            self.respecting.as_ref().unwrap_or(&self.exempt)
+        } else {
+            &self.exempt
+        }
+    }
+}
+
+pub(crate) fn pin_capacity(
+    pin: &str,
+    facts: &[striatum_core::ModelFact],
+) -> Option<striatum_core::CapacityId> {
     crate::work_model_pin::parse_pin(pin, facts).map_or_else(
-        || pin.to_owned(),
-        |route| striatum_core::make_capacity_key(&route.provider, &route.model),
+        || striatum_core::CapacityId::from_legacy_key(pin).map(|id| id.to_owned_id()),
+        |route| {
+            Some(striatum_core::CapacityId::from_parts(
+                route.provider,
+                route.model,
+            ))
+        },
     )
 }
 
 pub(crate) fn considered(
     fact: &striatum_core::ModelFact,
-    available: &std::collections::HashSet<String>,
-    pin: Option<&str>,
+    available: &striatum_core::RouteSet,
+    pin: Option<Option<&striatum_core::CapacityId>>,
 ) -> bool {
-    let capacity = striatum_core::model_facts::make_capacity_key(&fact.provider_id, &fact.model_id);
+    let route = fact.route_id();
     if let Some(pin) = pin {
-        return capacity == pin;
+        return pin.is_some_and(|pin| pin.as_view() == *route.capacity());
     }
-    available.contains(&capacity)
-        || available.contains(&striatum_core::model_facts::make_route_key(
-            &fact.provider_id,
-            &fact.model_id,
-            fact.variant.as_deref(),
-        ))
+    available.contains(route)
 }
 
 /// An operator preview supplies its captured account-state snapshot. Live
 /// requests load account state lazily only when a considered route has a cap
 /// and at least one eligible account.
-pub(crate) fn capture_with_snapshot(
+pub(crate) fn capture_views_with_snapshot(
     store: &striatum_store::SqliteRouteStateStore,
     classes: Option<&crate::account_selection::ClassContext>,
     facts: &[striatum_core::ModelFact],
@@ -38,8 +63,8 @@ pub(crate) fn capture_with_snapshot(
     now: i64,
     snapshot: Option<&crate::account_state::AccountState>,
     consider: impl Fn(&striatum_core::ModelFact) -> bool,
-) -> striatum_core::RouteStateResult<ConcurrencyAvailability> {
-    let mut availability = ConcurrencyAvailability::default();
+) -> striatum_core::RouteStateResult<CapacityViews> {
+    let mut availability = CapacityViews::default();
     let Some(classes) = classes else {
         return Ok(availability);
     };
@@ -52,7 +77,7 @@ pub(crate) fn capture_with_snapshot(
     }
     let mut state = None;
     let mut checked = std::collections::HashSet::new();
-    for fact in facts {
+    'capacity: for fact in facts {
         let provider = &fact.provider_id;
         if !caps.provider_can_cap(provider) || !consider(fact) {
             continue;
@@ -61,19 +86,11 @@ pub(crate) fn capture_with_snapshot(
         if !caps.model_can_cap(provider, model) {
             continue;
         }
-        let capacity = striatum_core::model_facts::make_capacity_key(provider, &fact.model_id);
-        let route = striatum_core::model_facts::make_route_key(
-            provider,
-            &fact.model_id,
-            fact.variant.as_deref(),
-        );
-        if !checked.insert(capacity.clone()) {
-            if let Some(full) = availability.full_routes.get(&capacity).cloned() {
-                availability.full_routes.insert(route, full);
-            }
+        let capacity = *fact.route_id().capacity();
+        if !checked.insert(capacity) {
             continue;
         }
-        let accounts = classes.select_eligible_accounts(provider, model, priced);
+        let accounts = classes.select_accounts_by_kept_share(provider, model, priced, true);
         if accounts.is_empty() {
             continue;
         }
@@ -86,31 +103,67 @@ pub(crate) fn capture_with_snapshot(
             state.as_deref().unwrap()
         };
         let mut full = Vec::new();
-        for account in &accounts {
-            let Some(cap) = caps.cap(provider, account, model).limit else {
-                break;
+        let mut room_inside_reserve = false;
+        let mut has_reserve = false;
+        for (account, kept) in accounts {
+            has_reserve |= kept;
+            let blocked = caps.cap(provider, &account, model).limit.and_then(|cap| {
+                let count = state
+                    .inflight
+                    .count_for_model(&caps, provider, &account, model, now);
+                ((count as u64) >= cap).then_some((count, cap))
+            });
+            let Some((count, cap)) = blocked else {
+                if !kept {
+                    // This account has room no matter which attempt uses it.
+                    continue 'capacity;
+                }
+                room_inside_reserve = true;
+                continue;
             };
-            let count = state
-                .inflight
-                .count_for_model(&caps, provider, account, model, now);
-            if (count as u64) < cap {
-                break;
-            }
+            let ceiling = now.saturating_add(30_000);
             let reset = state
                 .inflight
-                .next_free_at(&caps, provider, account, model, cap, now)
-                .unwrap_or(now.saturating_add(30_000))
-                .min(now.saturating_add(30_000));
-            full.push(AccountConcurrency {
-                account_id: account.clone(),
-                count,
-                cap,
-                reset_at_ms: reset,
-            });
+                .next_free_at(&caps, provider, &account, model, cap, now)
+                .unwrap_or(ceiling)
+                .min(ceiling);
+            full.push((
+                AccountConcurrency {
+                    account_id: account,
+                    count,
+                    cap,
+                    reset_at_ms: reset,
+                },
+                kept,
+            ));
         }
-        if full.len() == accounts.len() {
-            availability.full_routes.insert(capacity, full.clone());
-            availability.full_routes.insert(route, full);
+        if has_reserve {
+            let busy: Vec<_> = full
+                .iter()
+                .filter(|(_, kept)| !kept)
+                .map(|(row, _)| row.clone())
+                .collect();
+            if !room_inside_reserve || !busy.is_empty() {
+                let respecting = availability
+                    .respecting
+                    .get_or_insert_with(|| availability.exempt.clone());
+                // If no accounts can serve outside the reserve, let the quota
+                // scorer report the reserve instead of a concurrency wait.
+                if !busy.is_empty() {
+                    respecting.full_routes.insert(capacity.to_owned_id(), busy);
+                }
+            }
+        } else if let Some(respecting) = &mut availability.respecting {
+            respecting.full_routes.insert(
+                capacity.to_owned_id(),
+                full.iter().map(|(row, _)| row.clone()).collect(),
+            );
+        }
+        if !room_inside_reserve {
+            availability.exempt.full_routes.insert(
+                capacity.to_owned_id(),
+                full.into_iter().map(|(row, _)| row).collect(),
+            );
         }
     }
     Ok(availability)
@@ -147,7 +200,7 @@ pub(crate) fn record(
                 .as_deref()
                 .and_then(|detail| serde_json::from_str(detail).ok())
                 .unwrap_or_default();
-            serde_json::json!({"route":route.route_key,"accounts":counts})
+            serde_json::json!({"route":route.route_id.legacy_route_key(),"accounts":counts})
         })
         .collect();
     let detail =

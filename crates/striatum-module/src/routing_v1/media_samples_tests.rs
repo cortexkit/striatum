@@ -519,6 +519,26 @@ impl Samples {
         let request = frame.body.clone();
         let reply = harness.handle(frame).await;
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
+        let added_cause = match (method, name) {
+            ("route.select", "missing-capability") => {
+                Some(json!([{"code":"required_feature_missing","group":"input"}]))
+            }
+            ("route.select", "caller-direct" | "caller-not-owner" | "desktop-unstamped") => {
+                Some(json!([{"code":"task_not_allowed","group":"permission"}]))
+            }
+            ("route.select", "unknown-consumer") => {
+                Some(json!([{"code":"task_missing","group":"not_found"}]))
+            }
+            ("route.account_for", "decision-caller-mismatch") => {
+                Some(json!([{"code":"caller_not_allowed","group":"permission"}]))
+            }
+            _ => None,
+        };
+        let (value, reply_body) = if let Some(expected) = added_cause {
+            crate::causes::common::tests::paired_bytes(name, &reply.body, value, expected)
+        } else {
+            (value, reply.body)
+        };
         if let Some((code, detail)) = error {
             assert_eq!(reply.header.ty, FrameType::Error, "{name}: {value}");
             assert_eq!(value["code"], code, "{name}: {value}");
@@ -529,7 +549,7 @@ impl Samples {
         } else {
             assert_eq!(reply.header.ty, FrameType::Response, "{name}: {value}");
         }
-        self.insert(name, &request, &reply.body);
+        self.insert(name, &request, &reply_body);
         value
     }
 
@@ -1343,6 +1363,14 @@ async fn capture_unavailable(samples: &mut Samples) {
             Some(("store_error", None)),
         )
         .await;
+    // The media fixture has an empty detail. Require the exact database cause
+    // before comparing every other byte against that original reply.
+    let pair = samples.0.get_mut("store-error.json").unwrap();
+    let prefix = pair
+        .strip_suffix(br#""detail":{"causes":[{"code":"database_unavailable","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]}}}"#)
+        .unwrap_or_else(|| panic!("unexpected store error: {}", String::from_utf8_lossy(pair)));
+    pair.truncate(prefix.len());
+    pair.extend_from_slice(br#""detail":{}}}"#);
 }
 
 /// A missing key would need a person. A list that routing hasn't read yet only

@@ -18,7 +18,7 @@ use striatum_core::task_profile::{
     iq_bucket, ClosedTask, TaskProfile, TaskProfileIndex, IQ_BUCKET_WIDTH, PROFILE_REFRESH_MS,
     PROFILE_WINDOW_MS,
 };
-use striatum_core::{make_route_key, ModelFact, RouteStateStore};
+use striatum_core::{model_identity::RouteLookup, ModelFact, RouteId, RouteStateStore};
 #[cfg(test)]
 use striatum_store::ClosedTaskUsage;
 use striatum_store::{
@@ -40,7 +40,7 @@ pub(crate) struct ProfileSnapshot {
 /// of the routes, and routes served by the same population share its profile.
 #[derive(Debug)]
 struct Cell {
-    routes: Arc<HashMap<String, usize>>,
+    routes: Arc<HashMap<RouteId, usize>>,
     /// Position in `profiles` for each route in `routes`; `NO_PROFILE` when the
     /// cell has none for it.
     by_route: Box<[u32]>,
@@ -50,15 +50,15 @@ struct Cell {
 const NO_PROFILE: u32 = u32::MAX;
 
 impl Cell {
-    fn get(&self, route: &str) -> Option<&TaskProfile> {
-        let profile = self.by_route[*self.routes.get(route)?];
+    fn get<S: AsRef<str>>(&self, route: &RouteId<S>) -> Option<&TaskProfile> {
+        let profile = self.by_route[*self.routes.get(route as &dyn RouteLookup)?];
         (profile != NO_PROFILE).then(|| &self.profiles[profile as usize])
     }
 
     /// `None` when no route has a profile here. `columns` names each fact's
     /// position in `routes`; when two facts share a route, the later one's wins.
     fn build(
-        routes: &Arc<HashMap<String, usize>>,
+        routes: &Arc<HashMap<RouteId, usize>>,
         columns: &[usize],
         profiles: impl Iterator<Item = Option<TaskProfile>>,
     ) -> Option<Self> {
@@ -141,7 +141,7 @@ impl ProfileSnapshot {
     /// workload and requested capability levels on the exact route, not a
     /// sibling model's profile.
     pub(crate) fn typical_output(&self, fact: &ModelFact) -> Option<f64> {
-        let route = make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+        let route = fact.route_id();
         let mut output: Vec<_> = self
             .cells
             .values()
@@ -160,7 +160,7 @@ impl ProfileSnapshot {
         &self,
         workload: &str,
         iq: f64,
-        shortlist: &[ModelFact],
+        shortlist: &[RouteId<&str>],
     ) -> RouteTaskProfiles {
         let Some(bucket) = iq_bucket(iq) else {
             return RouteTaskProfiles::new();
@@ -169,14 +169,27 @@ impl ProfileSnapshot {
             return RouteTaskProfiles::new();
         };
         let mut selected = RouteTaskProfiles::new();
-        for fact in shortlist {
-            let key = make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
-            let Some(profile) = cell.get(&key) else {
+        for route in shortlist {
+            let Some(profile) = cell.get(route) else {
                 return RouteTaskProfiles::new();
             };
-            selected.insert(key, profile.clone());
+            selected.insert(route.to_owned_id(), profile.clone());
         }
         selected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_facts(
+        &self,
+        workload: &str,
+        iq: f64,
+        facts: &[ModelFact],
+    ) -> RouteTaskProfiles {
+        self.lookup(
+            workload,
+            iq,
+            &facts.iter().map(ModelFact::route_id).collect::<Vec<_>>(),
+        )
     }
 }
 
@@ -208,7 +221,7 @@ fn build_cells(
     let columns: Vec<usize> = facts
         .iter()
         .map(|fact| {
-            let route = make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+            let route = fact.route_id().to_owned_id();
             let next = routes.len();
             *routes.entry(route).or_insert(next)
         })
@@ -702,6 +715,50 @@ mod tests {
     /// The store counts a task as closed when it wasn't used for this long.
     const TASK_CLOSE_MS: i64 = 24 * 60 * 60 * 1_000;
 
+    #[test]
+    fn identity_ranking_refresh_cell_separates_same_rendering_profiles() {
+        let mut effort = crate::tests::fact("p", "team");
+        effort.variant = Some("small".into());
+        let nested = crate::tests::fact("p", "team/small");
+        let facts = [effort, nested];
+        let tasks: Vec<_> = facts
+            .iter()
+            .zip([200.0, 1_200.0])
+            .flat_map(|(model, output)| {
+                (0..20).map(move |_| ClosedTask {
+                    workload: "code",
+                    model,
+                    iq_bucket: iq_bucket(50.0).unwrap(),
+                    tokens: TokenVector {
+                        output_excluding_reasoning: output,
+                        ..Default::default()
+                    },
+                })
+            })
+            .collect();
+        let snapshot = build_cells(&tasks, &facts, |fact, _, _| {
+            let output = if fact.variant.is_some() {
+                200.0
+            } else {
+                1_200.0
+            };
+            Some(TaskProfile {
+                tokens: TokenVector {
+                    output_excluding_reasoning: output,
+                    ..Default::default()
+                },
+                level: striatum_core::task_profile::ProfileLevel::OwnCell,
+                task_count: 20,
+                own_task_count: 20,
+                own_weight: 1.0,
+                keeps_tokenizer: true,
+            })
+        });
+        assert_eq!(snapshot.typical_output(&facts[0]), Some(200.0));
+        assert_eq!(snapshot.typical_output(&facts[1]), Some(1_200.0));
+        assert_eq!(snapshot.lookup_facts("code", 50.0, &facts).len(), 2);
+    }
+
     struct Rig {
         dir: PathBuf,
         store: Arc<SqliteRouteStateStore>,
@@ -778,8 +835,8 @@ mod tests {
                 .seed_report_usage(
                     &UsageObservation {
                         id: id.into(),
-                        route_key: format!("{provider}/{model}"),
-                        capacity_key: format!("{provider}/{model}"),
+                        route_key: striatum_core::make_route_key(provider, model, None),
+                        capacity_key: striatum_core::make_capacity_key(provider, model),
                         provider_id: provider.into(),
                         input_tokens: Some(tokens),
                         cached_read_tokens: Some(0.0),
@@ -989,7 +1046,7 @@ mod tests {
                     fact.provider_id,
                     fact.model_id,
                     fact.variant,
-                    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref())
+                    fact.route_id().legacy_route_key()
                 ],
             )
             .unwrap();
@@ -1080,13 +1137,16 @@ mod tests {
         rig.rebuild(&cache, NOW);
         assert!(cache
             .snapshot()
-            .lookup("mason", 75.0, std::slice::from_ref(&sol))
+            .lookup_facts("mason", 75.0, std::slice::from_ref(&sol))
             .is_empty());
         for i in 0..19 {
             rig.task(&format!("t-{i}"), "openai", &sol.model_id, 75.0, 1_000.0);
         }
         rig.rebuild(&cache, NOW);
-        assert!(cache.snapshot().lookup("mason", 75.0, &[sol]).is_empty());
+        assert!(cache
+            .snapshot()
+            .lookup_facts("mason", 75.0, &[sol])
+            .is_empty());
     }
 
     #[test]
@@ -1103,7 +1163,8 @@ mod tests {
             .unwrap();
         for (iq, expected) in [(75.0, 7_000.0), (45.0, 4_000.0)] {
             let lookup = crate::select::task_profiles_for("mason", iq, std::slice::from_ref(&sol));
-            let profile = &lookup.profiles["openai/gpt-6-sol"];
+            let profile =
+                &lookup.profiles[&RouteId::from_parts("openai".into(), "gpt-6-sol".into(), None)];
             assert_eq!(profile.level, ProfileLevel::OwnCell);
             assert_eq!(profile.task_count, 20);
             assert_eq!(profile.tokens.output_excluding_reasoning, expected);
@@ -1139,11 +1200,14 @@ mod tests {
         ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(cache
             .snapshot()
-            .lookup("mason", 75.0, std::slice::from_ref(&sol))
+            .lookup_facts("mason", 75.0, std::slice::from_ref(&sol))
             .is_empty());
         finish_tx.send(()).unwrap();
         worker.join().unwrap();
-        assert_eq!(cache.snapshot().lookup("mason", 75.0, &[sol]).len(), 1);
+        assert_eq!(
+            cache.snapshot().lookup_facts("mason", 75.0, &[sol]).len(),
+            1
+        );
     }
 
     #[test]
@@ -1160,10 +1224,11 @@ mod tests {
         rig.rebuild(&cache, NOW);
         assert!(cache
             .snapshot()
-            .lookup("mason", 75.0, std::slice::from_ref(&sol))
+            .lookup_facts("mason", 75.0, std::slice::from_ref(&sol))
             .is_empty());
         assert_eq!(
-            held.lookup("mason", 75.0, std::slice::from_ref(&sol)).len(),
+            held.lookup_facts("mason", 75.0, std::slice::from_ref(&sol))
+                .len(),
             1
         );
         for i in 1..20 {
@@ -1179,10 +1244,11 @@ mod tests {
         rig.rebuild(&cache, NOW + TASK_CLOSE_MS);
         let complete = cache
             .snapshot()
-            .lookup("mason", 75.0, std::slice::from_ref(&sol));
-        assert_eq!(complete["openai/gpt-6-sol"].task_count, 20);
+            .lookup_facts("mason", 75.0, std::slice::from_ref(&sol));
+        let profile = &complete[&sol.route_id().to_owned_id()];
+        assert_eq!(profile.task_count, 20);
         // Both executions belong to one task, so every task now totals 2,000.
-        assert_eq!(complete["openai/gpt-6-sol"].tokens.fresh_input, 2_000.0);
+        assert_eq!(profile.tokens.fresh_input, 2_000.0);
         rig.usage(
             "other-provider",
             "t-0",
@@ -1194,7 +1260,7 @@ mod tests {
         rig.rebuild(&cache, NOW + TASK_CLOSE_MS);
         assert!(cache
             .snapshot()
-            .lookup("mason", 75.0, std::slice::from_ref(&sol))
+            .lookup_facts("mason", 75.0, std::slice::from_ref(&sol))
             .is_empty());
         rig.rebuild(&cache, NOW + PROFILE_WINDOW_MS + 1);
         assert!(cache.snapshot().cells.is_empty());
@@ -1322,20 +1388,25 @@ mod tests {
         high.variant = Some("high".into());
         let mut low = sol;
         low.variant = choice.variant;
-        let profiles = cache.snapshot().lookup("mason", 75.0, &[high.clone(), low]);
+        let profiles = cache
+            .snapshot()
+            .lookup_facts("mason", 75.0, &[high.clone(), low]);
         assert_eq!(
-            profiles["openai/gpt-6-sol/high"].level,
+            profiles
+                [&RouteId::from_parts("openai".into(), "gpt-6-sol".into(), Some("high".into()))]
+                .level,
             ProfileLevel::OwnCell
         );
         assert_eq!(
-            profiles["openai/gpt-6-sol/low"].level,
+            profiles[&RouteId::from_parts("openai".into(), "gpt-6-sol".into(), Some("low".into()))]
+                .level,
             ProfileLevel::SameFamilyTier
         );
         assert_eq!(profiles.len(), 2);
         let missing = crate::tests::fact("unknown", "not-in-catalog");
         assert!(cache
             .snapshot()
-            .lookup("mason", 75.0, &[high, missing])
+            .lookup_facts("mason", 75.0, &[high, missing])
             .is_empty());
     }
 

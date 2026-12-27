@@ -131,7 +131,8 @@ fn native_catalogue_snapshot_matches_frozen_fields_after_registered_migration() 
     let pair = Pair::new(false);
     pair.insert_catalogue();
     let snapshot = pair.compare_frozen(pair.now);
-    let new = &snapshot.by_route["derived/new"];
+    let new = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)];
     assert_eq!(new.cooldown_until, Some(pair.deadline as f64));
     assert_eq!(
         new.quota_exhausted_until,
@@ -146,7 +147,8 @@ fn native_catalogue_provider_projection_preserves_longer_independent_evidence() 
     let pair = Pair::new(false);
     pair.insert_catalogue();
     let snapshot = pair.compare_frozen(pair.now);
-    let independent = &snapshot.by_route["derived/independent"];
+    let independent = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "independent".to_owned(), None)];
     assert_eq!(
         independent.cooldown_until,
         Some((pair.now + 120_000) as f64)
@@ -162,7 +164,9 @@ fn native_catalogue_provider_projection_disappears_on_a_real_heal() {
     pair.insert_catalogue();
     let before = pair.compare_frozen(pair.now);
     assert_eq!(
-        before.by_route["derived/new"].cooldown_until,
+        before.by_route
+            [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)]
+            .cooldown_until,
         Some(pair.deadline as f64)
     );
     pair.native
@@ -179,12 +183,18 @@ fn native_catalogue_provider_projection_disappears_on_a_real_heal() {
         })
         .unwrap();
     let after = pair.native_snapshot(pair.now + 2);
-    let new = &after.by_route["derived/new"];
+    let new = &after.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)];
     assert_eq!(new.cooldown_until, None);
     assert_eq!(new.quota_exhausted_until, None);
     assert_eq!(new.wall_class, None);
     assert_eq!(
-        after.by_route["derived/independent"].cooldown_until,
+        after.by_route[&striatum_core::RouteId::from_parts(
+            "derived".to_owned(),
+            "independent".to_owned(),
+            None
+        )]
+            .cooldown_until,
         Some((pair.now + 120_000) as f64)
     );
     pair.assert_no_stored_inheritance();
@@ -226,19 +236,18 @@ fn native_catalogue_provider_projection_keeps_the_claimed_provider_term_raw() {
     assert!(!striatum_core::route_state_store::route_cooled(
         Some(&raw),
         &empty,
-        "derived/new",
-        "derived/new",
+        striatum_core::RouteId::from_parts("derived", "new", None),
         query as f64
     ));
     let snapshot = pair.native_snapshot(query);
-    assert!(snapshot.by_route["derived/new"]
+    assert!(snapshot.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)]
         .cooldown_until
         .is_some_and(|until| until > query as f64));
     assert!(striatum_core::route_state_store::route_cooled(
         Some(&raw),
         &snapshot,
-        "derived/new",
-        "derived/new",
+        striatum_core::RouteId::from_parts("derived", "new", None),
         query as f64
     ));
     pair.assert_no_stored_inheritance();
@@ -265,7 +274,8 @@ fn route_minted_after_provider_expiry_is_not_blocked() {
         .is_some_and(|until| until < pair.now as f64));
     pair.insert_catalogue();
     let snapshot = pair.compare_frozen(pair.now);
-    let new = &snapshot.by_route["derived/new"];
+    let new = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)];
     // The old SQL snapshot keeps expired deadlines and the billing class.
     // Preserve those fields exactly; without a later probe claim they must
     // not cool this newly minted route.
@@ -279,15 +289,13 @@ fn route_minted_after_provider_expiry_is_not_blocked() {
     assert!(!striatum_core::route_state_store::route_cooled(
         Some(&raw),
         &empty,
-        "derived/new",
-        "derived/new",
+        striatum_core::RouteId::from_parts("derived", "new", None),
         pair.now as f64
     ));
     assert!(!striatum_core::route_state_store::route_cooled(
         Some(&raw),
         &snapshot,
-        "derived/new",
-        "derived/new",
+        striatum_core::RouteId::from_parts("derived", "new", None),
         pair.now as f64
     ));
     pair.assert_no_stored_inheritance();
@@ -300,12 +308,15 @@ fn preexisting_route_is_blocked_only_while_the_provider_is_active() {
     // The old insert trigger left this earlier row empty. That stored-data
     // artifact must not bypass an active provider block after migration.
     let frozen = pair.frozen_snapshot(pair.now);
-    let before = &frozen.by_route["derived/before"];
+    let before = &frozen.by_route
+        [&striatum_core::RouteId::from_parts("derived".to_owned(), "before".to_owned(), None)];
     assert_eq!(before.cooldown_until, None);
     assert_eq!(before.quota_exhausted_until, None);
     assert_eq!(before.wall_class, None);
     assert_eq!(
-        frozen.by_route["derived/new"].cooldown_until,
+        frozen.by_route
+            [&striatum_core::RouteId::from_parts("derived".to_owned(), "new".to_owned(), None)]
+            .cooldown_until,
         Some(pair.deadline as f64)
     );
     let snapshot = pair.native_snapshot(pair.now);
@@ -313,8 +324,10 @@ fn preexisting_route_is_blocked_only_while_the_provider_is_active() {
         assert!(striatum_core::route_state_store::route_cooled(
             None,
             &snapshot,
-            route,
-            route,
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None
+            ),
             pair.now as f64
         ));
     }
@@ -336,8 +349,10 @@ fn preexisting_route_is_blocked_only_while_the_provider_is_active() {
         assert!(!striatum_core::route_state_store::route_cooled(
             None,
             &healed,
-            route,
-            route,
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None
+            ),
             (pair.now + 2) as f64
         ));
     }
@@ -387,7 +402,9 @@ fn real_older_model_success_can_leave_a_newer_provider_without_a_route_source() 
         )
         .unwrap();
     assert_eq!(
-        store.build_snapshot(now as f64).unwrap().by_route["reach/before"].cooldown_until,
+        store.build_snapshot(now as f64).unwrap().by_route
+            [&striatum_core::RouteId::from_parts("reach".to_owned(), "before".to_owned(), None)]
+            .cooldown_until,
         Some((now + 120_000) as f64)
     );
     // This successful run started after the model refusal, but before the
@@ -405,10 +422,67 @@ fn real_older_model_success_can_leave_a_newer_provider_without_a_route_source() 
             )
         })
         .unwrap();
+    // That call names the provider and model but not the route, so it cannot
+    // clear evidence held by one exact route.
+    let route_source = || {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT source_present FROM block WHERE kind='route' AND origin_key=json_array('reach','before',NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert!(route_source());
+    // The run's completed report names the route its decision selected.
+    store
+        .seed_preupgrade_decision_for_test(
+            &crate::V1Decision {
+                decision_id: "older-run".into(),
+                principal: "principal".into(),
+                consumer: "consumer".into(),
+                allowed_account_class: striatum_core::accounts::AllowedAccountClass::NotPayPerToken,
+                project_id: None,
+                provider: "reach".into(),
+                model: "before".into(),
+                variant: None,
+                runner_module: "runner".into(),
+                affinity: None,
+                created_at_ms: now - 150,
+                expires_at_ms: now + 600_000,
+            },
+            true,
+        )
+        .unwrap();
+    store
+        .v1_commit_report(
+            "older-run",
+            "outcome",
+            "report:older-run",
+            &crate::V1Recorded {
+                body_json: "{}".into(),
+                answer_json: "{}".into(),
+            },
+            striatum_core::RouteOutcome::Completed,
+            None,
+            false,
+            &crate::V1ReportEffects {
+                lift_credential: Some(("reach".into(), "credential".into())),
+                ..Default::default()
+            },
+            None,
+            |_| Ok(()),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!route_source());
     store.with_reader_for_test(|conn| {
         let state: (bool,bool,Option<i64>,String) = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM block WHERE kind='provider' AND provider='reach' AND source_present=1),
-             EXISTS(SELECT 1 FROM block WHERE kind='route' AND origin_key=json_array('reach/before') AND source_present=1),
+             EXISTS(SELECT 1 FROM block WHERE kind='route' AND origin_key=json_array('reach','before',NULL) AND source_present=1),
              (SELECT wall_observed_at FROM model_route_state WHERE route_key='reach/before'),
              (SELECT cleared_models FROM block WHERE kind='provider' AND provider='reach')", [],
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
@@ -438,7 +512,13 @@ fn real_older_model_success_can_leave_a_newer_provider_without_a_route_source() 
     for route in ["reach/before", "reach/after"] {
         assert!(
             striatum_core::route_state_store::route_cooled(
-                None, &snapshot, route, route, now as f64
+                None,
+                &snapshot,
+                striatum_core::RouteId::with_capacity(
+                    striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                    None
+                ),
+                now as f64
             ),
             "the shared snapshot must still enforce the newer provider wall: {route}"
         );
@@ -461,8 +541,10 @@ fn real_older_model_success_can_leave_a_newer_provider_without_a_route_source() 
         assert!(!striatum_core::route_state_store::route_cooled(
             None,
             &healed,
-            route,
-            route,
+            striatum_core::RouteId::with_capacity(
+                striatum_core::CapacityId::from_legacy_key(route).unwrap(),
+                None
+            ),
             (now + 2) as f64
         ));
     }
@@ -500,7 +582,7 @@ fn migration_can_keep_newer_provider_above_a_model_healed_by_older_success() {
         assert!(active.iter().any(|row|row.kind=="provider" && row.provider=="migrated-reach"));
         assert!(!active.iter().any(|row|row.kind=="route" && row.provider=="migrated-reach"));
         let frozen = crate::route_snapshot::legacy_read_snapshot(conn,now as f64,now).unwrap();
-        assert_eq!(frozen.by_route["migrated-reach/before"].cooldown_until,None);
+        assert_eq!(frozen.by_route[&striatum_core::RouteId::from_parts("migrated-reach".to_owned(), "before".to_owned(), None)].cooldown_until,None);
         Ok(())
     }).unwrap();
     drop(old);
@@ -519,8 +601,7 @@ fn migration_can_keep_newer_provider_above_a_model_healed_by_older_success() {
         striatum_core::route_state_store::route_cooled(
             None,
             &snapshot,
-            "migrated-reach/before",
-            "migrated-reach/before",
+            striatum_core::RouteId::from_parts("migrated-reach", "before", None),
             now as f64
         ),
         "migration must not make a route usable beneath the still-active provider wall"
@@ -542,8 +623,7 @@ fn migration_can_keep_newer_provider_above_a_model_healed_by_older_success() {
     assert!(!striatum_core::route_state_store::route_cooled(
         None,
         &healed,
-        "migrated-reach/before",
-        "migrated-reach/before",
+        striatum_core::RouteId::from_parts("migrated-reach", "before", None),
         (now + 2) as f64
     ));
 }

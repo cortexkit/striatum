@@ -58,6 +58,9 @@ pub struct AllocationContext {
     /// The request extends a pin whose run is over. A new request's rules
     /// decide, but only about the pin's own login.
     pub renewal_without_run: bool,
+    /// An explicit reassignment recovers work from an existing pin. It does
+    /// not use the login preference for a new turn.
+    pub reassigning: bool,
     /// Account-wide route fences exclude cold placement without hiding vault identities.
     pub route_fenced: BTreeSet<String>,
     /// Accounts that are only paused, after a transient error or a route fence,

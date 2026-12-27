@@ -9,8 +9,14 @@ use super::*;
 
 /// Fact positions by provider, then model. Only the first fact for a
 /// provider and model is kept, matching the scan this index replaces.
+#[derive(Clone, Debug)]
+pub(super) struct FactPosition {
+    pub(super) first: usize,
+    pub(super) only_base: bool,
+}
+
 pub(super) type FactIndex =
-    std::collections::HashMap<String, std::collections::HashMap<String, usize>>;
+    std::collections::HashMap<String, std::collections::HashMap<String, FactPosition>>;
 
 pub(super) fn index(facts: &[striatum_core::ModelFact]) -> FactIndex {
     let mut index = FactIndex::default();
@@ -19,7 +25,11 @@ pub(super) fn index(facts: &[striatum_core::ModelFact]) -> FactIndex {
             .entry(fact.provider_id.clone())
             .or_default()
             .entry(fact.model_id.clone())
-            .or_insert(position);
+            .and_modify(|entry| entry.only_base = false)
+            .or_insert(FactPosition {
+                first: position,
+                only_base: fact.route_id().variant().is_none(),
+            });
     }
     index
 }
@@ -148,14 +158,15 @@ impl ClassContext {
     /// Whether two names stand for different models of the catalog. Names that
     /// it doesn't know can't be told apart, so they aren't taken as different.
     pub(crate) fn are_distinct_models(&self, provider: &str, left: &str, right: &str) -> bool {
-        let (left, right) = (
-            self.catalog_spelling(provider, left),
-            self.catalog_spelling(provider, right),
-        );
+        let spelled = |model| {
+            striatum_core::CapacityId::from_parts(provider, self.catalog_spelling(provider, model))
+        };
+        let (left, right) = (spelled(left), spelled(right));
         left != right
-            && [left, right]
-                .into_iter()
-                .any(|model| self.fact_for(provider, model).is_some())
+            && [left, right].into_iter().any(|capacity| {
+                self.fact_for(capacity.provider(), capacity.model())
+                    .is_some()
+            })
     }
 }
 

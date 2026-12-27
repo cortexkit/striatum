@@ -735,7 +735,11 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
         let (routes, fallback) = cache.served_routes(&facts, 1);
         assert!(fallback.is_none());
         assert!(routes.iter().any(|key| key == "meta/unrestricted"));
-        let available = routes.into_iter().collect();
+        let available = facts
+            .iter()
+            .map(ModelFact::route_id)
+            .filter(|id| routes.contains(&id.legacy_route_key()))
+            .collect();
         let admission = admit_routes(
             &facts,
             None,
@@ -749,7 +753,7 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
             admission
                 .admitted
                 .iter()
-                .any(|row| row.route.route_key == restricted),
+                .any(|row| row.route.id().legacy_route_key() == restricted),
             admitted,
             "credential methods {methods:?}"
         );
@@ -757,7 +761,8 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
             assert!(admission
                 .rejected
                 .iter()
-                .any(|row| row.route_key == restricted && row.reason == "not_available"));
+                .any(|row| row.route_id.legacy_route_key() == restricted
+                    && row.reason == "not_available"));
         }
         cache.refresh_serving_methods(
             &crate::account_quota::AccountQuotaState::default(),
@@ -1160,18 +1165,30 @@ fn antigravity_task_objective(
         own_weight: 1.0,
         keeps_tokenizer: true,
     };
+    let route = fact.route_id().to_owned_id();
     striatum_core::model_router::select_model_route_with_profiles(
         SelectModelRouteInput {
             target_agent: "athena".into(),
             target_is_head: false,
             requirements: striatum_core::ModelRequirements { iq: 20.0, eq: 0.0 },
-            available_models: [key.into()].into(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(key)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             facts: vec![fact],
             runtime_snapshot: Some(ModelRouteStateSnapshot {
-                by_capacity: [(key.into(), runtime)].into(),
+                by_capacity: [(
+                    striatum_core::CapacityId::from_legacy_key(key)
+                        .unwrap()
+                        .to_owned_id(),
+                    runtime,
+                )]
+                .into(),
                 ..Default::default()
             }),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|_| true)),
@@ -1184,7 +1201,7 @@ fn antigravity_task_objective(
         None,
         &[],
         &Default::default(),
-        &[(key.into(), profile)].into(),
+        &[(route, profile)].into(),
     )
     .unwrap()
     .score
@@ -2092,15 +2109,35 @@ fn catalog_page(model: &str, quality_scores: Option<Value>) -> CatalogPage {
 fn catalog_release_matches_the_narrow_decision_index() {
     let before_rig = Rig::new("catalog-narrow-decision-index");
     let after_rig = Rig::new("catalog-covering-decision-index");
-    let before = SqliteRouteStateStore::open_at_version_for_test(
-        &striatum_store::dev_descriptor(
-            "fusiform-catalog-test",
-            before_rig.dir.join("route.db").to_string_lossy(),
-        ),
-        105,
-    )
-    .unwrap();
+    let descriptor = striatum_store::dev_descriptor(
+        "fusiform-catalog-test",
+        before_rig.dir.join("route.db").to_string_lossy(),
+    );
+    let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 105).unwrap();
+    let index_sql = |store: &SqliteRouteStateStore| {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='model_route_decisions_created_at_idx'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+    };
+    let narrow_index = index_sql(&old);
+    drop(old);
+    // Both releases need the current schema. Restore only the historical
+    // index so the replay compares the two index shapes, not two schemas.
+    let before = SqliteRouteStateStore::open(&descriptor).unwrap();
+    before
+        .with_writer_for_test(|conn| {
+            conn.execute_batch("DROP INDEX model_route_decisions_created_at_idx;")?;
+            conn.execute_batch(&narrow_index)
+        })
+        .unwrap();
     let after = after_rig.store();
+    assert_ne!(index_sql(&before), index_sql(&after));
 
     let snapshot = |released| {
         let mut models = serde_json::Map::new();

@@ -379,6 +379,14 @@ async fn media_entry_uses_closed_media_requirements_and_missing_video_facts() {
         ] {
             params["requirements"] = json!({field: value});
             let refusal = refuse(&route, &params, "no_route", None).await;
+            let refusal = crate::causes::common::tests::paired(
+                field,
+                refusal,
+                json!([
+                    {"code":"required_feature_missing","group":"input"}
+                ]),
+                false,
+            );
             assert_eq!(refusal["detail"], json!({"reason":"missing_capability"}));
             assert!(refusal["message"].as_str().unwrap().contains(field));
         }
@@ -630,7 +638,13 @@ async fn media_entry_keeps_legacy_engine_wire_cost_and_no_engine_refusal() {
         params["kind"] = json!("search");
         let result = route.call("route.select_engine", &params).await;
         assert_eq!(result.1["code"], "no_engine");
-        assert_eq!(result.1["detail"], json!({"filter":"kind"}));
+        let legacy = crate::causes::common::tests::paired(
+            "legacy select_engine kind filter",
+            result.1,
+            json!([{"code":"engine_unavailable","group":"other"}]),
+            false,
+        );
+        assert_eq!(legacy["detail"], json!({"filter":"kind"}));
         params.as_object_mut().unwrap().remove("kind");
         assert_eq!(
             route.call("route.select_engine", &params).await.1["detail"]["field"],

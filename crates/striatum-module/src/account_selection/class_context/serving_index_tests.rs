@@ -44,7 +44,8 @@ fn old_eligible(
         )
         .is_none())
         && c.tier_accounts.as_ref().is_none_or(|a| {
-            a.get(&format!("{}/{}", f.provider_id, f.model_id))
+            let capacity = CapacityId::from_parts(f.provider_id.as_str(), f.model_id.as_str());
+            a.get(&capacity as &dyn CapacityLookup)
                 .is_some_and(|ids| ids.contains(&row.id))
         })
         && !c.eligibility.iter().any(|e| {
@@ -65,7 +66,7 @@ fn old_view(
     f: &striatum_core::ModelFact,
 ) -> AccountView {
     let account = c.account_id(row);
-    let capacity = format!("{}/{}", f.provider_id, f.model_id);
+    let capacity = make_capacity_key(&f.provider_id, &f.model_id);
     let pools = c.config.quota_model_pools();
     let reading = c
         .quota
@@ -120,6 +121,7 @@ fn old_view(
         credentials: vec![CredentialRecord {
             credential_id: row.id.clone(),
             default_record: is_default_record(&row.id),
+            shared_copy: row.shared_copy == Some(true),
             needs_reauth: false,
         }],
         model_reach,
@@ -223,7 +225,7 @@ fn old_class<'a>(
             if !old_eligible(c, row, &f) {
                 return false;
             }
-            let key = format!("{}/{}", f.provider_id, f.model_id);
+            let key = make_capacity_key(&f.provider_id, &f.model_id);
             let covered = |r: &cortexkit_claustrum_client::ListedCredential| {
                 !c.catalog.targets.contains_key(&f.provider_id)
                     && striatum_core::provider_model_spec::resolve_spec(
@@ -346,9 +348,8 @@ fn assert_differential(base: &ClassContext) {
                     assert_eq!(
                         answer(c.class(fact, priced)),
                         answer(old_class(&c, fact, priced)),
-                        "after class pricing {}/{}",
-                        fact.provider_id,
-                        fact.model_id
+                        "after class pricing {}",
+                        make_capacity_key(&fact.provider_id, &fact.model_id)
                     );
                     for row in c.credentials.listed_credentials().iter().filter(|row| {
                         crate::broca_credentials::credential_serves_fact(
@@ -394,19 +395,14 @@ fn assert_differential(base: &ClassContext) {
                         );
                         for runner in &new.entries {
                             for fact in &facts {
-                                let route = striatum_core::make_route_key(
-                                    &fact.provider_id,
-                                    &fact.model_id,
-                                    fact.variant.as_deref(),
-                                );
-                                let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+                                let route = fact.route_id();
                                 assert_eq!(
-                                    new.runs(&runner.policy.module, &route, &capacity),
-                                    old.runs(&runner.policy.module, &route, &capacity)
+                                    new.runs(&runner.policy.module, route),
+                                    old.runs(&runner.policy.module, route)
                                 );
                                 assert_eq!(
-                                    new.can_run(&runner.policy.module, &route, &capacity),
-                                    old.can_run(&runner.policy.module, &route, &capacity)
+                                    new.can_run(&runner.policy.module, route),
+                                    old.can_run(&runner.policy.module, route)
                                 );
                             }
                         }

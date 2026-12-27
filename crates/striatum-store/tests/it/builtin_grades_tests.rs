@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{types::Value, Connection};
 use striatum_core::model_facts::{Confidence, ModelScores, ScoreProvenance};
-use striatum_core::{select_model_route, FactSource, RouteStateStore, RouteStateUpdate};
+use striatum_core::{select_model_route, FactSource, RouteStateStore};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, OperatorQuality};
 
 use super::{fact, route_input, Rig, CATALOG_LEN};
@@ -59,17 +59,20 @@ fn version_104_with_catalog() -> Rig {
     let mut local = fact("custom", "local");
     local.notes = Some("local override stays".into());
     store.upsert_fact(&local, FactSource::Override).unwrap();
-    store
-        .update_route_state(
-            UNGRADED,
-            UNGRADED,
-            &RouteStateUpdate {
-                increment_failure: true,
-                latency_ema_ms: Some(312.0),
-                ..Default::default()
-            },
-        )
+    // The route-state writer keys updates by structural identity, but version
+    // 104 still keys these rows by their rendered route.
+    let recorded: (i64, f64) = store
+        .with_writer_for_test(|conn| {
+            conn.query_row(
+                "UPDATE model_route_state SET failure_count=failure_count+1,
+                 latency_ema_ms=312.0, updated_at=unixepoch()*1000 WHERE route_key=?1
+                 RETURNING failure_count, latency_ema_ms",
+                [UNGRADED],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
         .unwrap();
+    assert_eq!(recorded, (1, 312.0));
     rig
 }
 
@@ -80,17 +83,22 @@ type Rows = BTreeMap<String, BTreeMap<String, Value>>;
 fn rows(conn: &Connection, query: &str) -> Rows {
     let mut stmt = conn.prepare(query).unwrap();
     let columns: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
-    stmt.query_map([], |row| {
-        let fields = columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| Ok((name.clone(), row.get(i)?)))
-            .collect::<rusqlite::Result<_>>()?;
-        Ok((row.get("route_key")?, fields))
-    })
-    .unwrap()
-    .collect::<rusqlite::Result<_>>()
-    .unwrap()
+    let entries = stmt
+        .query_map([], |row| {
+            let fields = columns
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Ok((name.clone(), row.get(i)?)))
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((row.get("route_key")?, fields))
+        })
+        .unwrap();
+    let mut rows = Rows::new();
+    for entry in entries {
+        let (key, fields) = entry.unwrap();
+        assert!(rows.insert(key, fields).is_none(), "duplicate route row");
+    }
+    rows
 }
 
 #[test]
@@ -115,7 +123,7 @@ fn upgrade_clears_only_bundled_placements_and_preserves_route_state() {
     let facts = "SELECT * FROM model_facts";
     let state = "SELECT * FROM model_route_state";
     let mut expected = rows(&sql, facts);
-    let before_state = rows(&sql, state);
+    let mut before_state = rows(&sql, state);
     assert_eq!(before_state[UNGRADED]["failure_count"], Value::Integer(1));
     assert_ne!(expected[GRADED]["notes"], Value::Null);
     assert_eq!(
@@ -141,7 +149,30 @@ fn upgrade_clears_only_bundled_placements_and_preserves_route_state() {
     }
     assert_eq!(placements, CATALOG_LEN);
 
+    // The upgrade adds identity fields to these structural routes. Keep all
+    // original columns in the comparison along with the new expected values.
+    for fields in before_state.values_mut() {
+        let (Value::Text(provider), Value::Text(model)) =
+            (&fields["provider_id"], &fields["model_id"])
+        else {
+            panic!("expected a provider and model for a historical route");
+        };
+        let variant = match &fields["variant"] {
+            Value::Text(variant) => Some(variant),
+            Value::Null => None,
+            value => panic!("unexpected historical variant: {value:?}"),
+        };
+        let identity = serde_json::json!([provider, model, variant]).to_string();
+        let scope_provider = Value::Text(provider.clone());
+        fields.insert("spelling_only".into(), Value::Integer(0));
+        fields.insert("identity_key".into(), Value::Text(identity));
+        fields.insert("scope_provider".into(), scope_provider);
+    }
+    drop(sql);
     let _migrated = rig.open();
+    // Read column names with a fresh connection so SQLite cannot expose cached
+    // pre-upgrade metadata before stepping the statement.
+    let sql = Connection::open(rig.db_path()).unwrap();
     assert_eq!(
         rows(&sql, state),
         before_state,
@@ -199,12 +230,13 @@ fn catalog_grade_admits_only_the_regraded_former_seed_after_upgrade() {
     assert_eq!(graded.context_window, Some(96_000.0));
 
     let picked = select_model_route(route_input(vec![graded, ungraded.clone()])).unwrap();
-    assert_eq!(picked.route_key, GRADED);
+    assert_eq!(picked.route_id.legacy_route_key(), GRADED);
     assert!(
         picked
             .rejected
             .iter()
-            .any(|r| r.route_key == UNGRADED && r.reason == "unscored_awaiting_placement"),
+            .any(|r| r.route_id.legacy_route_key() == UNGRADED
+                && r.reason == "unscored_awaiting_placement"),
         "the catalog row without a human grade must not be admitted"
     );
     assert_eq!(ungraded.score_provenance, ScoreProvenance::Unscored);

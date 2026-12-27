@@ -42,13 +42,40 @@ async fn clear_cooldown_accepts_stored_and_work_variant_keys_and_clears_base_var
             .iter()
             .any(|row| row["routeKey"] == variant && row["clearedCooldownUntil"] == until));
         let snapshot = store.build_snapshot(now_ms() as f64).unwrap();
-        assert_eq!(snapshot.by_route[&variant].cooldown_until, None);
+        assert_eq!(
+            snapshot.by_route[&striatum_core::RouteId::from_parts(
+                "alibaba-token-plan",
+                "qwen3.8-max-preview",
+                Some("xhigh")
+            )
+            .to_owned_id()]
+                .cooldown_until,
+            None
+        );
         if key == BASE {
             assert_eq!(rows.len(), 2);
-            assert_eq!(snapshot.by_route[BASE].cooldown_until, None);
+            assert_eq!(
+                snapshot.by_route[&striatum_core::RouteId::from_parts(
+                    "alibaba-token-plan",
+                    "qwen3.8-max-preview",
+                    None
+                )
+                .to_owned_id()]
+                    .cooldown_until,
+                None
+            );
         } else {
             assert_eq!(rows.len(), 1);
-            assert_eq!(snapshot.by_route[BASE].cooldown_until, Some(until));
+            assert_eq!(
+                snapshot.by_route[&striatum_core::RouteId::from_parts(
+                    "alibaba-token-plan",
+                    "qwen3.8-max-preview",
+                    None
+                )
+                .to_owned_id()]
+                    .cooldown_until,
+                Some(until)
+            );
         }
     }
 }
@@ -69,6 +96,79 @@ async fn route_clear_cooldown_refuses_unknown_route_key() {
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["code"], "unknown_route");
     assert!(body["message"].as_str().unwrap().contains("unknown/model"));
+}
+
+#[tokio::test]
+async fn route_clear_cooldown_refuses_both_typed_targets_without_touching_other_scopes() {
+    let rig = Rig::new("clear-colliding-routes");
+    let store = Arc::new(rig.open_store());
+    let at = now_ms() as i64;
+    let route = "fixture/branch/small";
+    for (index, capacity) in ["fixture/branch", "fixture/branch/small", "wrong/branch"]
+        .into_iter()
+        .enumerate()
+    {
+        store
+            .update_route_state(
+                route,
+                capacity,
+                &striatum_core::RouteStateUpdate {
+                    observed_at_ms: Some(at),
+                    cooldown_until: Some((at + 50000 + index as i64) as f64),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    store
+        .record_account_route_fence(&striatum_store::AccountRouteFence {
+            provider: "fixture".into(),
+            credential_id: "fixture-login".into(),
+            model: "branch".into(),
+            until_ms: at + 60_000,
+            decision_id: "fixture-quota".into(),
+            recorded_at: at,
+        })
+        .unwrap();
+    store
+        .pool_wall(
+            "fixture",
+            "fixture-login",
+            striatum_store::PoolWallKind::Billing,
+            at + 60_000,
+            "fixture billing",
+            at,
+        )
+        .unwrap();
+    store.with_writer_for_test(|conn| conn.execute("INSERT INTO model_retired_block(provider,model,observed_at_ms,provider_code) VALUES ('fixture','branch',?1,'retired')",[at])).unwrap();
+    let scope = || {
+        store.with_reader_for_test(|conn| {
+        conn.query_row("SELECT json_array(
+             (SELECT count(*) FROM model_route_state WHERE route_key=?1),
+             (SELECT count(*) FROM block WHERE source_present=1 AND kind IN ('route','account_route','pool_billing') AND provider='fixture'),
+             (SELECT count(*) FROM model_retired_block WHERE provider='fixture'),
+             (SELECT count(*) FROM model_facts WHERE route_key=?1))", [route], |row| row.get::<_,String>(0))
+    }).unwrap()
+    };
+    let before = store.build_snapshot_at_for_test(at as f64, at).unwrap();
+    let before_scope = scope();
+    assert_eq!(before_scope, "[3,5,1,0]");
+    let response = run_route_wire_request(
+        &store,
+        json!({
+            "method":ROUTE_CLEAR_COOLDOWN_OP,"params":{"routeKey":route},
+        }),
+    )
+    .await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["code"], "invalid_request");
+    assert!(body["message"].as_str().unwrap().contains("ambiguous"));
+    assert_eq!(scope(), before_scope);
+    assert_eq!(
+        store.build_snapshot_at_for_test(at as f64, at).unwrap(),
+        before
+    );
 }
 
 #[tokio::test]

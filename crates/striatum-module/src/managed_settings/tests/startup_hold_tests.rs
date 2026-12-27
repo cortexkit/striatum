@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    causes::common::tests::{entry, paired},
     startup_wait::{Ready, StartupWait},
     Frame,
 };
@@ -178,7 +179,8 @@ fn assert_settings_refusal(frame: Frame, corr: u64) {
         json!({
             "code":"account_selection_unavailable", "retry_after_s":1, "retry_after_ms":1000,
             "cause":"settings_not_loaded", "decision_id":"decision",
-            "exclusions":[{"account_id":"candidate", "reason":"routing just started and hasn't received its settings yet"}]
+            "exclusions":[{"account_id":"candidate", "reason":"routing just started and hasn't received its settings yet"}],
+            "causes":[{"code":"loading_settings", "group":"wait"}]
         })
     );
     assert_eq!(
@@ -269,7 +271,12 @@ async fn held_route_select_expires_with_the_original_startup_refusal() {
         (FrameType::Error, 200)
     );
     assert_eq!(
-        body(&answer),
+        paired(
+            "held-select-settings",
+            body(&answer),
+            json!([entry("loading_settings", "wait")]),
+            false,
+        ),
         json!({
             "code":"routing_not_ready", "message":"waiting for the daemon's settings view; retry shortly",
             "detail":{"retryable":true,"retry_after_ms":1000}

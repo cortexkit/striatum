@@ -82,13 +82,12 @@ pub(super) fn pool_select_refusal(
 pub(super) fn pin_reason(
     code: &str,
     snapshot: &ModelRouteStateSnapshot,
-    route_key: &str,
-    capacity_key: &str,
+    route: striatum_core::RouteId<&str>,
     now: f64,
 ) -> (PinUnavailableReason, Option<u64>) {
     let states = [
-        snapshot.by_route.get(route_key),
-        snapshot.by_capacity.get(capacity_key),
+        snapshot.route_state(route),
+        snapshot.capacity_state(*route.capacity()),
     ];
     let deadline = |pick: fn(&striatum_core::RouteRuntimeState) -> Option<f64>| {
         states
@@ -185,7 +184,7 @@ pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
         .map(|reset| reset as u64);
     if no_route.reason != RouteFailureReason::ConcurrencyFull
         && no_route.rejected.iter().any(|route| {
-            Some(&route.route_key) == no_route.earliest_reset_route.as_ref()
+            Some(&route.route_id) == no_route.earliest_reset_route.as_ref()
                 && is_quota_blocker(&route.reason)
         })
     {

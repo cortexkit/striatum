@@ -238,6 +238,9 @@ pub struct CredentialRecord {
     /// True for the provider's default record (`oauth:anthropic`), which wins
     /// the deterministic record binding when the runner does not name one.
     pub default_record: bool,
+    /// The vault must fetch the token from another computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_copy: bool,
     pub needs_reauth: bool,
 }
 

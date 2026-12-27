@@ -115,8 +115,15 @@ fn lines() -> (Vec<Value>, Vec<Value>) {
 fn assert_concurrency_full(reply: &(FrameType, Value), reset_at_ms: u64) {
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "no_route", "{}", reply.1);
+    let delay = reset_at_ms - crate::now_ms();
+    let legacy = crate::causes::common::tests::paired(
+        "capacity-refusal",
+        reply.1.clone(),
+        json!([{"code":"concurrent_limit","group":"limit","values":{"delay":delay}}]),
+        false,
+    );
     assert_eq!(
-        reply.1["detail"],
+        legacy["detail"],
         json!({"reason":"concurrency_full","reset_at_ms":reset_at_ms}),
         "{}",
         reply.1

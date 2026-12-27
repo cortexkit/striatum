@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cortexkit_claustrum_client::ScopedCredentialListing;
+use cortexkit_claustrum_client::{decode_list_scoped_reply, ScopedCredentialListing};
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
@@ -62,13 +62,20 @@ async fn panel(caller: &Route, estimate: bool) -> (FrameType, Value) {
     caller.call("route.select_panel", &request).await
 }
 
-fn assert_asks_again(case: &str, reply: &(FrameType, Value), retry_after_ms: u64) {
+fn assert_asks_again(case: &str, reply: &(FrameType, Value), expected_detail: &Value) {
     assert_eq!(reply.0, FrameType::Error, "{case}: {}", reply.1);
     assert_eq!(reply.1["code"], "routing_not_ready", "{case}: {}", reply.1);
-    assert_eq!(
-        reply.1["detail"],
-        json!({"retryable":true, "retry_after_ms":retry_after_ms}),
-        "{case}"
+    assert_eq!(&reply.1["detail"], expected_detail, "{case}");
+}
+
+fn assert_stale_logins(reply: &(FrameType, Value)) {
+    assert_asks_again(
+        "old list",
+        reply,
+        &json!({
+            "retryable":true, "retry_after_ms":MINUTE,
+            "causes":[{"code":"logins_stale", "group":"connection"}]
+        }),
     );
 }
 
@@ -77,16 +84,27 @@ async fn a_choice_before_logins_or_runners_are_read_asks_to_come_back() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, ready) = fixture();
     let caller = harness.bind(reserved(OWNER), None).await;
-    for (case, credentials) in [
-        ("logins", never_listed(&ready)),
-        ("runners", before_the_runners_answered(ready.clone())),
+    for (case, credentials, detail) in [
+        (
+            "logins",
+            never_listed(&ready),
+            json!({
+                "retryable":true, "retry_after_ms":1000,
+                "causes":[{"code":"logins_loading", "group":"wait"}]
+            }),
+        ),
+        (
+            "runners",
+            before_the_runners_answered(ready.clone()),
+            json!({"retryable":true, "retry_after_ms":1000}),
+        ),
     ] {
         harness.set_credentials(credentials);
         for pin in [false, true] {
-            assert_asks_again(case, &select(&caller, pin).await, 1_000);
+            assert_asks_again(case, &select(&caller, pin).await, &detail);
         }
         for estimate in [false, true] {
-            assert_asks_again(case, &panel(&caller, estimate).await, 1_000);
+            assert_asks_again(case, &panel(&caller, estimate).await, &detail);
         }
     }
     harness.set_credentials(ready);
@@ -141,9 +159,89 @@ async fn the_last_list_of_logins_serves_choices_for_a_day() {
             if served {
                 assert_eq!(reply.0, FrameType::Response, "{age}: {}", reply.1);
             } else {
-                assert_asks_again("old list", &reply, MINUTE);
+                assert_stale_logins(&reply);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn an_sdk_transient_does_not_prove_the_vault_is_locked() {
+    use crate::causes::common::tests::{entry, paired};
+    use crate::health_report::tests::assert_paired;
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, ready) = fixture();
+    harness.set_credentials(never_listed(&ready));
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let credentials = harness.credentials();
+    let roster = Default::default();
+    let persisted = Default::default();
+    let latest = Default::default();
+    let config = harness.config_path_for_test();
+    let logins = std::sync::Mutex::new(crate::supply_changed::Logins::new(Default::default()));
+    let failure = |code| {
+        decode_list_scoped_reply(json!({"result":{"error":{
+            "class":"transient","code":code,"message":"vault_locked"
+        }}}))
+    };
+    let health = || async {
+        let frame = crate::Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            0,
+            0,
+            1,
+            br#"{"op":"health.check"}"#.to_vec(),
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&harness.handle(frame).await.body).unwrap()
+    };
+
+    let loading = select(&caller, false).await;
+    assert_eq!(loading.0, FrameType::Error, "{}", loading.1);
+    let legacy_loading = paired(
+        "select-loading-control",
+        loading.1,
+        json!([entry("logins_loading", "wait")]),
+        false,
+    );
+    for (wire_code, label) in [
+        ("vault_locked", "health-transient-with-lock-code"),
+        ("different_transient", "health-transient-with-other-code"),
+    ] {
+        let reply = failure(wire_code);
+        assert_eq!(reply.as_ref().unwrap_err().code(), "credential_transient");
+        assert_eq!(
+            crate::account_quota::apply_live_listing_and_refresh(
+                reply,
+                &roster,
+                harness.store(),
+                &credentials,
+                &persisted,
+                &latest,
+                &config,
+                &logins,
+            )
+            .await,
+            None,
+        );
+        let refused = select(&caller, false).await;
+        assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+        assert_eq!(
+            paired(
+                &format!("select-{label}"),
+                refused.1,
+                json!([entry("logins_loading", "wait")]),
+                false
+            ),
+            legacy_loading,
+        );
+        assert_paired(
+            label,
+            &health().await,
+            r#"[{"code":"logins_loading","group":"wait"}]"#,
+        );
     }
 }
 
@@ -186,5 +284,5 @@ async fn a_restart_chooses_from_the_saved_list_however_old_its_last_change_is() 
     credentials.apply_listing(&listing, NOW - 30 * DAY);
     credentials.note_failure("vault unreachable");
     harness.set_credentials(credentials);
-    assert_asks_again("old list", &select(&caller, true).await, MINUTE);
+    assert_stale_logins(&select(&caller, true).await);
 }

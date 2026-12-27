@@ -234,9 +234,9 @@ How routing chooses which of your accounts serves each conversation:
 - **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations where quota would otherwise run out unused first: routing weighs what an account has left against the time until its limit resets.
 - **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
 - **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
-- **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account. This holds for running conversations, too: one that had to leave the first account goes back there with its next run once that account has room again. After each move the provider reads the whole conversation anew, without its prompt cache.
+- **Fixed order** (`ordered`): Start new conversations on the first usable account in the order set by `/accounts/order` and `/accounts/ordered`. An existing conversation stays on its account while it can still serve the chat, even if an earlier account recovers or you reorder the list. A brief transient pause can make the chat wait on its account, but when a confirmed quota limit blocks the account, routing looks for another usable account in order instead of waiting for the reset. Keeping the same account lets the provider reuse its prompt cache.
 
-By default, routing keeps conversations on their account (`sticky`).
+By default, routing keeps conversations on their account (`sticky`). If the same account has a sign-in made on this computer and a shared copy from another computer, routing prefers the local sign-in when both are usable. The change can take effect on the next turn, never in the middle of a request. Both sign-ins share the account’s quota and limit on simultaneous requests.
 
 ### `/accounts/weekly_reserve_percent`
 
@@ -536,7 +536,12 @@ How far a model's reasoning score may exceed the target before the penalty start
 
 ### `/paid_keys`
 
-When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. When a plan's model that could do the job only pauses for a moment, after a rate limit or a failure, the caller is told when to ask again. When a plan has only models that the Model Catalog keeps from this kind of work, such as a large model for lookups, one of those takes the job. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
+`paid_keys` applies only to keys you allow routing to use automatically.
+
+- **Plans first** (`after_plans`, the default): Routing tries a suitable model on a plan before a pay-per-use key. If all suitable plans are busy, the job waits for a place. A panel can leave a seat empty rather than pay for a replacement. A brief pause after a rate limit or a failure can also make the job wait. For an ordinary job, routing can try a larger model on the plan before using a paid key.
+- **By price** (`by_price`): Routing compares the cost of the available models, including paid keys.
+
+A busy plan is different from one with no quota left. If no plan meets the requirements, or all suitable plans are out of quota or held back by a reserve, routing can use an allowed paid key. This setting does not override an explicit model choice or reorder a list in `/consumers/ladder`.
 
 ### `/panels`
 
@@ -992,7 +997,7 @@ Two values follow the sentence: `pricingReady` says whether the prices have arri
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A model isn't chosen because it was reported as retired, but it still works.** Routing stops using a model when a provider answers that it's gone. If that was wrong, run `ck striatum fences clear --model <provider/model>`.
-- **A conversation stays on a nearly full account.** By default, routing keeps the account while it can still serve the conversation, to reuse the prompt cache. Fixed order and Spread every run choose again for each run. Use `/accounts/weekly_reserve_percent` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier, and `/accounts/floors` for a limit that running conversations respect, too.
+- **A conversation stays on a nearly full account.** Routing keeps the account while it can still serve the conversation, to reuse the prompt cache. Spread every run is the exception: it chooses again for each run. Use `/accounts/weekly_reserve_percent` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier, and `/accounts/floors` for a limit that running conversations respect, too.
 - **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. Anything else in a project's file is left out, and a workspace's file with such a line is refused as a whole; `ck config status` shows which.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **Routing says that the disk is full or that its database is locked.** Free some space, or close the program that holds `store.db` open. Routing tries again by itself, so you don't have to restart it.

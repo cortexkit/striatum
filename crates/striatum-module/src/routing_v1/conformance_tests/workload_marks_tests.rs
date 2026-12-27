@@ -41,7 +41,7 @@ async fn a_lifted_mark_is_named_in_the_decision_and_every_preview() {
     );
     let explanation = detail["explanation"].to_string();
     assert!(
-        explanation.contains("no other model could do it"),
+        explanation.contains("no other suitable model is available now"),
         "{explanation}"
     );
     let id: String = rusqlite::Connection::open(harness.store_path())
@@ -154,6 +154,14 @@ async fn a_short_pause_is_waited_for_but_a_used_up_quota_is_not() {
                 "{name}: {reply}"
             );
             assert_eq!(row["pick"], Value::Null, "{name}: {row}");
+            crate::causes::common::tests::paired(
+                "selection_paused",
+                reply,
+                json!([
+                    {"code":"model_paused","group":"wait","values":{"provider":{"id":"openai"},"delay":60000}}
+                ]),
+                false,
+            );
         }
     }
 }
@@ -319,6 +327,14 @@ async fn a_lifted_mark_comes_before_a_saved_reset() {
         let (frame, reply) = look_up(&harness).await;
         if others_used_up {
             assert_eq!(reply["detail"]["waiting_for"], "saved_reset", "{reply}");
+            crate::causes::common::tests::paired(
+                "selection_saved_reset",
+                reply,
+                json!([
+                    {"code":"reset_in_progress","group":"wait"}
+                ]),
+                false,
+            );
             let asked = questions.try_recv().unwrap();
             assert_eq!(asked.question.model_window_ids, ["haiku"]);
         } else {

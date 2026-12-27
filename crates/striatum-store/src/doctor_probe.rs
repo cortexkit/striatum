@@ -6,7 +6,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cortexkit_causes::Cause;
+use cortexkit_store::{sqlite_error_cause, StoreError};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
+use striatum_core::StoreErrorKind;
 
 use crate::{history, route_state_migrations, ROUTE_STATE_NAMESPACE};
 
@@ -17,9 +20,14 @@ pub enum DatabaseKind {
 }
 
 pub struct DatabaseProbe {
-    /// The recorded schema version and the newest one this build knows.
-    pub newer_version: Option<(u32, u32)>,
-    pub integrity_error: Option<&'static str>,
+    /// Recorded and supported versions, with the cause owned by cortexkit-store.
+    pub newer_version: Option<(u32, u32, Cause)>,
+    pub integrity_error: Option<IntegrityError>,
+}
+
+pub struct IntegrityError {
+    pub code: &'static str,
+    pub cause: Option<Cause>,
 }
 
 fn open_read_only(uri: &str, pragmas: &str) -> rusqlite::Result<Connection> {
@@ -32,7 +40,13 @@ fn open_read_only(uri: &str, pragmas: &str) -> rusqlite::Result<Connection> {
 }
 
 /// Inspect the schema version and optionally run SQLite's quick integrity check.
-pub fn probe_database(uri: &str, pragmas: &str, kind: DatabaseKind, full: bool) -> DatabaseProbe {
+pub fn probe_database(
+    uri: &str,
+    pragmas: &str,
+    kind: DatabaseKind,
+    full: bool,
+    module_id: &str,
+) -> DatabaseProbe {
     let mut newer_version = None;
     let mut integrity_error = None;
     match open_read_only(uri, pragmas) {
@@ -49,7 +63,11 @@ pub fn probe_database(uri: &str, pragmas: &str, kind: DatabaseKind, full: bool) 
             // of a newer schema; the full check tests for damage separately.
             if let Ok(recorded) = history::version(&conn, namespace) {
                 if recorded > supported {
-                    newer_version = Some((recorded, supported));
+                    newer_version = Some((
+                        recorded,
+                        supported,
+                        cortexkit_store::causes::database_newer(module_id),
+                    ));
                 }
             }
             if full {
@@ -58,12 +76,23 @@ pub fn probe_database(uri: &str, pragmas: &str, kind: DatabaseKind, full: bool) 
                 });
                 integrity_error = match result {
                     Ok(true) => None,
-                    Ok(false) => Some("integrity_errors"),
-                    Err(_) => Some("quick_check_failed"),
+                    Ok(false) => Some(IntegrityError {
+                        code: "integrity_errors",
+                        cause: Some(damage_cause(module_id)),
+                    }),
+                    Err(error) => Some(IntegrityError {
+                        code: "quick_check_failed",
+                        cause: driver_cause(&error, module_id),
+                    }),
                 };
             }
         }
-        Err(_) if full => integrity_error = Some("sqlite_open_failed"),
+        Err(error) if full => {
+            integrity_error = Some(IntegrityError {
+                code: "sqlite_open_failed",
+                cause: driver_cause(&error, module_id),
+            });
+        }
         Err(_) => {}
     }
     DatabaseProbe {
@@ -72,16 +101,33 @@ pub fn probe_database(uri: &str, pragmas: &str, kind: DatabaseKind, full: bool) 
     }
 }
 
+fn driver_cause(error: &rusqlite::Error, module_id: &str) -> Option<Cause> {
+    // A read failure is only damage if SQLite actually classifies it that way.
+    error.sqlite_error_code()?;
+    Some(sqlite_error_cause(error, module_id))
+}
+
+fn damage_cause(module_id: &str) -> Cause {
+    // An integrity result or a check of the history file can prove damage without a driver error.
+    StoreError::Damaged("database damage confirmed".into()).cause(module_id)
+}
+
 /// What the next start will make of the store and its history file.
 pub enum PairProbe {
     Fits,
     /// Routing can't start with the store as it is.
-    StoreRefused,
+    StoreRefused(Option<Box<Cause>>),
     /// The start sets the history file aside, or creates a missing one. The
     /// code says why.
-    HistoryReplaced(&'static str),
+    HistoryReplaced {
+        code: &'static str,
+        cause: Option<Cause>,
+    },
     /// The history file can't be judged, so routing refuses to start.
-    HistoryRefused,
+    HistoryRefused {
+        kind: StoreErrorKind,
+        cause: Option<Box<Cause>>,
+    },
 }
 
 /// Open the store's file and judge it the way a start does. An error means that
@@ -104,10 +150,12 @@ fn open_found(file: &Path, uri: Option<&str>, pragmas: &str) -> rusqlite::Result
     }
 }
 
-/// Whether the next start refuses the store whatever its history file is like.
+/// A refusal of the store before considering the history file, if any.
 /// `state` is the store's path, and `uri` is `None` if it doesn't exist.
-pub fn store_is_refused(state: &Path, uri: Option<&str>, pragmas: &str) -> bool {
-    inspect_store(state, uri, pragmas).is_err()
+pub fn store_is_refused(state: &Path, uri: Option<&str>, pragmas: &str) -> Option<PairProbe> {
+    inspect_store(state, uri, pragmas)
+        .err()
+        .map(|error| PairProbe::StoreRefused(error.cause))
 }
 
 /// Look at both files the way a start does. `state` is the store's path, and
@@ -117,10 +165,12 @@ pub fn probe_pair(
     state_uri: Option<&str>,
     history_uri: Option<&str>,
     pragmas: &str,
+    module_id: &str,
 ) -> PairProbe {
-    use history::pair::Found;
-    let Ok(binding) = inspect_store(state, state_uri, pragmas) else {
-        return PairProbe::StoreRefused;
+    use history::pair::{Found, Problem};
+    let binding = match inspect_store(state, state_uri, pragmas) {
+        Ok(binding) => binding,
+        Err(error) => return PairProbe::StoreRefused(error.cause),
     };
     let path = state.to_string_lossy();
     let archive = history::path_for(state);
@@ -128,14 +178,19 @@ pub fn probe_pair(
     match history::set_aside::look_at(&archive, &owner, binding.as_ref(), false, |file| {
         open_found(file, history_uri, pragmas)
     }) {
-        Ok(Found::Unusable(history::pair::Problem::Missing)) if binding.is_none() => {
-            PairProbe::Fits
-        }
-        Ok(Found::Unusable(problem)) => PairProbe::HistoryReplaced(problem.code()),
+        Ok(Found::Unusable(Problem::Missing)) if binding.is_none() => PairProbe::Fits,
+        Ok(Found::Unusable(problem)) => PairProbe::HistoryReplaced {
+            code: problem.code(),
+            cause: matches!(problem, Problem::Damaged(_) | Problem::NotADatabase)
+                .then(|| damage_cause(module_id)),
+        },
         Ok(Found::Paired | Found::Unused | Found::RepairIndexes(_) | Found::Newer) => {
             PairProbe::Fits
         }
-        Err(_) => PairProbe::HistoryRefused,
+        Err(error) => PairProbe::HistoryRefused {
+            kind: error.kind,
+            cause: error.cause,
+        },
     }
 }
 

@@ -280,6 +280,35 @@ fn updating_vectors() -> bool {
 }
 
 fn verify_vector(name: &str, body: Vec<u8>) {
+    let expected = match name {
+        "admission_conflict.json" => Some(json!([{"code":"admission_conflict","group":"defect"}])),
+        "unservable.json" => Some(json!([{"code":"account_lists_differ","group":"settings"}])),
+        "concurrency_full.json" => {
+            Some(json!([{"code":"concurrent_limit","group":"limit","values":{"delay":30_000}}]))
+        }
+        "hold.json" => {
+            Some(json!([{"code":"account_paused","group":"wait","values":{"delay":4_987}}]))
+        }
+        "pool_exhausted.json" => Some(
+            json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":"anthropic"}}}]),
+        ),
+        "quota_unknown.json" => Some(json!([{"code":"quota_unknown","group":"connection"}])),
+        _ => None,
+    };
+    let body = if let Some(expected) = expected {
+        crate::causes::common::tests::paired(
+            name,
+            serde_json::from_slice(&body).unwrap(),
+            expected.clone(),
+            false,
+        );
+        let raw = String::from_utf8(body).unwrap();
+        let extension = format!("\"causes\":{expected},");
+        assert_eq!(raw.matches(&extension).count(), 1, "{raw}");
+        raw.replacen(&extension, "", 1).into_bytes()
+    } else {
+        body
+    };
     let path = vectors().join(name);
     if updating_vectors() {
         std::fs::write(&path, &body).unwrap();

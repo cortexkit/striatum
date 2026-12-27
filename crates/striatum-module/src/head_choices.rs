@@ -185,7 +185,7 @@ pub(crate) fn choices_for_harness(
     module: &str,
     harness: Option<&str>,
 ) -> Result<serde_json::Value, ErrorBody> {
-    choices_with_preview(store, config, credentials, module, harness, None)
+    choices(store, config, credentials, module, harness, None, true)
 }
 
 /// The same list for a preview, with the details of each effort. The preview
@@ -198,6 +198,18 @@ pub(crate) fn choices_with_preview(
     module: &str,
     harness: Option<&str>,
     preview: Option<&striatum_store::BlockState>,
+) -> Result<serde_json::Value, ErrorBody> {
+    choices(store, config, credentials, module, harness, preview, false)
+}
+
+fn choices(
+    store: &SqliteRouteStateStore,
+    config: &config_overrides::LiveConfig,
+    credentials: &BrocaCredentials,
+    module: &str,
+    harness: Option<&str>,
+    preview: Option<&striatum_store::BlockState>,
+    include_causes: bool,
 ) -> Result<serde_json::Value, ErrorBody> {
     let snapshot = ready_catalog(credentials)?;
     let (catalog_version, _) = snapshot.provider_index();
@@ -263,6 +275,7 @@ pub(crate) fn choices_with_preview(
     if models.is_empty() {
         use routing_v1::runners::PickerLists;
 
+        let cause_module = include_causes.then_some(runner.policy.module.as_str());
         let reason = match runner.picker_lists(credentials, harness, now_ms) {
             PickerLists::Pending => EmptyReason::ListPending,
             PickerLists::ProgramAbsent(Some(reason)) => reason,
@@ -285,18 +298,40 @@ pub(crate) fn choices_with_preview(
                     // that it may not list.
                     let withheld = credentials.withheld_chat_groups();
                     if !withheld.is_empty() {
-                        reply["empty"] = json!({
-                            "reason": EmptyReason::KeysWithheld, "categories": withheld
-                        });
+                        set_empty(
+                            &mut reply,
+                            EmptyReason::KeysWithheld,
+                            &withheld,
+                            cause_module,
+                        );
                         return Ok(reply);
                     }
                     EmptyReason::NoLoginFits
                 }
             }
         };
-        reply["empty"] = json!({"reason": reason});
+        set_empty(&mut reply, reason, &[], cause_module);
     }
     Ok(reply)
+}
+
+fn set_empty(
+    reply: &mut serde_json::Value,
+    reason: EmptyReason,
+    categories: &[&str],
+    cause_module: Option<&str>,
+) {
+    let causes = cause_module
+        .and_then(|module| crate::causes::picker::for_reason(&reason, module, categories));
+    let mut empty = json!({"reason": reason});
+    if !categories.is_empty() {
+        empty["categories"] = json!(categories);
+    }
+    reply["empty"] = empty;
+    crate::causes::attach_to_fields(
+        reply.as_object_mut().expect("picker result object"),
+        causes.as_ref(),
+    );
 }
 
 /// Have the runners asked again when a person was shown no model that a program
@@ -331,9 +366,9 @@ fn a_login_serves_a_listed_model(
         providers: facts.iter().collect(),
     };
     facts.iter().any(|fact| {
-        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
-        runner.has_keyless_model(&capacity)
-            || (runner.reaches_picker_model(&capacity)
+        let capacity = *fact.route_id().capacity();
+        runner.has_keyless_model(capacity)
+            || (runner.reaches_picker_model(capacity)
                 && accounts
                     .reachable_credentials(runner, fact)
                     .iter()
@@ -395,7 +430,7 @@ pub(crate) fn page_models(
             if let (Some(provider), Some(model)) =
                 (model["provider"].as_str(), model["model"].as_str())
             {
-                models.insert(format!("{provider}/{model}"));
+                models.insert(striatum_core::make_capacity_key(provider, model));
             }
         }
     }
@@ -437,8 +472,8 @@ fn picker_models(
         if !pickable_fact(fact, false) {
             continue;
         }
-        let capacity = format!("{provider}/{model}");
-        let keyless = runner.has_keyless_model(&capacity);
+        let capacity = striatum_core::CapacityId::from_parts(provider, model);
+        let keyless = runner.has_keyless_model(capacity);
         let reachable_credentials = if keyless {
             Vec::new()
         } else {
@@ -483,11 +518,11 @@ fn picker_models(
         };
         let allowed = |variant: Option<&str>, pinned: bool| match mode {
             PickerMode::List => {
-                let route = striatum_core::make_route_key(provider, model, variant);
-                config.route_allowed_with_default("head", &route, pinned, cost)
-                    && registry.runs(module, &route, &capacity)
+                let route = striatum_core::RouteId::with_capacity(capacity, variant);
+                config.route_allowed_with_default("head", &route.legacy_route_key(), pinned, cost)
+                    && registry.runs(module, route)
             }
-            PickerMode::FindSettingsExclusion => runner.reaches_picker_model(&capacity),
+            PickerMode::FindSettingsExclusion => runner.reaches_picker_model(capacity),
         };
         let published = variant_policy::published(reasoning, &aliases, provider, model);
         let mut variants = supported_variants(published, &rows);

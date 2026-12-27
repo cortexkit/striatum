@@ -21,7 +21,7 @@ pub(crate) fn task_profiles_for(
 ) -> TaskProfileLookup {
     let snapshot = task_profile_refresh::cache().snapshot();
     TaskProfileLookup {
-        profiles: snapshot.lookup(workload, iq, shortlist),
+        profiles: snapshot.lookup_facts(workload, iq, shortlist),
         providers_without_cache_write_reports: snapshot
             .providers_without_cache_write_reports
             .clone(),
@@ -108,13 +108,29 @@ impl DecisionProvenance {
 }
 
 fn quota_signals(snapshot: &ModelRouteStateSnapshot) -> Vec<serde_json::Value> {
-    let mut signals: Vec<serde_json::Value> = snapshot
+    let significant = |state: &striatum_core::RouteRuntimeState| {
+        state.quota_pressure.is_some() || state.quota_exhausted_until.is_some()
+    };
+    let mut signals: Vec<_> = snapshot
         .by_capacity
         .iter()
-        .filter(|(_, state)| {
-            state.quota_pressure.is_some() || state.quota_exhausted_until.is_some()
-        })
-        .map(|(capacity_key, state)| {
+        .filter(|(_, state)| significant(state))
+        .map(|(capacity, state)| (capacity.legacy_capacity_key(), Some(capacity), state))
+        .chain(
+            snapshot
+                .legacy_capacities
+                .iter()
+                .filter(|(_, state)| significant(state))
+                .map(|(key, state)| (key.clone(), None, state)),
+        )
+        .collect();
+    signals.sort_by(|(left, a, _), (right, b, _)| match (a, b) {
+        (Some(a), Some(b)) => striatum_core::model_identity::compare_legacy_capacity_keys(a, b),
+        _ => left.cmp(right),
+    });
+    signals
+        .into_iter()
+        .map(|(capacity_key, _, state)| {
             json!({
                 "capacityKey": capacity_key,
                 "pressure": state.quota_pressure,
@@ -122,13 +138,7 @@ fn quota_signals(snapshot: &ModelRouteStateSnapshot) -> Vec<serde_json::Value> {
                 "exhaustedUntil": state.quota_exhausted_until,
             })
         })
-        .collect();
-    signals.sort_by(|left, right| {
-        left["capacityKey"]
-            .as_str()
-            .cmp(&right["capacityKey"].as_str())
-    });
-    signals
+        .collect()
 }
 
 /// The cache facts a decision's quota signal summary is built from.
@@ -259,15 +269,8 @@ pub(super) fn prepare_selection_inputs(
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
     config: &config_overrides::LiveConfig,
-) -> Result<PreparedSelectionInputs, StoreFailure> {
-    prepare_selection_inputs_for_sweep(quota_cache, store, config, None)
-}
-
-pub(super) fn prepare_selection_inputs_for_sweep(
-    quota_cache: &SharedQuotaCache,
-    store: &SharedStore,
-    config: &config_overrides::LiveConfig,
     sweep: Option<&account_selection::Sweep>,
+    engines: &crate::routing_v1::consumers::MediaRoutes,
 ) -> Result<PreparedSelectionInputs, StoreFailure> {
     let now = now_ms() as f64;
     let pricing = config.pricing();
@@ -317,6 +320,15 @@ pub(super) fn prepare_selection_inputs_for_sweep(
         });
     }
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
+    // Engine selection and discovery do not use chat pricing. Bind legacy
+    // restrictions before either path narrows the facts to one kind or pin.
+    striatum_core::model_router::resolve_legacy_route_ids(
+        &mut snapshot,
+        facts
+            .iter()
+            .map(striatum_core::ModelFact::route_id)
+            .chain(engines.route_ids()),
+    );
     let quota_signal_json = quota_signal_json(
         &snapshot,
         &QuotaSignalView {
@@ -398,6 +410,7 @@ pub(super) fn price_selection_inputs(
         .map_err(|error| ModuleError::Store(error.into()))?;
     price_selection_inputs_for_sweep(
         facts,
+        &mut ModelRouteStateSnapshot::default(),
         quota_signal_json,
         sources,
         &catalog_snapshot,
@@ -425,6 +438,7 @@ pub(super) fn price_selection_inputs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn price_selection_inputs_for_sweep(
     facts: &mut Vec<ModelFact>,
+    snapshot: &mut ModelRouteStateSnapshot,
     quota_signal_json: String,
     sources: &SelectionPolicySources<'_>,
     catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
@@ -469,6 +483,7 @@ pub(super) fn price_selection_inputs_for_sweep(
     // Borrowed rows are added after the live overlays so they carry the target's
     // current quality data, and before pricing so they get their own plane.
     striatum_core::score_alias::append_alias_rows(facts, sources.catalog_targets);
+    striatum_core::model_router::resolve_legacy_route_states(snapshot, facts);
     // Apply each report to the exact route, after aliases borrow catalog facts.
     if let Some(sweep) = sweep {
         sweep.initial.blocks.overlay_model_retirements(facts);
@@ -1002,9 +1017,9 @@ pub(super) fn decision_input_for(
             send_id: params.send_id.clone(),
             target_agent: target_agent.to_string(),
             requirements_json,
-            selected_route_key: Some(sel.route_key.clone()),
-            selected_provider_id: Some(sel.model.provider_id.clone()),
-            selected_model_id: Some(sel.model.model_id.clone()),
+            selected_route_key: Some(sel.route_id.legacy_route_key()),
+            selected_provider_id: Some(sel.route_id.capacity().provider().to_owned()),
+            selected_model_id: Some(sel.route_id.capacity().model().to_owned()),
             selected_variant: sel.prompt_params.variant.clone(),
             score_json: serde_json::to_string(&sel.score).unwrap_or_else(|_| "null".into()),
             rejected_json: serde_json::to_string(&sel.rejected).unwrap_or_else(|_| "[]".into()),
@@ -1065,7 +1080,7 @@ pub(super) fn decision_input_for(
                         "message": failure.refusal_message(),
                         "bestRejected": failure.best_rejected.as_ref(),
                         "earliestReset": failure.earliest_reset,
-                        "earliestResetRoute": failure.earliest_reset_route,
+                        "earliestResetRoute": failure.earliest_reset_route.as_ref().map(striatum_core::RouteId::legacy_route_key),
                         "blockingCauses": failure.blocking_causes(),
                         "policySources": policy_sources,
                         "workload": serde_json::Value::Null,
@@ -1118,7 +1133,10 @@ pub(crate) fn answer_legacy_account(
                 && config.account_flags().enabled
                 && !crate::broca_credentials::wait_for_first_listing(broca_credentials)
             {
-                return crate::broca_credentials::listing_not_ready(params);
+                return crate::broca_credentials::listing_not_ready(
+                    params,
+                    account_selection::admission::parse_account_for(params).is_ok(),
+                );
             }
             let policy = striatum_core::accounts::AllocatorPolicy {
                 model_pools: config.quota_model_pools_ref().to_vec(),

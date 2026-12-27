@@ -28,7 +28,8 @@ cortexkit-bus-client = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
 cortexkit-bus-nats = { workspace = true }
 cortexkit-bus-trait = { workspace = true }
-cortexkit-doctor = { version = "=0.7.4", default-features = false }
+cortexkit-causes = "=0.1.3"
+cortexkit-doctor = { version = "=0.7.7", default-features = false }
 # The model catalog's trust record. Its default features change how serde_json
 # keeps numbers for this whole build, so they stay off.
 fusiform-protocol = { version = "=0.111.0", default-features = false }
@@ -57,15 +58,16 @@ tracing = { workspace = true }
 [dev-dependencies]
 dhat = "=0.3.3"
 cortexkit-bus-inmemory = { workspace = true }
-cortexkit-doctor-conformance = "=0.7.4"
+cortexkit-doctor-conformance = "=0.7.7"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-routing = { workspace = true, features = ["test-vectors"] }
 # Drives this module through every routing/v1 contract rule.
 cortexkit-role-routing-conformance = { workspace = true }
+striatum-core = { path = "../striatum-core", features = ["test-support"] }
 striatum-store = { path = "../striatum-store", features = ["test-support"] }
 cortexkit-test-support = "=0.1.19"
 rusqlite = { workspace = true, features = ["bundled"] }
-subc-config = "=0.2.18"
+subc-config = "=0.2.19"
 # The real-daemon e2e tests spawn the daemon and module binaries; nothing else in
 # this package's graph turns on tokio's process feature any more.
 tokio = { workspace = true, features = ["process", "test-util"] }

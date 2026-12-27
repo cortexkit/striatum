@@ -574,6 +574,12 @@ fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
                 assert!(choice["description"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty()));
+                if value == "ordered" {
+                    assert_eq!(
+                        choice["description"],
+                        "Use the first available account in the list for new chats and keep each chat on its account until it must move."
+                    );
+                }
             }
         }
     }

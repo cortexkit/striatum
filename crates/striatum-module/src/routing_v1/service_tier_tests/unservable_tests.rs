@@ -23,6 +23,15 @@ async fn stable_refusal_bound_tier_loss_is_unservable() {
     let refused = runner.call("route.account_for", &request).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_unservable", "{}", refused.1);
+    let refused = (
+        refused.0,
+        crate::causes::common::tests::paired(
+            "bound-speed-lost",
+            refused.1,
+            json!([{"code":"current_speed_unavailable","group":"limit"}]),
+            false,
+        ),
+    );
     assert_eq!(
         refused.1["detail"],
         json!({"reason":"bound_tier_unavailable"})

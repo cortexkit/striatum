@@ -2,7 +2,10 @@ use striatum_core::{RouteStateStore, RouteStateUpdate};
 
 #[test]
 fn real_operator_partial_clear_keeps_a_claimed_classified_probe_after_reload() {
-    let rig = super::credential::native_rig("native-operator-restart");
+    let rig = super::upgraded_active_rig(
+        crate::block_state::tests::rig_before_block_migration("native-operator-restart"),
+        "native-operator-restart",
+    );
     let now = crate::now_ms();
     rig.store
         .record_credential_entitlement_fence(
@@ -113,7 +116,7 @@ fn real_operator_partial_clear_keeps_a_claimed_classified_probe_after_reload() {
         vec!["cleared"]
     );
     rig.store.with_reader_for_test(|conn| {
-        assert_eq!(conn.query_row("SELECT source_present,cleared_by FROM block WHERE kind='route' AND origin_key='[\"operator/cleared\"]'",[],|row|Ok((row.get::<_,bool>(0)?,row.get::<_,String>(1)?)))?,(false,"removed".into()));
+        assert_eq!(conn.query_row("SELECT source_present,cleared_by FROM block WHERE kind='route' AND origin_key='[\"operator\",\"cleared\",null]'",[],|row|Ok((row.get::<_,bool>(0)?,row.get::<_,String>(1)?)))?,(false,"removed".into()));
         assert_eq!(conn.query_row("SELECT cooldown_until,quota_exhausted_until,wall_class FROM model_route_state WHERE route_key='operator/cleared'",[],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<String>>(2)?)))?,(None,None,None));
         Ok(())
     }).unwrap();

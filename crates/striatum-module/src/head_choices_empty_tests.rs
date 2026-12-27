@@ -424,7 +424,7 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
             crate::now_ms(),
         );
         let is_withheld = reason == "keys_withheld";
-        let reply = query_harness(&harness, RUNNER, Some("claude-code")).await;
+        let mut reply = query_harness(&harness, RUNNER, Some("claude-code")).await;
         assert_eq!(reply["models"], json!([]), "{reply}");
         assert_eq!(reply["empty"]["reason"], reason, "{reply}");
         assert_eq!(
@@ -438,6 +438,23 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
         let (ty, refused) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{refused}");
         if is_withheld {
+            assert_eq!(refused["code"], "auth_required", "{refused}");
+            let legacy = crate::causes::common::tests::paired(
+                "gateway-keys-withheld",
+                refused,
+                json!([{"code":"keys_withheld","group":"permission","values":{"category":"llm-gateway"}}]),
+                false,
+            );
+            assert_eq!(
+                legacy["detail"],
+                json!({"cause":"keys_withheld", "categories":withheld}),
+                "{legacy}"
+            );
+            assert_eq!(
+                reply.as_object_mut().unwrap().remove("causes"),
+                Some(json!([{"code":"keys_withheld", "group":"permission",
+                    "values":{"category":"llm-gateway"}}])),
+            );
             for (case, method, params, reply) in [
                 (
                     "head-choices",
@@ -445,19 +462,13 @@ async fn a_withheld_gateway_key_is_named_instead_of_a_missing_login() {
                     picker_params(RUNNER, Some("claude-code")),
                     json!({"result":reply}),
                 ),
-                ("account-for", "route.account_for", params, refused.clone()),
+                ("account-for", "route.account_for", params, legacy),
             ] {
                 cases.insert(
                     case.into(),
                     json!({"request":{"method":method, "params":params}, "reply":reply}),
                 );
             }
-            assert_eq!(refused["code"], "auth_required", "{refused}");
-            assert_eq!(
-                refused["detail"],
-                json!({"cause":"keys_withheld", "categories":withheld}),
-                "{refused}"
-            );
         } else {
             assert!(refused["detail"].get("cause").is_none(), "{refused}");
         }
@@ -502,9 +513,22 @@ async fn serving_bytes_match_empty_picker_vectors() {
             _ => {}
         }
         let request = json!({"method":"route.head_choices","params":picker_params(runner, None)});
-        let (ty, reply) = route.call("route.head_choices", &request["params"]).await;
+        let (ty, mut reply) = route.call("route.head_choices", &request["params"]).await;
         assert_eq!(ty, FrameType::Response, "{reply}");
         check_empty(&reply["result"], reason);
+        let expected = match case {
+            "list-pending" => Some(json!([{"code":"model_list_pending", "group":"wait",
+                "values":{"module":{"id":RUNNER}}}])),
+            "no-login-fits" => Some(json!([{"code":"no_matching_login", "group":"sign_in"}])),
+            "switched-off" => Some(json!([{"code":"model_choice_disabled", "group":"settings"}])),
+            "unknown-runner" => None,
+            _ => unreachable!("unknown picker fixture: {case}"),
+        };
+        assert_eq!(
+            reply["result"].as_object_mut().unwrap().remove("causes"),
+            expected,
+            "{case}",
+        );
         cases.insert(case.into(), json!({"request":request,"reply":reply}));
     }
     check_samples(

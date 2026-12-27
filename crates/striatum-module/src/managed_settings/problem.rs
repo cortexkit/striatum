@@ -57,6 +57,19 @@ fn readable(reason: &str) -> String {
 }
 
 impl Problem {
+    pub(crate) fn typed_cause(&self, has_previous: bool) -> Option<cortexkit_causes::Cause> {
+        use crate::causes::{common, local_cause};
+        let definition = match self {
+            Self::Rejected { .. } => &common::SETTINGS_INVALID,
+            Self::Withheld { .. } => &common::SETTINGS_NOT_DELIVERED,
+        };
+        let previous = if has_previous { "kept" } else { "none" };
+        local_cause(
+            definition,
+            [("previous", cortexkit_causes::Value::choice(previous))],
+        )
+    }
+
     pub(crate) fn rejected(path: &Path, reasons: &[String]) -> Self {
         // The sentence around the reason names the file already.
         let named = format!("invalid config in {}: ", path.display());
@@ -93,6 +106,7 @@ impl Problem {
             area: Area::Settings,
             note,
             summary,
+            cause: self.typed_cause(false),
         }
     }
 
@@ -116,6 +130,7 @@ impl Problem {
             area: Area::Settings,
             note,
             summary,
+            cause: self.typed_cause(true),
         }
     }
 

@@ -7,15 +7,18 @@
 //! [`BrocaCredentials::catalog_resolution`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
+use cortexkit_causes::Cause;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 #[cfg(test)]
 use striatum_core::make_route_key;
-use striatum_core::ModelFact;
+use striatum_core::model_identity::CapacityLookup;
+use striatum_core::{make_capacity_key, CapacityId, ModelFact};
 
+use crate::causes::{self, common};
 use crate::health_report::{Area, Concern, Health};
 use crate::shared::Shared;
 
@@ -414,6 +417,8 @@ pub struct CredentialData {
     /// How those seat keys relate to the vault's own account ids.
     pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
+    model_list_granted: bool,
+    grants_unreadable: bool,
     gateway_grant_warned: bool,
     /// The groups of keys that routing may not list. A person can take such a
     /// permission back; the vault then only leaves the keys out.
@@ -462,7 +467,7 @@ pub struct CredentialData {
     pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Endpoint presence from served `wire.api`; `wire_apis` stores `wire.family`.
     pub(crate) wire_api_models: Shared<BTreeSet<String>>,
-    serving: BTreeMap<String, ServingMethod>,
+    serving: HashMap<CapacityId, ServingMethod>,
     pub(crate) billing_catalog: crate::fusiform_catalog::PlaneCatalog,
     subscription_plan_providers: Option<HashSet<String>>,
     billing_loaded: Arc<tokio::sync::Notify>,
@@ -501,7 +506,7 @@ pub(crate) struct ServingMethod {
 
 const NOT_LISTED: &str = "credential listing unavailable";
 
-fn unknown_reach(reason: &str, summary: &'static str) -> Concern {
+fn unknown_reach(reason: &str, summary: &'static str, cause: Option<Cause>) -> Concern {
     // Answers in the older request format say from this listing whether the
     // Broca runner can be reached, so the note names that runner.
     let runner = crate::legacy_wire::BROCA;
@@ -509,6 +514,7 @@ fn unknown_reach(reason: &str, summary: &'static str) -> Concern {
         area: Area::Logins,
         note: format!("{runner} reachability unknown: {reason}"),
         summary,
+        cause,
     }
 }
 
@@ -519,6 +525,7 @@ pub(crate) fn lost_health() -> (Health, serde_json::Value) {
     health.add(unknown_reach(
         NOT_LISTED,
         "After an internal error, AI Model Routing can't read the list of your logins, so new requests can fail; to repair this, run `ck module restart striatum`.",
+        causes::local_cause(&causes::health::LOGIN_CHECK_FAILED, []),
     ));
     (health, CredentialData::default().health_metrics())
 }
@@ -620,13 +627,25 @@ pub(crate) fn wait_for_first_listing(credentials: &SharedBrocaCredentials) -> bo
     *ready
 }
 
-pub(crate) fn listing_not_ready(params: &serde_json::Value) -> crate::account_selection::OpReply {
-    not_loaded(
+pub(crate) fn listing_not_ready(
+    params: &serde_json::Value,
+    valid: bool,
+) -> crate::account_selection::OpReply {
+    let mut reply = not_loaded(
         params,
         "Routing is awaiting its first credential listing; retry shortly.",
         "credential_listing_not_loaded",
         "routing just started and hasn't read the credential list yet",
-    )
+    );
+    if valid {
+        if let crate::account_selection::OpReply::Error { detail, .. } = &mut reply {
+            *detail = causes::attach_to_detail(
+                detail.take(),
+                common::single(&common::LOGINS_LOADING).as_ref(),
+            );
+        }
+    }
+    reply
 }
 
 /// The answer to an account request while routing has not loaded one of its own inputs.
@@ -720,29 +739,47 @@ pub(crate) async fn wait_for_billing_catalog(
     credentials: &SharedBrocaCredentials,
     bound: std::time::Duration,
 ) -> bool {
+    billing_readiness(credentials, bound).await == BillingReadiness::Loaded
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BillingReadiness {
+    Loaded,
+    Pending,
+    Unknown,
+}
+
+pub(crate) async fn billing_readiness(
+    credentials: &SharedBrocaCredentials,
+    bound: std::time::Duration,
+) -> BillingReadiness {
     let Ok(loaded) = credentials
         .lock()
         .map(|guard| Arc::clone(&guard.billing_loaded))
     else {
-        return false;
+        return BillingReadiness::Unknown;
     };
-    tokio::time::timeout(bound, async {
+    let mut last = BillingReadiness::Unknown;
+    let outcome = tokio::time::timeout(bound, async {
         loop {
             let notified = loaded.notified();
             tokio::pin!(notified);
             // Register before checking readiness so publication cannot be missed.
             notified.as_mut().enable();
-            if credentials
-                .lock()
-                .is_ok_and(|guard| guard.billing_catalog.is_loaded())
-            {
-                return;
-            }
+            last = match credentials.lock() {
+                Ok(guard) if guard.billing_catalog.is_loaded() => return,
+                Ok(_) => BillingReadiness::Pending,
+                Err(_) => BillingReadiness::Unknown,
+            };
             notified.await;
         }
     })
-    .await
-    .is_ok()
+    .await;
+    if outcome.is_ok() {
+        BillingReadiness::Loaded
+    } else {
+        last
+    }
 }
 
 impl CredentialData {
@@ -835,31 +872,43 @@ impl CredentialData {
 
     /// What a choice needs and routing doesn't have, and how long to wait before
     /// asking again. Without it, "no model can do this" isn't known to be true.
-    pub(crate) fn unread_for_selection(&self, now_ms: u64) -> Option<(&'static str, u64)> {
+    pub(crate) fn unread_for_selection(
+        &self,
+        now_ms: u64,
+    ) -> Option<(
+        &'static str,
+        u64,
+        Option<&'static cortexkit_causes::StaticCauseDefinition>,
+    )> {
         if self.view.is_none() {
             Some((
                 "Routing just started and hasn't read the vault's list of logins yet. Ask again in a moment.",
                 1_000,
+                Some(&common::LOGINS_LOADING),
             ))
         } else if self.awaiting_runners {
             Some((
                 "Routing just started and hasn't asked every runner yet what it can run. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else if self.vault_list_lapsed(now_ms) {
             Some((
                 "The vault's list of logins got too old, probably because the computer slept, and routing is reading it again. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else if !self.listing_serves_selection(now_ms) {
             Some((
                 "The vault hasn't given routing its list of logins for more than a day, so routing starts no new work from the old one. Ask again once the vault answers.",
                 60_000,
+                (!self.listing_is_fresh(now_ms)).then_some(&common::LOGINS_STALE),
             ))
         } else if self.runner_list_lapsed(now_ms) {
             Some((
                 "The lists of what the runners can run got too old, probably because the computer slept, and routing is reading them again. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else {
             None
@@ -871,7 +920,7 @@ impl CredentialData {
             .priced_targets
             .get(&fact.provider_id)
             .unwrap_or(&fact.provider_id);
-        let model = format!("{provider}/{}", fact.model_id);
+        let model = make_capacity_key(provider, &fact.model_id);
         self.billing_catalog
             .wire_api(&model, auth_method)
             .unwrap_or_else(|| self.wire_apis.get(&model).map(String::as_str))
@@ -955,7 +1004,7 @@ impl CredentialData {
         auth_method: &str,
         pricing: &striatum_core::RoutePricing,
     ) {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         let list_rates = pricing.subscription_multiplier(&key).is_some();
         self.price_plane(fact, auth_method, list_rates);
     }
@@ -990,7 +1039,7 @@ impl CredentialData {
         &self,
         fact: &ModelFact,
     ) -> crate::fusiform_catalog::RouteTimeWindows {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         self.billing_catalog
             .time_windows_for(&striatum_core::score_alias::catalog_key(
                 &self.priced_targets,
@@ -1014,7 +1063,7 @@ impl CredentialData {
 
     /// The catalog key (`provider/model`) whose rates price `fact`'s route.
     pub(crate) fn catalog_route_key(&self, fact: &ModelFact) -> String {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = make_capacity_key(&fact.provider_id, &fact.model_id);
         striatum_core::score_alias::catalog_key(&self.priced_targets, &key)
     }
 
@@ -1101,9 +1150,9 @@ impl CredentialData {
     /// refresh resolved, or before any refresh the single method of the
     /// credentials listed for it (the same fallback pricing uses).
     fn serving_method(&self, fact: &ModelFact, catalog: &AuthCatalog) -> ServingMethod {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let route = fact.route_id();
         self.serving
-            .get(&key)
+            .get(route.capacity() as &dyn CapacityLookup)
             .filter(|serving| {
                 match serving.auth_method.as_deref() {
                     Some(method) => catalog.allows(fact, Some(method)),
@@ -1218,7 +1267,7 @@ impl CredentialData {
             .iter()
             .map(|fact| {
                 (
-                    format!("{}/{}", fact.provider_id, fact.model_id),
+                    fact.route_id().capacity().to_owned_id(),
                     ServingMethod {
                         auth_method: Some(
                             fact.billing_plane
@@ -1263,6 +1312,25 @@ impl CredentialData {
             .copied()
             .filter(|group| *group != MEDIA_KEYS)
             .collect()
+    }
+
+    fn login_listing_is_current_and_readable(&self, now_ms: u64) -> bool {
+        self.listing_is_fresh(now_ms)
+            && self.last_error.is_none()
+            && !self.listing_incomplete
+            && self.unreadable == 0
+            && !self.grants_unreadable
+    }
+
+    pub(crate) fn can_confirm_missing_login(&self, now_ms: u64) -> bool {
+        // Older vaults never name grants. Keep using their readable lists,
+        // but named grants must allow listing both provider and gateway keys.
+        self.login_listing_is_current_and_readable(now_ms)
+            && (self.model_list_granted || !self.permissions_named)
+    }
+
+    pub(crate) fn confirmed_empty_model_listing(&self, now_ms: u64) -> bool {
+        self.can_confirm_missing_login(now_ms) && self.model_list_granted && self.listed.is_empty()
     }
 
     /// Ask the runners for their lists again, because somebody looks at a picker
@@ -1310,11 +1378,15 @@ impl CredentialData {
             self.gateway_grant_warned = true;
         }
         self.media_list_granted = may_list(listing, MEDIA_KEYS);
+        self.grants_unreadable = !listing.undecodable_grants.is_empty();
+        self.model_list_granted = !self.grants_unreadable
+            && may_list(listing, MODEL_KEYS)
+            && may_list(listing, GATEWAY_KEYS);
         self.permissions_named |= !listing.grant_tuples.is_empty();
         // A list that never named a permission says nothing about them, and nor
         // does one with a permission that couldn't be read.
         self.withheld_groups.clear();
-        if self.permissions_named && listing.undecodable_grants.is_empty() {
+        if self.permissions_named && !self.grants_unreadable {
             self.withheld_groups.extend(
                 KEY_GROUPS
                     .into_iter()
@@ -1695,7 +1767,7 @@ impl CredentialData {
                     .filter_map(|row| row.auth_method.clone())
                     .collect();
                 (
-                    format!("{}/{}", fact.provider_id, fact.model_id),
+                    fact.route_id().capacity().to_owned_id(),
                     choose_method(methods, listed),
                 )
             })
@@ -1730,11 +1802,10 @@ impl CredentialData {
         let mut keys: BTreeSet<_> = self
             .serving
             .iter()
-            .filter_map(|(key, method)| {
+            .filter_map(|(capacity, method)| {
                 // A resolved provider is priced on its catalog provider's plane,
                 // the only one Fusiform knows, under its own credential method.
-                let provider = key.split_once('/')?.0;
-                Some((target(provider), method.auth_method.clone()?))
+                Some((target(capacity.provider()), method.auth_method.clone()?))
             })
             .collect();
         // Selecting a subscription account can resolve a method that is
@@ -1755,7 +1826,7 @@ impl CredentialData {
                         && self
                             .serving
                             .keys()
-                            .any(|key| key.split_once('/').is_some_and(|(id, _)| id == provider))
+                            .any(|capacity| capacity.provider() == provider)
                     {
                         continue;
                     }
@@ -1786,7 +1857,7 @@ impl CredentialData {
         }
         let catalog = facts.iter().collect();
         for fact in facts {
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let key = make_capacity_key(&fact.provider_id, &fact.model_id);
             let method = self.serving_method(fact, &catalog);
             let catalog_key = striatum_core::score_alias::catalog_key(&self.priced_targets, &key);
             let multiplier_configured = pricing.subscription_multiplier(&key).is_some();
@@ -1855,26 +1926,51 @@ impl CredentialData {
     }
 
     /// Why the listing doesn't tell which providers have a login.
-    fn fallback_reason(&self, now_ms: u64) -> Option<Concern> {
-        let (reason, summary) = if self.reached_at_ms.is_none() {
+    fn fallback_reason(&self, now_ms: u64) -> Option<(Concern, Vec<Option<Cause>>)> {
+        let mut additional_causes = Vec::new();
+        let (reason, summary, cause) = if self.reached_at_ms.is_none() {
             (
                 NOT_LISTED,
                 "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.",
+                causes::local_cause(&common::LOGINS_LOADING, []),
             )
         } else if !self.listing_is_fresh(now_ms) {
+            // Health flags the delay before routing stops using the old list.
+            let definition = if self.listing_serves_selection(now_ms) {
+                &causes::health::LOGINS_REFRESH_DELAYED
+            } else {
+                &common::LOGINS_STALE
+            };
             (
                 "credential listing stale (over 15 minutes)",
                 "AI Model Routing has had no answer from the Credential Vault about your logins for over 15 minutes; it uses the last list for up to a day and keeps asking by itself.",
+                causes::local_cause(definition, []),
             )
         } else if self.providers.is_empty() {
+            let cause = if self.unreadable > 0 {
+                causes::local_cause(&causes::health::LOGINS_UNREADABLE, [])
+            } else if self.can_confirm_missing_login(now_ms) {
+                causes::local_cause(&common::LOGINS_MISSING, [])
+            } else if self.login_listing_is_current_and_readable(now_ms) {
+                let mut withheld = self
+                    .withheld_chat_groups()
+                    .into_iter()
+                    .map(common::keys_withheld);
+                let first = withheld.next().flatten();
+                additional_causes.extend(withheld);
+                first
+            } else {
+                None
+            };
             (
                 "no credentials map to catalog providers",
                 "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
+                cause,
             )
         } else {
             return None;
         };
-        Some(unknown_reach(reason, summary))
+        Some((unknown_reach(reason, summary, cause), additional_causes))
     }
 
     pub(crate) fn health(&self, now_ms: u64) -> (Health, serde_json::Value) {
@@ -1885,8 +1981,8 @@ impl CredentialData {
         // map to no catalog provider still degrade health below.
         if self.listing_is_fresh(now_ms) && self.listed.is_empty() && self.unreadable == 0 {
             health.note("no model sign-ins in the vault yet");
-        } else if let Some(concern) = self.fallback_reason(now_ms) {
-            health.add(concern);
+        } else if let Some((concern, additional_causes)) = self.fallback_reason(now_ms) {
+            health.add_with_additional_causes(concern, additional_causes);
         } else if self.unreadable > 0 {
             health.add(Concern {
                 area: Area::Logins,
@@ -1896,6 +1992,7 @@ impl CredentialData {
                     self.unreadable
                 ),
                 summary: "AI Model Routing couldn't read some entries of the Credential Vault and leaves them out; it works with your other logins.",
+                cause: causes::local_cause(&causes::health::LOGINS_UNREADABLE, []),
             });
         }
         (health, self.health_metrics())
@@ -1916,7 +2013,7 @@ impl CredentialData {
     #[cfg(test)]
     pub(crate) fn health_report(&self, now_ms: u64) -> subc_protocol::session::HealthReport {
         let (health, metrics) = self.health(now_ms);
-        health.report(metrics)
+        health.report(metrics).into_parts().0
     }
 
     #[cfg(test)]
@@ -1955,7 +2052,7 @@ impl CredentialData {
             })
             .map(|fact| make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref()))
             .collect();
-        (routes, fallback.map(|concern| concern.note))
+        (routes, fallback.map(|(concern, _)| concern.note))
     }
 }
 
@@ -2059,7 +2156,7 @@ mod tests {
         let mut fact = crate::tests::fact("vendor", "listed");
         credentials.catalog_providers = [&fact].into_iter().collect();
         credentials.serving.insert(
-            "vendor/listed".into(),
+            fact.route_id().capacity().to_owned_id(),
             super::ServingMethod {
                 auth_method: Some("custom-signin".into()),
                 reason: "roster".into(),
@@ -2083,6 +2180,36 @@ mod tests {
             "roster",
             "a different provider's coverage must not affect this model's pricing"
         );
+    }
+
+    #[test]
+    fn last_fact_for_a_capacity_wins_when_refreshing_serving_methods() {
+        let mut credentials = BrocaCredentials::default();
+        let mut row = credential("vendor-key", &["vendor"]);
+        row.credential_type = "apikey".into();
+        row.auth_method = Some("apikey".into());
+        credentials.apply_listing(&listing(vec![row]), 1);
+
+        let model = "Team/Model:Preview";
+        let mut allowed = crate::tests::fact("vendor", model);
+        allowed.auth_methods = Some(vec!["apikey".into()]);
+        let mut denied = allowed.clone();
+        denied.variant = Some("large".into());
+        denied.auth_methods = Some(Vec::new());
+
+        let capacity = CapacityId::from_parts("vendor", model);
+        for (facts, expected) in [
+            ([allowed.clone(), denied.clone()], None),
+            ([denied, allowed], Some("apikey")),
+        ] {
+            credentials.refresh_serving_methods(&Default::default(), &facts, 1, &[]);
+            assert_eq!(
+                credentials.serving[&capacity as &dyn CapacityLookup]
+                    .auth_method
+                    .as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2459,14 +2586,14 @@ mod tests {
             .collect();
         credentials.serving = [
             (
-                "google/gemini-4-carbon".into(),
+                CapacityId::from_parts("google".into(), "gemini-4-carbon".into()),
                 ServingMethod {
                     auth_method: Some("apikey".into()),
                     reason: "roster".into(),
                 },
             ),
             (
-                "google/antigravity-gemini-4-carbon".into(),
+                CapacityId::from_parts("google".into(), "antigravity-gemini-4-carbon".into()),
                 choose_method(
                     BTreeSet::new(),
                     BTreeSet::from(["apikey".into(), "antigravity".into()]),
@@ -2498,7 +2625,8 @@ mod tests {
             BTreeMap::from([("anthropic-gw-acme".into(), "anthropic".into())])
         );
         assert_eq!(
-            cache.serving["anthropic-gw-acme/claude"]
+            cache.serving
+                [&CapacityId::from_parts("anthropic-gw-acme", "claude") as &dyn CapacityLookup]
                 .auth_method
                 .as_deref(),
             Some("gateway")
@@ -2593,7 +2721,10 @@ mod tests {
             &[],
         );
         assert_eq!(
-            credentials.serving["openai/example"].auth_method.as_deref(),
+            credentials.serving
+                [&CapacityId::from_parts("openai", "example") as &dyn CapacityLookup]
+                .auth_method
+                .as_deref(),
             Some("apikey")
         );
     }
@@ -2626,6 +2757,9 @@ mod tests {
             cache.subscription_plan_providers().as_ref(),
             None,
         )
+        .into_iter()
+        .map(|(route, reason)| (route.legacy_route_key(), reason))
+        .collect()
     }
 
     #[test]
@@ -2850,7 +2984,7 @@ mod tests {
         assert_eq!(ids(&cache, &sol), logins);
         // The roster resolves the method to chatgpt, as it did live.
         cache.serving.insert(
-            "openai/gpt-6.1-sol".into(),
+            sol.route_id().capacity().to_owned_id(),
             ServingMethod {
                 auth_method: Some("chatgpt".into()),
                 reason: "roster".into(),

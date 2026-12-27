@@ -72,7 +72,11 @@ async fn finish_failure(fault: &str, expected_reason: &str) {
     };
     assert_eq!(refused.1["code"], expected_code, "{}", refused.1);
     if fault != "io" {
-        assert_eq!(refused.1["detail"], json!({"reason":expected_reason}));
+        let mut detail = json!({"reason":expected_reason});
+        if expected_reason == "bound_tier_unavailable" {
+            detail["causes"] = json!([{"code":"current_speed_unavailable","group":"limit"}]);
+        }
+        assert_eq!(refused.1["detail"], detail);
     }
     assert_eq!(
         row_counts(&harness),

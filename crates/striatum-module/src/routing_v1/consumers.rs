@@ -1,11 +1,12 @@
 //! Verified consumer claims and route-bound ownership admission.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cortexkit_role_routing::declarations::DemandDefaults;
 use cortexkit_role_routing::errors::Refusal;
 use serde_json::Value;
+use striatum_core::CapacityId;
 
 use crate::config_overrides::LiveConfig;
 use crate::config_policy::ConsumerPolicy;
@@ -54,21 +55,36 @@ pub(super) struct MediaRoute {
 #[derive(Default)]
 pub(super) struct MediaKind {
     pub routes: Vec<MediaRoute>,
-    pub grades: BTreeMap<String, f64>,
+    pub grades: HashMap<CapacityId, f64>,
     /// The engines that come first, best first, as module and route.
-    pub preferred: Vec<(String, String)>,
+    pub preferred: Vec<(String, CapacityId)>,
 }
 
 #[derive(Default)]
-pub(super) struct MediaRoutes {
-    pub by_kind: BTreeMap<String, MediaKind>,
-    pub issues: Vec<String>,
+pub(crate) struct MediaRoutes {
+    pub(super) by_kind: BTreeMap<String, MediaKind>,
+    pub(super) issues: Vec<String>,
     /// Modules that accept a word list even when the local engine cannot use it.
-    pub takes_words_locally: BTreeSet<String>,
+    pub(super) takes_words_locally: BTreeSet<String>,
     catalog_targets: BTreeMap<String, String>,
 }
 
 impl MediaRoutes {
+    /// Include every serving name, even when only the provider it borrows
+    /// prices from is present in the catalog. Request filters apply later.
+    pub(crate) fn route_ids(&self) -> impl Iterator<Item = striatum_core::RouteId<&str>> {
+        self.by_kind
+            .values()
+            .flat_map(|kind| &kind.routes)
+            .map(|route| {
+                striatum_core::RouteId::from_parts(
+                    route.engine.provider.as_str(),
+                    route.engine.model.as_str(),
+                    None,
+                )
+            })
+    }
+
     pub(super) fn catalog_provider<'a>(&'a self, provider: &'a str) -> &'a str {
         striatum_core::score_alias::alias_target(&self.catalog_targets, provider)
             .unwrap_or(provider)
@@ -154,14 +170,15 @@ pub(super) fn media_routes(
         }
         for engine in &slot.engines {
             let kind = engine.kind.as_str();
-            let route = format!("{}/{}", engine.provider, engine.model);
+            let capacity = CapacityId::from_parts(engine.provider.as_str(), engine.model.as_str());
+            let route = capacity.legacy_capacity_key();
             let catalog_key =
                 striatum_core::score_alias::catalog_key(&routes.catalog_targets, &route);
             let joined = routes.by_kind.entry(kind.into()).or_default();
             if let Some(grade) =
                 source.and_then(|snapshot| snapshot.media_grade(kind, &catalog_key))
             {
-                joined.grades.insert(route, grade);
+                joined.grades.insert(capacity.to_owned_id(), grade);
             }
             joined.routes.push(MediaRoute {
                 module: module.clone(),
@@ -178,13 +195,14 @@ pub(super) fn media_routes(
                 .preferred
                 .push((
                     module.clone(),
-                    format!("{}/{}", engine.provider, engine.model),
+                    CapacityId::from_parts(engine.provider.clone(), engine.model.clone()),
                 ));
         }
     }
     for (module, slot) in &catalog.search {
         for route in &slot.routes {
-            let key = format!("{}/{}", route.provider, route.model);
+            let capacity = CapacityId::from_parts(route.provider.as_str(), route.model.as_str());
+            let key = capacity.legacy_capacity_key();
             let catalog_key =
                 striatum_core::score_alias::catalog_key(&routes.catalog_targets, &key);
             if !source.is_some_and(|snapshot| {
@@ -201,7 +219,7 @@ pub(super) fn media_routes(
             if let Some(grade) =
                 source.and_then(|snapshot| snapshot.media_grade("search", &catalog_key))
             {
-                joined.grades.insert(key, grade);
+                joined.grades.insert(capacity.to_owned_id(), grade);
             }
             joined.routes.push(MediaRoute {
                 module: module.clone(),

@@ -1,9 +1,13 @@
 //! Request-local account classes and indexes.
 //! Keep credential coverage and eligibility together so selection and allocation use the same snapshot.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::storage_answers::StoreFailure;
-use striatum_core::blocks::QuotaWindows;
+use striatum_core::{
+    blocks::QuotaWindows, make_capacity_key, model_identity::CapacityLookup, CapacityId,
+};
 
 mod bought_credit;
 pub(crate) use bought_credit::BoughtCredit;
@@ -32,6 +36,10 @@ pub(crate) struct LoginConditions {
 }
 
 impl LoginConditions {
+    pub(crate) fn requires_provider_verification(&self) -> bool {
+        self.reasons.len() == 1 && self.reasons.contains("provider_verification_required")
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.reasons.extend(other.reasons);
         self.credential_ids.extend(other.credential_ids);
@@ -79,7 +87,7 @@ pub(crate) struct ClassContext {
     /// The neutral row of the engine that a media request names.
     pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
-    pub(super) tier_accounts: Option<BTreeMap<String, Vec<String>>>,
+    pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
     pub(super) continuation_credential: Option<String>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
@@ -725,7 +733,7 @@ pub(crate) fn resolve_class<'a>(
     metered_fallback: bool,
     usable: impl Fn(&cortexkit_claustrum_client::ListedCredential) -> bool,
 ) -> RouteClass<'a> {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let key = fact.route_id().capacity().legacy_capacity_key();
     let serving: Vec<_> = rows
         .iter()
         .filter(|row| {
@@ -890,6 +898,7 @@ impl ClassContext {
         model: &str,
         account: &str,
         credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> bool {
         let origins: Vec<_> = self
             .rechecks
@@ -899,9 +908,10 @@ impl ClassContext {
                     || self.console_credit_binds_origin(origin)
             })
             .filter(|origin| {
-                providers.iter().any(|provider| {
-                    self.origin_applies(origin, provider, account, credential, model)
-                })
+                origin.applies_to_probe_route(route)
+                    && providers.iter().any(|provider| {
+                        self.origin_applies(origin, provider, account, credential, model)
+                    })
             })
             .collect();
         let quota_due = striatum_store::FenceRecheck::quota_group_due(
@@ -930,11 +940,13 @@ impl ClassContext {
         model: &str,
         account: &str,
         credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> Vec<striatum_store::RecoveredOrigin> {
         self.rechecks
             .iter()
             .filter(|origin| {
-                self.origin_applies(origin, provider, account, credential, model)
+                origin.applies_to_probe_route(route)
+                    && self.origin_applies(origin, provider, account, credential, model)
                     && self.origin_recovered(origin, account)
             })
             .map(|origin| {
@@ -996,19 +1008,19 @@ impl ClassContext {
         runners: &[crate::config_policy::RunnerPolicy],
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
-    ) -> BTreeMap<String, cortexkit_role_routing::service_tier::ServiceTier> {
+    ) -> HashMap<striatum_core::CapacityId, cortexkit_role_routing::service_tier::ServiceTier> {
         use cortexkit_role_routing::service_tier::fallback;
-        let mut chosen = BTreeMap::new();
-        let mut accounts = BTreeMap::new();
+        let mut chosen = HashMap::new();
+        let mut accounts = HashMap::new();
         facts.retain_mut(|fact| {
             self.tier_accounts = None;
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
             let requested = resolve(fact);
             for tier in fallback(requested.unwrap_or_default()) {
                 self.tier_accounts = None;
                 if tier.is_standard() {
+                    let route = fact.route_id();
                     accounts.insert(
-                        key.clone(),
+                        route.capacity().to_owned_id(),
                         self.class(fact, priced)
                             .rows
                             .iter()
@@ -1016,7 +1028,7 @@ impl ClassContext {
                             .collect(),
                     );
                     if requested.is_some() {
-                        chosen.insert(key, tier);
+                        chosen.insert(route.capacity().to_owned_id(), tier);
                     }
                     return true;
                 }
@@ -1031,8 +1043,9 @@ impl ClassContext {
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
-                    accounts.insert(key.clone(), eligible);
-                    chosen.insert(key, tier);
+                    let route = fact.route_id();
+                    accounts.insert(route.capacity().to_owned_id(), eligible);
+                    chosen.insert(route.capacity().to_owned_id(), tier);
                     return true;
                 }
             }
@@ -1058,8 +1071,7 @@ impl ClassContext {
         let Some(runner) = registry.get(runner) else {
             return BTreeSet::new();
         };
-        let route = striatum_core::fact_route_keys(fact);
-        if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
+        if !registry.runs(&runner.policy, fact.route_id()) {
             return BTreeSet::new();
         }
         let class = self.class(fact, priced);
@@ -1092,16 +1104,32 @@ impl ClassContext {
         keep_used_up: bool,
     ) -> Vec<Value> {
         let running = |id: &str| matches!(own, OwnLogin::Running(own) if own == id);
-        let mut allowed = BTreeMap::new();
+        let mut allowed = HashMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let capacity = fact.route_id().capacity().to_owned_id();
+            let key = capacity.legacy_capacity_key();
             let class = self.class(fact, priced);
             let mut candidates = Vec::new();
-            let own_on_credits = matches!(own, OwnLogin::LastRun(own)
-            if class.rows.iter().find(|row| row.id == own).is_some_and(|row| {
-                self.admitted_on_credits(row, fact, true) == Some(true)
-            }));
+            let last_run = match own {
+                OwnLogin::LastRun(id) => class.rows.iter().copied().find(|row| row.id == id),
+                _ => None,
+            };
+            let last_run_credits =
+                last_run.and_then(|row| self.admitted_on_credits(row, fact, true));
+            let own_on_credits = last_run_credits == Some(true);
+            let is_probe = |id: &str| self.probe_eligible(&fact.provider_id, &fact.model_id, id);
+            // Let the allocator prefer a local login after it has chosen the
+            // account. Admission only sees the logins saved with the selected tier.
+            let shared_account = last_run
+                .filter(|row| {
+                    class.subscription
+                        && last_run_credits == Some(false)
+                        && row.shared_copy == Some(true)
+                        && !is_probe(&row.id)
+                })
+                .and_then(|row| self.joined_account_id(&row.id));
+            let shared_tier_credits = std::cell::OnceCell::new();
             let reject =
                 |check: &str, row: Option<&cortexkit_claustrum_client::ListedCredential>| {
                     json!({
@@ -1133,18 +1161,29 @@ impl ClassContext {
                         rejections.push(reject("model", Some(row)));
                         continue;
                     }
-                    let on_credits = self.admitted_on_credits(row, fact, true);
+                    let on_credits = if last_run.is_some_and(|last| last.id == row.id) {
+                        last_run_credits
+                    } else {
+                        self.admitted_on_credits(row, fact, true)
+                    };
                     let only_own = match own {
                         OwnLogin::Only(own) => own != row.id,
-                        OwnLogin::LastRun(own) => !own_on_credits && own != row.id,
-                        OwnLogin::Running(_) | OwnLogin::None => false,
+                        OwnLogin::LastRun(own) if !own_on_credits && own != row.id => {
+                            !shared_account.is_some_and(|account| {
+                                on_credits == Some(false)
+                                    && row.shared_copy != Some(true)
+                                    && self.joined_account_id(&row.id) == Some(account)
+                                    && !is_probe(&row.id)
+                            })
+                        }
+                        _ => false,
                     };
                     if only_own || !(keep_used_up || on_credits.is_some()) {
                         rejections.push(reject("account", Some(row)));
                         continue;
                     }
                     if !runners.iter().any(|runner| {
-                        registry.runs(runner, &striatum_core::fact_route_key(fact), &key)
+                        registry.runs(runner, fact.route_id())
                             && registry.get(runner).is_some_and(|runner| {
                                 crate::service_tiers::runner_supports(
                                     &self.credentials,
@@ -1158,7 +1197,21 @@ impl ClassContext {
                         rejections.push(reject("runner", Some(row)));
                         continue;
                     }
-                    if let Ok(charge) = self.tier_charge(fact, row, covered, tier) {
+                    let account = self.account_id(row);
+                    let credits = if shared_account == Some(account) {
+                        *shared_tier_credits.get_or_init(|| self.tier_draws_credits(account))
+                    } else {
+                        self.tier_draws_credits(account)
+                    };
+                    if let Some(charge) = crate::service_tiers::level_price(
+                        &self.credentials,
+                        fact,
+                        row,
+                        covered,
+                        tier,
+                        credits,
+                        self.now_ms.max(0) as u64,
+                    ) {
                         candidates.push((row.id.clone(), charge.draw(), on_credits));
                     } else {
                         rejections.push(reject("plan", Some(row)));
@@ -1178,6 +1231,13 @@ impl ClassContext {
                 // It's gone when another login has quota. Then nobody is left
                 // here, and the caller chooses anew without the last run.
                 candidates.retain(|(id, _, _)| id == own);
+            } else if let (OwnLogin::LastRun(own), Some(_)) = (own, shared_account) {
+                // A local login must support the same draw as the shared one,
+                // so it can't change the price or displace the shared fallback.
+                let own_draw = candidates
+                    .iter()
+                    .find_map(|(id, draw, _)| (id == own).then_some(*draw));
+                candidates.retain(|(id, draw, _)| id == own || own_draw == Some(*draw));
             }
             // Accounts on one route share its standard prices. Keep only the
             // least expensive eligible draw, so later allocation cannot silently
@@ -1214,7 +1274,7 @@ impl ClassContext {
                     rate,
                 );
             }
-            allowed.insert(key, ids);
+            allowed.insert(capacity, ids);
         }
         self.tier_accounts = Some(allowed);
         rejections
@@ -1229,32 +1289,46 @@ impl ClassContext {
         covered: bool,
         tier: &str,
     ) -> Result<crate::service_tiers::LevelCharge, crate::service_tiers::LevelGap> {
-        let account = self.account_id(row);
-        let credits = self
-            .quota
-            .readings
-            .readings
-            .values()
-            .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
-            .max_by_key(|reading| reading.received_at_ms)
-            .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry));
         crate::service_tiers::level_charge(
             &self.credentials,
             fact,
             row,
             covered,
             tier,
-            credits,
+            self.tier_draws_credits(self.account_id(row)),
             self.now_ms.max(0) as u64,
         )
     }
 
+    fn tier_draws_credits(&self, account: &str) -> bool {
+        self.quota
+            .readings
+            .readings
+            .values()
+            .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
+            .max_by_key(|reading| reading.received_at_ms)
+            .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry))
+    }
+
     pub(crate) fn service_tier_accounts(&self, provider: &str, model: &str) -> Vec<String> {
+        let capacity = CapacityId::from_parts(provider, model);
         self.tier_accounts
             .as_ref()
-            .and_then(|accounts| accounts.get(&format!("{provider}/{model}")))
+            .and_then(|accounts| accounts.get(&capacity as &dyn CapacityLookup))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(super) fn service_tier_allows(
+        &self,
+        capacity: &CapacityId<&str>,
+        credential: &str,
+    ) -> bool {
+        self.tier_accounts.as_ref().is_none_or(|accounts| {
+            accounts
+                .get(capacity as &dyn CapacityLookup)
+                .is_some_and(|ids| ids.iter().any(|id| id == credential))
+        })
     }
 
     pub(crate) fn tier_runner_serves(
@@ -1296,7 +1370,7 @@ impl ClassContext {
             .map_or(provider, String::as_str);
         let plane = self.credentials.billing_catalog.token_limits(
             &(provider.into(), method.into()),
-            &format!("{provider}/{model}"),
+            &make_capacity_key(provider, model),
         );
         let context = plane.and_then(|limits| limits.context).or_else(|| {
             fact.and_then(|fact| fact.context_window)
@@ -1739,6 +1813,7 @@ impl ClassContext {
 
     /// Report when scoring lost its probe, leaving a timed hold for a
     /// fresh selection attempt. Store failures remain errors, not probe losses.
+    #[cfg(test)]
     pub(crate) fn bind_selected_probe(
         &self,
         store: &SqliteRouteStateStore,
@@ -1746,6 +1821,35 @@ impl ClassContext {
         model: &str,
         priced: bool,
         decision: &str,
+    ) -> RouteStateResult<ProbeBinding> {
+        self.bind_route_probe(store, provider, model, priced, decision, None)
+    }
+
+    pub(crate) fn bind_selected_route_probe(
+        &self,
+        store: &SqliteRouteStateStore,
+        route: striatum_core::RouteId<&str>,
+        priced: bool,
+        decision: &str,
+    ) -> RouteStateResult<ProbeBinding> {
+        self.bind_route_probe(
+            store,
+            route.capacity().provider(),
+            route.capacity().model(),
+            priced,
+            decision,
+            Some(route),
+        )
+    }
+
+    fn bind_route_probe(
+        &self,
+        store: &SqliteRouteStateStore,
+        provider: &str,
+        model: &str,
+        priced: bool,
+        decision: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> RouteStateResult<ProbeBinding> {
         let Outcome::Admit(admission) = self
             .probe(provider, model, priced, false, None, "probe-reservation")
@@ -1782,20 +1886,22 @@ impl ClassContext {
                     })
                 })
                 .filter(|origin| {
-                    self.origin_applies_with(
-                        &fences,
-                        origin,
-                        provider,
-                        &admission.account_id,
-                        &admission.credential_id,
-                        model,
-                    ) && !self.origin_recovered(origin, &admission.account_id)
+                    origin.applies_to_probe_route(route)
+                        && self.origin_applies_with(
+                            &fences,
+                            origin,
+                            provider,
+                            &admission.account_id,
+                            &admission.credential_id,
+                            model,
+                        )
+                        && !self.origin_recovered(origin, &admission.account_id)
                 })
                 .collect())
         };
         let owner = match &self.selection_probes {
             Some(hold) => {
-                if !self.probe_eligible(provider, model, &admission.credential_id)
+                if !self.probe_eligible_for_route(provider, model, &admission.credential_id, route)
                     && applies_now()?.is_empty()
                 {
                     return Ok(ProbeBinding::Bound(None));
@@ -1810,7 +1916,15 @@ impl ClassContext {
                 // decision here: a legacy send has no later admission or
                 // launch claim to take it, and would otherwise go ahead
                 // without claiming that due probe.
-                if self.probe_eligible(provider, model, &admission.credential_id) {
+                let needs_exact_probe = route.is_some()
+                    && self.rechecks.iter().any(|origin| {
+                        matches!(origin.kind.as_str(), "route" | "failure")
+                            && origin.applies_to_probe_route(route)
+                            && self.origin_due(origin, &admission.account_id, model)
+                    });
+                if !needs_exact_probe
+                    && self.probe_eligible(provider, model, &admission.credential_id)
+                {
                     return Ok(ProbeBinding::Bound(None));
                 }
                 let unseen = applies_now()?;
@@ -1824,7 +1938,7 @@ impl ClassContext {
                         retry_at: lost_probe_retry_at(&waiting, None, self.now_ms),
                     });
                 }
-                if unseen.is_empty() {
+                if unseen.is_empty() && !needs_exact_probe {
                     return Ok(ProbeBinding::Bound(None));
                 }
                 // With no reservation owner, the decision claims directly.
@@ -1838,6 +1952,7 @@ impl ClassContext {
         let owned_model = model.to_owned();
         let decision = decision.to_owned();
         let claimed_admission = admission.clone();
+        let route = route.map(|route| route.to_owned_id());
         let release_at = self.now_ms;
         let (claimed, has_origins, retry_at) = crate::account_writer::repair(store, move |tx| {
             // What the selection read as released is released first.
@@ -1848,20 +1963,22 @@ impl ClassContext {
             // The command's own fences, not the context's: a block
             // recorded after the context was read is claimed too.
             let fences = load_fences(&*tx, provider)?;
-            let mut origins: Vec<_> = tx
-                .fence_rechecks()?
-                .into_iter()
-                .filter(|origin| {
-                    context.origin_applies_with(
-                        &fences,
-                        origin,
-                        &provider,
-                        &admission.account_id,
-                        &admission.credential_id,
-                        &model,
-                    ) && !context.origin_recovered(origin, &admission.account_id)
-                })
-                .collect();
+            let mut origins: Vec<_> =
+                tx.fence_rechecks()?
+                    .into_iter()
+                    .filter(|origin| {
+                        origin.applies_to_probe_route(
+                            route.as_ref().map(striatum_core::RouteId::as_view),
+                        ) && context.origin_applies_with(
+                            &fences,
+                            origin,
+                            &provider,
+                            &admission.account_id,
+                            &admission.credential_id,
+                            &model,
+                        ) && !context.origin_recovered(origin, &admission.account_id)
+                    })
+                    .collect();
             // The block rows these origins were chosen from (and the rows
             // that ruled others out) are checked against SQL before the
             // claim, because the claim names only the chosen origins.
@@ -2115,7 +2232,7 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
     ) -> AccountView {
         let account_id = self.account_id(row).to_owned();
-        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
         let model_pools = self.config.quota_model_pools();
         let index = self.reading_index();
         let reading = self
@@ -2191,6 +2308,7 @@ impl ClassContext {
             credentials: vec![CredentialRecord {
                 credential_id: row.id.clone(),
                 default_record: is_default_record(&row.id),
+                shared_copy: row.shared_copy == Some(true),
                 needs_reauth: false,
             }],
             model_reach,
@@ -2290,11 +2408,7 @@ impl ClassContext {
                 || self
                     .probe_reserved_until(&fact.provider_id, &row.id)
                     .is_none())
-            && self.tier_accounts.as_ref().is_none_or(|accounts| {
-                accounts
-                    .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                    .is_some_and(|ids| ids.contains(&row.id))
-            })
+            && self.service_tier_allows(fact.route_id().capacity(), &row.id)
             && !self
                 .block_index()
                 .eligibility
@@ -2366,13 +2480,24 @@ impl ClassContext {
     }
 
     pub(super) fn probe_eligible(&self, provider: &str, model: &str, credential: &str) -> bool {
+        self.probe_eligible_for_route(provider, model, credential, None)
+    }
+
+    fn probe_eligible_for_route(
+        &self,
+        provider: &str,
+        model: &str,
+        credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
+    ) -> bool {
         let account =
             crate::credential_fences::credential_account_id(&self.account_ids, credential)
                 .unwrap_or_else(|| credential.into());
         self.indexed_origins(provider, &account, credential, model)
             .any(|origin| {
                 striatum_core::blocks::probe_eligible(
-                    self.origin_applies(origin, provider, &account, credential, model),
+                    origin.applies_to_probe_route(route)
+                        && self.origin_applies(origin, provider, &account, credential, model),
                     || self.indexed_origin_due(origin, &account, model),
                 )
             })
@@ -2732,7 +2857,7 @@ impl ClassContext {
             return None;
         }
         let specs = &self.config.compiled_routing_policy().subscription;
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = fact.route_id().capacity().legacy_capacity_key();
         let borrowed = self.catalog.targets.contains_key(&fact.provider_id);
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
             crate::plan_coverage::row_plan_covered(specs, &key, row, borrowed)
@@ -3129,9 +3254,30 @@ impl ClassContext {
         model: &str,
         priced: bool,
     ) -> Vec<String> {
+        self.select_accounts_by_kept_share(provider, model, priced, false)
+            .into_iter()
+            .map(|(account, _)| account)
+            .collect()
+    }
+
+    /// Concurrency also needs to know which otherwise eligible accounts a new
+    /// automatic choice would leave for chats. A general listing still includes
+    /// these accounts because a chat or an operator pin can use them.
+    pub(crate) fn select_accounts_by_kept_share(
+        &self,
+        provider: &str,
+        model: &str,
+        priced: bool,
+        check_keep_free: bool,
+    ) -> Vec<(String, bool)> {
         #[cfg(test)]
         SELECT_ELIGIBILITY_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.allocator_eligible_accounts(provider, model, priced, |account| {
+        let kept = if check_keep_free && !priced {
+            self.config.pricing().keep_free_percent(provider)
+        } else {
+            0.0
+        };
+        self.allocator_eligible_accounts(provider, model, priced, kept, |account| {
             Some(account.account_id.clone())
         })
     }
@@ -3141,8 +3287,9 @@ impl ClassContext {
         provider: &str,
         model: &str,
         priced: bool,
+        kept: f64,
         consider: impl Fn(&AccountView) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> Vec<(T, bool)> {
         let Some(roster) = self.roster_for(provider, model, priced).roster else {
             return Vec::new();
         };
@@ -3156,25 +3303,40 @@ impl ClassContext {
                 let result = consider(account)?;
                 let mut only = roster.clone();
                 only.accounts = vec![account.clone()];
-                let decision = striatum_core::accounts::decide_with_context(
-                    &request,
-                    &AllocatorState {
-                        roster: Some(only),
-                        affinity: None,
-                        fences: self.probe_fences(
-                            provider,
-                            model,
-                            self.fences.get(provider).cloned().unwrap_or_default(),
-                        ),
-                        principal_exclusions: Vec::new(),
-                        admissions: Vec::new(),
-                        operator_override: None,
-                        policy: self.config.allocator_policy_ref(provider).clone(),
-                    },
-                    self.now_ms,
-                    &inputs,
-                );
-                matches!(decision.outcome, Outcome::Admit(_)).then_some(result)
+                let state = AllocatorState {
+                    roster: Some(only),
+                    affinity: None,
+                    fences: self.probe_fences(
+                        provider,
+                        model,
+                        self.fences.get(provider).cloned().unwrap_or_default(),
+                    ),
+                    principal_exclusions: Vec::new(),
+                    admissions: Vec::new(),
+                    operator_override: None,
+                    policy: self.config.allocator_policy_ref(provider).clone(),
+                };
+                let kept_share = if kept > 0.0 {
+                    striatum_core::accounts::decide::probe_cold_account_kept_share(
+                        &request,
+                        &state,
+                        self.now_ms,
+                        &inputs,
+                        kept,
+                    )?
+                } else {
+                    let decision = striatum_core::accounts::decide_with_context(
+                        &request,
+                        &state,
+                        self.now_ms,
+                        &inputs,
+                    );
+                    if !matches!(decision.outcome, Outcome::Admit(_)) {
+                        return None;
+                    }
+                    false
+                };
+                Some((result, kept_share))
             })
             .collect()
     }
@@ -3185,7 +3347,7 @@ impl ClassContext {
         model: &str,
     ) -> BTreeSet<Option<String>> {
         self.shared_tiers(provider, model, || {
-            self.allocator_eligible_accounts(provider, model, false, |account| {
+            self.allocator_eligible_accounts(provider, model, false, 0.0, |account| {
                 account.quota.is_none().then(|| {
                     account
                         .credentials
@@ -3201,7 +3363,7 @@ impl ClassContext {
                 })
             })
             .into_iter()
-            .flatten()
+            .flat_map(|(tiers, _)| tiers)
             .collect()
         })
     }
@@ -3433,11 +3595,11 @@ impl ClassContext {
         defer_pool_pin: bool,
     ) {
         for fact in facts {
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = *route.capacity();
             if !priced {
                 if let Some(pool) = snapshot
-                    .by_capacity
-                    .get_mut(&capacity)
+                    .capacity_state_mut(capacity)
                     .and_then(|state| state.subscription_pool.as_mut())
                     .filter(|pool| {
                         pool.free_before_reset
@@ -3463,7 +3625,7 @@ impl ClassContext {
             if let Some(mark) = mark {
                 snapshot
                     .by_capacity
-                    .entry(capacity)
+                    .entry(capacity.to_owned_id())
                     .or_default()
                     .credential_refusal = Some(mark);
             }
@@ -3484,25 +3646,29 @@ impl ClassContext {
         facts: impl IntoIterator<Item = &'a striatum_core::ModelFact>,
         priced: bool,
         defer_pool_pin: bool,
-    ) -> std::collections::HashSet<String> {
+    ) -> std::collections::HashSet<striatum_core::CapacityId> {
         let mut pausing = std::collections::HashSet::new();
         for fact in facts {
             if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
                 continue;
             }
-            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let route = fact.route_id();
+            let capacity = route.capacity();
             let block = self.blocked_account(&fact.provider_id, &fact.model_id, priced);
             if block
                 .as_ref()
                 .is_some_and(|block| self.pauses_briefly(fact, block, priced))
             {
-                pausing.insert(capacity.clone());
+                pausing.insert(capacity.to_owned_id());
             }
             if let Some(reset) = block
                 .and_then(|block| block.reset_at_ms)
                 .or_else(|| self.route_fence_reset(&fact.provider_id, &fact.model_id, priced))
             {
-                let state = snapshot.by_capacity.entry(capacity).or_default();
+                let state = snapshot
+                    .by_capacity
+                    .entry(capacity.to_owned_id())
+                    .or_default();
                 state.quota_exhausted_until =
                     Some(state.quota_exhausted_until.unwrap_or(0.0).max(reset as f64));
                 state.quota_pressure = Some(1.0);
@@ -3739,7 +3905,8 @@ impl ClassContext {
                 return Ok(Err(LaunchRefusal::Refused {
                     code: "no_eligible_account".into(),
                     message: format!(
-                        "{provider}/{model}: a probe requires a credential-pinning runner"
+                        "{}: a probe requires a credential-pinning runner",
+                        make_capacity_key(provider, model)
                     ),
                 }));
             }
@@ -3869,7 +4036,7 @@ impl ClassContext {
                         quota_reading_from_entry(
                             entry,
                             account,
-                            Some(&format!("{provider}/{model}")),
+                            Some(&make_capacity_key(provider, model)),
                             self.config.quota_model_pools_ref(),
                         )
                     });

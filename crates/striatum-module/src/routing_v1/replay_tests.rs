@@ -15,10 +15,20 @@ use super::dispatch_tests::configured;
 
 #[path = "replay_tests/builtin_grades_delta_tests.rs"]
 mod builtin_grades_delta;
+#[path = "replay_tests/delayed_route_identity_tests.rs"]
+mod delayed_route_identity;
 #[path = "replay_tests/effort_delta_tests.rs"]
 mod effort_delta;
 #[path = "replay_tests/fusiform_media_wave_tests.rs"]
 mod fusiform_media_wave;
+#[path = "replay_tests/legacy_decode_tests.rs"]
+mod legacy_decode;
+#[path = "replay_tests/raw_decision_tests.rs"]
+mod raw_decision;
+#[path = "replay_tests/selection_identity_tests.rs"]
+mod selection_identity;
+#[path = "replay_tests/unresolved_outcome_tests.rs"]
+mod unresolved_outcome;
 pub(super) use effort_delta::cleared_catalog_fingerprint;
 
 const NOW: i64 = 1_800_000_000_000;
@@ -1006,6 +1016,12 @@ async fn broca_foreign_candidates_are_unservable_with_credential_ids() {
     let (ty, reply) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, subc_protocol::FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "account_unservable", "{reply}");
+    let reply = crate::causes::common::tests::paired(
+        "replay-disjoint",
+        reply,
+        json!([{"code":"account_lists_differ","group":"settings"}]),
+        false,
+    );
     assert_eq!(
         reply["detail"],
         json!({"reason":"candidates_disjoint",
@@ -1219,6 +1235,37 @@ fn replay_budget_limits() {
     );
 }
 
+// Keep the original reply and state comparisons intact. An explicitly named
+// model and a fallback can be refused for different reasons in the same case.
+fn availability_causes(scenario: &str, kind: &str) -> Option<Value> {
+    let provider = json!({"id":"example-subscription"});
+    let pause = |provider| {
+        json!([{"code":"model_paused","group":"wait",
+        "values":{"delay":600_000,"provider":provider}}])
+    };
+    let quota = |when: Option<i64>| {
+        let mut values = json!({"provider":provider});
+        if let Some(when) = when {
+            values["when"] = json!(when);
+        }
+        json!([{"code":"quota_exhausted","group":"limit","values":values}])
+    };
+    Some(match (scenario, kind) {
+        ("unsupported-runner", _) => json!([{"code":"runner_unavailable","group":"settings"}]),
+        ("all-routes-timed-unavailable", "fallback") => pause(json!({"id":"example-provider"})),
+        ("all-routes-untimed-unavailable", "fallback") => {
+            json!([{"code":"no_suitable_model","group":"other"}])
+        }
+        (_, "fallback") => return None,
+        ("route-cooldown" | "all-routes-timed-unavailable", _) => pause(provider),
+        ("quota-wall" | "provider-wall" | "credential-fence" | "unknown-reset", _) => quota(None),
+        ("no-eligible-account", "probe") => quota(Some(NOW + 600_000)),
+        ("all-accounts-held", "probe") => quota(Some(NOW + 5_000)),
+        ("unsupported-pin", _) => json!([{"code":"model_missing","group":"not_found"}]),
+        _ => return None,
+    })
+}
+
 #[tokio::test]
 async fn replay_availability_cases() {
     let mut cases = Vec::new();
@@ -1340,6 +1387,12 @@ async fn replay_availability_cases() {
                     json!([{"key":key, "running":1, "limit":1, "queued":1}]);
             }
             let (ty, reply) = route.call("route.select", &request).await;
+            let reply = if let Some(expected) = availability_causes(scenario, kind) {
+                crate::causes::common::tests::paired(scenario, reply, expected, false)
+            } else {
+                assert!(reply["detail"].get("causes").is_none(), "{scenario} {kind}");
+                reply
+            };
             let after_select = persistent_effects(&harness);
             let settled = if kind == "probe" {
                 if let Some(id) = reply["result"]["decision_id"].as_str() {

@@ -5,7 +5,9 @@
 use super::*;
 use crate::block_storage::keyed_updates;
 use crate::catalog::row_to_fact;
+use crate::route_identity::RouteIdentity;
 use striatum_core::blocks::{HealthList, Kind, LifetimeClass};
+use striatum_core::{CapacityId, RouteId};
 
 pub struct ClearedRouteCooldowns {
     pub route_key: String,
@@ -71,13 +73,68 @@ struct ExistingState {
 }
 
 struct InheritedRouteState {
-    route_key: String,
-    model_id: String,
+    identity: RouteIdentity,
     wall_observed_at: Option<i64>,
     last_error: Option<String>,
     last_error_at: Option<i64>,
     wall_class: Option<String>,
     wall_unscoped: bool,
+}
+
+fn direct_route_identity(
+    conn: &Connection,
+    route: &str,
+    capacity: &str,
+) -> rusqlite::Result<RouteIdentity> {
+    if capacity.is_empty() {
+        RouteIdentity::for_text(conn, route)
+    } else {
+        Ok(RouteIdentity::from_pair(route, capacity).to_owned_identity())
+    }
+}
+
+fn clear_route_candidates(
+    conn: &Connection,
+    key: &str,
+    has_retirements: bool,
+) -> rusqlite::Result<std::collections::BTreeSet<RouteId>> {
+    let mut statement = conn.prepare_cached("SELECT provider_id,model_id,variant FROM model_facts WHERE route_key=?1 OR capacity_key=?1
+        UNION SELECT provider_id,model_id,variant FROM model_route_state WHERE spelling_only=0 AND (route_key=?1 OR capacity_key=?1)
+        UNION SELECT provider,model,NULL FROM routing_v1_decision WHERE provider||'/'||model=?1
+        UNION SELECT provider,model,NULL FROM account_admission WHERE provider||'/'||model=?1")?;
+    let mut candidates = statement
+        .query_map([key], |row| {
+            Ok(RouteId::from_parts(row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    if has_retirements {
+        let mut retired = conn.prepare_cached(
+            "SELECT provider,model FROM model_retired_block WHERE provider||'/'||model=?1",
+        )?;
+        for id in retired.query_map([key], |row| {
+            Ok(RouteId::from_parts(row.get(0)?, row.get(1)?, None))
+        })? {
+            candidates.insert(id?);
+        }
+    }
+    // The ledger route and capacity together, not the effort the runner used,
+    // can name an exact displaced variant when no catalog fact remains.
+    let mut decisions = conn.prepare_cached("SELECT DISTINCT selected_provider_id,selected_model_id FROM model_route_decisions
+        WHERE selected_route_key=?1 AND selected_provider_id IS NOT NULL AND selected_model_id IS NOT NULL")?;
+    for parts in decisions.query_map([key], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (provider, model) = parts?;
+        if let Some(identity) = RouteIdentity::with_capacity(
+            key,
+            CapacityId::from_parts(provider.as_str(), model.as_str()),
+        ) {
+            if let Some(route) = identity.typed() {
+                candidates.insert(route.to_owned_id());
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 /// Whether a stored wall was written from a permanent refusal of one named
@@ -96,67 +153,6 @@ pub(crate) fn max_defined(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (Some(x), None) => Some(x),
         (None, b) => b,
     }
-}
-
-/// Split `provider/model[/variant]` into its parts. A key with three or more
-/// segments is ambiguous: `p/a/b` is model `a/b` with no variant or model `a`
-/// with variant `b`. This reads it as the latter, so it is only the fallback
-/// for a route the catalog does not hold; see `route_identity`.
-fn split_route_key(route_key: &str) -> (String, String, Option<String>) {
-    let parts: Vec<&str> = route_key.split('/').collect();
-    if parts.len() >= 3 {
-        (
-            parts[0].to_string(),
-            parts[1].to_string(),
-            Some(parts[2..].join("/")),
-        )
-    } else {
-        (
-            parts.first().copied().unwrap_or("").to_string(),
-            parts.get(1).copied().unwrap_or("").to_string(),
-            None,
-        )
-    }
-}
-
-/// The provider, model and variant behind `route_key`. A catalog route's stored
-/// fact is authoritative, since its model id may itself contain `/`. Without a
-/// fact, a caller that knows the provider and model (a decision records both)
-/// passes them as `known_model`, and the variant is whatever the key adds after
-/// them. With no catalog fact, and no `known_model` that the key starts with,
-/// the key falls back to `split_route_key`.
-fn route_identity(
-    connection: &Connection,
-    route_key: &str,
-    known_model: Option<(&str, &str)>,
-) -> rusqlite::Result<(String, String, Option<String>)> {
-    if let Some(identity) = connection
-        .query_row(
-            "SELECT provider_id, model_id, variant FROM model_facts WHERE route_key = ?1",
-            [route_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-    {
-        return Ok(identity);
-    }
-    if let Some((provider_id, model_id)) = known_model {
-        let capacity_key = striatum_core::make_capacity_key(provider_id, model_id);
-        if route_key == capacity_key {
-            return Ok((provider_id.to_owned(), model_id.to_owned(), None));
-        }
-        if let Some(variant) = route_key
-            .strip_prefix(capacity_key.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            return Ok((
-                provider_id.to_owned(),
-                model_id.to_owned(),
-                Some(variant.to_owned()),
-            ));
-        }
-    }
-    Ok(split_route_key(route_key))
 }
 
 impl SqliteRouteStateStore {
@@ -717,38 +713,45 @@ impl crate::AccountTx<'_> {
         self.command_sql(|conn: &Connection| {
             let tx = conn;
             let has_retirements = crate::block_state::model_retirement::table_exists(tx, "model_retired_block")?;
-            let retired_identity = |key: &str| -> rusqlite::Result<Option<(String, String, Option<String>)>> {
-                if !has_retirements { return Ok(None); }
-                tx.query_row("SELECT provider,model,NULL FROM model_retired_block WHERE provider||'/'||model=?1", [key],
-                    |row| Ok((row.get(0)?,row.get(1)?,None))).optional()
-            };
-            let known = |key: &str| -> rusqlite::Result<bool> {
-                let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM model_facts WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM model_route_state WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM routing_v1_decision WHERE provider||'/'||model=?1 OR provider||'/'||model||'/'||variant=?1 UNION ALL SELECT 1 FROM account_admission WHERE provider||'/'||model=?1)", [key], |row| row.get(0))?;
-                Ok(known || retired_identity(key)?.is_some())
-            };
+            let state=self.current_blocks().map_err(storage_fault::carried)?;
             let requested = requested.trim();
-            let route_key = if known(requested)? {
+            let mut candidates = clear_route_candidates(tx, requested, has_retirements)?;
+            let exact = state.has_spelling_route(requested);
+            let route_key = if !candidates.is_empty() || exact {
                 requested.to_owned()
             } else if let Some((base, variant)) = requested.rsplit_once(':') {
-                let key = format!("{base}/{variant}");
-                if !known(&key)? { return Ok(None); }
+                let Some(capacity) = CapacityId::from_legacy_key(base) else { return Ok(None); };
+                let target = RouteId::with_capacity(capacity, Some(variant));
+                let key = target.legacy_route_key();
+                candidates = clear_route_candidates(tx, &key, has_retirements)?;
+                // A model name may contain a slash. Match the parsed model
+                // and variant, not another route with the same spelling.
+                candidates.retain(|id| id.as_view() == target);
+                if candidates.is_empty() { return Ok(None); }
                 key
             } else { return Ok(None); };
-            let identity: Option<(String, String, Option<String>)> = tx.query_row(
-                "SELECT provider_id,model_id,variant FROM model_facts WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT provider_id,model_id,variant FROM model_route_state WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT provider,model,variant FROM routing_v1_decision WHERE provider||'/'||model=?1 OR provider||'/'||model||'/'||variant=?1 UNION ALL SELECT provider,model,NULL FROM account_admission WHERE provider||'/'||model=?1 LIMIT 1",
-                [&route_key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
-            ).optional()?;
-            let identity = match identity { Some(identity) => Some(identity), None => retired_identity(&route_key)? };
-            let Some((provider, model, _variant)) = identity else { return Ok(None); };
-            let capacity = striatum_core::make_capacity_key(&provider, &model);
-            let base = route_key == capacity;
-            let state=self.current_blocks().map_err(storage_fault::carried)?;
-            let routes=state.route_cooldowns_for_clear(&route_key,base,&capacity);
-            let account_fences=state.route_fences_for_clear(&provider,&model);
+
+            let identity = candidates.first();
+            let base = identity.is_some_and(|id| id.capacity().legacy_capacity_key() == route_key);
+            if identity.is_some_and(|id| candidates.iter().any(|other| {
+                id != other && (!base || id.capacity() != other.capacity())
+            })) {
+                return Err(storage_fault::carried(refused(&format!("route name {requested:?} is ambiguous"))));
+            }
+            let routes=state.route_cooldowns_for_clear(identity.map(RouteId::as_view),base,exact.then_some(requested));
             let at=now_ms();
-            let keys=serde_json::to_string(&routes.iter().map(|(key,_)|key).collect::<Vec<_>>()).map_err(|error|rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            tx.execute(OPERATOR_CLEAR_ROUTE_BLOCKS,params![keys,at])?;
-            tx.execute("UPDATE model_route_state SET updated_at=?4 WHERE route_key=?1 OR (?2 AND capacity_key=?3)",params![route_key,base,capacity,at])?;
+            let keys=serde_json::to_string(&routes.iter().map(|(identity,_)|identity.key()).collect::<Vec<_>>()).map_err(|error|rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let spelling_key = exact.then(|| RouteIdentity::Spelling(requested).key());
+            tx.execute(OPERATOR_CLEAR_ROUTE_BLOCKS,params![keys,at,spelling_key])?;
+            for (id, _) in &routes {
+                tx.execute("UPDATE model_route_state SET updated_at=?2 WHERE identity_key=?1",params![id.key(),at])?;
+            }
+            let routes = routes.into_iter().map(|(id, row)| (id.route_key(), row)).collect();
+            let Some(capacity) = identity.map(RouteId::capacity) else {
+                return Ok(Some(ClearedRouteCooldowns {route_key, routes, account_fences: Vec::new()}));
+            };
+            let (provider, model) = (capacity.provider(), capacity.model());
+            let account_fences=state.route_fences_for_clear(provider,model);
             tx.execute(OPERATOR_CLEAR_PROVIDER_MODEL,params![provider,model])?;
             tx.execute(&keyed_updates::operator_account_routes_sql(),params![provider,model,at])?;
             if has_retirements {
@@ -1034,22 +1037,16 @@ impl crate::AccountTx<'_> {
         let provider_key = derive_provider_key(provider_key)
             .ok_or_else(|| refused("provider cooldown write has no canonical provider key"))?
             .to_owned();
-        let route_provider = derive_provider_key(route_key)
-            .ok_or_else(|| refused("provider cooldown route has no canonical provider key"))?
-            .to_owned();
-        if route_provider != provider_key
-            || derive_provider_key(capacity_key) != Some(provider_key.as_str())
-        {
-            return Err(refused(
-                "provider cooldown route/provider keys do not match",
-            ));
-        }
         self.command_sql(|c: &Connection| {
                 // The store connection mutex serializes this transaction with
                 // upsert_fact and every other route-state writer. The provider
                 // row, inheritance row, and existing-route fanout therefore
                 // commit together or roll back together.
                 let tx = c;
+                if derive_provider_key(route_key) != Some(provider_key.as_str())
+                    || derive_provider_key(capacity_key) != Some(provider_key.as_str()) {
+                    return self.update_route_state_for_identity(tx, route_key, capacity_key, &RouteIdentity::Spelling(route_key.to_owned()), update, observed_at);
+                }
                 let new_wall=update.cooldown_until.is_some() || update.quota_exhausted_until.is_some();
                 // Read only to decide this writer's own write of the row (see `route_write_read`).
                 let prior_at:Option<i64>=tx.query_row(ROUTE_READ_PROVIDER_PRIOR_OBSERVED,[&provider_key],|row|row.get(0)).optional()?.flatten();
@@ -1058,7 +1055,7 @@ impl crate::AccountTx<'_> {
                 // model refusal keeps its own deadline and evidence generation.
                 // Read only to decide this writer's own write of the row (see `route_write_read`).
                 let mut inherited=tx.prepare(ROUTE_READ_PROVIDER_INHERITED_ROUTES)?
-                    .query_map([&provider_key],|row|Ok(InheritedRouteState {route_key:row.get(0)?,model_id:row.get(1)?,wall_observed_at:row.get(2)?,last_error:row.get(3)?,last_error_at:row.get(4)?,wall_class:row.get(5)?,wall_unscoped:row.get(6)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    .query_map([&provider_key],|row|Ok(InheritedRouteState {identity:RouteIdentity::decode(&row.get::<_,String>(0)?)?,wall_observed_at:row.get(2)?,last_error:row.get(3)?,last_error_at:row.get(4)?,wall_class:row.get(5)?,wall_unscoped:row.get(6)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let existing = tx
                     .query_row(
                         // Read only to decide this writer's own write of the row (see `route_write_read`).
@@ -1114,24 +1111,35 @@ impl crate::AccountTx<'_> {
                     params![provider_key,quota_pressure,last_error,last_error_at,updated_at],
                 )?;
 
-                // A direct cooldown signal can name a route that is not in the
-                // catalog yet. Materialize it from the just-merged provider row
-                // before the fanout, so it cannot miss this write.
-                let (_, model_id, variant) = route_identity(&tx, route_key, None)?;
-                let inserted=tx.execute(
-                    "INSERT OR IGNORE INTO model_route_state (
-                       route_key,capacity_key,provider_id,model_id,variant,quota_pressure,
-                       latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,0,0,?7,?8,?9,?10)",
-                    params![route_key,capacity_key,route_provider,model_id,variant,quota_pressure,last_error,last_error_at,updated_at,prior_at],
-                )?;
-
-                if inserted>0 {inherited.push(InheritedRouteState {route_key:route_key.into(),model_id,wall_observed_at:prior_at,
-                    last_error:last_error.clone(),last_error_at,wall_class:wall_class.map(|class|class.as_str().to_owned()),wall_unscoped:existing.wall_unscoped});}
+                // A provider-wide report can name the provider correctly without
+                // identifying one model. Only create a new route if both keys
+                // also agree on its capacity. Existing routes inherit either way.
+                let identity = RouteIdentity::from_pair(route_key, capacity_key);
+                if let Some(route) = identity.typed().filter(|route| route.capacity().provider() == provider_key) {
+                    let inserted = tx.execute(
+                        "INSERT OR IGNORE INTO model_route_state (
+                           route_key,capacity_key,provider_id,model_id,variant,quota_pressure,
+                           latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,0,0,?7,?8,?9,?10)",
+                        params![route_key,capacity_key,provider_key,route.capacity().model(),route.variant(),quota_pressure,last_error,last_error_at,updated_at,prior_at],
+                    )?;
+                    if inserted > 0 {
+                        inherited.push(InheritedRouteState {
+                            identity: identity.to_owned_identity(),
+                            wall_observed_at: prior_at,
+                            last_error: last_error.clone(),
+                            last_error_at,
+                            wall_class: wall_class.map(|class| class.as_str().to_owned()),
+                            wall_unscoped: existing.wall_unscoped,
+                        });
+                    }
+                }
                 let unscoped=if new_wall {update.unscoped_wall} else {existing.wall_unscoped};
                 let wall_observed=if new_wall {Some(updated_at)} else {prior_at};
                 let source_at=wall_observed.or(last_error_at).unwrap_or(updated_at);
                 for inherited in &inherited {
+                    let key = inherited.identity.key();
+                    let model = inherited.identity.typed().map(|route| route.capacity().model().to_owned());
                     let wall_observed=if new_wall {Some(updated_at)} else {inherited.wall_observed_at};
                     let error=last_error.as_deref().or(inherited.last_error.as_deref());
                     let error_at=if last_error.is_some() {Some(updated_at)} else {inherited.last_error_at};
@@ -1142,9 +1150,9 @@ impl crate::AccountTx<'_> {
                     };
                     let unscoped=if new_wall {update.unscoped_wall} else {inherited.wall_unscoped};
                     if fence_rechecks::quarantined_row(unscoped,error,class) {
-                        tx.execute("DELETE FROM block WHERE kind='route' AND is_origin=1 AND origin_key=json_array(?1)",[&inherited.route_key])?;
+                        tx.execute("DELETE FROM block WHERE kind='route' AND is_origin=1 AND origin_key=?1",[&key])?;
                     } else if let Some(row)=block_storage::wall_source_with_retry(tx,block_storage::WallSource {
-                        kind:"route",key:&inherited.route_key,provider:&provider_key,model:Some(&inherited.model_id),cooldown:cooldown_until,exhausted:quota_exhausted_until,
+                        kind:"route",key:&key,provider:&provider_key,model:model.as_deref(),cooldown:cooldown_until,exhausted:quota_exhausted_until,
                         wall_observed,observed_at:wall_observed.or(error_at).unwrap_or(updated_at),error,class,unscoped,
                     },update.provider_retry,new_wall)? {block_storage::write_source(tx,&row)?;}
                 }
@@ -1152,7 +1160,7 @@ impl crate::AccountTx<'_> {
                     kind:"provider",key:&provider_key,provider:&provider_key,model:None,cooldown:cooldown_until,exhausted:quota_exhausted_until,
                     wall_observed,observed_at:source_at,error:last_error.as_deref(),class:wall_class.map(RouteWallClass::as_str),unscoped,
                 },update.provider_retry,new_wall)? {block_storage::write_source(tx,&row)?;}
-                let inherited=serde_json::to_string(&inherited.iter().map(|row|&row.route_key).collect::<Vec<_>>()).map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let inherited=serde_json::to_string(&inherited.iter().map(|row|row.identity.key()).collect::<Vec<_>>()).map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
                 // A repeated refusal replaces the previous provider deadlines
                 // inherited by these routes, even migrated deadlines over an hour.
                 tx.execute(
@@ -1210,141 +1218,215 @@ impl crate::AccountTx<'_> {
         {
             return Ok(());
         }
-        let provider_key = derive_provider_key(route_key)
-            .ok_or_else(|| refused("route state update has no canonical provider key"))?
-            .to_owned();
         self.command_sql(|c: &Connection| {
-                // Read-modify-write under one transaction so counter increments,
-                // provider inheritance, and field merges see one consistent row.
-                // Acquire the writer before reading: in WAL mode, upgrading a
-                // deferred read transaction can fail with BUSY without waiting
-                // for another writer, even with a busy timeout configured.
-                let tx = c;
-                let (provider_id, model_id, variant) = route_identity(&tx, route_key, None)?;
-                let new_wall=update.cooldown_until.is_some() || update.quota_exhausted_until.is_some();
+            let identity = direct_route_identity(c, route_key, capacity_key)?;
+            self.update_route_state_for_identity(
+                c,
+                route_key,
+                capacity_key,
+                &identity,
+                update,
+                observed_at,
+            )
+        })
+        .map_err(err)
+    }
+
+    fn update_route_state_for_identity(
+        &self,
+        tx: &Connection,
+        route_key: &str,
+        supplied_capacity: &str,
+        identity: &RouteIdentity,
+        update: &RouteStateUpdate,
+        observed_at: i64,
+    ) -> rusqlite::Result<()> {
+        let key = identity.key();
+        let typed = identity.typed();
+        let spelling_only = typed.is_none();
+        let provider_id = identity.provider().unwrap_or("");
+        let model_id = typed
+            .as_ref()
+            .map(|route| route.capacity().model())
+            .unwrap_or("");
+        let capacity_key = typed
+            .as_ref()
+            .map(|route| route.capacity().legacy_capacity_key())
+            .unwrap_or_else(|| supplied_capacity.to_owned());
+        let variant = typed.as_ref().and_then(RouteId::variant);
+        let new_wall = update.cooldown_until.is_some() || update.quota_exhausted_until.is_some();
+        // Read only to decide this writer's own write of the row (see `route_write_read`).
+        let prior_at: Option<i64> = tx
+            .query_row(ROUTE_READ_ROUTE_PRIOR_OBSERVED, [&key], |row| row.get(0))
+            .optional()?
+            .flatten();
+        if new_wall && prior_at.is_some_and(|at| at > observed_at) {
+            return Ok(());
+        }
+        let existing = tx
+            .query_row(
                 // Read only to decide this writer's own write of the row (see `route_write_read`).
-                let prior_at:Option<i64>=tx.query_row(ROUTE_READ_ROUTE_PRIOR_OBSERVED,[route_key],|row|row.get(0)).optional()?.flatten();
-                if new_wall && prior_at.is_some_and(|at|at>observed_at) {return Ok(());}
-                let existing = tx
-                    .query_row(
-                        // Read only to decide this writer's own write of the row (see `route_write_read`).
-                        ROUTE_READ_ROUTE_EXISTING,
-                        [route_key],
-                        |r| {
-                            Ok(ExistingState {
-                                cooldown_until: r.get(0)?,
-                                quota_exhausted_until: r.get(1)?,
-                                wall_class: row_wall_class(r, 9)?,
-                                wall_unscoped:r.get(10)?,
-                                quota_pressure: r.get(2)?,
-                                latency_ema_ms: r.get(3)?,
-                                success_ema: r.get(4)?,
-                                failure_count: r.get(5)?,
-                                quota_error_count: r.get(6)?,
-                                last_error: r.get(7)?,
-                                last_error_at: r.get(8)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                let new_route=existing.is_none();
-                let mut ex = existing.unwrap_or_default();
-                // The route's own wall from one credential's refusal keeps its
-                // evidence (last_error) but lends no horizon to this write.
-                if credential_refusal_wall(ex.last_error.as_deref()) {
-                    ex.cooldown_until = None;
-                    ex.quota_exhausted_until = None;
-                    ex.wall_class = None;
-                }
-                let provider = tx
-                    .query_row(
-                        // Read only to decide this writer's own write of the row (see `route_write_read`).
-                        ROUTE_READ_ROUTE_PROVIDER_ROW,
-                        [&provider_key],
-                        |r| {
-                            Ok(ExistingProviderState {
-                                cooldown_until: r.get(0)?,
-                                quota_exhausted_until: r.get(1)?,
-                                quota_pressure: r.get(2)?,
-                                last_error: r.get(3)?,
-                                last_error_at: r.get(4)?,
-                                wall_class: row_wall_class(r, 5)?,
-                                wall_unscoped:r.get(6)?,wall_observed_at:r.get(7)?,
-                            })
-                        },
-                    )
-                    .optional()?
-                    .unwrap_or_default();
-                // A stored provider row from one credential's refusal is not
-                // inherited: that refusal never walled the provider.
-                let provider = if credential_refusal_wall(provider.last_error.as_deref()) {
-                    ExistingProviderState::default()
-                } else {
-                    provider
-                };
+                ROUTE_READ_ROUTE_EXISTING,
+                [&key],
+                |r| {
+                    Ok(ExistingState {
+                        cooldown_until: r.get(0)?,
+                        quota_exhausted_until: r.get(1)?,
+                        wall_class: row_wall_class(r, 9)?,
+                        wall_unscoped: r.get(10)?,
+                        quota_pressure: r.get(2)?,
+                        latency_ema_ms: r.get(3)?,
+                        success_ema: r.get(4)?,
+                        failure_count: r.get(5)?,
+                        quota_error_count: r.get(6)?,
+                        last_error: r.get(7)?,
+                        last_error_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        let new_route = existing.is_none();
+        let mut ex = existing.unwrap_or_default();
+        // The route's own wall from one credential's refusal keeps its
+        // evidence (last_error) but lends no horizon to this write.
+        if credential_refusal_wall(ex.last_error.as_deref()) {
+            ex.cooldown_until = None;
+            ex.quota_exhausted_until = None;
+            ex.wall_class = None;
+        }
+        let provider = if spelling_only {
+            ExistingProviderState::default()
+        } else {
+            tx.query_row(
+                // Read only to decide this writer's own write of the row (see `route_write_read`).
+                ROUTE_READ_ROUTE_PROVIDER_ROW,
+                [provider_id],
+                |r| {
+                    Ok(ExistingProviderState {
+                        cooldown_until: r.get(0)?,
+                        quota_exhausted_until: r.get(1)?,
+                        quota_pressure: r.get(2)?,
+                        last_error: r.get(3)?,
+                        last_error_at: r.get(4)?,
+                        wall_class: row_wall_class(r, 5)?,
+                        wall_unscoped: r.get(6)?,
+                        wall_observed_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default()
+        };
+        // A stored provider row from one credential's refusal is not
+        // inherited: that refusal never walled the provider.
+        let provider = if credential_refusal_wall(provider.last_error.as_deref()) {
+            ExistingProviderState::default()
+        } else {
+            provider
+        };
 
-                // A model refusal replaces its own horizon. The provider wall
-                // remains a separate origin, never a floor for this deadline.
-                let cooldown_until = if new_wall {update.cooldown_until} else if new_route {provider.cooldown_until} else {ex.cooldown_until};
-                let quota_exhausted_until = if new_wall {update.quota_exhausted_until} else if new_route {provider.quota_exhausted_until} else {ex.quota_exhausted_until};
-                let quota_pressure = update
-                    .quota_pressure
-                    .or(ex.quota_pressure)
-                    .or(provider.quota_pressure);
-                let wall_class = if new_wall && update.overwrite_wall_class {
-                    update.wall_class
-                } else {
-                    update
-                        .wall_class
-                        .or(ex.wall_class)
-                        .or(provider.wall_class)
-                };
-                let latency_ema_ms = update.latency_ema_ms.or(ex.latency_ema_ms);
-                let success_ema = update.success_ema.or(ex.success_ema);
-                let failure_count = ex.failure_count + if update.increment_failure { 1 } else { 0 };
-                let quota_error_count =
-                    ex.quota_error_count + if update.increment_quota_error { 1 } else { 0 };
-                let (last_error, last_error_at) = match &update.last_error {
-                    Some(error) => (Some(error.clone()), Some(observed_at)),
-                    None if (update.cooldown_until.is_some() || update.quota_exhausted_until.is_some())
-                        && striatum_core::account_wall::account_scoped_wall(ex.last_error.as_deref(), ex.wall_class) => {
-                        // A new unscoped wall must not inherit a legacy account
-                        // narrative, which would falsely quarantine the new wall.
-                        (Some("route wall (scope unknown)".into()), Some(observed_at))
-                    }
-                    None => (ex
-                        .last_error
-                        .clone()
-                        .or(provider.last_error.clone()), ex.last_error_at.or(provider.last_error_at)),
-                };
+        // A model refusal replaces its own horizon. The provider wall
+        // remains a separate origin, never a floor for this deadline.
+        let cooldown_until = if new_wall {
+            update.cooldown_until
+        } else if new_route {
+            provider.cooldown_until
+        } else {
+            ex.cooldown_until
+        };
+        let quota_exhausted_until = if new_wall {
+            update.quota_exhausted_until
+        } else if new_route {
+            provider.quota_exhausted_until
+        } else {
+            ex.quota_exhausted_until
+        };
+        let quota_pressure = update
+            .quota_pressure
+            .or(ex.quota_pressure)
+            .or(provider.quota_pressure);
+        let wall_class = if new_wall && update.overwrite_wall_class {
+            update.wall_class
+        } else {
+            update.wall_class.or(ex.wall_class).or(provider.wall_class)
+        };
+        let latency_ema_ms = update.latency_ema_ms.or(ex.latency_ema_ms);
+        let success_ema = update.success_ema.or(ex.success_ema);
+        let failure_count = ex.failure_count + if update.increment_failure { 1 } else { 0 };
+        let quota_error_count =
+            ex.quota_error_count + if update.increment_quota_error { 1 } else { 0 };
+        let (last_error, last_error_at) = match &update.last_error {
+            Some(error) => (Some(error.clone()), Some(observed_at)),
+            None if (update.cooldown_until.is_some() || update.quota_exhausted_until.is_some())
+                && striatum_core::account_wall::account_scoped_wall(
+                    ex.last_error.as_deref(),
+                    ex.wall_class,
+                ) =>
+            {
+                // A new unscoped wall must not inherit a legacy account
+                // narrative, which would falsely quarantine the new wall.
+                (Some("route wall (scope unknown)".into()), Some(observed_at))
+            }
+            None => (
+                ex.last_error.clone().or(provider.last_error.clone()),
+                ex.last_error_at.or(provider.last_error_at),
+            ),
+        };
 
-                tx.execute(
+        tx.execute(
                     "INSERT INTO model_route_state (
                        route_key,capacity_key,provider_id,model_id,variant,quota_pressure,
-                       latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-                     ON CONFLICT(route_key) DO UPDATE SET
-                       capacity_key=excluded.capacity_key,provider_id=excluded.provider_id,model_id=excluded.model_id,variant=excluded.variant,
+                        latency_ema_ms,success_ema,failure_count,quota_error_count,last_error,last_error_at,updated_at,wall_observed_at,spelling_only
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                     ON CONFLICT(identity_key) DO UPDATE SET
                        quota_pressure=excluded.quota_pressure,latency_ema_ms=excluded.latency_ema_ms,success_ema=excluded.success_ema,
                        failure_count=excluded.failure_count,quota_error_count=excluded.quota_error_count,
                        last_error=excluded.last_error,last_error_at=excluded.last_error_at,updated_at=excluded.updated_at",
                     params![route_key,capacity_key,provider_id,model_id,variant,quota_pressure,latency_ema_ms,success_ema,
-                        failure_count,quota_error_count,last_error,last_error_at,observed_at,if new_route {provider.wall_observed_at} else {prior_at}],
+                        failure_count,quota_error_count,last_error,last_error_at,observed_at,if new_route {provider.wall_observed_at} else {prior_at},spelling_only],
                 )?;
-                let wall_observed=if new_wall {Some(observed_at)} else if new_route {provider.wall_observed_at} else {prior_at};
-                let unscoped=if new_wall {update.unscoped_wall} else if new_route {provider.wall_unscoped} else {ex.wall_unscoped};
-                if let Some(row)=block_storage::wall_source_with_retry(tx,block_storage::WallSource {
-                    kind:"route",key:route_key,provider:&provider_id,model:Some(&model_id),cooldown:cooldown_until,exhausted:quota_exhausted_until,
-                    wall_observed,observed_at:wall_observed.or(last_error_at).unwrap_or(observed_at),error:last_error.as_deref(),
-                    class:wall_class.map(RouteWallClass::as_str),unscoped,
-                },update.provider_retry,new_wall)? {block_storage::write_source(tx,&row)?;}
-                if new_wall {
-                    tx.execute("UPDATE model_route_state SET wall_observed_at=?2 WHERE route_key=?1",params![route_key,observed_at])?;
-                    fence_rechecks::register_on(self,"route",&serde_json::json!([route_key]).to_string())?;
-                }
-                Ok(())
-            })
-            .map_err(err)
+        let wall_observed = if new_wall {
+            Some(observed_at)
+        } else if new_route {
+            provider.wall_observed_at
+        } else {
+            prior_at
+        };
+        let unscoped = if new_wall {
+            update.unscoped_wall
+        } else if new_route {
+            provider.wall_unscoped
+        } else {
+            ex.wall_unscoped
+        };
+        if let Some(row) = block_storage::wall_source_with_retry(
+            tx,
+            block_storage::WallSource {
+                kind: "route",
+                key: &key,
+                provider: provider_id,
+                model: (!spelling_only).then_some(model_id),
+                cooldown: cooldown_until,
+                exhausted: quota_exhausted_until,
+                wall_observed,
+                observed_at: wall_observed.or(last_error_at).unwrap_or(observed_at),
+                error: last_error.as_deref(),
+                class: wall_class.map(RouteWallClass::as_str),
+                unscoped,
+            },
+            update.provider_retry,
+            new_wall,
+        )? {
+            block_storage::write_source(tx, &row)?;
+        }
+        if new_wall {
+            tx.execute(
+                "UPDATE model_route_state SET wall_observed_at=?2 WHERE identity_key=?1",
+                params![key, observed_at],
+            )?;
+            fence_rechecks::register_on(self, "route", &key)?;
+        }
+        Ok(())
     }
 
     pub fn set_decision_outcome(
@@ -1438,12 +1520,22 @@ impl crate::AccountTx<'_> {
 
                     return Ok(());
                 };
-                let (provider_id, model_id, variant) = route_identity(
-                    &tx,
-                    &route_key,
-                    selected_provider_id.as_deref().zip(selected_model_id.as_deref()),
-                )?;
-                let capacity_key = format!("{provider_id}/{model_id}");
+                // The selected effort is what was sent to the runner, not the
+                // stored route variant. Only the admitted capacity can disambiguate
+                // the route spelling. A partial capacity is contradictory evidence.
+                let identity = RouteIdentity::for_decision(tx, &route_key, selected_provider_id.as_deref(), selected_model_id.as_deref())?;
+                let typed = identity.typed();
+                let spelling_only = typed.is_none();
+                if spelling_only && update.outcome == striatum_core::RouteOutcome::Completed {
+                    return Ok(());
+                }
+                let key = identity.key();
+                let provider_id = typed.as_ref().map(|route| route.capacity().provider()).or(selected_provider_id.as_deref()).unwrap_or("");
+                let model_id = typed.as_ref().map(|route| route.capacity().model()).or(selected_model_id.as_deref()).unwrap_or("");
+                let variant = typed.as_ref().and_then(RouteId::variant);
+                let block_provider = identity.provider().unwrap_or("");
+                let block_model = (!spelling_only).then_some(model_id);
+                let capacity_key = striatum_core::make_capacity_key(provider_id, model_id);
                 if let Some(retry_after_secs) = update.outcome.retry_after_secs() {
                     let quota_exhausted_until = update
                         .observed_at_ms
@@ -1455,33 +1547,32 @@ impl crate::AccountTx<'_> {
                         .clone()
                         .unwrap_or_else(|| update.outcome.as_str().to_string());
                     let scope=self.current_blocks().map_err(storage_fault::carried)?;
-                    let prior_class=scope.block("route",&serde_json::json!([route_key]).to_string()).filter(|row|row.source_present).and_then(|row|row.wall_class.clone());
+                    let prior_class=scope.block("route",&key).filter(|row|row.source_present).and_then(|row|row.wall_class.clone());
                     let changed=tx.execute(
                         "INSERT INTO model_route_state (
                            route_key,capacity_key,provider_id,model_id,variant,failure_count,quota_error_count,
-                           last_error,last_error_at,updated_at,wall_observed_at
-                         ) VALUES (?1,?2,?3,?4,?5,1,1,?6,?7,?7,?7)
-                         ON CONFLICT(route_key) DO UPDATE SET
-                           capacity_key=excluded.capacity_key,provider_id=excluded.provider_id,model_id=excluded.model_id,variant=excluded.variant,
+                           last_error,last_error_at,updated_at,wall_observed_at,spelling_only
+                         ) VALUES (?1,?2,?3,?4,?5,1,1,?6,?7,?7,?7,?8)
+                         ON CONFLICT(identity_key) DO UPDATE SET
                            wall_observed_at=excluded.wall_observed_at,failure_count=model_route_state.failure_count+1,
                            quota_error_count=model_route_state.quota_error_count+1,last_error=excluded.last_error,
                            last_error_at=excluded.last_error_at,updated_at=excluded.updated_at
                          WHERE model_route_state.wall_observed_at IS NULL OR excluded.wall_observed_at>=model_route_state.wall_observed_at",
-                        params![route_key,capacity_key,provider_id,model_id,variant,surfaced_error,update.observed_at_ms],
+                        params![route_key,capacity_key,provider_id,model_id,variant,surfaced_error,update.observed_at_ms,spelling_only],
                     )?;
                     if changed>0 {
                         if let Some(row)=block_storage::wall_source_with_retry(tx,block_storage::WallSource {
-                            kind:"route",key:&route_key,provider:&provider_id,model:Some(&model_id),cooldown:None,exhausted:Some(quota_exhausted_until),
+                            kind:"route",key:&key,provider:block_provider,model:block_model,cooldown:None,exhausted:Some(quota_exhausted_until),
                             wall_observed:Some(update.observed_at_ms),observed_at:update.observed_at_ms,error:Some(&surfaced_error),class:prior_class.as_deref(),unscoped:true,
                         },false,true)? {block_storage::write_source(tx,&row)?;}
                     }
                 }
-                let existing: Option<(i64, Option<f64>, Option<String>,i64,Option<i64>)> = tx
+                let existing: Option<(i64, Option<f64>, Option<String>,i64,Option<i64>,Option<i64>)> = tx
                     .query_row(
                         // Read only to decide this writer's own write of the row (see `route_write_read`).
                         ROUTE_READ_OUTCOME_FAILURE_STATE,
-                        [&route_key],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?,row.get(4)?)),
+                        [&key],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
                     )
                     .optional()?;
                 let previous_failures = existing
@@ -1489,7 +1580,7 @@ impl crate::AccountTx<'_> {
                     .map(|state| state.0.max(0) as u32)
                     .unwrap_or(0);
 
-                let transition=if existing.as_ref().is_some_and(|state|(state.0>0 || state.1.is_some()) && state.3>update.observed_at_ms) {
+                let transition=if existing.as_ref().is_some_and(|state|(state.0>0 || state.1.is_some() || state.5.is_some()) && state.3>update.observed_at_ms) {
                     FailureBackoffTransition::Unchanged
                 } else {failure_backoff_transition(
                     previous_failures,
@@ -1513,11 +1604,11 @@ impl crate::AccountTx<'_> {
                         // A late completion from an already-running request
                         // cannot clear failure evidence recorded after it launched.
                         let cleared=tx.execute(
-                            "UPDATE model_route_state SET consecutive_terminal_failures=0,updated_at=?1
-                             WHERE route_key=?2 AND COALESCE(failure_observed_at,last_error_at,updated_at)<?3",
-                            params![update.observed_at_ms, route_key,admitted_at],
+                            "UPDATE model_route_state SET consecutive_terminal_failures=0,updated_at=?1,failure_observed_at=?1
+                             WHERE identity_key=?2 AND COALESCE(failure_observed_at,last_error_at,updated_at)<?3",
+                            params![update.observed_at_ms,key,admitted_at],
                         )?;
-                        if cleared>0 {block_storage::remove_source(tx,"failure",&serde_json::json!([route_key]).to_string(),update.observed_at_ms,"completed")?;}
+                        if cleared>0 {block_storage::remove_source(tx,"failure",&key,update.observed_at_ms,"completed")?;}
                     }
                     FailureBackoffTransition::Failure {
                         consecutive_failures,
@@ -1532,37 +1623,35 @@ impl crate::AccountTx<'_> {
                             .last_error
                             .clone()
                             .unwrap_or_else(|| update.outcome.as_str().to_string());
-                        let inherited_scope:Option<(Option<i64>,bool)>=if existing.is_none() {
+                        let inherited_scope:Option<(Option<i64>,bool)>=if existing.is_none() && !spelling_only {
                             tx.query_row(ROUTE_READ_ROUTE_PROVIDER_ROW,[&provider_id],|row|Ok((row.get(7)?,row.get(6)?))).optional()?
                         } else {None};
                         tx.execute(
                             "INSERT INTO model_route_state (
-                               route_key,capacity_key,provider_id,model_id,variant,failure_count,last_error,last_error_at,updated_at,consecutive_terminal_failures,wall_observed_at
-                             ) VALUES (?1,?2,?3,?4,?5,1,?6,?7,?7,?8,?9)
-                             ON CONFLICT(route_key) DO UPDATE SET
-                               capacity_key=excluded.capacity_key,provider_id=excluded.provider_id,model_id=excluded.model_id,variant=excluded.variant,
+                               route_key,capacity_key,provider_id,model_id,variant,failure_count,last_error,last_error_at,updated_at,consecutive_terminal_failures,wall_observed_at,spelling_only
+                             ) VALUES (?1,?2,?3,?4,?5,1,?6,?7,?7,?8,?9,?10)
+                             ON CONFLICT(identity_key) DO UPDATE SET
                                failure_count=model_route_state.failure_count+1,last_error=excluded.last_error,last_error_at=excluded.last_error_at,
                                updated_at=excluded.updated_at,consecutive_terminal_failures=excluded.consecutive_terminal_failures",
-                            params![route_key,capacity_key,provider_id,model_id,variant,surfaced_error,update.observed_at_ms,consecutive_failures,inherited_scope.and_then(|scope|scope.0)],
+                            params![route_key,capacity_key,provider_id,model_id,variant,surfaced_error,update.observed_at_ms,consecutive_failures,inherited_scope.and_then(|scope|scope.0),spelling_only],
                         )?;
                         tx.execute("UPDATE block SET scope_error=?2,observed_at=CASE WHEN ?3 THEN ?4 ELSE observed_at END
-                            WHERE kind='route' AND is_origin=1 AND source_present=1 AND origin_key=json_array(?1)",
-                            params![route_key,surfaced_error,existing.as_ref().is_some_and(|state|state.4.is_none()),update.observed_at_ms])?;
+                            WHERE kind='route' AND is_origin=1 AND source_present=1 AND origin_key=?1",
+                            params![key,surfaced_error,existing.as_ref().is_some_and(|state|state.4.is_none()),update.observed_at_ms])?;
                         let scope=self.current_blocks().map_err(storage_fault::carried)?;
-                        let key=serde_json::json!([route_key]).to_string();
                         let held=scope.block("route",&key).filter(|row|row.source_present).or_else(||scope.block("failure",&key).filter(|row|row.source_present));
-                        if let Some(row)=block_storage::failure_source(tx,block_storage::FailureSource {
-                            key:&route_key,provider:&provider_id,model:&model_id,deadline:failure_backoff_until,reason:failure_backoff_reason.as_deref(),
+                        if let Some(row)=block_storage::failure_source_for_key(tx,block_storage::FailureSource {
+                            key:&key,provider:block_provider,model:block_model,deadline:failure_backoff_until,reason:failure_backoff_reason.as_deref(),
                             observed_at:update.observed_at_ms,error:Some(&surfaced_error),class:held.and_then(|row|row.wall_class.as_deref()),unscoped:held.map_or_else(||inherited_scope.is_some_and(|scope|scope.1),|row|row.wall_unscoped),
                         })? {block_storage::write_source(tx,&row)?;}
-                        tx.execute("UPDATE model_route_state SET failure_observed_at=?2 WHERE route_key=?1",params![route_key,update.observed_at_ms])?;
+                        tx.execute("UPDATE model_route_state SET failure_observed_at=?2 WHERE identity_key=?1",params![key,update.observed_at_ms])?;
                         if failure_backoff_until.is_some() {
-                            fence_rechecks::register_on(self,"failure",&serde_json::json!([route_key]).to_string())?;
+                            fence_rechecks::register_on(self,"failure",&key)?;
                         }
                     }
                 }
 
-                fence_rechecks::register_on(self,"route",&serde_json::json!([route_key]).to_string())?;
+                fence_rechecks::register_on(self,"route",&key)?;
                 Ok(())
             })
             .map_err(err)
@@ -1642,11 +1731,22 @@ mod tests {
         insert_legacy_account_wall(&store, "anthropic/opus/medium", "quota");
         insert_legacy_account_wall(&store, "anthropic/billing", "billing");
         let now = now_ms();
-        store.store.with_conn(|conn|conn.execute("UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,updated_at=?2 WHERE route_key='anthropic/billing'",params![now+86_400_000,now-1_800_000])).unwrap();
+        let billing_until = now + 86_400_000;
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,
+                     updated_at=?2 WHERE route_key='anthropic/billing'",
+                    params![billing_until, now - 1_800_000],
+                )
+            })
+            .unwrap();
         drop(store);
         let store = SqliteRouteStateStore::open(&descriptor).unwrap();
         let snapshot = store.build_snapshot(now as f64).unwrap();
-        let scoped = &snapshot.by_route["anthropic/opus/medium"];
+        let medium = striatum_core::RouteId::from_parts("anthropic", "opus", Some("medium"));
+        let scoped = &snapshot.by_route[&medium.to_owned_id()];
         assert_eq!(scoped.cooldown_until, None);
         assert_eq!(scoped.quota_exhausted_until, None);
         assert!(scoped
@@ -1654,15 +1754,46 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("00000000-0000-4000-8000-0000000000a1"));
+        // The billing row names the wrong capacity. Its original deadline
+        // still holds for the exact spelling, not for routes in that capacity.
+        let billing = striatum_core::RouteId::from_parts("anthropic", "billing", None);
+        assert!(snapshot.legacy_routes.is_empty());
+        assert!(!snapshot.by_route.contains_key(&billing.to_owned_id()));
+        let unresolved = &snapshot.unresolved_routes["anthropic/billing"];
+        assert_eq!(unresolved.capacity_key, "anthropic/opus");
+        assert_eq!(unresolved.state.wall_class, Some(RouteWallClass::Billing));
+        assert_eq!(unresolved.state.cooldown_until, Some(billing_until as f64));
         assert_eq!(
-            snapshot.by_route["anthropic/billing"].quota_exhausted_until,
-            Some((now + 1_800_000) as f64)
+            unresolved.state.quota_exhausted_until,
+            Some(billing_until as f64)
         );
-        store.store.with_conn(|conn| {
-            let stored:(i64,String) = conn.query_row("SELECT quota_exhausted_until,last_error FROM model_route_state WHERE route_key='anthropic/opus/medium'",[],|row| Ok((row.get(0)?,row.get(1)?)))?;
-            assert_eq!(stored,(1791493229401,legacy_account_wall_error()),"quarantine is read-only");
-            Ok::<_,rusqlite::Error>(())
-        }).unwrap();
+        assert_eq!(snapshot.route_state(billing), Some(&unresolved.state));
+        assert_eq!(
+            striatum_core::model_router::route_wall_until(&snapshot, medium),
+            None
+        );
+        store
+            .store
+            .with_conn(|conn| {
+                let stored: (String, i64, i64, String) = conn.query_row(
+                    "SELECT capacity_key,cooldown_until,quota_exhausted_until,last_error
+                     FROM model_route_state WHERE identity_key=json_array('anthropic','opus','medium')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                assert_eq!(
+                    stored,
+                    (
+                        "anthropic/opus".into(),
+                        1791493229401,
+                        1791493229401,
+                        legacy_account_wall_error()
+                    ),
+                    "quarantine is read-only"
+                );
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
         // An independent sibling keeps the capacity closed; quarantining one
         // account's row never clears a real pool-wide or billing wall.
         store
@@ -1680,7 +1811,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_capacity["anthropic/opus"]
+            store.build_snapshot(now as f64).unwrap().by_capacity
+                [&striatum_core::CapacityId::from_parts("anthropic".to_owned(), "opus".to_owned())]
                 .quota_exhausted_until,
             Some((now + 3_600_000) as f64)
         );
@@ -1698,10 +1830,19 @@ mod tests {
                 },
             )
             .unwrap();
+        let snapshot = store.build_snapshot(now as f64).unwrap();
+        let current = &snapshot.by_route[&medium.to_owned_id()];
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_route["anthropic/opus/medium"]
-                .quota_exhausted_until,
+            current.quota_exhausted_until,
             Some((now + 3_600_010) as f64)
+        );
+        assert_eq!(
+            current.last_error.as_deref(),
+            Some("route wall (scope unknown)")
+        );
+        assert_eq!(
+            snapshot.route_state(billing).unwrap().quota_exhausted_until,
+            Some(billing_until as f64)
         );
     }
 

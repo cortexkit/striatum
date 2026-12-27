@@ -49,10 +49,10 @@ pub(super) struct Scoring {
 struct ScoringKey {
     pinned: bool,
     explicit_variant: Option<String>,
-    recovery_key: Option<String>,
+    recovery_key: Option<select_policy::RouteTarget>,
     /// `None` for the selection's own usable routes, which stay the same set
     /// for every demand and are too many to compare each time.
-    available: Option<HashSet<String>>,
+    available: Option<RouteSet>,
 }
 
 /// State the demands of one task query share. It must not outlive a change to
@@ -61,7 +61,7 @@ struct ScoringKey {
 pub(super) struct Prepared {
     scorings: RefCell<Vec<(ScoringKey, Rc<Scoring>)>>,
     /// Routes that followed the last successful automatic pick.
-    following: RefCell<Vec<String>>,
+    following: RefCell<Vec<RouteId>>,
     /// Whether that pick was the closest one below the quality bar.
     below_bar: Cell<bool>,
     harness_emptied: OnceCell<bool>,
@@ -99,16 +99,16 @@ impl Prepared {
     pub(super) fn score(
         &self,
         selection: &Selection<'_>,
-        available: &HashSet<String>,
+        available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Result<SelectedModelRoute, NoRouteError> {
         let scoring = self.scoring(selection, available, pinned, explicit_variant, recovery_key);
         let enforced = selection
             .use_concurrency
             .get()
-            .then_some(selection.concurrency);
+            .then(|| selection.capacity_for(pinned));
         match scoring
             .routes
             .pick(selection.demand, scoring.profiles(selection), enforced)
@@ -149,16 +149,16 @@ impl Prepared {
     fn scoring(
         &self,
         selection: &Selection<'_>,
-        available: &HashSet<String>,
+        available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Rc<Scoring> {
         let usable = std::ptr::eq(available, selection.usable);
         if let Some((_, scoring)) = self.scorings.borrow().iter().find(|(key, _)| {
             key.pinned == pinned
                 && key.explicit_variant.as_deref() == explicit_variant
-                && key.recovery_key.as_deref() == recovery_key
+                && key.recovery_key.as_ref() == recovery_key
                 && match &key.available {
                     Some(known) => !usable && known == available,
                     None => usable,
@@ -177,7 +177,7 @@ impl Prepared {
             ScoringKey {
                 pinned,
                 explicit_variant: explicit_variant.map(str::to_owned),
-                recovery_key: recovery_key.map(str::to_owned),
+                recovery_key: recovery_key.cloned(),
                 available: (!usable).then(|| available.clone()),
             },
             scoring.clone(),
@@ -201,15 +201,15 @@ impl Prepared {
                     .account_blocks
                     .keys()
                     .filter(|key| {
-                        selection.available.contains(*key)
+                        selection.available.contains_exact(key.as_view())
                             && selection.sources.operator_config.route_allowed(
                                 selection.consumer,
-                                key,
+                                &key.legacy_route_key(),
                                 false,
                             )
                     })
-                    .map(String::as_str),
-                selection.concurrency,
+                    .map(RouteId::as_view),
+                selection.capacity_for(false),
             )
         });
         scoring
@@ -221,10 +221,10 @@ impl Prepared {
 impl Scoring {
     fn new(
         selection: &Selection<'_>,
-        available: &HashSet<String>,
+        available: &RouteSet,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Self {
         let (input, keep_free_exempt) =
             selection.scoring_input(available, pinned, explicit_variant, recovery_key);
@@ -239,7 +239,7 @@ impl Scoring {
         mut input: striatum_core::SelectModelRouteInput<'static>,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Self {
         let variants =
             selection.catalog_scoring(&mut input, pinned, recovery_key, explicit_variant, false);
@@ -253,7 +253,7 @@ impl Scoring {
             selection.consumer_exclude,
             &rejections,
             selection.classifier_order.is_some(),
-            selection.concurrency,
+            selection.capacity_for(pinned),
         );
         Self {
             login_rows: routes
@@ -287,7 +287,7 @@ impl Scoring {
         selection: &Selection<'_>,
         pinned: bool,
         explicit_variant: Option<&str>,
-        recovery_key: Option<&str>,
+        recovery_key: Option<&select_policy::RouteTarget>,
     ) -> Option<&EarliestRecoveries> {
         self.recoveries
             .get_or_init(|| {
@@ -312,7 +312,7 @@ impl Scoring {
 pub(super) struct DecisionModels<'a> {
     pub routes: &'a crate::routing_v1::classifier::OrderableRoutes,
     /// The routes whose recovery a refusal under this order may name.
-    pub recoverable: &'a dyn Fn(&crate::routing_v1::classifier::RankedRoutes) -> HashSet<String>,
+    pub recoverable: &'a dyn Fn(&crate::routing_v1::classifier::RankedRoutes) -> RouteSet,
     /// Whether the settings and the catalog let the task use a model.
     pub usable: &'a dyn Fn(&ModelFact) -> bool,
     /// What stops a model, whatever the difficulty.
@@ -440,10 +440,16 @@ impl<'a> TaskQuery<'a> {
                         .ladder
                         .iter()
                         .flatten()
-                        .map(|entry| {
-                            let state = selection.ladder_entry_state(entry, &scoring.routes);
-                            let (model, quality, fixed_eq) = selection
-                                .ladder_entry_quality(entry, prepared, judged_at, fixed_eq);
+                        .zip(selection.ladder)
+                        .map(|(entry, target)| {
+                            let state =
+                                selection.ladder_entry_state(target.as_ref(), &scoring.routes);
+                            let (model, quality, fixed_eq) = selection.ladder_entry_quality(
+                                target.as_ref(),
+                                prepared,
+                                judged_at,
+                                fixed_eq,
+                            );
                             LadderEntry {
                                 value: entry.clone(),
                                 state,
@@ -498,7 +504,7 @@ fn fit(
 /// Resolved routes by key and named effort, so a route that wins hundreds of
 /// demands is looked up once.
 #[derive(Default)]
-struct RouteChoices(HashMap<(String, Option<String>), Option<RouteChoice>>);
+struct RouteChoices(HashMap<(RouteId, Option<String>), Option<RouteChoice>>);
 
 impl<'a> Selection<'a> {
     /// What a preview prepared for the marks in force, with or without the
@@ -525,8 +531,7 @@ impl<'a> Selection<'a> {
             select_policy::subscription_covered(
                 self.priced_per_token,
                 self.subscription_keys,
-                &route.route_key,
-                &route.capacity_key,
+                route.id,
             ),
         )
     }
@@ -536,7 +541,7 @@ impl<'a> Selection<'a> {
     pub(super) fn has_plan_route(&self) -> bool {
         let find = || {
             self.facts.iter().any(|fact| {
-                self.plan_covers(fact) && self.available.contains(&fact_route_key(fact))
+                self.plan_covers(fact) && self.available.contains_exact(fact.route_id())
             })
         };
         match self.prepared() {
@@ -554,8 +559,8 @@ impl<'a> Selection<'a> {
                 let key = fact_route_key(fact);
                 self.effort(fact, false, None)
                     .is_err_and(|reason| reason.can_be_lifted())
-                    && self.available.contains(&key)
-                    && self.ladder_names(&key)
+                    && self.available.contains_exact(fact.route_id())
+                    && self.ladder_names(fact.route_id())
                     && self.refused_by(fact, &key).is_none()
                     && (!self.without_paid.get() || self.plan_covers(fact))
             })
@@ -595,31 +600,31 @@ impl<'a> Selection<'a> {
         let routes = &prepared.automatic(self).routes;
         routes.rejected().iter().any(|row| {
             matches!(row.reason.as_str(), "cooldown_active" | "backoff_active")
-                && self.ladder_names(&row.route_key)
+                && self.ladder_names(row.route_id.as_view())
                 && (!self.without_paid.get()
                     || self.facts.iter().any(|fact| {
-                        fact_route_key(fact) == row.route_key && self.plan_covers(fact)
+                        fact.route_id() == row.route_id.as_view() && self.plan_covers(fact)
                     }))
-                && routes.could_serve(&row.route_key, &self.demand)
+                && routes.could_serve(row.route_id.as_view(), &self.demand)
         }) || {
             let paused = prepared.paused.get_or_init(|| {
                 let paused: Vec<_> = self
                     .facts
                     .iter()
                     .filter_map(|fact| {
-                        let key = fact_route_key(fact);
-                        let block = self.account_blocks.get(&key)?;
+                        let route = fact.route_id();
+                        let block = self.account_blocks.get(&route as &dyn RouteLookup)?;
                         let pauses =
                             self.classes?
                                 .pauses_briefly(fact, block, self.priced_per_token);
                         (pauses
-                            && self.available.contains(&key)
-                            && self.ladder_names(&key)
+                            && self.available.contains_exact(fact.route_id())
+                            && self.ladder_names(route)
                             && (!self.without_paid.get() || self.plan_covers(fact)))
-                        .then_some(key)
+                        .then_some(route)
                     })
                     .collect();
-                routes.alone(paused.iter().map(String::as_str), self.concurrency)
+                routes.alone(paused.into_iter(), self.capacity_for(false))
             });
             routes.any_alone_serves(paused, &self.demand, false)
         }
@@ -636,7 +641,7 @@ impl<'a> Selection<'a> {
         if let Some(preview) = self.prepared() {
             preview.following.borrow_mut().clear();
         }
-        let decided = self.decide(None).map_err(|failure: Undecided| {
+        let decided = self.decide(None, false).map_err(|failure: Undecided| {
             let mut refusal = PreviewRefusal::from(failure.code_and_reason());
             if let Undecided::Score(_, error) = &failure {
                 refusal.temporary = error.reason == RouteFailureReason::NoAvailableModel
@@ -651,7 +656,7 @@ impl<'a> Selection<'a> {
         let mut resolve = |selected: &SelectedModelRoute, basis, explicit: Option<&str>| {
             routes
                 .0
-                .entry((selected.route_key.clone(), explicit.map(str::to_owned)))
+                .entry((selected.route_id.clone(), explicit.map(str::to_owned)))
                 .or_insert_with(|| self.route_choice(selected, basis, explicit))
                 .clone()
         };
@@ -701,7 +706,7 @@ impl<'a> Selection<'a> {
         };
         // Decision models that the task's order doesn't name follow by price.
         let ordered = match &self.classifier_order {
-            Some(order) => order.named(&decided.selected.route_key, &decided.selected.capacity_key),
+            Some(order) => order.named(decided.selected.route_id.as_view()),
             None => self.laddered(),
         };
         let why = if decided.basis != Basis::Automatic || ordered {
@@ -732,13 +737,13 @@ impl<'a> Selection<'a> {
         let scoring = preview.automatic(self);
         let below_bar = self.attempt_config(false, None).allow_best_effort;
         if self.laddered() {
-            return self.consumer_policy.ladder.iter().flatten().any(|entry| {
+            return self.ladder.iter().flatten().any(|entry| {
                 matches!(
-                    self.ladder_entry_state(entry, &scoring.routes),
+                    self.ladder_entry_state(Some(entry), &scoring.routes),
                     Readiness::OutOfQuota { .. }
                 ) && (below_bar
                     || self
-                        .ladder_entry_quality(entry, preview, Some(self.demand), None)
+                        .ladder_entry_quality(Some(entry), preview, Some(self.demand), None)
                         .1
                         .and_then(|(_, fit)| fit)
                         .is_some_and(|fit| fit.iq && fit.eq))
@@ -775,9 +780,9 @@ impl<'a> Selection<'a> {
         explicit: Option<&str>,
     ) -> Option<RouteChoice> {
         let (choice, fact) = self.catalog_choice(selected, basis, explicit);
-        let (_, keyless) = self.runner(&selected.route_key, &selected.capacity_key)?;
+        let (_, keyless) = self.runner(selected.route_id.as_view())?;
         Some(RouteChoice {
-            route_key: selected.route_key.clone(),
+            route_key: selected.route_id.legacy_route_key(),
             provider: selected.model.provider_id.clone(),
             model: selected.model.model_id.clone(),
             variant: choice.variant,
@@ -789,31 +794,31 @@ impl<'a> Selection<'a> {
         })
     }
 
-    fn automatic_choice(&self, route_key: &str) -> Option<RouteChoice> {
+    fn automatic_choice(&self, id: &RouteId) -> Option<RouteChoice> {
         let scoring = self.prepared()?.automatic(self);
         let fact = self
             .facts
             .iter()
-            .find(|fact| fact_route_key(fact) == route_key)?;
+            .find(|fact| fact.route_id() == id.as_view())?;
         let route = fact_route_keys(fact);
+        let legacy_route = route.id.legacy_route_key();
         let choice = self.effort(fact, false, None).ok()?;
-        self.runner(&route.route_key, &route.capacity_key)?;
+        self.runner(route.id)?;
         Some(RouteChoice {
-            billing: self.billing(fact, &route.route_key, &scoring.routes),
-            route_key: route.route_key,
+            billing: self.billing(fact, &scoring.routes),
+            route_key: legacy_route,
+
             provider: fact.provider_id.clone(),
             model: fact.model_id.clone(),
             variant: choice.variant,
         })
     }
 
-    fn billing(
-        &self,
-        fact: &ModelFact,
-        route_key: &str,
-        routes: &RoutePreview<'_>,
-    ) -> RouteBilling {
-        if self.keyless_routes.contains(route_key) {
+    fn billing(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> RouteBilling {
+        if self
+            .keyless_routes
+            .contains(&fact.route_id() as &dyn RouteLookup)
+        {
             return RouteBilling::Free;
         }
         RouteBilling::from_priced_fact(fact, routes.covered(fact))
@@ -827,23 +832,23 @@ impl<'a> Selection<'a> {
         explicit: Option<&str>,
     ) -> Vec<(SelectedModelRoute, Option<String>)> {
         let policy = self.consumer_policy;
-        policy
-            .ladder
+        self.ladder
             .iter()
             .flatten()
             .filter_map(|entry| self.ladder_step(entry))
             .skip_while(|step| {
-                !(step.routes.contains(&selected.route_key) && step.variant.as_deref() == explicit)
+                !(step.routes.contains_exact(selected.route_id.as_view())
+                    && step.entry.variant() == explicit)
             })
             .skip(1)
             .filter_map(|step| {
-                let variant = step.variant.as_deref();
+                let variant = step.entry.variant();
                 let next = self
-                    .score_ladder(&step.routes, policy, variant, Some(&step.route_key))
+                    .score_ladder(&step.routes, policy, variant, Some(step.target))
                     .ok()?;
                 self.check_ladder_variant(&next, variant).ok()?;
                 self.account_check(&next).ok()?;
-                Some((next, step.variant))
+                Some((next, variant.map(str::to_owned)))
             })
             .collect()
     }
@@ -857,22 +862,16 @@ impl<'a> Selection<'a> {
     ) -> impl Iterator<Item = SelectedModelRoute> + 's {
         order
             .entries()
-            .skip_while(|(route, exact)| {
-                !(selected.route_key == *route || (!exact && selected.capacity_key == *route))
-            })
+            .skip_while(|target| !target.names_route(selected.route_id.as_view()))
             .skip(1)
-            .filter_map(|(route, exact)| self.score_decision_models(self.usable, route, exact).ok())
+            .filter_map(|target| self.score_decision_models(self.usable, target).ok())
             .filter(|next| self.account_check(next).is_ok())
     }
 
     /// Whether the task could use this decision model by itself or by its order.
-    fn allows_decision_model(
-        &self,
-        decisions: &DecisionModels<'_>,
-        fact: &ModelFact,
-        route_key: &str,
-    ) -> bool {
-        (decisions.usable)(fact) && (!fact.named_only || self.names_model(false, Some(route_key)))
+    fn allows_decision_model(&self, decisions: &DecisionModels<'_>, fact: &ModelFact) -> bool {
+        (decisions.usable)(fact)
+            && (!fact.named_only || decisions.routes.operator_names_exact(fact.route_id()))
     }
 
     /// The counterpart of [`Self::allowed_route_out_of_quota`] for the models
@@ -884,8 +883,8 @@ impl<'a> Selection<'a> {
         let scoring = decisions.prepared.automatic(self);
         self.facts.iter().any(|fact| {
             let route = fact_route_keys(fact);
-            order.tries(&route.route_key, &route.capacity_key)
-                && self.allows_decision_model(decisions, fact, &route.route_key)
+            order.tries(route.id)
+                && self.allows_decision_model(decisions, fact)
                 && matches!(
                     self.readiness(fact, &scoring.routes),
                     Readiness::OutOfQuota { .. }
@@ -908,20 +907,21 @@ impl<'a> Selection<'a> {
             .and_then(|pin| work_model_pin::parse_pin(pin, self.facts));
         self.facts
             .iter()
-            .filter(|fact| self.statically_available.contains(&fact_route_key(fact)))
+            .filter(|fact| {
+                self.statically_available
+                    .contains(&fact.route_id() as &dyn RouteLookup)
+            })
             .filter_map(|fact| {
-                let RouteKeys {
-                    route_key,
-                    capacity_key,
-                } = fact_route_keys(fact);
+                let route = fact.route_id();
+                let route_key = route.legacy_route_key();
                 let reach = match &pin {
                     // A grade never keeps the one fixed model from the task.
                     Some(pin) => (pin.provider == fact.provider_id && pin.model == fact.model_id)
                         .then_some(100),
                     None => decisions
                         .routes
-                        .reach(&route_key, &capacity_key)
-                        .filter(|_| self.allows_decision_model(decisions, fact, &route_key)),
+                        .reach(route)
+                        .filter(|_| self.allows_decision_model(decisions, fact)),
                 }?;
                 let price = credentials.as_ref().and_then(|credentials| {
                     crate::routing_v1::classifier::input_price(credentials, fact)
@@ -934,7 +934,7 @@ impl<'a> Selection<'a> {
                     reach: Some(Reach { iq: reach, eq: 100 }),
                     fixed_eq: None,
                     readiness: self.readiness(fact, routes),
-                    billing: self.billing(fact, &route_key, routes),
+                    billing: self.billing(fact, routes),
                     cost: price.map(|price| PreviewCost {
                         normalized: price,
                         task_usd: None,
@@ -952,15 +952,17 @@ impl<'a> Selection<'a> {
 
     /// Whether a ladder entry can run at all right now, at any demand. Needs a
     /// selection whose demand is zero.
-    fn ladder_entry_state(&self, entry: &str, routes: &RoutePreview<'_>) -> Readiness {
+    fn ladder_entry_state(
+        &self,
+        entry: Option<&select_policy::LadderEntry>,
+        routes: &RoutePreview<'_>,
+    ) -> Readiness {
         let policy = self.consumer_policy;
-        let Some(step) = self.ladder_step(entry) else {
+        let Some(step) = entry.and_then(|entry| self.ladder_step(entry)) else {
             return Readiness::Unavailable("unknown_model".into());
         };
-        let variant = step.variant.as_deref();
-        if let Ok(selected) =
-            self.score_ladder(&step.routes, policy, variant, Some(&step.route_key))
-        {
+        let variant = step.entry.variant();
+        if let Ok(selected) = self.score_ladder(&step.routes, policy, variant, Some(step.target)) {
             if self.check_ladder_variant(&selected, variant).is_err() {
                 return Readiness::Unavailable("invalid_variant".into());
             }
@@ -974,10 +976,7 @@ impl<'a> Selection<'a> {
         let mut states = self
             .facts
             .iter()
-            .filter(|fact| {
-                let route = fact_route_keys(fact);
-                route.route_key == step.route_key || route.capacity_key == step.route_key
-            })
+            .filter(|fact| step.target.names_route(fact.route_id()))
             .map(|fact| {
                 let route = fact_route_key(fact);
                 // Only a ladder from the settings names its models. One that a
@@ -1012,7 +1011,7 @@ impl<'a> Selection<'a> {
     /// whether the entry is good enough.
     fn ladder_entry_quality(
         &self,
-        entry: &str,
+        entry: Option<&select_policy::LadderEntry>,
         prepared: &Prepared,
         demand: Option<ModelRequirements>,
         fixed_eq: Option<(f64, Option<f64>)>,
@@ -1021,7 +1020,7 @@ impl<'a> Selection<'a> {
         Option<(Reach, Option<Fit>)>,
         Option<(FixedEqReach, RouteBilling)>,
     ) {
-        let Some(step) = self.ladder_step(entry) else {
+        let Some(step) = entry.and_then(|entry| self.ladder_step(entry)) else {
             return (None, None, None);
         };
         // The same choice as in [`Selection::score_ladder`].
@@ -1030,17 +1029,14 @@ impl<'a> Selection<'a> {
                 self,
                 &step.routes,
                 true,
-                step.variant.as_deref(),
-                Some(&step.route_key),
+                step.entry.variant(),
+                Some(step.target),
             )
         } else {
             prepared.scoring(self, &step.routes, false, None, None)
         };
         let routes = &scoring.routes;
-        let named = |fact: &&ModelFact| {
-            let route = fact_route_keys(fact);
-            route.route_key == step.route_key || route.capacity_key == step.route_key
-        };
+        let named = |fact: &&ModelFact| step.target.names_route(fact.route_id());
         let quality = routes
             .facts()
             .iter()
@@ -1049,14 +1045,13 @@ impl<'a> Selection<'a> {
             .max_by_key(|(reach, _)| *reach)
             .map(|((iq, eq), fit)| (Reach { iq, eq }, fit));
         let fact = self.facts.iter().find(named);
-        let model = fact.map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
+        let model = fact.map(|fact| fact.route_id().capacity().legacy_capacity_key());
         let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
-            let route = fact_route_keys(fact);
             routes
-                .fixed_eq_reaches(eq, iq, |key| {
-                    key == step.route_key || key == route.route_key
+                .fixed_eq_reaches(eq, iq, |id| {
+                    step.entry.permits_recovery(id.as_view()) || id.as_view() == fact.route_id()
                 })
-                .map(|(_, reach)| (reach, self.billing(fact, &route.route_key, routes)))
+                .map(|(_, reach)| (reach, self.billing(fact, routes)))
                 .max_by_key(|(reach, _)| reach.iq)
         });
         (model, quality, reach)
@@ -1078,15 +1073,15 @@ impl<'a> Selection<'a> {
         ) {
             return Readiness::Unavailable(reason);
         }
-        if let Some(reason) = self.rejections.get(&route.route_key) {
+        if let Some(reason) = self.rejections.exact_reason(route.id) {
             // Payment-class refusals are sentences; every other one is a code.
             return Readiness::Unavailable(if reason.contains(' ') {
                 "payment_class".into()
             } else {
-                reason.clone()
+                reason.to_owned()
             });
         }
-        if let Some(block) = self.account_blocks.get(&route.route_key) {
+        if let Some(block) = self.account_blocks.get(&route.id as &dyn RouteLookup) {
             return if block.out_of_quota() {
                 Readiness::OutOfQuota {
                     until_ms: block.reset_at_ms.and_then(|at| u64::try_from(at).ok()),
@@ -1105,15 +1100,15 @@ impl<'a> Selection<'a> {
                 Readiness::OutOfQuota {
                     until_ms: striatum_core::model_router::route_wall_until(
                         self.snapshot,
-                        &route.route_key,
-                        &route.capacity_key,
+                        route.id,
                     )
                     .map(|until| until as u64),
                 }
             }
             Some(block) => Readiness::Unavailable(block.reason),
-            None if self.usable.contains(&route.route_key) => {
-                if self.use_concurrency_at_start() && self.concurrency.is_full(&route.capacity_key)
+            None if self.usable.contains_exact(route.id) => {
+                if self.use_concurrency_at_start()
+                    && self.capacity_for(false).is_full(route.id.capacity())
                 {
                     Readiness::Unavailable("concurrency_full".into())
                 } else {
@@ -1132,8 +1127,12 @@ impl<'a> Selection<'a> {
             && !crate::select_concurrency::head(self.sources.operator_config, self.consumer)
     }
 
-    pub(super) fn cost(&self, fact: &ModelFact, route_key: &str) -> RouteCost {
-        RouteCost::of(fact, self.free_routes.contains(route_key))
+    pub(super) fn cost(&self, fact: &ModelFact, _route_key: &str) -> RouteCost {
+        RouteCost::of(
+            fact,
+            self.free_routes
+                .contains(&fact.route_id() as &dyn RouteLookup),
+        )
     }
 
     /// What keeps a model out of automatic picks.
@@ -1155,7 +1154,7 @@ impl<'a> Selection<'a> {
                 self.consumer,
                 route_key,
                 self.cost(fact, route_key),
-                self.key_plan_covered.contains(route_key),
+                self.key_plan_covered.contains_exact(fact.route_id()),
             )
             .map(RefusedBy::Setting)
     }
@@ -1170,27 +1169,20 @@ impl<'a> Selection<'a> {
         let fixed: HashMap<_, _> = fixed_eq
             .into_iter()
             .flat_map(|(eq, iq)| scoring.routes.fixed_eq_reaches(eq, iq, |_| true))
+            .map(|(id, reach)| (id.as_view(), reach))
             .collect();
-        let costs: HashMap<String, PreviewCost> = if priced {
+        let costs: HashMap<RouteId, PreviewCost> = if priced {
             let unusable = ProfileShortlist {
                 identities: self
                     .facts
                     .iter()
+                    .filter(|fact| !self.usable.contains_exact(fact.route_id()))
                     .filter_map(|fact| {
-                        let route = fact_route_key(fact);
-                        let mut served = fact.clone();
-                        served.variant = self.effort(fact, false, None).ok()?.variant;
-                        (!self.usable.contains(&route)).then(|| (route, fact_route_key(&served)))
-                    })
-                    .collect(),
-                served: self
-                    .facts
-                    .iter()
-                    .filter(|fact| !self.usable.contains(&fact_route_key(fact)))
-                    .filter_map(|fact| {
-                        let mut served = fact.clone();
-                        served.variant = self.effort(fact, false, None).ok()?.variant;
-                        Some(served)
+                        let route = fact.route_id();
+                        let variant = self.effort(fact, false, None).ok()?.variant;
+                        let served =
+                            RouteId::with_capacity(route.capacity().to_owned_id(), variant);
+                        Some((route.to_owned_id(), served))
                     })
                     .collect(),
             };
@@ -1207,6 +1199,7 @@ impl<'a> Selection<'a> {
             .filter(|fact| fact.mode_of.is_none())
             .map(|fact| {
                 let route = fact_route_keys(fact);
+                let legacy_route = route.id.legacy_route_key();
                 let mut graded = fact.clone();
                 let (variant, readiness) = match self.effort(fact, false, None) {
                     Ok(choice) => {
@@ -1219,20 +1212,20 @@ impl<'a> Selection<'a> {
                     ),
                 };
                 Candidate {
-                    refused_by: self.refused_by(fact, &route.route_key),
+                    refused_by: self.refused_by(fact, &legacy_route),
                     reach: scoring
                         .routes
                         .reach(&graded)
                         .map(|(iq, eq)| Reach { iq, eq }),
-                    fixed_eq: fixed.get(route.route_key.as_str()).copied(),
+                    fixed_eq: fixed.get(&route.id).copied(),
                     readiness,
-                    billing: self.billing(fact, &route.route_key, &scoring.routes),
+                    billing: self.billing(fact, &scoring.routes),
                     fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),
-                    cost: costs.get(&route.route_key).copied(),
+                    cost: costs.get(&route.id as &dyn RouteLookup).copied(),
                     variant,
                     provider: fact.provider_id.clone(),
                     model: fact.model_id.clone(),
-                    route_key: route.route_key,
+                    route_key: legacy_route,
                 }
             })
             .collect()

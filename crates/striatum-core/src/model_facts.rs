@@ -21,6 +21,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use crate::model_identity::{make_capacity_key, make_route_key};
+use crate::RouteId;
+
 /// Suffix used for provider models that are priority-tier siblings of a base model.
 pub const FAST_SUFFIX: &str = "-fast";
 
@@ -516,14 +519,14 @@ pub const UPSTREAM_STATUS_ANNOUNCED: &str = "announced";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRoute {
-    pub provider_id: String,
-    pub model_id: String,
-    pub variant: Option<String>,
-    /// Exact route identity: `provider/model[/variant]`.
-    pub route_key: String,
-    /// Shared capacity identity: usually `provider/model`.
-    pub capacity_key: String,
+    id: RouteId,
     pub fact: ModelFact,
+}
+
+impl ModelRoute {
+    pub fn id(&self) -> &RouteId {
+        &self.id
+    }
 }
 
 /// Return whether a wire value belongs to the closed grand-family vocabulary.
@@ -532,6 +535,10 @@ pub fn is_valid_grand_family_id(id: &str) -> bool {
 }
 
 impl ModelFact {
+    pub fn route_id(&self) -> RouteId<&str> {
+        RouteId::from_parts(&self.provider_id, &self.model_id, self.variant.as_deref())
+    }
+
     /// Whether the upstream catalog marks this route `deprecated`: the provider
     /// no longer serves it, so routing must not offer it. `beta` and `alpha`
     /// are ordinary routable statuses.
@@ -673,52 +680,32 @@ pub fn derive_provider_key(key: &str) -> Option<&str> {
     (!provider.is_empty()).then_some(provider)
 }
 
-/// Exact route identity. Variants are distinct routes.
-pub fn make_route_key(provider_id: &str, model_id: &str, variant: Option<&str>) -> String {
-    match variant {
-        Some(variant) => [provider_id, model_id, variant].join("/"),
-        None => make_capacity_key(provider_id, model_id),
-    }
+/// A borrowed route identity for callers that do not need to copy the fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteKeys<'a> {
+    pub id: RouteId<&'a str>,
 }
 
-/// Shared provider/model capacity identity. Variants collapse to one capacity.
-pub fn make_capacity_key(provider_id: &str, model_id: &str) -> String {
-    [provider_id, model_id].join("/")
-}
-
-/// The two keys of a [`ModelRoute`], for callers that need nothing else of it.
-/// [`fact_to_route`] also copies the whole fact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteKeys {
-    pub route_key: String,
-    pub capacity_key: String,
-}
-
-pub fn fact_route_keys(fact: &ModelFact) -> RouteKeys {
+pub fn fact_route_keys(fact: &ModelFact) -> RouteKeys<'_> {
     RouteKeys {
-        route_key: fact_route_key(fact),
-        capacity_key: make_capacity_key(&fact.provider_id, &fact.model_id),
+        id: fact.route_id(),
     }
 }
 
 pub fn fact_route_key(fact: &ModelFact) -> String {
-    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref())
+    fact.route_id().legacy_route_key()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    pub(crate) static FACT_TO_ROUTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static FACT_TO_ROUTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn fact_to_route(fact: &ModelFact) -> ModelRoute {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     FACT_TO_ROUTE_CALLS.with(|count| count.set(count.get() + 1));
     ModelRoute {
-        provider_id: fact.provider_id.clone(),
-        model_id: fact.model_id.clone(),
-        variant: fact.variant.clone(),
-        route_key: make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref()),
-        capacity_key: make_capacity_key(&fact.provider_id, &fact.model_id),
+        id: fact.route_id().to_owned_id(),
         fact: fact.clone(),
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use striatum_core::{PanelPhase, PanelPins, PanelRunnerUp, PanelSynthesizerPin};
+use striatum_core::{PanelPhase, PanelPins, PanelSynthesizerPin, WirePanelRunnerUp};
 
 fn choose(
     facts: Vec<ModelFact>,
@@ -14,7 +14,7 @@ fn choose(
         &DEFAULT_ROUTING_CONFIG,
         &policy,
         context,
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap()
 }
@@ -40,19 +40,19 @@ fn golden_facts() -> Vec<ModelFact> {
     ]
 }
 
-fn extras(panel: &SelectedPanel) -> Vec<&str> {
+fn extras(panel: &SelectedPanel) -> Vec<String> {
     panel.members[1..]
         .iter()
-        .map(|member| member.route_key.as_str())
+        .map(|member| member.legacy_route_key())
         .collect()
 }
 
-fn spares(panel: &SelectedPanel, phase: PanelPhase) -> Vec<&str> {
+fn spares(panel: &SelectedPanel, phase: PanelPhase) -> Vec<String> {
     panel
         .runner_up
         .iter()
         .filter(|spare| spare.phase == phase)
-        .map(|spare| spare.route_key.as_str())
+        .map(|spare| spare.legacy_route_key())
         .collect()
 }
 
@@ -122,7 +122,7 @@ fn random_draw_removes_the_winners_entire_family() {
     );
     assert_eq!(extras(&panel), ["p/a", "p/b"]);
     assert_eq!(spares(&panel, PanelPhase::Extra), ["p/d", "p/e"]);
-    assert!(!spares(&panel, PanelPhase::Extra).contains(&"p/c"));
+    assert!(!spares(&panel, PanelPhase::Extra).contains(&"p/c".to_owned()));
 }
 
 #[test]
@@ -150,9 +150,9 @@ fn ranks_count_family_skips_but_not_package_admission_removals() {
         panel
             .members
             .iter()
-            .map(|member| (member.route_key.as_str(), member.temperature))
+            .map(|member| (member.legacy_route_key(), member.temperature))
             .collect::<Vec<_>>(),
-        [("p/A", Some(0.2))]
+        [("p/A".to_owned(), Some(0.2))]
     );
     let record = serde_json::to_value(panel.policy).unwrap();
     assert_eq!(
@@ -339,7 +339,7 @@ fn retained_below_bar_pro_has_no_extra_seat_or_spare() {
 #[test]
 fn legacy_runner_up_defaults_to_topk_and_new_entries_serialize_phase() {
     let legacy = json!({"routeKey":"p/a","promptParams":{},"family":"a"});
-    let spare: PanelRunnerUp = serde_json::from_value(legacy.clone()).unwrap();
+    let spare: WirePanelRunnerUp = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(spare.phase, PanelPhase::TopK);
     let mut expected = legacy;
     expected["phase"] = json!("topK");
@@ -387,12 +387,9 @@ fn routes_with_one_canonical_id_never_share_a_panel() {
     };
     let same_model = PanelSelectionContext {
         canonical_ids: HashMap::from([
+            (muse_free().route_id().to_owned_id(), MUSE.to_string()),
             (
-                "opencode/muse-spark-1.3-contributor-free".to_string(),
-                MUSE.to_string(),
-            ),
-            (
-                "meta/muse-spark-1.3-contributor".to_string(),
+                muse_contributor().route_id().to_owned_id(),
                 MUSE.to_string(),
             ),
         ]),
@@ -402,7 +399,7 @@ fn routes_with_one_canonical_id_never_share_a_panel() {
         panel
             .members
             .iter()
-            .map(|member| member.route_key.clone())
+            .map(|member| member.legacy_route_key())
             .collect::<Vec<_>>()
     };
 
@@ -432,7 +429,7 @@ fn routes_with_one_canonical_id_never_share_a_panel() {
     assert_eq!(seated(&panel), ["opencode/muse-spark-1.3-contributor-free"]);
     let shortfall = panel.shortfall.expect("the extra seat cannot be filled");
     assert!(shortfall.causes.iter().any(|cause| {
-        cause.model == "meta/muse-spark-1.3-contributor"
+        cause.subject.legacy_model() == "meta/muse-spark-1.3-contributor"
             && cause.reason == PanelCauseReason::FamilyDuplicate
             && cause
                 .detail
@@ -499,7 +496,7 @@ fn a_deprecated_upstream_route_is_never_seated() {
         panel
             .members
             .iter()
-            .map(|member| member.route_key.clone())
+            .map(|member| member.legacy_route_key())
             .collect::<Vec<_>>()
     };
 
@@ -529,7 +526,7 @@ fn a_deprecated_upstream_route_is_never_seated() {
     let cause = shortfall
         .causes
         .iter()
-        .find(|cause| cause.model == "opencode/muse-spark-1.3-contributor-free")
+        .find(|cause| cause.subject.legacy_model() == "opencode/muse-spark-1.3-contributor-free")
         .expect("the specimen's refusal is reported");
     assert_eq!(cause.reason, PanelCauseReason::DeprecatedUpstream);
     assert_eq!(

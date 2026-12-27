@@ -34,6 +34,7 @@ use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
+use crate::causes;
 use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
 use crate::request_settings::RequestSettings;
 use crate::route_binding::AttributedAgent;
@@ -432,8 +433,50 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     })
 }
 
-fn refusal(detail: &SpendLimitReached) -> Refusal {
-    Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail)
+fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> Value {
+    // Older runners discard the whole detail if either object contains a field
+    // they don't recognize. A runner may know one extension but not the other.
+    if !caller.reads_open_spend_limit {
+        detail.limit.held_nanos = None;
+    }
+    detail.causes = None;
+    let causes = if caller.reads_causes {
+        causes::merge(causes::spending::for_limit(&detail), None)
+    } else {
+        None
+    };
+    causes::attach_to_detail(Some(json!(detail)), causes.as_ref())
+        .expect("spending detail is always present")
+}
+
+fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
+    Refusal::with(
+        RefusalCode::parse(CODE),
+        MESSAGE,
+        &for_reader(detail.clone(), caller),
+    )
+}
+
+/// A stored hold may be replayed over a different channel. Project it only
+/// after reading the recorded answer, never into the persisted detail.
+pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
+    if answer["kind"] == "hold" && answer["routing_code"] == CODE {
+        if let Ok(limit) = <SpendLimitReached as serde::Deserialize>::deserialize(&answer["detail"])
+        {
+            answer["detail"] = for_reader(limit, caller);
+        } else if let Some(detail) = answer.get_mut("detail").and_then(Value::as_object_mut) {
+            // An unreadable detail can't supply new causes, but its optional
+            // fields still belong only to readers that asked for them.
+            if !caller.reads_causes {
+                detail.remove("causes");
+            }
+            if !caller.reads_open_spend_limit {
+                if let Some(limit) = detail.get_mut("limit").and_then(Value::as_object_mut) {
+                    limit.remove("held_nanos");
+                }
+            }
+        }
+    }
 }
 
 fn moved() -> Refusal {
@@ -493,8 +536,8 @@ enum Outdated {
 
 fn update_needed(outdated: Outdated) -> Refusal {
     let (module, cause) = match outdated {
-        Outdated::SpendingTracker => ("Spending Tracker", "spending_tracker_update_needed"),
-        Outdated::Runner => ("runner", "runner_update_needed"),
+        Outdated::SpendingTracker => ("Spending Tracker", causes::spending::TRACKER_UPDATE.code),
+        Outdated::Runner => ("runner", causes::spending::RUNNER_UPDATE.code),
     };
     Refusal::with(
         RefusalCode::AccountSelectionUnavailable,
@@ -1990,11 +2033,7 @@ impl Budget {
                 state.forget_standing(&original);
             }
         }
-        if let Some(mut limit) = limit {
-            // Older Model Runner versions discard the entire refusal if a
-            // limit contains an unknown field. Keep the breakdown internally
-            // but send only the total until runners can read the extra field.
-            limit.limit.held_nanos = None;
+        if let Some(limit) = limit {
             // An unpriced extension may have sent the fallback minimum. The
             // card still stands for an unknown price, not a quoted minimum.
             let estimate = if request.hold_id.is_some() {
@@ -2063,7 +2102,7 @@ impl Budget {
                     return Attempt::Answered(reply);
                 }
             }
-            let answer = refusal(&limit);
+            let answer = refusal(&limit, caller);
             let mut state = self.0.lock().unwrap();
             if let Some(owner) = pending_owner {
                 state.remember_standing(
@@ -2263,7 +2302,10 @@ impl Budget {
                 ))),
             })
         } else {
-            R::refused(refusal)
+            R::refused(causes::accounts::attach(
+                refusal,
+                causes::accounts::unservable(&AccountUnservableReason::SpendingPlacementChanged),
+            ))
         })
     }
 
@@ -2277,7 +2319,12 @@ impl Budget {
     ) -> Attempt<R> {
         let refusal = update_needed(outdated);
         if !continuation {
-            return Attempt::Answered(R::refused(refusal));
+            let cause = refusal
+                .detail
+                .get("cause")
+                .and_then(Value::as_str)
+                .and_then(causes::spending::update_cause);
+            return Attempt::Answered(R::refused(causes::accounts::attach(refusal, cause)));
         }
         let mut detail = refusal.detail;
         detail.insert("message".into(), json!(refusal.message));

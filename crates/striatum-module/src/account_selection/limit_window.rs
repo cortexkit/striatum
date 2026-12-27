@@ -78,7 +78,12 @@ pub(super) fn origin_window(origin: &striatum_store::FenceRecheck) -> Option<&'s
     }
 }
 
-pub(super) fn pool_reply(mut reply: OpReply, window: Option<&str>) -> OpReply {
+pub(super) fn pool_reply(
+    mut reply: OpReply,
+    window: Option<&str>,
+    provider: &str,
+    now: i64,
+) -> OpReply {
     if let (
         OpReply::Error {
             code,
@@ -90,6 +95,16 @@ pub(super) fn pool_reply(mut reply: OpReply, window: Option<&str>) -> OpReply {
     {
         if code == "account_pool_exhausted" {
             detail["limit_window"] = json!(window);
+            // When another request is testing whether a login works again,
+            // the limit can become known after the refusal is built. The
+            // retry time says when to check again, not when the limit ends.
+            use crate::causes::{accounts, selection};
+            let cause = if window == "credit" {
+                selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider))
+            } else {
+                selection::quota_exhausted(Some(provider), None, now.max(0) as u64)
+            };
+            *detail = accounts::detail(std::mem::take(detail), cause);
         }
     }
     reply

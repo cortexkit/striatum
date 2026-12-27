@@ -914,6 +914,7 @@ fn identity_withdrawal_and_credential_rebind_invalidate_affinity() {
         .push(CredentialRecord {
             credential_id: credential_id("acct-a"),
             default_record: false,
+            shared_copy: false,
             needs_reauth: false,
         });
     st.affinity = Some(affinity("acct-a", "claude-sonnet-5", 3));
@@ -1838,16 +1839,19 @@ fn record_binding_prefers_the_default_record_then_smallest_id() {
         CredentialRecord {
             credential_id: "oauth:anthropic:zed".into(),
             default_record: false,
+            shared_copy: false,
             needs_reauth: false,
         },
         CredentialRecord {
             credential_id: "oauth:anthropic:abe".into(),
             default_record: false,
+            shared_copy: false,
             needs_reauth: false,
         },
         CredentialRecord {
             credential_id: "oauth:anthropic".into(),
             default_record: true,
+            shared_copy: false,
             needs_reauth: false,
         },
     ];
@@ -1881,6 +1885,167 @@ fn record_binding_prefers_the_default_record_then_smallest_id() {
         decide(&req, &st, NOW).admission().unwrap().credential_id,
         "oauth:anthropic:zed"
     );
+}
+
+#[test]
+fn shared_copy_order_is_local_then_default_then_smallest_id_after_filtering() {
+    let make = |id: &str, default_record, shared_copy, needs_reauth| CredentialRecord {
+        credential_id: id.into(),
+        default_record,
+        shared_copy,
+        needs_reauth,
+    };
+    for (records, expected) in [
+        (
+            vec![
+                make("z-local", false, false, false),
+                make("a-shared", true, true, false),
+            ],
+            "z-local",
+        ),
+        (
+            vec![
+                make("z-local", true, false, false),
+                make("a-local", false, false, false),
+            ],
+            "z-local",
+        ),
+        (
+            vec![
+                make("z-local", false, false, false),
+                make("a-local", false, false, false),
+            ],
+            "a-local",
+        ),
+        (
+            vec![
+                make("z-shared", true, true, false),
+                make("a-shared", false, true, false),
+            ],
+            "z-shared",
+        ),
+        (
+            vec![
+                make("z-shared", false, true, false),
+                make("a-shared", false, true, false),
+            ],
+            "a-shared",
+        ),
+        (
+            vec![
+                make("a-local", true, false, true),
+                make("z-shared", false, true, false),
+            ],
+            "z-shared",
+        ),
+    ] {
+        for rows in [records.clone(), records.into_iter().rev().collect()] {
+            let mut view = account("acct-a", Some(reading(10.0, 10.0)));
+            view.credentials = rows;
+            let choice = decide(&request(), &state(vec![view]), NOW);
+            assert_eq!(choice.admission().unwrap().credential_id, expected);
+        }
+    }
+}
+
+#[test]
+fn shared_copy_preference_keeps_expiring_credit_and_exact_credential_requests() {
+    use striatum_core::accounts::{decide_with_context, decision::CreditExpiry, AllocationContext};
+    use striatum_core::quota::SpendBalance;
+
+    let mut shared_account = account("acct-shared", Some(reading(10.0, 40.0)));
+    let shared = shared_account.credentials[0].credential_id.clone();
+    shared_account.credentials[0].shared_copy = true;
+    shared_account.credentials[0].default_record = true;
+    shared_account.credentials.push(CredentialRecord {
+        credential_id: "local-login".into(),
+        default_record: false,
+        shared_copy: false,
+        needs_reauth: false,
+    });
+    let mut st = state(vec![
+        shared_account,
+        account("acct-other", Some(reading(10.0, 10.0))),
+    ]);
+    assert_eq!(admitted(&decide(&request(), &st, NOW)), "acct-other");
+
+    let credit = CreditExpiry {
+        expires_at_ms: NOW + HOUR,
+        remaining: SpendBalance {
+            minor: 100,
+            exponent: 2,
+            unit: "USD".into(),
+        },
+    };
+    let mut context = AllocationContext::default();
+    context
+        .credit_expiry_by_credential
+        .insert(shared.clone(), credit.clone());
+    let spending = decide_with_context(&request(), &st, NOW, &context);
+    assert_eq!(admitted(&spending), "acct-shared");
+    assert_eq!(spending.admission().unwrap().credential_id, shared);
+    assert_eq!(spending.explanation.credit_expiry, Some(credit));
+
+    let mut req = request();
+    st.policy.account_request_principals = vec![req.principal.clone()];
+    req.requested_account = Some(AccountRef::CredentialId(shared.clone()));
+    let exact = decide(&req, &st, NOW);
+    assert_eq!(
+        exact.admission().unwrap().reason,
+        AdmitReason::RequestedAccount
+    );
+    assert_eq!(exact.admission().unwrap().credential_id, shared);
+
+    req.requested_account = Some(AccountRef::AccountId("acct-shared".into()));
+    let account = decide(&req, &st, NOW);
+    assert_eq!(
+        account.admission().unwrap().reason,
+        AdmitReason::RequestedAccount
+    );
+    assert_eq!(account.admission().unwrap().credential_id, "local-login");
+
+    context.credit_expiry_by_credential.clear();
+    context
+        .credential_probe_notes
+        .insert("local-login".into(), "check-local".into());
+    let without_probe = decide_with_context(&req, &st, NOW, &context);
+    assert_eq!(without_probe.admission().unwrap().credential_id, shared);
+    assert_eq!(without_probe.explanation.credential_fence_probe, None);
+}
+
+#[test]
+fn shared_copy_sticky_rebind_retains_the_account_when_the_reason_is_paid_credit() {
+    use striatum_core::accounts::{decide_with_context, AllocationContext, CreditReading};
+
+    let id = "acct-shared";
+    let mut view = account(id, Some(reading(100.0, 10.0)));
+    view.credentials[0].shared_copy = true;
+    view.credentials.push(CredentialRecord {
+        credential_id: "local-login".into(),
+        default_record: false,
+        shared_copy: false,
+        needs_reauth: false,
+    });
+    let req = request();
+    let mut st = state(vec![view]);
+    st.affinity = Some(affinity(id, &req.affinity_model, 1));
+    st.policy.paid_credits = true;
+    let mut context = AllocationContext::default();
+    context.credits.insert(
+        id.into(),
+        CreditReading {
+            observed_at_ms: NOW,
+            spendable: true,
+            prepaid: true,
+        },
+    );
+    let decision = decide_with_context(&req, &st, NOW, &context);
+    let admission = decision.admission().unwrap();
+    assert_eq!(admission.reason, AdmitReason::PaidCredits);
+    assert_eq!(admission.credential_id, "local-login");
+    assert_eq!(admission.quota_observed_at_ms, Some(NOW));
+    assert!(matches!(admission.affinity, AffinityOutcome::New { .. }));
+    assert!(decision.retains_account());
 }
 
 #[test]

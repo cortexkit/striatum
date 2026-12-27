@@ -27,9 +27,13 @@ to them:
 - `~/.config/cortexkit/striatum.jsonc` (under `$XDG_CONFIG_HOME` when set):
   today's multipliers (`world.py`).
 
-`replay.rs` is the exception: it opens a store with the routing store library,
-which applies migrations, so give it a **copy** (`/tmp/overq/store.db` in
-`calibrate.py`), never the live file.
+Give `replay.rs` a **cleanly closed snapshot** (`/tmp/overq/store.db` in
+`calibrate.py`), never the live file. The routing store library can migrate the
+replay's disposable clone to read catalog facts and observed speed. Historical
+decisions still get cooldown and quota exclusions from their recorded text,
+not from restrictions that may have been stored after selection. The fixture
+tests also score an explicit timed snapshot to check that two routes with the
+same printed name keep separate restrictions and scores after reopening.
 
 ## Full-detail rows only
 
@@ -64,6 +68,9 @@ python3 analyze.py > /tmp/overq/report.md
 ```
 
 Remove the copied example afterwards; it is not part of the build.
+The copied example's fixture tests run with `cargo test --locked -p striatum-store
+--example overq_replay --features test-support replay_tests::` after sourcing
+`scripts/test-env.sh` from the repository root.
 `test_archive_routing.py` tests `extract.py`'s paged reads of core's archived
 routing payloads (`python3 -m unittest test_archive_routing` from this
 directory).

@@ -4,6 +4,10 @@ use super::{provider_refusal, refuse_unknown_members, store_refusal, Caller, Dep
 use cortexkit_role_routing::{budget, errors::Refusal, explain, select::SelectAnswer};
 use serde_json::{json, Value};
 
+#[cfg(test)]
+#[path = "../causes/picker_tests.rs"]
+mod picker_tests;
+
 pub(super) fn consumer_models(
     params: &Value,
     caller: &Caller,
@@ -26,15 +30,12 @@ pub(super) fn consumer_models(
         .map_err(store_refusal)?
         .price_facts(&mut facts, config.pricing());
     config.apply(&mut facts);
-    let resolved = crate::resolve_routing_policy_with_catalog_targets(
-        facts.iter().map(|fact| striatum_core::fact_route_key(fact)),
-        &config.routing_policy_for(&request.consumer).input,
-        &Default::default(),
+    let subscriptions = striatum_core::launch_policy::catalog_subscription_routes(
+        facts.iter().map(striatum_core::ModelFact::route_id),
+        &config.routing_policy_for(&request.consumer),
         &crate::provider_auth_types(None),
         &aliases,
     );
-    let subscriptions: std::collections::HashSet<_> =
-        resolved.subscription_keys.into_iter().collect();
     let (key_plan_covered, alias_subscriptions, keyless) = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
         (
@@ -52,15 +53,18 @@ pub(super) fn consumer_models(
             super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms()),
         )
     };
-    let alias_plan = |route: &str| !keyless.contains(route) && alias_subscriptions.contains(route);
+    let alias_plan = |route: striatum_core::RouteId<&str>| {
+        !keyless.contains(&route as &dyn striatum_core::model_identity::RouteLookup)
+            && alias_subscriptions.contains_exact(route)
+    };
     let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
-        let route = striatum_core::fact_route_key(fact);
+        let route = fact.route_id();
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
             if aliases.contains_key(&fact.provider_id) {
-                alias_plan(&route)
+                alias_plan(route)
             } else {
-                subscriptions.contains(&route) || key_plan_covered.contains(&route)
+                subscriptions.contains_exact(route) || key_plan_covered.contains_exact(route)
             },
         )
     });
@@ -79,11 +83,13 @@ pub(super) fn consumer_models(
         &request.consumer,
     );
     for ((provider, model), fact) in models {
-        let model_key = format!("{provider}/{model}");
-        let route = striatum_core::fact_route_key(fact);
+        let capacity = striatum_core::CapacityId::from_parts(provider.as_str(), model.as_str());
+        let model_key = capacity.legacy_capacity_key();
+        let route = fact.route_id();
         let borrowed = aliases.contains_key(&provider);
-        let key_covered =
-            key_plan_covered.contains(&route) && !(borrowed && keyless.contains(&route));
+        let key_covered = key_plan_covered.contains_exact(route)
+            && !(borrowed
+                && keyless.contains(&route as &dyn striatum_core::model_identity::RouteLookup));
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
@@ -92,7 +98,10 @@ pub(super) fn consumer_models(
                     &request.consumer,
                     &model_key,
                     false,
-                    crate::config_overrides::RouteCost::of(fact, free.contains(&route)),
+                    crate::config_overrides::RouteCost::of(
+                        fact,
+                        free.contains(&route as &dyn striatum_core::model_identity::RouteLookup),
+                    ),
                     key_covered,
                 ),
         );
@@ -102,9 +111,9 @@ pub(super) fn consumer_models(
         // account has quota right now. The settings decide first; a credential's
         // own cost setting covers a model the settings don't mark.
         let covered = if borrowed {
-            alias_plan(&route)
+            alias_plan(route)
         } else {
-            subscriptions.contains(&model_key)
+            subscriptions.contains_exact(striatum_core::RouteId::with_capacity(capacity, None))
                 || (key_covered
                     && crate::plan_coverage::route_plan_covered(
                         config
@@ -274,7 +283,12 @@ pub(super) fn ladder_choices(
 }
 
 pub(super) fn head_choices(params: &Value, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    let reply = head_choices_with_config(params, deps, &super::operator_config(deps), None)?;
+    let reply = head_choices_answer(
+        params,
+        deps,
+        &super::operator_config(deps),
+        PickerSurface::Direct,
+    )?;
     if let Ok(credentials) = deps.broca_credentials.lock() {
         crate::head_choices::follow_empty_answer(&reply, &credentials);
     }
@@ -287,6 +301,21 @@ pub(super) fn head_choices_with_config(
     config: &crate::config_overrides::LiveConfig,
     preview: Option<&striatum_store::BlockState>,
 ) -> Result<Value, Refusal> {
+    head_choices_answer(params, deps, config, PickerSurface::Preview(preview))
+}
+
+// The direct picker and the nested operator preview have different readers.
+enum PickerSurface<'a> {
+    Direct,
+    Preview(Option<&'a striatum_store::BlockState>),
+}
+
+fn head_choices_answer(
+    params: &Value,
+    deps: &Deps<'_>,
+    config: &crate::config_overrides::LiveConfig,
+    surface: PickerSurface<'_>,
+) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["runner_module", "harness"])?;
     let request = cortexkit_role_routing::head_choices::parse_head_choices_request(params)?;
     let credentials = deps
@@ -294,14 +323,23 @@ pub(super) fn head_choices_with_config(
         .lock()
         .map_err(store_refusal)?
         .snapshot();
-    crate::head_choices::choices_with_preview(
-        deps.store,
-        config,
-        &credentials,
-        &request.runner_module,
-        request.harness.as_deref(),
-        preview,
-    )
+    match surface {
+        PickerSurface::Direct => crate::head_choices::choices_for_harness(
+            deps.store,
+            config,
+            &credentials,
+            &request.runner_module,
+            request.harness.as_deref(),
+        ),
+        PickerSurface::Preview(preview) => crate::head_choices::choices_with_preview(
+            deps.store,
+            config,
+            &credentials,
+            &request.runner_module,
+            request.harness.as_deref(),
+            preview,
+        ),
+    }
     .map_err(choice_error)
 }
 

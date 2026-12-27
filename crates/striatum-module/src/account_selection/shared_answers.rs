@@ -106,8 +106,7 @@ type FencedRoster = (RosterBuild, BTreeMap<String, i64>);
 /// The inputs that belong to one question.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RouteKey {
-    provider: String,
-    model: String,
+    capacity: striatum_core::CapacityId,
     priced_per_token: bool,
     /// The accounts left by the task's service tier. The outer `None` means
     /// that no tier filter applies, the inner one that it leaves no list.
@@ -372,15 +371,17 @@ impl ClassContext {
     }
 
     fn route_key(&self, provider: &str, model: &str, priced_per_token: bool) -> RouteKey {
+        use striatum_core::{model_identity::CapacityLookup, CapacityId};
+
+        let capacity = CapacityId::from_parts(provider, model);
         RouteKey {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
+            capacity: capacity.to_owned_id(),
             priced_per_token: priced_per_token && !left_out("priced_per_token"),
             tier_accounts: self
                 .tier_accounts
                 .as_ref()
                 .filter(|_| !left_out("tier_accounts"))
-                .map(|accounts| accounts.get(&format!("{provider}/{model}")).cloned()),
+                .map(|accounts| accounts.get(&capacity as &dyn CapacityLookup).cloned()),
         }
     }
 

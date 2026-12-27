@@ -48,7 +48,7 @@ async fn sample(
     params: Value,
     error: Option<&str>,
 ) -> Value {
-    let (frame, reply) = route.call(method, &params).await;
+    let (frame, mut reply) = route.call(method, &params).await;
     if let Some(code) = error {
         assert_eq!(frame, FrameType::Error, "{name}: {reply}");
         assert_eq!(reply["code"], code, "{name}: {reply}");
@@ -59,6 +59,30 @@ async fn sample(
         serde_json::to_string_pretty(&reply).unwrap().len() < 60_000,
         "{name} outgrew the sample fixture"
     );
+    if method == OP && error.is_none() {
+        // Without this flag, apps explain that Fixed order picks an account
+        // again on every turn. No saved preference changed between recordings.
+        let check_order = |file: &str, body: &Value| {
+            if name == "as-saved" {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-vectors/route-ordered-account-v1")
+                    .join(file);
+                let expected: Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(body, &expected, "{file}");
+            }
+        };
+        check_order("ordered-after.json", &reply);
+        assert_eq!(
+            reply["result"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ordered_keeps_account"),
+            Some(json!(true)),
+            "{name}"
+        );
+        check_order("ordered-before.json", &reply);
+    }
     cases.insert(
         name.to_owned(),
         json!({
@@ -90,6 +114,13 @@ async fn paid_choice_samples() -> BTreeMap<String, Value> {
         Some("no_route"),
     )
     .await;
+    let reply = &mut cases.get_mut("refused-job").unwrap()["reply"];
+    *reply = crate::causes::common::tests::paired(
+        "refused-job",
+        reply.take(),
+        json!([{"code":"paid_use_not_allowed","group":"permission","values":{"provider":{"id":NOVA}}}]),
+        false,
+    );
     for (name, on) in [("after-yes", true), ("after-no", false)] {
         let click = click(&open, answer(NOVA, on));
         let answered = sample(&mut cases, name, &person, OP, click, None).await;

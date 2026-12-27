@@ -114,6 +114,12 @@ async fn without_another_model_the_refusal_names_the_test_and_credit() {
         "reset_at_ms":NOW + LONG});
     let refusal = refused(world.choose().await);
     assert_eq!(refusal["code"], "no_route", "{refusal}");
+    let refusal = crate::causes::common::tests::paired(
+        "credit-recheck",
+        refusal,
+        json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}]),
+        false,
+    );
     assert_eq!(refusal["detail"], expected, "{refusal}");
     let preview = world.preview().await;
     assert_eq!(preview["pick"], Value::Null, "{preview}");
@@ -122,6 +128,10 @@ async fn without_another_model_the_refusal_names_the_test_and_credit() {
     let admission = refused(world.admit(&request(MODEL, "next")).await);
     assert_eq!(admission["detail"]["reset_at_ms"], NOW + LONG);
     assert_eq!(admission["detail"]["limit_window"], "credit");
+    assert_eq!(
+        admission["detail"]["causes"],
+        json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}])
+    );
 }
 
 /// Two requests when the test is due: one gets the model and the login, the
@@ -267,6 +277,10 @@ async fn a_named_model_behaves_alike_behind_credit_and_behind_a_used_up_window()
             assert_eq!(refusal["detail"]["reason"], "quota_exhausted", "{window}");
             assert_eq!(refusal["detail"]["limit_window"], window, "{refusal}");
             if window == "credit" {
+                assert_eq!(
+                    refusal["detail"]["causes"],
+                    json!([{"code":"credit_exhausted","group":"limit","values":{"provider":{"id":PROVIDER}}}])
+                );
                 // Quota is looked at again after 15 minutes, credit when the
                 // block's test is due.
                 assert_eq!(refusal["detail"]["reset_at_ms"], NOW + LONG, "{refusal}");
@@ -276,6 +290,10 @@ async fn a_named_model_behaves_alike_behind_credit_and_behind_a_used_up_window()
                 assert_eq!(moved["detail"]["pin_reason"], "quota_exhausted", "{moved}");
             } else {
                 // The window closes the login for the other model as well.
+                assert_eq!(
+                    refusal["detail"]["causes"],
+                    json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":PROVIDER},"when":NOW+LONG}}])
+                );
                 assert_eq!(refused(fallback)["code"], "no_route");
             }
         }
@@ -376,6 +394,373 @@ async fn every_report_that_leaves_this_block_moves_the_choice() {
         assert_eq!(route(&result(world.choose().await)), NEXT, "{writer}");
         assert_eq!(world.automatic().await, key(NEXT), "{writer}");
     }
+}
+
+async fn legacy_report_world(logins: &[Login]) -> World {
+    let mut world = world(&[MODEL], logins).await;
+    world.harness.edit_config(|config| {
+        config["consumers"]["mason"]["owner"] = json!("prefrontal");
+    });
+    world.owner = world.harness.bind(reserved("prefrontal"), None).await;
+    world
+}
+
+fn write_route_wall(world: &World, route_key: &str, capacity_key: &str, at: i64) {
+    world
+        .harness
+        .store()
+        .update_route_state(
+            route_key,
+            capacity_key,
+            &striatum_core::RouteStateUpdate {
+                observed_at_ms: Some(at),
+                cooldown_until: Some((at + SHORT as i64) as f64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn legacy_completion(decision: &str, credential: &str) -> Value {
+    json!({"decisionID":decision, "outcome":"completed", "providerOutcome":{
+        "accountRef":PLAN.1, "credentialId":credential
+    }})
+}
+
+async fn legacy_route_decision(world: &World) -> (String, i64) {
+    let selected = result(world.select(MODEL).await);
+    let decision = selected["decision_id"].as_str().unwrap();
+    let store = world.harness.store();
+    let frozen = store.decision_provider_identity(decision).unwrap().unwrap();
+    assert_eq!(frozen.credential_id.as_deref(), Some(PLAN.0));
+    let at = store
+        .get_decision_by_id(decision)
+        .unwrap()
+        .unwrap()
+        .created_at as i64;
+    (decision.to_owned(), at)
+}
+
+fn legacy_route_origin(
+    world: &World,
+    model: &str,
+    variant: Option<&str>,
+) -> Option<striatum_store::FenceRecheck> {
+    let origin_key = json!([PROVIDER, model, variant]).to_string();
+    world
+        .harness
+        .store()
+        .fence_rechecks()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == "route" && row.origin_key == origin_key)
+}
+
+async fn report_legacy_completion(world: &World, decision: &str, credential: &str) {
+    let reply = world
+        .owner
+        .call(
+            "route.set_decision_outcome",
+            &legacy_completion(decision, credential),
+        )
+        .await;
+    assert_eq!(result(reply)["ok"], true);
+}
+
+fn legacy_audit(world: &World, decision: &str) -> (Option<String>, Option<i64>, Option<String>) {
+    world
+        .harness
+        .store()
+        .with_reader_for_test(|conn| {
+            conn.query_row(
+                "SELECT outcome,outcome_at,outcome_error FROM model_route_decisions WHERE id=?1",
+                [decision],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn older_completion_heals_older_evidence_for_the_frozen_route() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let world = legacy_report_world(&[PLAN]).await;
+    let (decision, at) = legacy_route_decision(&world).await;
+    let _report_clock = crate::InjectedClock::set((at + 2) as u64);
+    let route_key = key(MODEL);
+    write_route_wall(&world, &route_key, &route_key, at - 1);
+    let (sibling_model, sibling_variant) = MODEL.split_once('/').unwrap();
+    write_route_wall(&world, &route_key, &key(sibling_model), at - 1);
+    let selected_wall = || legacy_route_origin(&world, MODEL, None);
+    let sibling_wall = || legacy_route_origin(&world, sibling_model, Some(sibling_variant));
+    let selected_before = selected_wall().unwrap();
+    let sibling_before = sibling_wall().unwrap();
+
+    let refused = refused(
+        world
+            .runner
+            .call(
+                "route.set_decision_outcome",
+                &legacy_completion(&decision, PLAN.0),
+            )
+            .await,
+    );
+    assert_eq!(refused["code"], "not_permitted");
+    assert_eq!(selected_wall(), Some(selected_before));
+
+    report_legacy_completion(&world, &decision, PLAN.0).await;
+    assert!(
+        selected_wall().is_none(),
+        "matching completion left the exact typed route wall"
+    );
+    assert_eq!(sibling_wall(), Some(sibling_before));
+}
+
+#[tokio::test]
+async fn older_completion_uses_the_matching_admissions_clock() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let world = legacy_report_world(&[PLAN]).await;
+    let (decision, _) = legacy_route_decision(&world).await;
+    let store = world.harness.store();
+    // The store stamps the ledger with its own clock, not the injected clock
+    // that the account dispatcher uses to stamp the admission.
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE model_route_decisions SET created_at=?1 WHERE id=?2",
+                rusqlite::params![NOW as i64, decision],
+            )
+        })
+        .unwrap();
+    let _admission_clock = crate::InjectedClock::set(NOW + 2);
+    let mut body = request(MODEL, "served");
+    body["decision_id"] = json!(decision);
+    result(world.admit(&body).await);
+    let admission = world.admission("served");
+    assert_eq!(admission.credential_id, PLAN.0);
+    assert_eq!(admission.committed_at, NOW as i64 + 2);
+
+    let route_key = key(MODEL);
+    write_route_wall(&world, &route_key, &route_key, NOW as i64 + 1);
+    assert!(legacy_route_origin(&world, MODEL, None).is_some());
+    report_legacy_completion(&world, &decision, PLAN.0).await;
+    assert!(legacy_route_origin(&world, MODEL, None).is_none());
+}
+
+#[tokio::test]
+async fn older_completion_keeps_newer_evidence_and_cannot_heal_a_credential_mismatch() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let world = legacy_report_world(&[PLAN]).await;
+    let (decision, at) = legacy_route_decision(&world).await;
+    let (fresh_decision, fresh_at) = legacy_route_decision(&world).await;
+    assert_ne!(decision, fresh_decision);
+    let report_at = at.max(fresh_at) + 2;
+    let _report_clock = crate::InjectedClock::set(report_at as u64);
+    let route_key = key(MODEL);
+    let wall = || legacy_route_origin(&world, MODEL, None);
+    write_route_wall(&world, &route_key, &route_key, at - 1);
+    let before = wall().unwrap();
+    report_legacy_completion(&world, &decision, SPARE.0).await;
+    assert_eq!(wall(), Some(before));
+    assert_eq!(
+        legacy_audit(&world, &decision),
+        (Some("completed".into()), Some(report_at), None)
+    );
+
+    write_route_wall(&world, &route_key, &route_key, fresh_at + 1);
+    let newer = wall().unwrap();
+    assert_eq!(newer.evidence_at, fresh_at + 1);
+    report_legacy_completion(&world, &fresh_decision, PLAN.0).await;
+    assert_eq!(wall(), Some(newer));
+}
+
+#[tokio::test]
+async fn older_completion_does_not_override_active_or_stale_route_probes() {
+    for (stale, concurrent) in [(false, false), (true, false), (true, true)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let world = legacy_report_world(&[PLAN]).await;
+        let (decision, at) = legacy_route_decision(&world).await;
+        let store = world.harness.store();
+        let route_key = key(MODEL);
+        let wall = || legacy_route_origin(&world, MODEL, None);
+        write_route_wall(&world, &route_key, &route_key, at - 2);
+        let original = wall().unwrap();
+        let claim_at = original.due_at();
+        let owner: &str = if stale { &decision } else { "another-probe" };
+        let owners = || {
+            store
+                .account_read(|tx| tx.probe_authorization_owners())
+                .unwrap()
+        };
+        store
+            .account_transaction(|tx| {
+                assert!(tx.grant_fence_rechecks(&[original], claim_at, Some(owner))?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(wall().unwrap().claim_owner.as_deref(), Some(owner));
+        if stale {
+            // Replace the evidence the decision was authorized to test, but
+            // still leave it older than the decision's ordinary recovery bound.
+            write_route_wall(&world, &route_key, &route_key, at - 1);
+            let replacement = wall().unwrap();
+            assert_eq!(replacement.evidence_at, at - 1);
+            assert!(replacement.claim_owner.is_none());
+        }
+        assert_eq!(owners(), [owner]);
+        let before = wall().unwrap();
+        let _report_clock = crate::InjectedClock::set((claim_at + 1) as u64);
+        // Retiring the stale proof must not turn a replay into ordinary
+        // evidence that this route was served.
+        let (deliveries, expected_owners) = if stale {
+            (2, &[][..])
+        } else {
+            (1, std::slice::from_ref(&owner))
+        };
+        let assert_preserved = |delivery: &str| {
+            assert_eq!(
+                owners(),
+                expected_owners,
+                "stale probe: {stale}, delivery {delivery}"
+            );
+            assert_eq!(
+                wall().as_ref(),
+                Some(&before),
+                "stale probe: {stale}, delivery {delivery}"
+            );
+        };
+        if concurrent {
+            let other = world.harness.bind(reserved("prefrontal"), None).await;
+            let body = legacy_completion(&decision, PLAN.0);
+            let (first, second) = tokio::join!(
+                world.owner.call("route.set_decision_outcome", &body),
+                other.call("route.set_decision_outcome", &body),
+            );
+            assert_eq!(result(first)["ok"], true);
+            assert_eq!(result(second)["ok"], true);
+            assert_preserved("concurrent pair");
+        } else {
+            for delivery in 1..=deliveries {
+                report_legacy_completion(&world, &decision, PLAN.0).await;
+                assert_preserved(&delivery.to_string());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn older_completion_rolls_back_its_audit_when_route_recovery_fails() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let world = legacy_report_world(&[PLAN]).await;
+    let (decision, at) = legacy_route_decision(&world).await;
+    let report_at = at + 2;
+    let _report_clock = crate::InjectedClock::set(report_at as u64);
+    let route_key = key(MODEL);
+    write_route_wall(&world, &route_key, &route_key, at - 1);
+    let wall = || legacy_route_origin(&world, MODEL, None);
+    let before = wall().unwrap();
+    let store = world.harness.store();
+    // Fail the route write only if it can see the real audit fields inside
+    // the same transaction. An audit written after recovery cannot trip this.
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_verified_recovery AFTER UPDATE OF source_present ON block
+                 WHEN OLD.kind='route' AND OLD.source_present=1 AND NEW.source_present=0
+                 AND EXISTS (SELECT 1 FROM model_route_decisions
+                     WHERE selected_provider_id=OLD.provider AND selected_model_id=OLD.model
+                     AND outcome='completed' AND outcome_at={report_at}
+                     AND outcome_error='verified completion note')
+                 BEGIN SELECT RAISE(ABORT, 'fixture recovery write rejected'); END;"
+            ))
+        })
+        .unwrap();
+    let mut body = legacy_completion(&decision, PLAN.0);
+    body["lastError"] = json!("verified completion note");
+    let failed = refused(world.owner.call("route.set_decision_outcome", &body).await);
+    assert_eq!(failed["code"], "internal_error");
+    assert_eq!(legacy_audit(&world, &decision), (None, None, None));
+    assert_eq!(wall(), Some(before));
+
+    store
+        .with_writer_for_test(|conn| conn.execute_batch("DROP TRIGGER reject_verified_recovery"))
+        .unwrap();
+    assert_eq!(
+        result(world.owner.call("route.set_decision_outcome", &body).await)["ok"],
+        true
+    );
+    assert_eq!(
+        legacy_audit(&world, &decision),
+        (
+            Some("completed".into()),
+            Some(report_at),
+            Some("verified completion note".into())
+        )
+    );
+    assert!(wall().is_none());
+}
+
+#[tokio::test]
+async fn older_refusal_reports_keep_recording_credential_evidence_after_a_terminal_outcome() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let world = legacy_report_world(&[PLAN, TWIN]).await;
+    let selected = result(world.select(MODEL).await);
+    let decision = selected["decision_id"].as_str().unwrap();
+    let store = world.harness.store();
+    assert!(store
+        .decision_provider_identity(decision)
+        .unwrap()
+        .and_then(|identity| identity.credential_id)
+        .is_none());
+    let terminal = json!({"decisionID":decision, "outcome":"cancelled"});
+    assert_eq!(
+        result(
+            world
+                .owner
+                .call("route.set_decision_outcome", &terminal)
+                .await
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        legacy_audit(&world, decision).0.as_deref(),
+        Some("cancelled")
+    );
+
+    for (offset, login, retry) in [(1, PLAN, 30), (2, TWIN, 60), (3, PLAN, 90)] {
+        let report_at = NOW + offset;
+        let _report_clock = crate::InjectedClock::set(report_at);
+        let note = format!("credit refusal {offset}");
+        let body = json!({"decisionID":decision,"outcome":"interrupted","lastError":note,
+            "retryAfterSecs":retry,"providerOutcome":{"accountRef":login.1,
+            "credentialId":login.0,"providerCode":"account_limit_exhausted","limitWindow":"credit"}});
+        assert_eq!(
+            result(world.owner.call("route.set_decision_outcome", &body).await)["ok"],
+            true
+        );
+        let fence = store
+            .non_quota_account_route_fences(report_at as i64)
+            .unwrap()
+            .into_iter()
+            .find(|fence| fence.credential_id == login.0 && fence.model == MODEL)
+            .unwrap();
+        assert_eq!(fence.until_ms, report_at as i64 + retry * 1_000);
+        assert_eq!(
+            legacy_audit(&world, decision),
+            (
+                Some("interrupted".into()),
+                Some(report_at as i64),
+                Some(note)
+            )
+        );
+    }
+    assert_eq!(
+        store
+            .non_quota_account_route_fences(NOW as i64 + 3)
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 pub(super) mod panel {

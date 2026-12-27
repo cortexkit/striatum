@@ -202,7 +202,11 @@ impl Samples {
                 let refused = route.call(method, &old).await;
                 assert_eq!(refused.0, FrameType::Error, "{name}: {refused:?}");
                 assert_eq!(refused.1["code"], "unknown_consumer", "{name}: {refused:?}");
-                assert_eq!(refused.1["detail"], json!({"consumer":"phone.media"}));
+                assert_eq!(
+                    refused.1["detail"],
+                    json!({"consumer":"phone.media",
+                    "causes":[{"code":"task_missing","group":"not_found"}]})
+                );
             }
         }
         // Keep both bodies verbatim, including the handler's object-member order.
@@ -227,6 +231,44 @@ impl Samples {
         let mut sums = String::new();
         for (name, bytes) in &self.0 {
             let path = directory.join(name);
+            let actual: Value = serde_json::from_slice(bytes).unwrap();
+            let old_bytes;
+            let added = if actual["reply"]["code"] == "no_engine" {
+                let mut expected = json!({"code":"engine_unavailable","group":"other"});
+                let kind = actual["request"]["params"]["kind"].as_str().unwrap();
+                if KINDS.contains(&kind) {
+                    expected["values"] = json!({"kind":kind});
+                } else {
+                    assert_eq!(kind, "future_kind");
+                }
+                Some(json!([expected]))
+            } else if name == "unknown-consumer.json" {
+                Some(json!([{"code":"task_missing","group":"not_found"}]))
+            } else if matches!(
+                name.as_str(),
+                "caller-direct.json" | "caller-not-owner.json"
+            ) {
+                Some(json!([{"code":"task_not_allowed","group":"permission"}]))
+            } else if name == "store-error.json" {
+                Some(
+                    json!([{"code":"database_unavailable","group":"disk","module":"cortexkit-store",
+                    "values":{"module":{"id":"striatum"}}}]),
+                )
+            } else {
+                None
+            };
+            let bytes = if let Some(expected) = added {
+                old_bytes = crate::causes::common::tests::paired_bytes(
+                    name,
+                    bytes,
+                    actual["reply"].clone(),
+                    expected,
+                )
+                .1;
+                &old_bytes
+            } else {
+                bytes
+            };
             if matches!(version, Version::V1) {
                 assert!(!update, "archived V1 samples must not be rewritten");
                 let archived = std::fs::read(&path).unwrap();

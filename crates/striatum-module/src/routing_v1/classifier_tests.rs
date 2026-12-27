@@ -183,17 +183,25 @@ fn live_describe_bytes_are_checksum_pinned_and_contract_valid() {
 
 #[test]
 fn an_ordered_model_stands_for_its_variants_and_no_longer_model_id() {
-    let ladder = vec!["example/team".to_owned()];
-    let routes = super::classifier::OrderableRoutes::new(None, Vec::new(), ladder, |_| true);
+    let mut facts =
+        ["team", "team", "team/small"].map(|model| crate::tests::fact("example", model));
+    facts[1].variant = Some("high".into());
+    let ladder = [crate::select_policy::LadderEntry::resolve(
+        "example/team",
+        &facts,
+        false,
+        true,
+    )];
+    let routes = super::classifier::OrderableRoutes::new(None, Vec::new(), &ladder, |_| true);
     let order = routes.at(50.0);
-    for (route, capacity, named) in [
-        ("example/team", "example/team", true),
-        ("example/team/high", "example/team", true),
-        ("example/team/small", "example/team/small", false),
+    for (fact, route, named) in [
+        (&facts[0], "example/team", true),
+        (&facts[1], "example/team/high", true),
+        (&facts[2], "example/team/small", false),
     ] {
-        assert_eq!(routes.reach(route, capacity), named.then_some(100));
-        assert_eq!(order.named(route, capacity), named, "{route}");
-        assert_eq!(order.tries(route, capacity), named, "{route}");
+        assert_eq!(routes.reach(fact.route_id()), named.then_some(100));
+        assert_eq!(order.named(fact.route_id()), named, "{route}");
+        assert_eq!(order.tries(fact.route_id()), named, "{route}");
     }
 }
 

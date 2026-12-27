@@ -38,7 +38,7 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
         SelectPanelInput {
             available_models: facts
                 .iter()
-                .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
+                .map(striatum_core::ModelFact::route_id)
                 .collect(),
             availability_substrate: AvailabilitySubstrate::Host,
             availability_label: "fixture".into(),
@@ -49,6 +49,7 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
             facts: facts.clone(),
             runtime_snapshot: None,
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
             is_subscription_route: None,

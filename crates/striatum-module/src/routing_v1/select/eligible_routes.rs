@@ -2,6 +2,8 @@
 //! including the variant chosen by policy, without changing that policy.
 
 use std::{borrow::Cow, collections::HashMap};
+use striatum_core::model_identity::RouteLookup;
+use striatum_core::{AvailabilityRejections, RouteId};
 
 use super::{ModelFact, PinUnavailableReason, Refusal, RouteRef, SelectedModelRoute, Selection};
 
@@ -17,8 +19,8 @@ impl Selection<'_> {
     pub(super) fn eligible_rejections(
         &self,
         facts: &[ModelFact],
-        variants: &HashMap<String, Option<String>>,
-    ) -> Cow<'_, HashMap<String, String>> {
+        variants: &HashMap<RouteId, Option<String>>,
+    ) -> Cow<'_, AvailabilityRejections> {
         let Some(eligible) = self.eligible_routes else {
             return Cow::Borrowed(self.rejections);
         };
@@ -28,12 +30,15 @@ impl Selection<'_> {
             if !eligible.contains(&RouteRef {
                 provider: fact.provider_id.clone(),
                 model: fact.model_id.clone(),
-                variant: variants.get(&route.route_key).cloned().flatten(),
+                variant: variants
+                    .get(&route.id as &dyn RouteLookup)
+                    .cloned()
+                    .flatten(),
             }) {
                 // Keep facts in scoring so eligibility cannot change the scores
                 // used to measure IQ. Reject by exact route key because capacity
                 // availability would also admit other catalog variants.
-                rejections.insert(route.route_key, "not_available".into());
+                rejections.insert_exact(route.id, "not_available".into());
             }
         }
         Cow::Owned(rejections)

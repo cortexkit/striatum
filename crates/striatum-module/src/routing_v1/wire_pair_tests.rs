@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
-use serde_json::json;
+use serde_json::{json, Value};
 use striatum_core::{
     billing::{BillingPlane, BillingRate},
     ModelFact,
@@ -254,17 +254,23 @@ async fn athena_can_select_api_and_antigravity_rows() {
 }
 
 fn mark_antigravity(harness: &Harness) {
+    mark_logins(
+        harness,
+        &[("antigravity:google", "provider_verification_required")],
+    );
+}
+
+fn mark_logins(harness: &Harness, conditions: &[(&str, &str)]) {
     let shared = harness.credentials();
     let mut credentials = shared.lock().unwrap();
     let mut rows = credentials.listed_credentials().to_vec();
-    let row = rows
-        .iter_mut()
-        .find(|row| row.id == "antigravity:google")
-        .unwrap();
-    row.condition = Some(cortexkit_claustrum_client::ListedCredentialCondition {
-        reason: "provider_verification_required".into(),
-        since_ms: 7,
-    });
+    for (id, reason) in conditions {
+        let row = rows.iter_mut().find(|row| row.id == *id).unwrap();
+        row.condition = Some(cortexkit_claustrum_client::ListedCredentialCondition {
+            reason: (*reason).into(),
+            since_ms: 7,
+        });
+    }
     credentials.apply_listing(
         &ScopedCredentialListing {
             view: "antigravity-verified-by-user-needed".into(),
@@ -298,8 +304,14 @@ async fn login_condition_excludes_antigravity_from_automatic_picks() {
         only_marked.1
     );
     assert_eq!(only_marked.1["code"], "auth_required", "{}", only_marked.1);
+    let old = crate::causes::common::tests::paired(
+        "verification_automatic",
+        only_marked.1,
+        verification(),
+        false,
+    );
     assert_eq!(
-        only_marked.1["detail"],
+        old["detail"],
         json!({
             "cause":"login_condition", "reasons":["provider_verification_required"],
             "credential_ids":["antigravity:google"],
@@ -318,6 +330,7 @@ async fn login_condition_excludes_antigravity_from_automatic_picks() {
         "{}",
         fallback.1
     );
+    assert!(fallback.1["result"]["detail"].get("causes").is_none());
 }
 
 #[tokio::test]
@@ -331,11 +344,51 @@ async fn login_condition_refuses_a_pin_with_no_unmarked_login() {
     })).await;
     assert_eq!(reply.0, subc_protocol::FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
+    let old =
+        crate::causes::common::tests::paired("verification_pin", reply.1, verification(), false);
     assert_eq!(
-        reply.1["detail"],
+        old["detail"],
         json!({
             "cause":"login_condition", "reasons":["provider_verification_required"],
             "credential_ids":["antigravity:google"],
+        })
+    );
+}
+
+fn verification() -> Value {
+    json!([{"code":"provider_verification_required","group":"provider",
+        "values":{"provider":{"id":"google"}}}])
+}
+
+#[tokio::test]
+async fn mixed_login_conditions_do_not_claim_one_remedy() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _, _) = setup();
+    mark_logins(
+        &harness,
+        &[
+            ("antigravity:google", "provider_verification_required"),
+            ("apikey:google", "unmapped_fixture_condition"),
+        ],
+    );
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let (frame, body) = caller
+        .call(
+            "route.select",
+            &json!({
+                "consumer":"athena", "requirements":{"iq":0,"eq":0},
+                "available_routes":[format!("google/{ALIAS}"), format!("google/{API}")],
+            }),
+        )
+        .await;
+    assert_eq!(frame, subc_protocol::FrameType::Error, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "code":"auth_required",
+            "message":"The vault lists provider conditions that require action on the available logins.",
+            "detail":{"cause":"login_condition", "reasons":["provider_verification_required","unmapped_fixture_condition"],
+                "credential_ids":["antigravity:google","apikey:google"]},
         })
     );
 }

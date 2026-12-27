@@ -7,6 +7,7 @@ use cortexkit_role_routing::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
 use super::conformance_tests::{reserved, Harness, Route};
@@ -150,6 +151,83 @@ fn object_bytes(row: &Value, prefixes: &[&str]) -> Vec<u8> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     serde_json::to_vec(&expected).unwrap()
+}
+
+#[tokio::test]
+async fn media_snapshot_fence_is_exact_for_choices_and_pins() {
+    const BASE: &str = "fixture-provider/team/small";
+    const EFFORT_CAPACITY: &str = "fixture-provider/team";
+    let _clock = crate::InjectedClock::set(NOW);
+
+    // Older reports could name just the provider as capacity. The declared
+    // engine still identifies the model even without a chat catalog row.
+    for (capacities, open) in [
+        (&[BASE][..], false),
+        (&[EFFORT_CAPACITY][..], true),
+        (&["fixture-provider"][..], false),
+        (&[EFFORT_CAPACITY, BASE][..], false),
+    ] {
+        let h = Harness::new("media-snapshot-fence");
+        h.set_credentials(BrocaCredentials::default());
+        apply_keys(&h, &["fixture-provider"]);
+        super::consumers::replace_catalog(&declarations(vec![engine(
+            BASE,
+            "image",
+            "image/png",
+            false,
+        )]));
+        let route = h.bind(reserved("colliculus"), None).await;
+        let consumer = consumer("image");
+        let pin = json!({"consumer":consumer,"kind":"image","pin":BASE,
+            "requirements":{},"privacy":"remote_allowed"});
+        let answer = choices(&route, &consumer, "image").await;
+        assert_eq!(answer["engines"].as_array().unwrap().len(), 1, "{answer}");
+        let (frame, baseline) = route.call("route.select", &pin).await;
+        assert_eq!(frame, FrameType::Response, "{baseline}");
+
+        let until = (NOW + 10_000) as f64;
+        for capacity in capacities {
+            h.store()
+                .update_route_state(
+                    BASE,
+                    capacity,
+                    &striatum_core::RouteStateUpdate {
+                        cooldown_until: Some(until),
+                        observed_at_ms: Some(NOW as i64),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        if capacities == [EFFORT_CAPACITY, BASE] {
+            // The media API exposes only the literal model. Inspect the effort
+            // wall too so a write replacing it cannot pass the endpoint checks.
+            let snapshot = h.store().build_snapshot(NOW as f64).unwrap();
+            for id in [
+                striatum_core::RouteId::from_parts("fixture-provider", "team", Some("small")),
+                striatum_core::RouteId::from_parts("fixture-provider", "team/small", None),
+            ] {
+                assert_eq!(
+                    snapshot.by_route[&id.to_owned_id()].cooldown_until,
+                    Some(until)
+                );
+            }
+        }
+        let answer = choices(&route, &consumer, "image").await;
+        let (frame, pin_answer) = route.call("route.select", &pin).await;
+        assert_eq!(
+            (answer["engines"].as_array().unwrap().len(), frame),
+            (
+                usize::from(open),
+                if open {
+                    FrameType::Response
+                } else {
+                    FrameType::Error
+                }
+            ),
+            "{capacities:?}: choices {answer}, pin {pin_answer}"
+        );
+    }
 }
 
 #[tokio::test]

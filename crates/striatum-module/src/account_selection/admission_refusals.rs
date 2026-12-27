@@ -462,7 +462,7 @@ pub(super) fn route_fence_refusal(
         "exclusions": exclusions,
         "reset_at_ms": until,
     });
-    if let Some(window) = classes.and_then(|classes| {
+    let window = classes.and_then(|classes| {
         limit_window::earliest(
             fenced
                 .iter()
@@ -483,9 +483,7 @@ pub(super) fn route_fence_refusal(
                     )
                 }),
         )
-    }) {
-        detail["limit_window"] = json!(window);
-    }
+    });
     let unoffered: Vec<_> = roster
         .roster
         .iter()
@@ -505,7 +503,7 @@ pub(super) fn route_fence_refusal(
             "count": unoffered.len(), "credential_ids": credentials,
         });
     }
-    Some(OpReply::typed(
+    let reply = OpReply::typed(
         "account_pool_exhausted",
         format!(
             "a failed report closed {}/{} on every account this request may use until {}",
@@ -514,6 +512,12 @@ pub(super) fn route_fence_refusal(
             rfc3339(until)
         ),
         detail,
+    );
+    Some(limit_window::pool_reply(
+        reply,
+        window,
+        &params.provider,
+        now,
     ))
 }
 
@@ -638,6 +642,35 @@ fn empty_roster_refusal_scoped(
             detail,
         ))
     };
+    // A login may be missing, or the last list from the vault may be too
+    // old to use. Only a current list justifies sign-in advice.
+    let missing_login = |empty_class: bool, exclusions: &[Value]| {
+        use crate::causes::{self, accounts, common};
+        let mut reply = untimed(
+            "auth_required",
+            format!("routing selects no accounts for provider `{provider}`"),
+            exclusions,
+        )?;
+        if let Ok(at) = u64::try_from(now) {
+            if classes.credentials.can_confirm_missing_login(at) {
+                let definition = if empty_class
+                    && params.is_some_and(|p| !p.moves_a_run())
+                    && classes.credentials.confirmed_empty_model_listing(at)
+                {
+                    &common::LOGINS_MISSING
+                } else {
+                    &accounts::LOGIN_NEEDED
+                };
+                if let OpReply::Error { detail, .. } = &mut reply {
+                    *detail = causes::attach_to_detail(
+                        detail.take(),
+                        common::single(definition).as_ref(),
+                    );
+                }
+            }
+        }
+        Some(reply)
+    };
     let fact = classes.fact_for(provider, model);
     let route_class = fact.map(|fact| classes.class(fact, priced));
     let paid_rows = if params.is_some_and(|params| params.model_decision_id.is_none())
@@ -752,20 +785,12 @@ fn empty_roster_refusal_scoped(
             ));
         }
         checking("missing_model_credentials");
-        return untimed(
-            "auth_required",
-            format!("routing selects no accounts for provider `{provider}`"),
-            &exclusions,
-        );
+        return missing_login(false, &exclusions);
     }
     let rows = class_rows;
     if rows.is_empty() {
         checking("missing_class_credentials");
-        return untimed(
-            "auth_required",
-            format!("routing selects no accounts for provider `{provider}`"),
-            &exclusions,
-        );
+        return missing_login(true, &exclusions);
     }
     let rows: Vec<_> = rows
         .into_iter()
@@ -793,6 +818,7 @@ fn empty_roster_refusal_scoped(
     let mut withheld_credit = Vec::new();
     let mut row_resets: Vec<Option<i64>> = Vec::new();
     let mut windows = Vec::new();
+    let mut credential_causes = Vec::new();
     for row in &rows {
         if let Some(credit) = classes.withheld_credit.get(&row.id) {
             withheld_credit.push(credit);
@@ -863,6 +889,21 @@ fn empty_roster_refusal_scoped(
                 })
         }) {
             fenced_cause = true;
+            if params.is_some_and(|params| !params.moves_a_run()) {
+                use crate::causes::{accounts, selection};
+                let definition = if refusal.code == "ENTITLEMENT_ERROR" {
+                    Some(&accounts::MODEL_NOT_IN_PLAN)
+                } else if row.auth_method.as_deref() == Some("apikey")
+                    && crate::credential_fences::is_billing_code(&refusal.code)
+                {
+                    Some(&accounts::CREDIT_EXHAUSTED)
+                } else {
+                    None
+                };
+                credential_causes.extend(
+                    definition.and_then(|def| selection::for_provider(def, Some(provider))),
+                );
+            }
             // Only a billing refusal can inherit a quota reset. Entitlement
             // recovery depends on a successful request, not utilization.
             let quota_reset = crate::credential_fences::is_billing_code(&refusal.code)
@@ -933,7 +974,29 @@ fn empty_roster_refusal_scoped(
         // resets remain excluded while another account can recover.
         let earliest = row_resets.into_iter().flatten().min();
         let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
-        return exhausted(earliest, &exclusions, window);
+        let mut reply = exhausted(earliest, &exclusions, window);
+        if let Some(OpReply::Error {
+            detail: Some(detail),
+            ..
+        }) = &mut reply
+        {
+            if let Some(window) = window {
+                use crate::causes::{accounts, selection};
+                let first = if window == "credit" {
+                    selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider))
+                } else {
+                    selection::quota_exhausted(Some(provider), None, now.max(0) as u64)
+                };
+                *detail = accounts::detail(
+                    std::mem::take(detail),
+                    first.into_iter().chain(credential_causes),
+                );
+            } else if !credential_causes.is_empty() {
+                *detail =
+                    crate::causes::accounts::detail(std::mem::take(detail), credential_causes);
+            }
+        }
+        return reply;
     }
     if !withheld_credit.is_empty() {
         checking("bought_credit_withheld");
@@ -954,11 +1017,22 @@ fn empty_roster_refusal_scoped(
         return Some(refusal);
     }
     checking("account_policy_filter");
-    untimed(
+    let mut reply = untimed(
         "account_not_authorized",
         format!("routing selects no accounts for provider `{provider}`"),
         &exclusions,
-    )
+    )?;
+    // The runner may request an account, but none fits this request (for
+    // example, a provider may have refused inputs of this size). The public
+    // error code alone would wrongly blame the runner's permissions.
+    if let OpReply::Error { detail, .. } = &mut reply {
+        use crate::causes::{self, accounts};
+        *detail = causes::attach_to_detail(
+            detail.take(),
+            causes::common::single(&accounts::ACCOUNT_UNAVAILABLE).as_ref(),
+        );
+    }
+    Some(reply)
 }
 
 /// When the first of the accounts that a decision excluded is worth asking for
@@ -971,23 +1045,273 @@ pub(super) fn pool_recovery_reset(
     model: &str,
     now: i64,
 ) -> Option<i64> {
+    pool_recovery(decision, roster, fences, policy, model, now, false).retry_at
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuotaBlock {
+    Reserved,
+    Exhausted(Option<i64>),
+}
+
+#[derive(Default)]
+pub(super) struct PoolRecovery {
+    pub retry_at: Option<i64>,
+    pub blocks: Vec<QuotaBlock>,
+}
+
+impl PoolRecovery {
+    fn add_block(&mut self, block: QuotaBlock) {
+        for first in &mut self.blocks {
+            match (first, block) {
+                (QuotaBlock::Reserved, QuotaBlock::Reserved) => return,
+                (QuotaBlock::Exhausted(earliest), QuotaBlock::Exhausted(reset)) => {
+                    // The explanation names the provider, not an account. If
+                    // any exhausted account has no date, we cannot say which
+                    // account's exhausted windows will reset first.
+                    *earliest = earliest.zip(reset).map(|(a, b)| a.min(b));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.blocks.push(block);
+    }
+}
+
+/// Compute the earliest recheck separately from the account-specific quota blockers.
+pub(super) fn pool_recovery(
+    decision: &Decision,
+    roster: Option<&Roster>,
+    fences: &[Fence],
+    policy: &AllocatorPolicy,
+    model: &str,
+    now: i64,
+    explain_quota: bool,
+) -> PoolRecovery {
     use striatum_core::accounts::recovery::{account_reset_at, ask_again_at};
     let family = policy.family_for_model(model);
-    let accounts = &roster?.accounts;
-    decision
-        .explanation
-        .accounts
-        .iter()
-        .filter_map(|note| {
-            let account = accounts
-                .iter()
-                .find(|account| account.account_id == note.account_id)?;
-            let pool = request_pool(None, &account.routing_provider, model);
-            let applicable = fences.iter().filter(|fence| {
-                fence.applies_to(model, family, pool.as_deref(), &policy.model_pools)
-            });
-            account_reset_at(&note.exclusions, account, applicable, model)
-        })
-        .map(|reset| ask_again_at(reset, now, policy))
-        .min()
+    let mut recovery = PoolRecovery::default();
+    let Some(roster) = roster else {
+        return recovery;
+    };
+    for note in &decision.explanation.accounts {
+        let Some(account) = roster
+            .accounts
+            .iter()
+            .find(|account| account.account_id == note.account_id)
+        else {
+            continue;
+        };
+        let pool = request_pool(None, &account.routing_provider, model);
+        let applicable = fences
+            .iter()
+            .filter(|fence| fence.applies_to(model, family, pool.as_deref(), &policy.model_pools));
+        if let Some(reset) = account_reset_at(&note.exclusions, account, applicable.clone(), model)
+        {
+            let ask = ask_again_at(reset, now, policy);
+            recovery.retry_at = Some(recovery.retry_at.map_or(ask, |at| at.min(ask)));
+        }
+        if explain_quota {
+            if let Some(block) = quota_block(note, account, applicable, model, now) {
+                recovery.add_block(block);
+            }
+        }
+    }
+    recovery
+}
+
+fn quota_block<'a>(
+    note: &striatum_core::accounts::decision::AccountNote,
+    account: &AccountView,
+    fences: impl Iterator<Item = &'a Fence> + Clone,
+    model: &str,
+    now: i64,
+) -> Option<QuotaBlock> {
+    use striatum_core::accounts::{ApplicableWindow, ExclusionReason};
+    let mut reserved = false;
+    // Outer None: no exhausted window proven. Inner None: an exhausted
+    // window has no known future reset, so the account has no dated remedy.
+    let mut exhausted: Option<Option<i64>> = None;
+    let mut exhaust = |reset: Option<i64>| {
+        let future = reset.filter(|at| *at > now);
+        exhausted = Some(match exhausted {
+            None => future,
+            Some(earlier) => earlier.zip(future).map(|(a, b)| a.max(b)),
+        });
+    };
+    for reason in &note.exclusions {
+        match reason {
+            ExclusionReason::ConfirmedFence { pool } => {
+                // Credit walls enter as non-quota route fences. An old or
+                // unnamed quota fence need not identify a provider window.
+                if pool.as_ref().and_then(|key| key.name.as_deref()) == Some("credit") {
+                    return None;
+                }
+                for fence in fences
+                    .clone()
+                    .filter(|fence| fence.account_id == note.account_id && fence.pool == *pool)
+                {
+                    exhaust(
+                        pool.as_ref()
+                            .and_then(|key| key.window_minutes)
+                            .and_then(|_| fence.reset.at_ms()),
+                    );
+                }
+            }
+            ExclusionReason::ScopeExhausted { .. } => {
+                let ScopedList::Listed(scoped) = &account.quota.as_ref()?.scoped else {
+                    return None;
+                };
+                for window in scoped.iter().filter(|window| {
+                    striatum_core::accounts::types::model_matches_scope(model, &window.scope_id)
+                        && window.used_percent.is_finite()
+                        && window.used_percent >= 100.0
+                        && window.resets_at.at_ms().is_none_or(|at| at > now)
+                }) {
+                    exhaust(window.resets_at.at_ms());
+                }
+            }
+            ExclusionReason::BelowReserve { windows } => {
+                // The allocator uses this reason both for a full window and
+                // for a reserved share. Its weights carry the distinction.
+                reserved |= note.keep_free_percent.is_some_and(|percent| percent > 0.0)
+                    && windows.contains(&ApplicableWindow::SevenDay);
+                for weight in note.window_weights.iter().filter(|weight| {
+                    windows.contains(&weight.window) && !weight.reset_passed && weight.weight <= 0.0
+                }) {
+                    if weight.used_percent == 100.0 {
+                        exhaust(exhausted_general_reset(account, weight.window));
+                    } else if (0.0..100.0).contains(&weight.used_percent)
+                        && weight.reserve > 0.0
+                        && weight.spendable == 0.0
+                    {
+                        reserved = true;
+                    }
+                }
+            }
+            ExclusionReason::BelowBrocaFloor { window, .. } => {
+                let window = ApplicableWindow::from(*window);
+                if note.window_weights.iter().any(|weight| {
+                    weight.window == window && !weight.reset_passed && weight.used_percent == 100.0
+                }) {
+                    exhaust(exhausted_general_reset(account, window));
+                }
+            }
+            // An account blocked independently of quota is not a quota remedy.
+            _ => return None,
+        }
+    }
+    exhausted
+        .map(QuotaBlock::Exhausted)
+        .or_else(|| reserved.then_some(QuotaBlock::Reserved))
+}
+
+fn exhausted_general_reset(account: &AccountView, key: ApplicableWindow) -> Option<i64> {
+    let reading = account.quota.as_ref()?;
+    let mut matching = reading
+        .required_windows()
+        .into_iter()
+        .filter(|id| ApplicableWindow::from(*id) == key);
+    let window = reading.window(matching.next()?)?;
+    // Two windows with the same reported length cannot be distinguished by
+    // the explanation's key. Don't name either reset for that witness.
+    (matching.next().is_none() && window.used_percent == 100.0)
+        .then(|| window.resets_at.at_ms())
+        .flatten()
+}
+
+#[cfg(test)]
+mod quota_cause_tests {
+    use super::*;
+    use striatum_core::accounts::decision::AccountNote;
+    use striatum_core::accounts::{ConfirmationSource, ExclusionReason, GeneralWindow, PoolKey};
+
+    #[test]
+    fn an_unknown_or_past_reset_does_not_borrow_a_later_accounts_reset() {
+        let now = 1_800_000_000_000;
+        let future = now + 86_400_000;
+        let policy = AllocatorPolicy::default();
+        let pool = Some(PoolKey::general(GeneralWindow::SevenDay));
+        let roster = Roster {
+            view_digest: "two-accounts".into(),
+            fetched_at_ms: now,
+            accounts: ["first", "second"]
+                .into_iter()
+                .map(|name| AccountView {
+                    account_id: name.into(),
+                    routing_provider: "synthetic".into(),
+                    refresh_adapter: "test-limits".into(),
+                    credentials: vec![],
+                    model_reach: ModelReach::All,
+                    quota: None,
+                })
+                .collect(),
+        };
+        let request = admission::synthetic_request("synthetic", "model", "request".into());
+        let state = AllocatorState {
+            roster: Some(roster.clone()),
+            affinity: None,
+            fences: vec![],
+            principal_exclusions: vec![],
+            admissions: Default::default(),
+            operator_override: None,
+            policy: policy.clone(),
+        };
+        let mut decision = striatum_core::accounts::decide_with_context(
+            &request,
+            &state,
+            now,
+            &Default::default(),
+        );
+        decision.explanation.accounts = roster
+            .accounts
+            .iter()
+            .map(|account| {
+                let mut note = AccountNote::new(&account.account_id);
+                note.exclusions
+                    .push(ExclusionReason::ConfirmedFence { pool: pool.clone() });
+                note
+            })
+            .collect();
+
+        for (first_reset, expected_retry) in [
+            (ResetTime::Missing, future),
+            (
+                ResetTime::At(now - 1),
+                now + i64::try_from(policy.quota_unknown_retry_s).unwrap() * 1_000,
+            ),
+        ] {
+            let fences: Vec<_> = [("first", first_reset), ("second", ResetTime::At(future))]
+                .into_iter()
+                .map(|(name, reset)| Fence {
+                    account_id: name.into(),
+                    pool: pool.clone(),
+                    recovery_set: vec![],
+                    observed_at_ms: now - 60_000,
+                    reset,
+                    retry_hint_ms: None,
+                    source: ConfirmationSource::BrocaAccountLimit,
+                })
+                .collect();
+            for unknown_first in [true, false] {
+                let recovering = pool_recovery(
+                    &decision,
+                    Some(&roster),
+                    &fences,
+                    &policy,
+                    "model",
+                    now,
+                    true,
+                );
+                assert_eq!(recovering.retry_at, Some(expected_retry));
+                assert_eq!(
+                    recovering.blocks,
+                    [QuotaBlock::Exhausted(None)],
+                    "{first_reset:?} with unknown first: {unknown_first}"
+                );
+                decision.explanation.accounts.reverse();
+            }
+        }
+    }
 }

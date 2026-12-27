@@ -65,6 +65,7 @@ pub fn account(id: &str, quota: Option<QuotaReading>) -> AccountView {
         credentials: vec![CredentialRecord {
             credential_id: credential_id(id),
             default_record: false,
+            shared_copy: false,
             needs_reauth: false,
         }],
         model_reach: ModelReach::All,

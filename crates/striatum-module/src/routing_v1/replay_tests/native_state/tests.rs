@@ -240,6 +240,67 @@ pub(super) fn check_tables(
     Ok(())
 }
 
+fn validate_route_identity_for_recording(row: &mut Value) {
+    let route = row["route_key"].as_str().unwrap();
+    let provider = row["provider_id"].as_str().unwrap();
+    let model = row["model_id"].as_str().unwrap();
+    let (key, scope) = match row["spelling_only"].as_i64() {
+        Some(0) => {
+            let capacity = row["capacity_key"].as_str().unwrap();
+            assert!(!provider.is_empty() && !provider.contains('/') && !model.is_empty());
+            assert_eq!(capacity, format!("{provider}/{model}"));
+            if row["variant"].is_null() {
+                assert_eq!(route, capacity);
+            } else {
+                let variant = row["variant"].as_str().unwrap();
+                assert!(!variant.is_empty());
+                assert_eq!(route, format!("{capacity}/{variant}"));
+            }
+            (json!([provider, model, row["variant"]]), json!(provider))
+        }
+        Some(1) => (
+            json!([route]),
+            json!(route
+                .split_once('/')
+                .map(|(p, _)| p)
+                .filter(|p| !p.is_empty())),
+        ),
+        _ => panic!("invalid spelling_only: {row}"),
+    };
+    let object = row.as_object_mut().unwrap();
+    assert_eq!(object.remove("identity_key"), Some(key));
+    assert_eq!(object.remove("scope_provider"), Some(scope));
+    object.remove("spelling_only").unwrap();
+}
+
+fn project_route_origin_for_recording(table: &str, row: &mut Value) {
+    if !matches!(row["kind"].as_str(), Some("route" | "failure")) {
+        return;
+    }
+    let origin = row["origin_key"].as_array().unwrap();
+    match origin.as_slice() {
+        [spelling] => assert!(spelling.is_string()),
+        [provider, model, variant] => {
+            let provider = provider.as_str().unwrap();
+            let model = model.as_str().unwrap();
+            assert!(!provider.is_empty() && !provider.contains('/') && !model.is_empty());
+            if table == "block" {
+                assert_eq!(row["provider"], provider);
+                assert_eq!(row["model"], model);
+            }
+            let mut spelling = format!("{provider}/{model}");
+            if !variant.is_null() {
+                let variant = variant.as_str().unwrap();
+                assert!(!variant.is_empty());
+                spelling.push('/');
+                spelling.push_str(variant);
+            }
+            row["origin_key"] = json!([spelling]);
+        }
+        _ => panic!("invalid {table} origin: {row}"),
+    }
+}
+
 pub(super) fn snapshot(harness: &Harness) -> Value {
     let connection = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(harness);
@@ -327,9 +388,12 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                 row.as_object_mut().unwrap().remove("facts_json").unwrap();
             }
         }
-        // Keep the old neutral catalogue-row omission exactly: non-neutral
-        // stored health fields are never removed from the comparison.
+        // Check the durable identity even for neutral catalog rows. The frozen
+        // recording has the older spelling and columns, not these derived keys.
         if *name == "model_route_state" {
+            for row in &mut rows {
+                validate_route_identity_for_recording(row);
+            }
             rows.retain(|row| {
                 !row.as_object()
                     .unwrap()
@@ -347,6 +411,14 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                         _ => value.is_null(),
                     })
             });
+        }
+        if matches!(
+            *name,
+            "block" | "probe_authorization" | "retirement_tombstone"
+        ) {
+            for row in &mut rows {
+                project_route_origin_for_recording(name, row);
+            }
         }
         rows.sort_by_key(Value::to_string);
         tables.insert((*name).to_string(), json!(rows));

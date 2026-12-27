@@ -1,4 +1,5 @@
 use super::*;
+use crate::health_report::tests::assert_paired;
 use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use cortexkit_test_support::ScratchDir;
@@ -195,7 +196,9 @@ fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: &Value) -> Fr
 }
 
 fn body(frame: &Frame) -> Value {
-    serde_json::from_slice(&frame.body).unwrap()
+    let reply = serde_json::from_slice(&frame.body).unwrap();
+    crate::causes::coverage_tests::record_document(&reply);
+    reply
 }
 
 fn account_for() -> Value {
@@ -256,17 +259,26 @@ async fn the_service_is_answered_during_the_load_and_requests_wait_for_its_end()
 
 #[tokio::test(start_paused = true)]
 async fn a_person_hears_what_the_start_waits_for() {
-    async fn assert_says(service: &mut Service, expected: &str) {
+    async fn assert_says(service: &mut Service, expected: &str) -> Value {
         let health = service.health().await;
         let summary = health["summary"].as_str().unwrap();
         crate::health_report::tests::assert_for_a_person(summary);
         assert!(summary.contains(expected), "{summary}");
+        health
     }
     let mut service = Service::new(true);
-    assert_says(&mut service, "loads its saved data").await;
+    assert_paired(
+        "health-loading-data",
+        &assert_says(&mut service, "loads its saved data").await,
+        r#"[{"code":"loading_data","group":"wait"},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+    );
     service.finish_load();
     let declare = service.request("config.declare").await;
-    assert_says(&mut service, "waits for its settings").await;
+    assert_paired(
+        "health-loading-settings",
+        &assert_says(&mut service, "waits for its settings").await,
+        r#"[{"code":"loading_settings","group":"wait"},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+    );
     service
         .reply(&declare, json!({"op":"config.declare"}))
         .await;
@@ -276,10 +288,30 @@ async fn a_person_hears_what_the_start_waits_for() {
         reason: "not approved yet".into(),
     };
     crate::managed_settings::set_problem(&settings, Some(withheld));
-    assert_says(&mut service, "doesn't give it its settings").await;
+    assert_paired(
+        "health-startup-settings-withheld",
+        &assert_says(&mut service, "doesn't give it its settings").await,
+        r#"[{"code":"settings_not_delivered","group":"connection","values":{"previous":"none"}},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+    );
+    crate::managed_settings::set_problem(
+        &settings,
+        Some(Problem::rejected(
+            &settings,
+            &["synthetic invalid settings".into()],
+        )),
+    );
+    assert_paired(
+        "health-startup-settings-invalid",
+        &assert_says(&mut service, "can't use its settings").await,
+        r#"[{"code":"settings_invalid","group":"settings","values":{"previous":"none"}},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+    );
     crate::managed_settings::set_problem(&settings, None);
 
-    let full = WaitingFor::State(Some(StorageFault::DiskFull)).concern();
+    let full = WaitingFor::State(Some(StartupStorageFault {
+        fault: StorageFault::DiskFull,
+        cause: None,
+    }))
+    .concern();
     assert!(full.summary.starts_with("The disk is full"), "{full:?}");
 }
 
@@ -326,7 +358,17 @@ async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
         ),
         (FrameType::Error, CHANNEL, 1, 200)
     );
-    let refusal = body(&refused);
+    use crate::causes::common::tests::{entry, paired};
+    let refusal = paired(
+        "startup-account",
+        body(&refused),
+        json!([entry("loading_data", "wait")]),
+        false,
+    );
+    assert_eq!(
+        refusal["message"],
+        "Routing is loading its saved state; retry shortly."
+    );
     assert_eq!(refusal["code"], "account_selection_unavailable");
     assert_eq!(
         refusal["detail"],
@@ -356,6 +398,69 @@ async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
 
     service.finish_background();
     assert!(service.ended().await.unwrap().held.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_settings_wait_and_two_problems_keep_distinct_remedies() {
+    use crate::causes::common::tests::paired;
+    let mut service = Service::new(true);
+    service.finish_load();
+    let declare = service.request("config.declare").await;
+    service
+        .reply(&declare, json!({"op":"config.declare"}))
+        .await;
+    service.request("config.get").await;
+    service.bind(CHANNEL, 1).await;
+    let path = service.scratch.join("routing.jsonc");
+    for (problem, expected, message, retry_after_ms, legacy) in [
+        (None, json!([{"code":"loading_settings","group":"wait"}]), "waiting for the daemon's settings view; retry shortly", 1000, None),
+        (Some(Problem::rejected(&path, &["invalid value".into()])), json!([{"code":"settings_invalid","group":"settings","values":{"previous":"none"}}]),
+            "Routing can't use its settings: invalid value. It starts by itself once they are corrected in routing.jsonc.", 5000, Some("settings_not_usable")),
+        (Some(Problem::Withheld { reason: "not ready".into() }), json!([{"code":"settings_not_delivered","group":"connection","values":{"previous":"none"}}]),
+            "Routing is waiting for its settings: not ready. `ck config status` shows more.", 5000, Some("settings_not_usable")),
+    ] {
+        crate::managed_settings::set_problem(&path, problem);
+        service.send(FrameType::Request, CHANNEL, 1, 200,
+            json!({"method":"route.select","params":{"consumer":"fixture","requirements":{"iq":0}}})).await;
+        let response = service.recv().await;
+        assert_eq!(response.header.ty, FrameType::Error);
+        let old = paired("startup-settings", body(&response), expected, false);
+        let mut detail = json!({"retryable":true,"retry_after_ms":retry_after_ms});
+        if let Some(legacy) = legacy {
+            detail["cause"] = json!(legacy);
+        }
+        assert_eq!(old, json!({"code":"routing_not_ready","message":message,"detail":detail}));
+    }
+    crate::managed_settings::set_problem(&path, None);
+    service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+    assert!(service.ended().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_account_request_during_startup_keeps_the_old_reply() {
+    let mut service = Service::new(false);
+    service.bind(CHANNEL, 1).await;
+    service
+        .send(
+            FrameType::Request,
+            CHANNEL,
+            1,
+            200,
+            json!({"method":"route.account_for","params":{"provider":42}}),
+        )
+        .await;
+    let response = service.recv().await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    assert_eq!(
+        body(&response),
+        json!({
+            "code":"account_selection_unavailable", "message":"Routing is loading its saved state; retry shortly.",
+            "detail":{"code":"account_selection_unavailable", "retry_after_s":1, "retry_after_ms":1000,
+                "cause":"state_not_loaded", "decision_id":null, "exclusions":[]}
+        })
+    );
+    service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+    assert!(service.ended().await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -548,8 +653,11 @@ impl FailingStart {
     }
 
     async fn fail(&mut self, kind: StoreErrorKind, text: &str) -> Instant {
+        self.fail_with(RouteStateStoreError::new(kind, text)).await
+    }
+
+    async fn fail_with(&mut self, error: RouteStateStoreError) -> Instant {
         let (at, end) = within(self.attempts.recv()).await.unwrap();
-        let error = RouteStateStoreError::new(kind, text);
         let failure = StoreFailure::from(error).within("open route-state store");
         end.send(Err(ModuleError::Store(failure))).unwrap();
         at
@@ -596,6 +704,7 @@ async fn a_start_that_waits_for_the_disk_says_so() {
         "{detail}"
     );
     assert!(!detail.contains("store.db"), "{detail}");
+    assert!(health.get("causes").is_none(), "{health}");
 
     let bind = json!({"op":"route.bind", "route_channel":CHANNEL, "epoch":1,
         "target":{"kind":"management_surface", "module_id":"striatum"},
@@ -613,6 +722,7 @@ async fn a_start_that_waits_for_the_disk_says_so() {
         assert_eq!(refused["message"], message);
         assert_eq!(refused["detail"]["cause"], "store_unavailable");
         assert_eq!(refused["detail"]["retry_after_ms"], 5000);
+        assert!(refused["detail"].get("causes").is_none());
         assert_eq!(retry_class(code, &refused["detail"]), RetryClass::Transient);
     }
     start
@@ -622,6 +732,48 @@ async fn a_start_that_waits_for_the_disk_says_so() {
         within(start.start).await.unwrap().unwrap().is_none(),
         "a goodbye ends the wait"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_health_relays_a_typed_shared_store_fault() {
+    let scratch = ScratchDir::new("health-start-storage");
+    let path = scratch.join("store.db");
+    let store = striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+        "striatum",
+        path.to_string_lossy(),
+    ))
+    .unwrap();
+    let error = store
+        .with_writer_for_test(|_| {
+            Err::<(), _>(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some(FULL.into()),
+            ))
+        })
+        .unwrap_err();
+
+    let mut start = FailingStart::new();
+    start.fail(StoreErrorKind::Full, &error.text).await;
+    let before = start.ask(0, 72, json!({"op":"health.check"})).await;
+    assert!(before.get("causes").is_none(), "{before}");
+
+    start.fail_with(error).await;
+    let mut after = start.ask(0, 73, json!({"op":"health.check"})).await;
+    assert_paired(
+        "health-startup-disk-full",
+        &after,
+        concat!(
+            r#"[{"code":"disk_full","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}},"#,
+            r#"{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+        ),
+    );
+    after.as_object_mut().unwrap().remove("causes");
+    assert_eq!(after, before);
+
+    start
+        .send(&frame(FrameType::Goodbye, 0, 0, 0, &Value::Null))
+        .await;
+    assert!(within(start.start).await.unwrap().unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]

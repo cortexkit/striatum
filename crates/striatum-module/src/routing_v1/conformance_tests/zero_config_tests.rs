@@ -69,7 +69,7 @@ async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_
         assert_eq!(credentials.runner_declarations.len(), 2);
         let keys: Vec<_> = facts
             .iter()
-            .map(|fact| striatum_core::fact_to_route(fact).route_key)
+            .map(|fact| striatum_core::fact_route_key(fact))
             .collect();
         for module in ["broca", "thalamus"] {
             let harnesses = credentials.runner_declarations[module].harnesses.as_deref();

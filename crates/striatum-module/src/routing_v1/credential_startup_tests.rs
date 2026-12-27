@@ -9,6 +9,7 @@ use subc_protocol::FrameType;
 
 use super::account_classes_tests::setup;
 use super::conformance_tests::{reserved, Harness};
+use crate::causes::common::tests::{entry, paired};
 use crate::{account_quota, BrocaCredentials};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -50,6 +51,19 @@ async fn cold_start(legacy: bool) {
         .call("route.account_for", &request("before-listing", legacy))
         .await;
     assert_eq!(missing.0, FrameType::Error, "{}", missing.1);
+    let missing = (
+        missing.0,
+        paired(
+            if legacy {
+                "caller-bearing-logins-loading"
+            } else {
+                "account-logins-loading"
+            },
+            missing.1,
+            json!([entry("logins_loading", "wait")]),
+            false,
+        ),
+    );
     assert_eq!(
         missing.1["code"], "account_selection_unavailable",
         "{}",
@@ -61,6 +75,13 @@ async fn cold_start(legacy: bool) {
         missing.1
     );
     assert_eq!(missing.1["detail"]["retry_after_s"], 3, "{}", missing.1);
+    assert_eq!(
+        missing.1["message"],
+        "Routing is awaiting its first credential listing; retry shortly."
+    );
+    assert_eq!(missing.1["detail"]["retry_after_ms"], 3000);
+    assert_eq!(missing.1["detail"]["decision_id"], Value::Null);
+    assert_eq!(missing.1["detail"]["exclusions"], json!([]));
     assert!(started.elapsed() >= std::time::Duration::from_millis(1400));
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 
@@ -78,6 +99,154 @@ async fn cold_start(legacy: bool) {
     assert_eq!(loaded.0, FrameType::Error, "{}", loaded.1);
     assert_eq!(loaded.1["code"], "auth_required", "{}", loaded.1);
     assert!(loaded.1["detail"].get("cause").is_none(), "{}", loaded.1);
+    assert!(
+        loaded.1["detail"].get("causes").is_none(),
+        "a stale listing is not proof of missing logins"
+    );
+}
+
+#[tokio::test]
+async fn selection_waits_for_the_first_prices() {
+    let (harness, _) = setup("synthetic", false);
+    harness.set_credentials(BrocaCredentials::default());
+    let consumer = harness.bind(reserved("class-owner"), None).await;
+    let (ty, reply) = consumer
+        .call(
+            "route.select",
+            &json!({"consumer":"mason", "requirements":{"iq":30}}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    let before = paired(
+        "select-prices",
+        reply,
+        json!([entry("prices_pending", "wait")]),
+        false,
+    );
+    assert_eq!(
+        before,
+        json!({
+            "code":"routing_not_ready",
+            "message":"routing pricing is awaiting its first billing-plane load; retry shortly",
+            "detail":{"retryable":true,"retry_after_ms":1000}
+        })
+    );
+}
+
+#[tokio::test]
+async fn startup_without_active_accounts_reports_confirmed_missing_logins() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("deepseek", false);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .apply_listing(&empty_listing(), NOW);
+    for legacy in [false, true] {
+        let (ty, reply) = runner
+            .call(
+                "route.account_for",
+                &request(&format!("no-active-{legacy}"), legacy),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        let old = paired(
+            "startup-no-active-accounts",
+            reply,
+            json!([entry("logins_missing", "sign_in")]),
+            false,
+        );
+        assert_eq!(
+            old,
+            json!({"code":"auth_required", "message":"routing selects no accounts for provider `deepseek`", "detail":{}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_sign_in_advice_requires_readable_grants_on_both_entrypoints() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("deepseek", false);
+    harness.set_credentials(BrocaCredentials::default());
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    let mut invalid = empty_listing();
+    invalid.grant_tuples.clear();
+    invalid.undecodable_grants.push("skipped-grant".into());
+    for (label, listing, failed_read, confirmed) in [
+        ("unreadable-grant", invalid, false, false),
+        ("grants-restored", empty_listing(), false, true),
+        ("failed-vault-read", empty_listing(), true, false),
+    ] {
+        {
+            let credentials = harness.credentials();
+            let mut cache = credentials.lock().unwrap();
+            cache.apply_listing(&listing, NOW);
+            if failed_read {
+                cache.note_failure("test vault unreachable");
+            }
+        }
+        for legacy in [false, true] {
+            let (ty, reply) = runner
+                .call(
+                    "route.account_for",
+                    &request(&format!("{label}-{legacy}"), legacy),
+                )
+                .await;
+            assert_eq!(ty, FrameType::Error, "{label}: {reply}");
+            let old = if confirmed {
+                paired(
+                    label,
+                    reply,
+                    json!([entry("logins_missing", "sign_in")]),
+                    false,
+                )
+            } else {
+                reply
+            };
+            assert_eq!(
+                old,
+                json!({"code":"auth_required", "message":"routing selects no accounts for provider `deepseek`", "detail":{}}),
+                "{label}, caller-bearing={legacy}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_selection_uses_the_old_retry_for_a_stale_login_listing() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    {
+        let credentials = harness.credentials();
+        let mut credentials = credentials.lock().unwrap();
+        credentials.apply_listing(
+            &empty_listing(),
+            NOW - 2 * crate::account_quota::ROSTER_MAX_AGE_MS as u64,
+        );
+        credentials.note_failure("test vault unreachable");
+    }
+    let consumer = harness.bind(reserved("class-owner"), None).await;
+    let (ty, reply) = consumer
+        .call(
+            "route.select",
+            &json!({"consumer":"mason", "requirements":{"iq":30}, "eligible_routes":[]}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "routing_not_ready", "{reply}");
+    let old = paired(
+        "select-stale-logins",
+        reply,
+        json!([entry("logins_stale", "connection")]),
+        false,
+    );
+    assert_eq!(
+        old,
+        json!({"code":"routing_not_ready",
+        "message":"The vault hasn't given routing its list of logins for more than a day, so routing starts no new work from the old one. Ask again once the vault answers.",
+        "detail":{"retryable":true,"retry_after_ms":60000}})
+    );
 }
 
 #[tokio::test]

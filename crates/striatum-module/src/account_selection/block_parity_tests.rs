@@ -103,8 +103,12 @@ fn old_eligible(
         && (!old_probe(c, identity, scope)
             || c.probe_reserved_until(&fact.provider_id, &row.id).is_none())
         && c.tier_accounts.as_ref().is_none_or(|accounts| {
+            let capacity = striatum_core::CapacityId::from_parts(
+                fact.provider_id.as_str(),
+                fact.model_id.as_str(),
+            );
             accounts
-                .get(&format!("{}/{}", fact.provider_id, fact.model_id))
+                .get(&capacity as &dyn striatum_core::model_identity::CapacityLookup)
                 .is_some_and(|ids| ids.contains(&row.id))
         })
         && !c.eligibility.iter().any(|e| {
@@ -243,9 +247,20 @@ fn compare_identity(
     );
 }
 
-fn compare(fixture: &bench::RequestFixture, mut current: ClassContext) {
+fn compare(
+    fixture: &bench::RequestFixture,
+    mut current: ClassContext,
+    domain: Option<native_fixture::FixtureDomain>,
+) {
     let now = bench::FIXTURE_NOW as i64;
-    let report = fixture.store().block_parity(now).unwrap();
+    let store = fixture.store();
+    let report = match &domain {
+        Some(domain) => {
+            store.block_parity_for_domain_for_test(now, &domain.times, &domain.identities)
+        }
+        None => store.block_parity(now),
+    }
+    .unwrap();
     assert!(report.differences.is_empty(), "{report:#?}");
     assert!(report.identities > 0 && report.function_comparisons > 0);
     println!(
@@ -261,8 +276,13 @@ fn compare(fixture: &bench::RequestFixture, mut current: ClassContext) {
             .unwrap(),
     );
     current.replace_rechecks(loaded.blocks.iter().map(FenceRecheck::from).collect());
-    let times = fixture.store().block_parity_times(now).unwrap();
-    let source_identities = fixture.store().block_parity_identities().unwrap();
+    let native_fixture::FixtureDomain {
+        times,
+        identities: source_identities,
+    } = domain.unwrap_or_else(|| native_fixture::FixtureDomain {
+        times: store.block_parity_times(now).unwrap().into_iter().collect(),
+        identities: store.block_parity_identities().unwrap(),
+    });
     // The reference lookup and synthetic rows depend only on the fixture, not
     // on the time or policy inputs. Keep them out of the comparison loop.
     let reference_origins: Vec<_> = current
@@ -394,7 +414,7 @@ fn blocks_parity_fixture() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
     let fixture = bench::representative_fixture(smoke());
     let mut c = context(&fixture);
-    native_fixture::seed(&fixture, bench::FIXTURE_NOW as i64);
+    let domain = native_fixture::seed(&fixture, bench::FIXTURE_NOW as i64);
     c.fences.insert(
         "cpu-provider-0".into(),
         fixture
@@ -405,7 +425,7 @@ fn blocks_parity_fixture() {
             .map(|row| serde_json::from_str(&row.fence_json).unwrap())
             .collect(),
     );
-    compare(&fixture, c);
+    compare(&fixture, c, Some(domain));
 }
 
 #[test]
@@ -413,7 +433,7 @@ fn blocks_parity_production_fixture() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
     let fixture = bench::production_fixture();
     let c = context(&fixture);
-    compare(&fixture, c);
+    compare(&fixture, c, None);
 }
 
 #[test]
@@ -421,5 +441,5 @@ fn blocks_parity_representative_smoke_fixture() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
     let fixture = bench::representative_fixture(smoke());
     let c = context(&fixture);
-    compare(&fixture, c);
+    compare(&fixture, c, None);
 }

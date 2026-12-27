@@ -123,7 +123,10 @@ pub(super) fn stops_for_good(form: Form, (ty, answer): &(FrameType, Value)) {
         (&answer["code"], &answer["detail"])
     };
     assert_eq!(code, "account_unservable", "{answer}");
-    assert_eq!(*detail, json!({"reason":"spending_placement_changed"}));
+    assert_eq!(
+        *detail,
+        json!({"reason":"spending_placement_changed", "causes":[{"code":"spending_placement_changed","group":"input"}]})
+    );
     assert!(matches!(
         retry_class("account_unservable", detail),
         RetryClass::Permanent
@@ -147,10 +150,38 @@ fn waits_for(cause: &str, form: Form, (ty, answer): &(FrameType, Value)) {
     };
     assert_eq!(detail["cause"], cause, "{answer}");
     assert_eq!(detail["retry_after_ms"], 60_000, "{answer}");
+    assert_eq!(detail["causes"], json!([{"code":cause,"group":"update"}]));
 }
 
 const OLD_TRACKER: &str = "spending_tracker_update_needed";
 const OLD_RUNNER: &str = "runner_update_needed";
+
+fn assert_undo_answer(subject: &KitSubject, params: &Value, response: &Value) {
+    // The prior router returns the saved answer verbatim after an undo.
+    // Only the reply to the current reader should contain the explanation.
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    let selection = params["selection_id"].as_str().unwrap();
+    let stored = subject
+        .harness()
+        .store()
+        .account_read(|tx| tx.continuation(&principal, selection))
+        .unwrap()
+        .unwrap();
+    let mut previous = response["result"].clone();
+    assert!(previous["detail"]
+        .as_object_mut()
+        .unwrap()
+        .remove("causes")
+        .is_some());
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored.answer_json).unwrap(),
+        previous
+    );
+    serde_json::from_str::<cortexkit_role_routing::account_continue::ContinueAnswer>(
+        &stored.answer_json,
+    )
+    .unwrap();
+}
 
 async fn cancel(runner: &Route, id: &str) {
     let (ty, answer) = runner
@@ -266,6 +297,7 @@ async fn a_move_places_its_first_money_strictly_but_never_searches_or_extends_st
 /// be answered with a hold that another decision placed meanwhile.
 #[tokio::test]
 async fn a_move_without_a_hold_waits_until_tracker_and_runner_are_updated() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
     for form in FORMS {
         for old_tracker in [true, false] {
             let (subject, old_runner) = setup(true, false).await;
@@ -289,6 +321,11 @@ async fn a_move_without_a_hold_waits_until_tracker_and_runner_are_updated() {
             let (first, params) = start(route, form).await;
             let answer = route.call("route.account_for", &params).await;
             waits_for(cause, form, &answer);
+            if form == Continue {
+                assert_eq!(answer.1["result"]["until_ms"], 1_800_000_060_000_u64);
+                assert_undo_answer(&subject, &params, &answer.1);
+                assert_eq!(route.call("route.account_for", &params).await, answer);
+            }
             let asked = calls(&owner);
             assert_eq!(asked.len(), 2, "{form:?}: {asked:?}");
             looks_for_hold(&asked[1]);
@@ -542,6 +579,7 @@ async fn a_mismatch_ends_a_move_for_good() {
         assert!(is_strict(&asked[2]));
         if form == Continue {
             // The selection has its answer, also after a restart.
+            assert_undo_answer(&subject, &params, &answer.1);
             assert_eq!(runner.call("route.account_for", &params).await, answer);
             restart_with(&subject, &owner, &strict_owner());
             assert_eq!(runner.call("route.account_for", &params).await, answer);

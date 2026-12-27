@@ -56,7 +56,30 @@ async fn handler_samples_regenerate_byte_for_byte() {
     let update = std::env::var_os("UPDATE_SAVED_RESET_WAIT_V1_SAMPLES").is_some();
     let mut files = Vec::new();
     for stem in ["account-continue", "account-for", "select"] {
-        let (request, reply) = capture(stem).await;
+        let (request, mut reply) = capture(stem).await;
+        {
+            let body: Value = serde_json::from_slice(&reply).unwrap();
+            let detail = if stem == "account-continue" {
+                &body["result"]["detail"]
+            } else {
+                &body["detail"]
+            };
+            let expected = json!([{"code":"reset_in_progress","group":"wait"}]);
+            assert_eq!(detail["causes"], expected);
+            let parsed: cortexkit_causes::Causes =
+                serde_json::from_value(detail["causes"].clone()).unwrap();
+            parsed.first().check().unwrap();
+            crate::causes::registered_list()
+                .allows(parsed.first())
+                .unwrap();
+            assert!(parsed.first().started.is_none());
+            let raw = String::from_utf8(reply).unwrap();
+            let extension = format!("\"causes\":{expected},");
+            assert_eq!(raw.matches(&extension).count(), 1, "{raw}");
+            let old = raw.replacen(&extension, "", 1);
+            println!("sample saved-reset-{stem} before={old} after={raw}");
+            reply = old.into_bytes();
+        }
         files.push((format!("{stem}.reply.json"), reply));
         files.push((format!("{stem}.request.json"), request));
     }

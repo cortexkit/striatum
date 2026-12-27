@@ -453,7 +453,7 @@ pub enum AffinityOutcome {
         pin_id: String,
         pin_generation: u64,
     },
-    /// A new pin generation: first admission, a move, or a user model switch.
+    /// A new pin generation: first admission, an account or login change, or a user model switch.
     New {
         previous: Option<PreviousPin>,
         pin_generation: u64,
@@ -550,6 +550,22 @@ impl Decision {
             Outcome::Admit(admission) => Some(admission),
             _ => None,
         }
+    }
+
+    /// A sticky account can need a new pin for a local login without moving
+    /// the conversation to another account. The admission reason can instead
+    /// describe how the request paid.
+    pub fn retains_account(&self) -> bool {
+        self.admission()
+            .is_some_and(|admission| match &admission.affinity {
+                AffinityOutcome::Retained { .. } => true,
+                AffinityOutcome::New { previous, .. } => {
+                    previous
+                        .as_ref()
+                        .is_some_and(|pin| pin.account_id == admission.account_id)
+                        && matches!(self.explanation.affinity, AffinityNote::Retained { .. })
+                }
+            })
     }
 
     pub fn hold(&self) -> Option<&Hold> {

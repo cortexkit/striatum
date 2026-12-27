@@ -248,6 +248,15 @@ pub(crate) fn claims_request(request: &Value) -> bool {
         || shapes::claims(method, request.get("params").unwrap_or(&Value::Null))
 }
 
+/// Prove request shape before extending refusals that precede normal dispatch.
+pub(crate) fn early_cause_allowed(method: &str, params: &Value) -> bool {
+    match method {
+        ops::ROUTE_ACCOUNT_FOR => accounts::early_shape_is_valid(params),
+        ops::ROUTE_SELECT => select::early_shape_is_valid(params),
+        _ => false,
+    }
+}
+
 /// Everything a v1 op reads besides its request and its caller.
 pub(crate) struct Deps<'a> {
     pub quota_cache: &'a SharedQuotaCache,
@@ -938,10 +947,15 @@ fn provider_refusal(code: &str, message: impl Into<String>) -> Refusal {
 /// The refusal for something that routing couldn't read or save.
 fn store_refusal(error: impl Into<StoreFailure>) -> Refusal {
     let failure: StoreFailure = error.into();
-    match storage_answers::passing(failure.kind) {
+    let mut refusal = match storage_answers::passing(failure.kind) {
         Some(sentence) => passing_refusal(sentence),
         None => provider_refusal("store_error", format!("route-state store: {failure}")),
-    }
+    };
+    crate::causes::attach_to_fields(
+        &mut refusal.detail,
+        storage_answers::relay(failure.cause().cloned()).as_ref(),
+    );
+    refusal
 }
 
 /// The refusal while a storage fault lasts that can pass by itself.

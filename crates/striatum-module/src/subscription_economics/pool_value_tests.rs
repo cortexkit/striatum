@@ -131,7 +131,7 @@ fn price(runtime: &Runtime, provider: &str, model: &str, now: i64) -> Subscripti
         now,
         &RoutePricing::default(),
     );
-    snapshot.by_capacity[&make_capacity_key(provider, model)]
+    snapshot.by_capacity[&striatum_core::CapacityId::from_parts(provider, model).to_owned_id()]
         .subscription_pool
         .as_ref()
         .unwrap()

@@ -123,13 +123,12 @@ fn seed_completed_history(harness: &Harness) {
         .iter()
         .find(|fact| fact.provider_id == "example-subscription" && fact.model_id == "model-c")
         .unwrap();
-    let profiles = snapshot.lookup(fixture::SUMMARY, 50.0, std::slice::from_ref(fact));
-    assert_eq!(profiles[SUBSCRIPTION].task_count, 20);
-    assert_eq!(profiles[SUBSCRIPTION].tokens.fresh_input, 1000.0);
-    assert_eq!(
-        profiles[SUBSCRIPTION].tokens.output_excluding_reasoning,
-        10_000.0
-    );
+    let route = fact.route_id();
+    let profiles = snapshot.lookup(fixture::SUMMARY, 50.0, &[route]);
+    let profile = &profiles[&route.to_owned_id()];
+    assert_eq!(profile.task_count, 20);
+    assert_eq!(profile.tokens.fresh_input, 1000.0);
+    assert_eq!(profile.tokens.output_excluding_reasoning, 10_000.0);
     // The frame handler reads the same published cache as the live refresh loop,
     // not a test-supplied profile callback.
     crate::task_profile_refresh::publish_snapshot_for_test(snapshot);
@@ -323,19 +322,27 @@ async fn capture(stem: &str) -> [(String, Vec<u8>); 2] {
     if refusal {
         let _: cortexkit_role_routing::errors::Refusal =
             serde_json::from_value(body.clone()).unwrap();
-        if stem == "caller-runner-unresolved" {
+        let original = if stem == "caller-runner-unresolved" {
             assert_eq!(body["code"], "no_route", "{body}");
             assert_eq!(
                 body["detail"]["reason"], "caller_runner_unresolved",
                 "{body}"
             );
             assert!(body["detail"].get("reset_at_ms").is_none(), "{body}");
+            reply.body
         } else {
             assert_eq!(body["code"], "consumer_not_owned", "{body}");
-        }
+            crate::causes::common::tests::paired_bytes(
+                stem,
+                &reply.body,
+                body,
+                json!([{"code":"task_not_allowed","group":"permission"}]),
+            )
+            .1
+        };
         return [
             (format!("{stem}.request.json"), request),
-            (format!("{stem}.reply.json"), reply.body),
+            (format!("{stem}.reply.json"), original),
         ];
     }
     let answer = &body["result"];

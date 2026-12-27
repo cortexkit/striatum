@@ -170,12 +170,13 @@ async fn no_route_quota_accounts_retry_by_recheck_and_keep_near_reset() {
 }
 
 fn scorer_error(reason: RouteFailureReason, cause: &str, reset: Option<u64>) -> NoRouteError {
+    let wall = wall_id();
     NoRouteError {
         candidates: Vec::new(),
         reason,
         message: "no usable route".into(),
         rejected: vec![striatum_core::model_router::RejectedRoute {
-            route_key: WALL_ROUTE.into(),
+            route_id: wall.clone(),
             reason: cause.into(),
             detail: None,
             credential_ids: Vec::new(),
@@ -183,10 +184,20 @@ fn scorer_error(reason: RouteFailureReason, cause: &str, reset: Option<u64>) -> 
         requirements: None,
         best_rejected: None,
         earliest_reset: reset.map(|at| at as f64),
-        earliest_reset_route: Some(WALL_ROUTE.into()),
-        adequate_blockers: [(WALL_ROUTE.into(), reset.map(|at| at as f64))].into(),
+        earliest_reset_route: Some(wall.clone()),
+        adequate_blockers: [(wall, reset.map(|at| at as f64))].into(),
         quality_scale: None,
+        plans_busy: false,
     }
+}
+
+fn wall_id() -> RouteId {
+    RouteId::with_capacity(
+        striatum_core::CapacityId::from_legacy_key(WALL_ROUTE)
+            .unwrap()
+            .to_owned_id(),
+        None,
+    )
 }
 
 fn assert_scorer_quota_retry(reason: RouteFailureReason, cause: &str) {
@@ -248,13 +259,17 @@ fn non_quota_and_unrelated_quota_recoveries_keep_their_deadlines() {
         "quota_exhausted",
         Some(DISTANT_WALL),
     );
-    error.earliest_reset_route = Some("unrelated/model".into());
+    error.earliest_reset_route = Some(RouteId::from_parts(
+        "unrelated".into(),
+        "model".into(),
+        None,
+    ));
     assert_eq!(
         no_route_refusal(&error, RECOVERY_NOW as f64).wait_until_ms(),
         Some(DISTANT_WALL)
     );
     error.reason = RouteFailureReason::ConcurrencyFull;
-    error.earliest_reset_route = Some(WALL_ROUTE.into());
+    error.earliest_reset_route = Some(wall_id());
     assert_eq!(
         no_route_refusal(&error, RECOVERY_NOW as f64).wait_until_ms(),
         Some(DISTANT_WALL)

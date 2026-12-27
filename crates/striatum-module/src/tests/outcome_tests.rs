@@ -39,10 +39,17 @@ fn record_cooldown_keeps_billing_but_does_not_infer_unscoped_quota() {
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     assert_eq!(
-        snapshot.by_route["xai/grok-4.6"].wall_class,
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
+            .wall_class,
         Some(RouteWallClass::Billing)
     );
-    assert_eq!(snapshot.by_route["p/plain-quota"].wall_class, None);
+    assert_eq!(
+        snapshot.by_route
+            [&striatum_core::RouteId::from_parts("p".to_owned(), "plain-quota".to_owned(), None)]
+            .wall_class,
+        None
+    );
     assert!(store
         .fence_rechecks()
         .unwrap()
@@ -310,6 +317,83 @@ async fn report_legacy_outcome_for_fence_test(store: &SharedStore, params: serde
     .unwrap();
     let ack: serde_json::Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
     assert_eq!(ack["result"]["ok"], true, "{ack}");
+}
+
+#[test]
+fn identity_ranking_pin_outcome_blocks_the_synthesized_route_not_its_sibling_effort() {
+    let _clock = InjectedClock::set(1_800_000_000_000);
+    let rig = Rig::new("synthetic-pin-outcome");
+    let store: SharedStore = Arc::new(rig.open_store());
+    let base = fact("p", "team");
+    store.upsert_fact(&base, FactSource::Override).unwrap();
+    let requirements = ModelRequirements { iq: 50.0, eq: 0.0 };
+    let select = |pin: &str| {
+        crate::work_model_pin::select_with_availability(
+            pin,
+            striatum_core::SelectModelRouteInput {
+                target_agent: "mason".into(),
+                target_is_head: false,
+                requirements,
+                available_models: std::iter::once(base.route_id()).collect(),
+                facts: vec![base.clone()],
+                runtime_snapshot: Some(store.build_snapshot(now_ms() as f64).unwrap()),
+                exclude_route_keys: Vec::new(),
+                computed_operator_exclusions: Vec::new(),
+                operator_exclude_keys: Vec::new(),
+                required_capabilities: None,
+                is_subscription_route: None,
+                min_best_effort_adequacy: None,
+                prefer_prompt_cache: false,
+                providers_without_prompt_cache: Default::default(),
+                providers_without_cache_write_reports: Default::default(),
+            },
+            &striatum_core::DEFAULT_ROUTING_CONFIG,
+            None,
+            None,
+            &Default::default(),
+            &Default::default(),
+            false,
+            false,
+        )
+    };
+    let failure_threshold = striatum_core::failure_backoff::FailureBackoffConfig::default()
+        .consecutive_terminal_failure_threshold;
+    for attempt in 1..=failure_threshold {
+        let selected = select("p/team:small").unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(
+            selected.route_id.as_view(),
+            striatum_core::RouteId::from_parts("p", "team", Some("small"))
+        );
+        assert_eq!(selected.prompt_params.variant.as_deref(), Some("small"));
+        let decision = crate::select::decision_input_for(
+            "mason",
+            &requirements,
+            Some(&selected),
+            None,
+            &crate::SelectParams::for_record(),
+            None,
+            None,
+        );
+        let id = store.record_decision(&decision).unwrap();
+        let recorded = store.get_decision_by_id(&id).unwrap().unwrap();
+        assert_eq!(recorded.selected_route_key.as_deref(), Some("p/team/small"));
+        assert_eq!(recorded.selected_variant.as_deref(), Some("small"));
+        store
+            .set_decision_outcome(
+                &id,
+                &striatum_core::route_state_store::DecisionOutcomeUpdate {
+                    outcome: striatum_core::RouteOutcome::SessionError,
+                    observed_at_ms: now_ms() as i64 + i64::from(attempt),
+                    provider_outcome: None,
+                    last_error: Some("unclassified fixture failure".into()),
+                    failure_backoff: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+    let blocked = select("p/team:small").unwrap_err();
+    assert_eq!(blocked.cause.as_deref(), Some("backoff_active"));
+    assert!(select("p/team:large").is_ok());
 }
 
 #[tokio::test]
@@ -929,14 +1013,21 @@ fn provider_wide_cooldown_cools_all_capacity_keys_for_provider_and_only_that_pro
     for capacity_key in ["p/a", "p/b"] {
         let state = snap
             .by_capacity
-            .get(capacity_key)
+            .get(
+                &striatum_core::CapacityId::from_legacy_key(capacity_key)
+                    .unwrap()
+                    .to_owned_id(),
+            )
             .expect("provider capacity cooled");
         assert_eq!(state.cooldown_until, Some(7_000.0));
         assert_eq!(state.quota_exhausted_until, Some(9_000.0));
     }
     assert_eq!(
         snap.by_capacity
-            .get("q/c")
+            .get(&striatum_core::CapacityId::from_parts(
+                "q".to_owned(),
+                "c".to_owned()
+            ))
             .and_then(|state| state.cooldown_until),
         None,
         "other providers must stay untouched"

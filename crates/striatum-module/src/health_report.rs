@@ -5,8 +5,9 @@
 //! sentence. The place that finds a problem words both, because it alone knows
 //! what the problem means for a person.
 
+use cortexkit_causes::Cause;
 use serde_json::Value;
-use subc_protocol::session::{HealthReport, HealthStatus};
+use subc_protocol::session::{HealthAnswer, HealthReport, HealthStatus};
 
 /// What a concern is about, the most important first: a person hears only about
 /// the first, and the later ones often follow from it.
@@ -22,7 +23,7 @@ pub(crate) enum Area {
 }
 
 /// A problem that makes routing degraded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Concern {
     pub(crate) area: Area,
     /// For operators. It may name ids, ages and errors.
@@ -32,12 +33,13 @@ pub(crate) struct Concern {
     /// [`HealthReport::summary`], so this is fixed text that tests can check:
     /// an error quoted in it could break them.
     pub(crate) summary: &'static str,
+    pub(crate) cause: Option<Cause>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Health {
     notes: Vec<String>,
-    worst: Option<(Area, &'static str)>,
+    concerns: Vec<(Area, &'static str, Option<Cause>)>,
 }
 
 impl Health {
@@ -47,23 +49,45 @@ impl Health {
     }
 
     pub(crate) fn add(&mut self, concern: Concern) {
-        if self.worst.is_none_or(|(area, _)| concern.area < area) {
-            self.worst = Some((concern.area, concern.summary));
-        }
-        self.notes.push(concern.note);
+        self.add_with_additional_causes(concern, []);
     }
 
-    pub(crate) fn report(self, metrics: Value) -> HealthReport {
-        let (status, summary) = match self.worst {
-            Some((_, summary)) => (HealthStatus::Degraded, Some(summary.into())),
+    pub(crate) fn add_with_additional_causes(
+        &mut self,
+        concern: Concern,
+        additional: impl IntoIterator<Item = Option<Cause>>,
+    ) {
+        let Concern {
+            area,
+            note,
+            summary,
+            cause,
+        } = concern;
+        self.notes.push(note);
+        // All causes of one concern share its priority without repeating its note.
+        self.concerns.extend(
+            std::iter::once(cause)
+                .chain(additional)
+                .map(|cause| (area, summary, cause)),
+        );
+    }
+
+    pub(crate) fn report(mut self, metrics: Value) -> HealthAnswer {
+        // Notes keep insertion order; the summary and causes use priority order.
+        self.concerns.sort_by_key(|(area, _, _)| *area);
+        let (status, summary) = match self.concerns.first() {
+            Some((_, summary, _)) => (HealthStatus::Degraded, Some((*summary).into())),
             None => (HealthStatus::Ok, None),
         };
-        HealthReport {
+        let report = HealthReport {
             status,
             detail: (!self.notes.is_empty()).then(|| self.notes.join("; ")),
             metrics: Some(metrics),
             summary,
-        }
+        };
+        let causes =
+            crate::causes::health::complete(self.concerns.into_iter().map(|(_, _, cause)| cause));
+        HealthAnswer::new(report).with_causes(causes)
     }
 }
 

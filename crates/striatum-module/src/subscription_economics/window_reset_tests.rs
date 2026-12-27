@@ -63,7 +63,8 @@ fn snapshot(economics: &EconomicsCache, now: i64, keep_free: f64) -> ModelRouteS
 
 fn pool(economics: &EconomicsCache, now: i64, keep_free: f64) -> Arc<SubscriptionPool> {
     let snapshot = snapshot(economics, now, keep_free);
-    let state = &snapshot.by_capacity[&make_capacity_key("acme", "large")];
+    let state = &snapshot.by_capacity
+        [&striatum_core::CapacityId::from_parts("acme", "large").to_owned_id()];
     Arc::clone(state.subscription_pool.as_ref().unwrap())
 }
 
@@ -74,23 +75,22 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         target_agent: "prefrontal.mason".into(),
         target_is_head: false,
         requirements: striatum_core::model_facts::ModelRequirements { iq: 50.0, eq: 0.0 },
-        available_models: facts
-            .iter()
-            .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
-            .collect(),
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         facts,
         runtime_snapshot: Some(snapshot(economics, now, 20.0)),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
-        is_subscription_route: Some(Box::new(|route| route.provider_id == "acme")),
+        is_subscription_route: Some(Box::new(|route| route.id().capacity().provider() == "acme")),
         min_best_effort_adequacy: None,
         prefer_prompt_cache: false,
         providers_without_prompt_cache: Default::default(),
         providers_without_cache_write_reports: Default::default(),
     })
     .unwrap()
-    .route_key
+    .route_id
+    .legacy_route_key()
 }
 
 /// The dearer paid key only gets the job when the plan counts as held back.

@@ -34,6 +34,35 @@ fn pick(
     full: Option<&str>,
     keyless: Option<&str>,
 ) -> SelectedModelRoute {
+    evaluate(facts, config, full, keyless, None).unwrap()
+}
+
+fn evaluate(
+    facts: &[ModelFact],
+    config: RoutingConfig,
+    full: Option<&str>,
+    keyless: Option<&str>,
+    required_capabilities: Option<RequiredCapabilities>,
+) -> Result<SelectedModelRoute, NoRouteError> {
+    let requirements = ModelRequirements { iq: 90.0, eq: 0.0 };
+    evaluate_for(
+        facts,
+        config,
+        full,
+        keyless,
+        required_capabilities,
+        requirements,
+    )
+}
+
+fn evaluate_for(
+    facts: &[ModelFact],
+    config: RoutingConfig,
+    full: Option<&str>,
+    keyless: Option<&str>,
+    required_capabilities: Option<RequiredCapabilities>,
+    requirements: ModelRequirements,
+) -> Result<SelectedModelRoute, NoRouteError> {
     let mut concurrency = ConcurrencyAvailability::default();
     if let Some(route) = full {
         let account = AccountConcurrency {
@@ -42,21 +71,36 @@ fn pick(
             cap: 1,
             reset_at_ms: 1,
         };
-        concurrency.full_routes.insert(route.into(), vec![account]);
+        concurrency.full_routes.insert(
+            crate::CapacityId::from_legacy_key(route)
+                .unwrap()
+                .to_owned_id(),
+            vec![account],
+        );
     }
     let input = SelectModelRouteInput {
         target_agent: "worker".into(),
         target_is_head: false,
-        requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
-        available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+        requirements,
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         facts: facts.to_vec(),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
-            keyless_routes: keyless.into_iter().map(str::to_owned).collect(),
+            keyless_routes: keyless
+                .into_iter()
+                .map(|name| {
+                    crate::RouteId::with_capacity(
+                        crate::CapacityId::from_legacy_key(name).unwrap(),
+                        None,
+                    )
+                    .to_owned_id()
+                })
+                .collect(),
             ..Default::default()
         }),
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
-        required_capabilities: None,
+        required_capabilities,
         is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
         min_best_effort_adequacy: None,
         prefer_prompt_cache: false,
@@ -68,13 +112,40 @@ fn pick(
         &config,
         None,
         &[],
-        &HashMap::new(),
+        &Default::default(),
         &RouteTaskProfiles::new(),
         None,
         Some(&concurrency),
         false,
     )
-    .unwrap()
+}
+
+#[test]
+fn a_busy_plan_wait_names_the_exact_model_even_if_a_sibling_prints_the_same() {
+    let mut effort = model(PLAN, "team", 1900.0, 20.0);
+    effort.variant = Some("small".into());
+    let literal = model(PLAN, "team/small", 1900.0, 20.0);
+    let key = model("paid", "cheap", 1900.0, 1.0);
+    for (busy, mut other) in [(effort.clone(), literal.clone()), (literal, effort)] {
+        let capacity = busy.route_id().capacity().legacy_capacity_key();
+        let choose = |sibling: &ModelFact| {
+            evaluate(
+                &[busy.clone(), sibling.clone(), key.clone()],
+                on(true),
+                Some(&capacity),
+                None,
+                None,
+            )
+        };
+        assert_eq!(choose(&other).unwrap().route_id.as_view(), other.route_id());
+        other.scores.elo = 1000.0;
+        let wait = choose(&other).unwrap_err();
+        assert_eq!(wait.reason, RouteFailureReason::ConcurrencyFull);
+        assert_eq!(
+            wait.earliest_reset_route.unwrap().as_view(),
+            busy.route_id()
+        );
+    }
 }
 
 #[test]
@@ -83,13 +154,18 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         model(PLAN, "covered", 1900.0, 20.0),
         model("paid", "cheap", 1900.0, 1.0),
     ];
-    assert_eq!(pick(&facts, on(false), None, None).route_key, "paid/cheap");
+    assert_eq!(
+        pick(&facts, on(false), None, None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
     let selected = pick(&facts, on(true), None, None);
-    assert_eq!(selected.route_key, "plan/covered");
+    assert_eq!(selected.route_id.legacy_route_key(), "plan/covered");
     let passed = selected
         .rejected
         .iter()
-        .find(|route| route.route_key == "paid/cheap")
+        .find(|route| route.route_id.legacy_route_key() == "paid/cheap")
         .unwrap();
     assert_eq!(passed.reason, REASON_AFTER_PLANS);
     assert!(
@@ -101,9 +177,25 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         selected.explanation
     );
 
-    // The plan's accounts are at their limit of parallel requests.
-    let full = pick(&facts, on(true), Some("plan/covered"), None);
-    assert_eq!(full.route_key, "paid/cheap");
+    let full = evaluate(&facts, on(true), Some("plan/covered"), None, None).unwrap_err();
+    assert_eq!(full.reason, RouteFailureReason::ConcurrencyFull);
+    assert_eq!(full.earliest_reset, Some(1.0));
+    assert_eq!(
+        full.earliest_reset_route
+            .as_ref()
+            .map(|r| r.legacy_route_key())
+            .as_deref(),
+        Some("plan/covered")
+    );
+    assert!(full.rejected.iter().any(|route| {
+        route.route_id.legacy_route_key() == "paid/cheap" && route.reason == REASON_AFTER_PLANS
+    }));
+    assert_eq!(
+        pick(&facts, on(false), Some("plan/covered"), None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
     // Another model of the plan has room, although its id begins with the full one's.
     let below = [
         model(PLAN, "covered", 1900.0, 20.0),
@@ -111,10 +203,88 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         facts[1].clone(),
     ];
     let room = pick(&below, on(true), Some("plan/covered"), None);
-    assert_eq!(room.route_key, "plan/covered/small");
+    assert_eq!(room.route_id.legacy_route_key(), "plan/covered/small");
     // The plan has only a model that isn't good enough.
     let weak = [model(PLAN, "covered", 1000.0, 20.0), facts[1].clone()];
-    assert_eq!(pick(&weak, on(true), None, None).route_key, "paid/cheap");
+    assert_eq!(
+        pick(&weak, on(true), None, None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
+    assert_eq!(
+        pick(&weak, on(true), Some("plan/covered"), None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
+
+    let mut needs_more_context = facts.clone();
+    needs_more_context[0].context_window = Some(8_000.0);
+    assert_eq!(
+        evaluate(
+            &needs_more_context,
+            on(true),
+            Some("plan/covered"),
+            None,
+            Some(RequiredCapabilities {
+                vision: None,
+                min_context: Some(10_000.0)
+            }),
+        )
+        .unwrap()
+        .route_id
+        .legacy_route_key(),
+        "paid/cheap"
+    );
+}
+
+/// Whoever prefers a paid route needs to know that a plan is busy even when a
+/// free route wins, and that a plan too weak for the job doesn't count.
+#[test]
+fn only_plans_that_can_do_the_job_and_have_no_room_count_as_busy() {
+    let plan = model(PLAN, "covered", 1900.0, 20.0);
+    let key = model("paid", "cheap", 1900.0, 1.0);
+    let facts = [
+        plan.clone(),
+        key.clone(),
+        model("zero", "price", 1900.0, 0.0),
+    ];
+    let full = Some("plan/covered");
+    let free_wins = pick(&facts, on(true), full, None);
+    assert_eq!(free_wins.route_id.legacy_route_key(), "zero/price");
+    assert!(free_wins.plans_busy);
+    assert!(!pick(&facts, on(true), None, None).plans_busy);
+    assert!(!pick(&facts, on(false), full, None).plans_busy);
+    let mut with_room = facts.to_vec();
+    with_room.push(model(PLAN, "other", 1900.0, 20.0));
+    assert!(!pick(&with_room, on(true), full, None).plans_busy);
+
+    let wait = |facts: &[ModelFact]| {
+        let error = evaluate(facts, on(true), full, None, None).unwrap_err();
+        assert_eq!(error.reason, RouteFailureReason::ConcurrencyFull);
+        error.plans_busy
+    };
+    assert!(wait(&[plan, key]));
+    // Each of the plan's two models is weak in one respect, so neither clears
+    // the bar and nothing waits for them.
+    let scores = |id: &str, elo: f64, eq: f64| {
+        let mut fact = model(PLAN, id, elo, 20.0);
+        fact.scores.eq = eq;
+        fact
+    };
+    let mut weak = [
+        scores("covered", 1900.0, 1600.0),
+        scores("covered", 1600.0, 1900.0),
+    ];
+    weak[1].variant = Some("high".into());
+    let demand = ModelRequirements {
+        iq: 100.0,
+        eq: 100.0,
+    };
+    let error = evaluate_for(&weak, on(true), full, None, None, demand).unwrap_err();
+    assert_eq!(error.reason, RouteFailureReason::ConcurrencyFull);
+    assert!(!error.plans_busy);
 }
 
 /// The module asks once more without the paid routes when one was picked. What
@@ -135,10 +305,11 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
             target_agent: "worker".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
-            available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+            available_models: facts.iter().map(ModelFact::route_id).collect(),
             facts: facts.to_vec(),
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
             is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
@@ -149,13 +320,16 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
         };
         select_model_route_with_config(input, &config)
     };
-    assert_eq!(without(1900.0).unwrap().route_key, "plan/covered");
+    assert_eq!(
+        without(1900.0).unwrap().route_id.legacy_route_key(),
+        "plan/covered"
+    );
     let refused = without(1000.0).unwrap_err();
     assert_eq!(refused.reason, RouteFailureReason::NoAdequateRoute);
     let paid = refused
         .rejected
         .iter()
-        .find(|row| row.route_key == "paid/cheap");
+        .find(|row| row.route_id.legacy_route_key() == "paid/cheap");
     assert_eq!(paid.unwrap().reason, REASON_AFTER_PLANS);
 }
 
@@ -166,9 +340,14 @@ fn a_free_route_is_no_paid_route() {
         model("keyless", "listed-price", 1900.0, 1.0),
     ];
     let keyless = pick(&facts, on(true), None, Some("keyless/listed-price"));
-    assert_eq!(keyless.route_key, "keyless/listed-price");
+    assert_eq!(keyless.route_id.legacy_route_key(), "keyless/listed-price");
     let facts = [facts[0].clone(), model("zero", "price", 1900.0, 0.0)];
-    assert_eq!(pick(&facts, on(true), None, None).route_key, "zero/price");
+    assert_eq!(
+        pick(&facts, on(true), None, None)
+            .route_id
+            .legacy_route_key(),
+        "zero/price"
+    );
 }
 
 /// Models that a plan covers although their provider has paid ones as well.
@@ -183,7 +362,7 @@ fn panel(
 ) -> SelectedPanel {
     let input = SelectPanelInput {
         package_tokens: None,
-        available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+        available_models: facts.iter().map(ModelFact::route_id).collect(),
         availability_substrate: crate::AvailabilitySubstrate::Host,
         availability_label: "host".into(),
         panel_spec: PanelSpec {
@@ -193,24 +372,26 @@ fn panel(
         facts: facts.to_vec(),
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: Some(Box::new(|route| {
-            route.fact.provider_id == PLAN || COVERED.contains(&route.capacity_key.as_str())
+            route.fact.provider_id == PLAN
+                || COVERED.contains(&route.id().capacity().legacy_capacity_key().as_str())
         })),
     };
     let context = PanelSelectionContext {
         seed: seed.into(),
         ..Default::default()
     };
-    select_panel_with_availability(input, &config, &policy, &context, &HashMap::new()).unwrap()
+    select_panel_with_availability(input, &config, &policy, &context, &Default::default()).unwrap()
 }
 
 fn members(panel: &SelectedPanel) -> Vec<String> {
     panel
         .members
         .iter()
-        .map(|member| member.route_key.clone())
+        .map(|member| member.legacy_route_key())
         .collect()
 }
 
@@ -314,7 +495,7 @@ fn the_random_order_draws_plans_first_and_then_the_families_without_one() {
         .runner_up
         .iter()
         .filter(|spare| spare.phase == PanelPhase::Extra)
-        .map(|spare| spare.route_key.as_str())
+        .map(|spare| spare.legacy_route_key())
         .collect();
     assert_eq!(spares, ["plan/a", "paid/d", "paid/c", "paid/e"]);
 }

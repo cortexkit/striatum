@@ -106,6 +106,19 @@ pub fn catalog_key(aliases: &BTreeMap<String, String>, route_key: &str) -> Strin
     }
 }
 
+/// A borrowed row looks up its own model and effort at the catalog provider.
+pub fn catalog_route_id<'a, S: AsRef<str>>(
+    aliases: &'a BTreeMap<String, String>,
+    route: &'a crate::RouteId<S>,
+) -> crate::RouteId<&'a str> {
+    let capacity = route.capacity();
+    crate::RouteId::from_parts(
+        alias_target(aliases, capacity.provider()).unwrap_or(capacity.provider()),
+        capacity.model(),
+        route.variant(),
+    )
+}
+
 /// Append one row per resolved provider for every row of its target provider.
 ///
 /// Run this after read-time overlays have been applied to the stored rows, so

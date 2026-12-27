@@ -24,7 +24,7 @@ fn inherited_route_uses_claimed_provider_clock_but_provider_status_keeps_raw_dea
         assert_eq!(conn.execute("UPDATE fence_recheck SET last_claimed_at=?1,next_recheck_at=?2,claim_owner='owner',claim_generation=1 WHERE kind='provider'",rusqlite::params![deadline+1,deadline+60_000])?,1);
         let legacy = crate::block_state::legacy::BlockState::load(conn)?;
         let expected = legacy.route_state_snapshot(query as f64,query).unwrap();
-        assert!(expected.by_route["inherit/old"].cooldown_until.is_some_and(|at| at > query as f64));
+        assert!(expected.by_route[&striatum_core::RouteId::from_parts("inherit".to_owned(), "old".to_owned(), None)].cooldown_until.is_some_and(|at| at > query as f64));
         block_storage::install_migration_function(conn)?;
         conn.execute_batch(block_storage::MIGRATION)?;
         let state = BlockState::load(conn)?;
@@ -34,7 +34,7 @@ fn inherited_route_uses_claimed_provider_clock_but_provider_status_keeps_raw_dea
         let raw=crate::route_snapshot::read_provider_cooldown(conn,"inherit").unwrap();
         let snapshot=crate::route_snapshot::read_snapshot(conn,query as f64,query).unwrap();
         assert_eq!(snapshot,expected);
-        assert!(striatum_core::route_state_store::route_cooled(raw.as_ref(),&snapshot,"inherit/old","inherit/old",query as f64));
+        assert!(striatum_core::route_state_store::route_cooled(raw.as_ref(),&snapshot,striatum_core::RouteId::from_parts("inherit", "old", None),query as f64));
         conn.execute("INSERT INTO model_facts(route_key,capacity_key,provider_id,model_id,scores_json,confidence,updated_at) VALUES ('inherit/new','inherit/new','inherit','new','{}','curated',?1)",[now])?;
         assert_eq!(conn.query_row("SELECT cooldown_until,quota_exhausted_until,wall_class FROM model_route_state WHERE route_key='inherit/new'",[],|row| Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<String>>(2)?)))?,(None,None,None));
         let state = BlockState::load(conn)?;
@@ -65,7 +65,7 @@ fn quarantined_provider_future_deadline_does_not_survive_in_status() {
         assert!(legacy.provider_cooldown("quarantined").unwrap().unwrap().cooldown_until.is_some_and(|at| at > now as f64));
         let before=legacy.provider_cooldown("quarantined").unwrap();
         let before_snapshot=legacy.route_state_snapshot(now as f64,now).unwrap();
-        assert!(striatum_core::route_state_store::route_cooled(before.as_ref(),&before_snapshot,"quarantined/model","quarantined/model",now as f64));
+        assert!(striatum_core::route_state_store::route_cooled(before.as_ref(),&before_snapshot,striatum_core::RouteId::from_parts("quarantined", "model", None),now as f64));
         block_storage::install_migration_function(conn)?;
         conn.execute_batch(block_storage::MIGRATION)?;
         let state = BlockState::load(conn)?;
@@ -73,7 +73,7 @@ fn quarantined_provider_future_deadline_does_not_survive_in_status() {
         assert_eq!(status.cooldown_until,None);
         assert_eq!(status.quota_exhausted_until,None);
         let after_snapshot=state.route_state_snapshot(now as f64,now).unwrap();
-        assert!(!striatum_core::route_state_store::route_cooled(Some(&status),&after_snapshot,"quarantined/model","quarantined/model",now as f64));
+        assert!(!striatum_core::route_state_store::route_cooled(Some(&status),&after_snapshot,striatum_core::RouteId::from_parts("quarantined", "model", None),now as f64));
         assert_eq!(crate::route_snapshot::read_provider_cooldown(conn,"quarantined").unwrap(),Some(status));
         assert!(state.blocks(now).unwrap().blocks.is_empty());
         assert!(!state.block_rows().any(|row| row.block.kind == "route"));
@@ -92,11 +92,9 @@ fn real_provider_heal_clears_inherited_rows_but_keeps_different_evidence_after_r
             VALUES ('healing-provider/inherited','healing-provider/inherited','healing-provider','inherited',?1,?2,1,'provider-capacity',?2,?2)",rusqlite::params![now+60_000,now-1000])?;
         conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,cooldown_until,wall_observed_at,wall_unscoped,last_error,last_error_at,updated_at)
             VALUES ('healing-provider/independent','healing-provider/independent','healing-provider','independent',?1,?2,1,'independent-capacity',?2,?2)",rusqlite::params![now+50_000,now-500])?;
-        fence_rechecks::legacy::sync_at(conn,now)?;
-        block_storage::install_migration_function(conn)?;
-        conn.execute_batch(block_storage::MIGRATION)
+        fence_rechecks::legacy::sync_at(conn,now)
     }).unwrap();
-    rig.reload();
+    let rig = upgraded_active_rig(rig, "native-provider-heal");
     rig.store.account_command(crate::AccountCommandKind::Maintenance,move |tx| {
         tx.pool_sql(move |conn|conn.execute("INSERT INTO model_facts(route_key,capacity_key,provider_id,model_id,scores_json,confidence,updated_at)
             VALUES ('healing-provider/new','healing-provider/new','healing-provider','new','{}','curated',?1)",[now]).map(|_|()))
@@ -108,20 +106,19 @@ fn real_provider_heal_clears_inherited_rows_but_keeps_different_evidence_after_r
         .any(|row| row.kind == "provider" && row.provider == "healing-provider"));
     assert!(!active
         .iter()
-        .any(|row| row.kind == "route" && row.origin_key == "[\"healing-provider/inherited\"]"));
+        .any(|row| row.kind == "route"
+            && row.origin_key == "[\"healing-provider\",\"inherited\",null]"));
     assert!(
-        active.iter().any(
-            |row| row.kind == "route" && row.origin_key == "[\"healing-provider/independent\"]"
-        ),
+        active.iter().any(|row| row.kind == "route"
+            && row.origin_key == "[\"healing-provider\",\"independent\",null]"),
         "different evidence never becomes a hidden inherited copy"
     );
     assert_eq!(before, rig.fresh());
     assert!(active
         .iter()
         .any(|row| row.applies("healing-provider", "", "", "new")));
-    assert!(!before.block_rows().any(
-        |row| row.block.kind == "route" && row.block.origin_key == "[\"healing-provider/new\"]"
-    ));
+    assert!(!before.block_rows().any(|row| row.block.kind == "route"
+        && row.block.origin_key == "[\"healing-provider\",\"new\",null]"));
     rig.store
         .account_command(crate::AccountCommandKind::Maintenance, move |tx| {
             tx.heal_serving_fences(
@@ -146,14 +143,14 @@ fn real_provider_heal_clears_inherited_rows_but_keeps_different_evidence_after_r
         .any(|row| row.kind == "provider" && row.provider == "healing-provider"));
     assert!(!active
         .iter()
-        .any(|row| row.kind == "route" && row.origin_key == "[\"healing-provider/inherited\"]"));
-    assert!(active
-        .iter()
-        .any(|row| row.kind == "route" && row.origin_key == "[\"healing-provider/independent\"]"));
+        .any(|row| row.kind == "route"
+            && row.origin_key == "[\"healing-provider\",\"inherited\",null]"));
+    assert!(active.iter().any(|row| row.kind == "route"
+        && row.origin_key == "[\"healing-provider\",\"independent\",null]"));
     rig.store.with_reader_for_test(|conn| {
         assert_eq!(conn.query_row("SELECT cooldown_until,quota_exhausted_until,wall_class FROM model_route_state WHERE route_key='healing-provider/new'",[],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<String>>(2)?)))?,(None,None,None));
         assert_eq!(conn.query_row("SELECT count(*) FROM block WHERE provider='healing-provider' AND source_present=1",[],|row|row.get::<_,i64>(0))?,1);
-        assert_eq!(conn.query_row("SELECT source_present FROM block WHERE kind='route' AND origin_key='[\"healing-provider/inherited\"]'",[],|row|row.get::<_,bool>(0))?,false);
+        assert_eq!(conn.query_row("SELECT source_present FROM block WHERE kind='route' AND origin_key='[\"healing-provider\",\"inherited\",null]'",[],|row|row.get::<_,bool>(0))?,false);
         Ok(())
     }).unwrap();
 }
@@ -208,14 +205,10 @@ fn provider_status_term_matches_frozen_raw_read_in_five_cases() {
 #[test]
 fn native_mixed_writers_keep_frozen_columns_null_and_preserve_independent_route_evidence() {
     use striatum_core::{RouteStateStore, RouteStateUpdate};
-    let rig = crate::block_state::tests::rig_before_block_migration("native-mixed-writers");
-    rig.store
-        .with_writer_for_test(|conn| {
-            block_storage::install_migration_function(conn)?;
-            conn.execute_batch(block_storage::MIGRATION)
-        })
-        .unwrap();
-    rig.reload();
+    let rig = upgraded_active_rig(
+        crate::block_state::tests::rig_before_block_migration("native-mixed-writers"),
+        "native-mixed-writers",
+    );
     let now = crate::now_ms();
     rig.store
         .record_provider_cooldown(
@@ -249,7 +242,7 @@ fn native_mixed_writers_keep_frozen_columns_null_and_preserve_independent_route_
         .fence_rechecks(now)
         .unwrap()
         .into_iter()
-        .find(|row| row.origin_key == "[\"writer/independent\"]")
+        .find(|row| row.origin_key == "[\"writer\",\"independent\",null]")
         .unwrap();
     rig.store
         .record_provider_cooldown(
@@ -270,7 +263,7 @@ fn native_mixed_writers_keep_frozen_columns_null_and_preserve_independent_route_
             .fence_rechecks(now + 1)
             .unwrap()
             .into_iter()
-            .find(|row| row.origin_key == "[\"writer/independent\"]")
+            .find(|row| row.origin_key == "[\"writer\",\"independent\",null]")
             .unwrap(),
         independent
     );

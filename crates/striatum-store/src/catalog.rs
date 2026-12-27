@@ -5,6 +5,7 @@
 use super::*;
 use crate::sql_integer::{bind_u64, get_optional_u64};
 use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
+use striatum_core::RouteId;
 
 /// One catalog row served to read-only consumers. `excluded` stays separate from
 /// the model fact because it describes routing policy state rather than a model
@@ -945,16 +946,21 @@ impl SqliteRouteStateStore {
         resolution.borrowed_from
     }
 
-    /// Every stored route key that carries a non-blank canonical model id.
-    pub fn canonical_ids_by_route_key(&self) -> RouteStateResult<HashMap<String, String>> {
+    /// Attribute each non-blank canonical model id to its stored row's parts.
+    pub fn canonical_ids_by_route(&self) -> RouteStateResult<HashMap<RouteId, String>> {
         self.store
             .with_conn(|c: &Connection| {
                 let mut stmt = c.prepare(
-                    "SELECT route_key, canonical_id FROM model_facts
+                    "SELECT provider_id, model_id, variant, canonical_id FROM model_facts
                      WHERE canonical_id IS NOT NULL AND trim(canonical_id) != ''",
                 )?;
-                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                rows.collect::<rusqlite::Result<HashMap<String, String>>>()
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        RouteId::from_parts(row.get(0)?, row.get(1)?, row.get(2)?),
+                        row.get(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<HashMap<RouteId, String>>>()
             })
             .map_err(err)
     }
@@ -1430,7 +1436,7 @@ impl crate::AccountTx<'_> {
     pub fn upsert_fact(&self, fact: &ModelFact, source: FactSource) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter("account_tx::catalog::upsert_fact");
-        let route = fact_to_route(fact);
+        let route = fact.route_id();
         derive_provider_key(&fact.provider_id)
             .ok_or_else(|| refused("model fact has no canonical provider key"))?;
         let scores_json = serde_json::to_string(&fact.scores).map_err(err)?;
@@ -1449,6 +1455,14 @@ impl crate::AccountTx<'_> {
                 // The store connection mutex serializes this with provider fanout,
                 // so a new route resolves either before fanout or after inheritance.
                 let tx = c;
+                // A score edit keeps the catalog's login rules and provenance. A
+                // different model with the same spelling must start with its own
+                // metadata. Leave both models' separately keyed limits alone.
+                tx.execute(
+                    "DELETE FROM model_facts WHERE route_key=?1
+                      AND (provider_id<>?2 OR model_id<>?3 OR variant IS NOT ?4)",
+                    params![route.legacy_route_key(), fact.provider_id, fact.model_id, fact.variant],
+                )?;
                  // Score placement and new variants cannot replace catalog lineage,
                  // including an explicitly absent lineage.
                  let lineage: Option<Option<String>> = tx.query_row(
@@ -1504,8 +1518,8 @@ impl crate::AccountTx<'_> {
                         notes=excluded.notes, speed_multiplier=excluded.speed_multiplier,
                          source=excluded.source, updated_at=excluded.updated_at",
                     params![
-                        route.route_key,
-                        route.capacity_key,
+                        route.legacy_route_key(),
+                        route.capacity().legacy_capacity_key(),
                         fact.provider_id,
                         fact.model_id,
                         fact.variant,
@@ -1539,9 +1553,8 @@ impl crate::AccountTx<'_> {
                         named_only,
                     ],
                 )?;
-                // A fresh INSERT fires the model_facts insert trigger, which creates
-                // the route's state row with any live provider wall and its cause.
-                // An update leaves the existing state row alone.
+                // Inheritance creates state for a new identity on insert or
+                // replacement without touching an already recorded route.
                 Ok(())
             })
             .map_err(err)

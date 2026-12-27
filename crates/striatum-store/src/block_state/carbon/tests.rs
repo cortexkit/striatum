@@ -29,13 +29,15 @@ fn migrated_provider_stamp(route_clock: bool) -> (Rig, i64, i64, i64) {
         conn.execute("INSERT INTO fence_probe_authorization SELECT 'stamp-owner',kind,origin_key,evidence,evidence_at,?1,claim_generation FROM fence_recheck WHERE kind='provider' AND provider='stamp-p'",[admitted])?;
         Ok(())
     }).unwrap();
-    (upgrade_sync_rig(old, name), now, source_at, admitted)
+    let legacy = upgrade_sync_rig(old, name);
+    let rig = active_fixture_copy(&legacy, name, |_| Ok(()));
+    (rig, now, source_at, admitted)
 }
 
 fn heal_migrated_provider_stamp(route_clock: bool) {
     let (rig, now, source_at, admitted) = migrated_provider_stamp(route_clock);
     let provider_key = "[\"stamp-p\"]";
-    let route_key = "[\"stamp-p/inherited\"]";
+    let route_key = r#"["stamp-p","inherited",null]"#;
     let before = rig.published();
     let provider = before.block("provider", provider_key).unwrap();
     assert_eq!(provider.observed_at, Some(source_at));
@@ -76,7 +78,7 @@ fn heal_migrated_provider_stamp(route_clock: bool) {
     );
     assert!(
         after
-            .block("route", "[\"stamp-p/independent\"]")
+            .block("route", r#"["stamp-p","independent",null]"#)
             .is_some_and(|row| row.source_present),
         "a different cause never inherits the provider's recovery"
     );
@@ -119,7 +121,19 @@ fn unmanaged_provider_clear() -> (Rig, i64) {
         assert_eq!(conn.query_row("SELECT count(*) FROM fence_recheck",[],|r|r.get::<_,i64>(0))?,0);
         Ok(())
     }).unwrap();
-    let rig = upgrade_sync_rig(old, "unmanaged-provider-clear");
+    let legacy = upgrade_sync_rig(old, "unmanaged-provider-clear");
+    let rig = active_fixture_copy(&legacy, "unmanaged-provider-clear", |conn| {
+        // The two fixture facts are not bundled grades. Keep their typed
+        // state through the migration that removes unused bundled facts.
+        assert_eq!(
+            conn.execute(
+                "UPDATE model_facts SET source='override' WHERE provider_id='clear-p'",
+                []
+            )?,
+            2
+        );
+        Ok(())
+    });
     let row = rig.published();
     assert!(!row.block("provider", "[\"clear-p\"]").unwrap().managed);
     let clear = rig
@@ -129,6 +143,12 @@ fn unmanaged_provider_clear() -> (Rig, i64) {
         .unwrap();
     assert_eq!(clear.routes.len(), 1);
     assert_eq!(clear.routes[0].1.cooldown_until, Some((now + 60000) as f64));
+    rig.store.with_reader_for_test(|conn| {
+        let rows: Vec<_> = conn.prepare("SELECT kind,origin_key,source_present,cleared_models FROM block WHERE provider='clear-p' ORDER BY rowid")?
+            .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        assert!(rows.iter().any(|(kind,_,_,cleared)|kind=="provider" && cleared==r#"["cleared"]"#),"{rows:?}");
+        Ok(())
+    }).unwrap();
     assert_eq!(
         rig.published()
             .block("provider", "[\"clear-p\"]")

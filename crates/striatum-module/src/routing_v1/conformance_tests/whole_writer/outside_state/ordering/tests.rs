@@ -8,6 +8,14 @@ impl World {
         let route = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
         for provider_wide in [false, true] {
             let at = self.now as i64;
+            let decision = if provider_wide {
+                None
+            } else {
+                // Deliver the wall after selection so the run has no probe
+                // authorization, but keep the evidence older than the run.
+                self.advance(1);
+                Some(self.select_before_wall_delivery(&route, at).await)
+            };
             let update = RouteStateUpdate {
                 observed_at_ms: Some(at),
                 unscoped_wall: true,
@@ -20,21 +28,43 @@ impl World {
                 self.cooled(&route),
                 "the ordering witness must start with an enforcing wall"
             );
-            self.advance(1);
+            if provider_wide {
+                self.advance(1);
+            }
             let admitted_at = self.now as i64;
             self.advance(1);
             let now = self.now as i64;
-            self.command("ordered wall/real serving heal", move |tx| {
-                tx.sql_for_test().heal_serving_fences(
-                    fixture::SUBSCRIPTION_PROVIDER,
-                    "whole-writer-serving-account",
-                    "whole-writer-serving-credential",
-                    "model-c",
-                    None,
-                    admitted_at,
-                    now,
-                )
-            });
+            if let Some(decision) = decision {
+                let credential = self
+                    .catalog
+                    .accounts
+                    .iter()
+                    .find(|row| row.provider == fixture::SUBSCRIPTION_PROVIDER)
+                    .unwrap()
+                    .credential_id
+                    .clone();
+                let report = self
+                    .ok(
+                        Caller::Owner,
+                        "route.report",
+                        json!({"decision_id":decision,"outcome":"completed","credential_id":credential}),
+                    )
+                    .await;
+                assert_eq!(report["decision_id"], decision);
+                assert_eq!(report["outcome"], "completed");
+            } else {
+                self.command("ordered wall/real serving heal", move |tx| {
+                    tx.sql_for_test().heal_serving_fences(
+                        fixture::SUBSCRIPTION_PROVIDER,
+                        "whole-writer-serving-account",
+                        "whole-writer-serving-credential",
+                        "model-c",
+                        None,
+                        admitted_at,
+                        now,
+                    )
+                });
+            }
             assert!(
                 !self.cooled(&route),
                 "a real serving heal must remove the wall first"
@@ -59,6 +89,40 @@ impl World {
                 if provider_wide { "provider" } else { "route" }
             ));
         }
+    }
+
+    async fn select_before_wall_delivery(&mut self, route: &str, wall_at: i64) -> String {
+        let selected = self
+            .ok(
+                Caller::Owner,
+                "route.select",
+                json!({"consumer":self.consumer,"requirements":{"iq":30},"pin":route}),
+            )
+            .await;
+        let decision = selected["decision_id"].as_str().unwrap();
+        let store = self.harness.store();
+        let binding = store.v1_decision(decision).unwrap().unwrap();
+        let ledger = store.get_decision_by_id(decision).unwrap().unwrap();
+        assert_eq!(binding.created_at_ms, self.now as i64);
+        assert!(binding.created_at_ms > wall_at);
+        assert_eq!(binding.provider, fixture::SUBSCRIPTION_PROVIDER);
+        assert_eq!(binding.model, "model-c");
+        assert_eq!(binding.variant, None);
+        assert_eq!(ledger.selected_route_key.as_deref(), Some(route));
+        assert_eq!(
+            ledger.selected_provider_id.as_deref(),
+            Some(binding.provider.as_str())
+        );
+        assert_eq!(
+            ledger.selected_model_id.as_deref(),
+            Some(binding.model.as_str())
+        );
+        assert!(crate::account_state::snapshot(store)
+            .unwrap()
+            .blocks
+            .authorizations_of(decision)
+            .is_empty());
+        decision.to_owned()
     }
 
     fn write_ordered_wall(&mut self, provider_wide: bool, route: &str, update: &RouteStateUpdate) {
@@ -126,7 +190,7 @@ impl World {
                 conn.query_row(
                     "SELECT s.consecutive_terminal_failures,
                         (SELECT deadline FROM block WHERE kind='failure' AND is_origin=1
-                            AND source_present=1 AND origin_key=json_array(s.route_key))
+                            AND source_present=1 AND origin_key=s.identity_key)
                      FROM model_route_state s WHERE s.route_key=?1",
                     [&route],
                     |row| Ok((row.get(0)?, row.get(1)?)),

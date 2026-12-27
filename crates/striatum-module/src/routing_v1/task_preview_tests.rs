@@ -201,7 +201,7 @@ pub(super) fn vary(harness: &Harness) {
         fact.cost_per_m_tok_out = (at % 11 != 3).then_some(0.5 + ((at * 7) % 40) as f64);
         let mut source = striatum_core::FactSource::Override;
         if at % 13 == 5 {
-            let key = striatum_core::fact_to_route(&fact).route_key;
+            let key = striatum_core::fact_route_key(&fact);
             harness.store().delete_fact(&key).unwrap();
             fact.score_provenance = ScoreProvenance::Unscored;
             source = striatum_core::FactSource::Unscored;

@@ -200,7 +200,11 @@ fn attested_runner<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Option<&'a str> {
 /// The contract answers any caller that is not an attested runner module as
 /// `account_not_authorized`. It has no other code for a caller that may not ask.
 fn not_authorized(message: &str) -> Refusal {
-    Refusal::new(RefusalCode::AccountNotAuthorized, message)
+    use crate::causes::{accounts, local_cause};
+    accounts::attach(
+        Refusal::new(RefusalCode::AccountNotAuthorized, message),
+        local_cause(&accounts::CALLER_NOT_ALLOWED, []),
+    )
 }
 
 /// The refusal for a caller that is no runner as far as routing knows. Runners
@@ -407,14 +411,74 @@ fn name_withheld_keys(refusal: Refusal, deps: &Deps<'_>) -> Refusal {
 }
 
 fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
-    Refusal::with(
+    let mut refusal = Refusal::with(
         RefusalCode::AuthRequired,
         format!(
             "{what} Routing may not list the vault's keys of the group {}, so it can't tell whether a fitting one is there. A person can allow it on the permissions page.",
             groups.join(" and ")
         ),
         &json!({"cause": "keys_withheld", "categories": groups}),
+    );
+    let entries = groups
+        .iter()
+        .filter_map(|category| crate::causes::common::keys_withheld(category));
+    crate::causes::attach_to_fields(
+        &mut refusal.detail,
+        crate::causes::merge(entries, None).as_ref(),
+    );
+    refusal
+}
+
+fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal> {
+    super::refuse_unknown_members(params, FOR_MEMBERS)?;
+    super::shapes::closed(params, "expected_pin", &["id", "generation"])?;
+    super::shapes::closed(
+        params,
+        "requested_account",
+        &["account_id", "credential_id"],
+    )?;
+    super::shapes::closed(params, "candidates", &["view_digest", "accounts"])?;
+    super::shapes::closed_array(
+        &params["candidates"],
+        "accounts",
+        &["account_id", "credential_id"],
     )
+    .map_err(|mut refusal| {
+        if let Some(field) = refusal.detail.get("field").and_then(Value::as_str) {
+            let field = format!("candidates.{field}");
+            refusal.detail.insert("field".into(), json!(field));
+        }
+        refusal
+    })?;
+    checking("account_for_parse");
+    parse_account_for_request_serving(params, &super::describe::capabilities())
+}
+
+pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
+    // Continuation validation needs the live descriptor, which early refusals
+    // do not have. Keep the existing reply unchanged.
+    if params["mode"] == "continue" {
+        return false;
+    }
+    if params.get("caller").is_some() {
+        return account_selection::admission::parse_account_for(params).is_ok();
+    }
+    if validate_fork_shape(params).is_err() {
+        return false;
+    }
+    parse_admission_request(params).is_ok_and(|request| {
+        // Check the legacy extensions with the same decoder as admission.
+        account_selection::admission::AccountForParams::from_v1(
+            &request,
+            request.admission_id.clone(),
+            String::new(),
+            request
+                .hold_wait_max_s
+                .unwrap_or(account_selection::DEFAULT_HOLD_WAIT_S),
+            params,
+        )
+        .is_ok()
+    })
 }
 
 /// One attempt under the settings of `deps`. `reached` is the spending answer
@@ -619,18 +683,7 @@ fn account_for_pass(
     reply
 }
 
-#[allow(clippy::too_many_arguments)]
-fn account_for_inner(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    call: &account_selection::call_log::AccountCall,
-    budget: Option<super::budget::Pass>,
-    limits: &AccountLimits,
-    selection: Option<&V1Decision>,
-    named: &RequestDecision,
-) -> Result<Value, Refusal> {
-    let authority = account_caller(caller, deps)?;
+fn validate_fork_shape(params: &Value) -> Result<(), Refusal> {
     if params.get("fork_of").is_some_and(|fork| !fork.is_null())
         && [
             "requested_account",
@@ -654,6 +707,22 @@ fn account_for_inner(
             "fork_of is valid only in admit mode",
         ));
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_for_inner(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    call: &account_selection::call_log::AccountCall,
+    budget: Option<super::budget::Pass>,
+    limits: &AccountLimits,
+    selection: Option<&V1Decision>,
+    named: &RequestDecision,
+) -> Result<Value, Refusal> {
+    let authority = account_caller(caller, deps)?;
+    validate_fork_shape(params)?;
     if params["mode"] == "continue" {
         if super::consumers::is_media_provider(authority.module) {
             return Err(Refusal::invalid_request(
@@ -666,28 +735,7 @@ fn account_for_inner(
         );
     }
     checking("account_for_shape");
-    super::refuse_unknown_members(params, FOR_MEMBERS)?;
-    super::shapes::closed(params, "expected_pin", &["id", "generation"])?;
-    super::shapes::closed(
-        params,
-        "requested_account",
-        &["account_id", "credential_id"],
-    )?;
-    super::shapes::closed(params, "candidates", &["view_digest", "accounts"])?;
-    super::shapes::closed_array(
-        &params["candidates"],
-        "accounts",
-        &["account_id", "credential_id"],
-    )
-    .map_err(|mut refusal| {
-        if let Some(field) = refusal.detail.get("field").and_then(Value::as_str) {
-            let field = format!("candidates.{field}");
-            refusal.detail.insert("field".into(), json!(field));
-        }
-        refusal
-    })?;
-    checking("account_for_parse");
-    let mut request = parse_account_for_request_serving(params, &super::describe::capabilities())?;
+    let mut request = parse_admission_request(params)?;
     let media_caller = super::consumers::is_media_provider(authority.module);
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
@@ -829,7 +877,7 @@ fn account_for_inner(
             && !crate::broca_credentials::wait_for_first_listing(deps.broca_credentials)
         {
             return Err(op_refusal(crate::broca_credentials::listing_not_ready(
-                params,
+                params, true,
             )));
         }
         // Sample readiness before taking the facts view. Otherwise a request
@@ -1187,7 +1235,7 @@ fn continue_account(
         selection.map(|selection| selection.consumer.as_str()),
     );
     checking("continuation_allocation");
-    account_selection::continue_account_with_call(
+    let mut answer = account_selection::continue_account_with_call(
         &request,
         &authority.principal,
         authority.module,
@@ -1200,7 +1248,9 @@ fn continue_account(
         budget,
         Some(limits),
         decision,
-    )
+    )?;
+    super::budget::project_hold(&mut answer, caller);
+    Ok(answer)
 }
 
 /// The first admission's answer when `body_json` is the same body, and
@@ -1208,9 +1258,13 @@ fn continue_account(
 fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal> {
     checking("admission_replay");
     if first.body_json != body_json {
-        return Err(Refusal::new(
-            RefusalCode::AdmissionConflict,
-            "this admission_id was already used with a different body",
+        use crate::causes::{accounts, local_cause};
+        return Err(accounts::attach(
+            Refusal::new(
+                RefusalCode::AdmissionConflict,
+                "this admission_id was already used with a different body",
+            ),
+            local_cause(&accounts::ADMISSION_CONFLICT, []),
         ));
     }
     serde_json::from_str(&first.answer_json).map_err(|error| {
@@ -1644,6 +1698,17 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
         }
     }
     refusal.message = message;
+    // The allocator's added explanations are built from typed facts. Its
+    // legacy detail mapping above still decides every old field independently.
+    if refusal.code != RefusalCode::InvalidRequest && detail.is_none_or(Value::is_object) {
+        let deadline = if code == "concurrency_full" {
+            detail.and_then(|detail| detail["reset_at_ms"].as_u64())
+        } else {
+            refusal.wait_until_ms()
+        };
+        let causes = crate::causes::accounts::allocator(code, detail, deadline, now_ms());
+        crate::causes::attach_to_fields(&mut refusal.detail, causes.as_ref());
+    }
     account_selection::limit_window::attach(
         refusal,
         (code == "account_pool_exhausted")
@@ -1983,6 +2048,10 @@ pub(crate) fn account_refusal_for_test_detail(
 }
 
 #[cfg(test)]
+#[path = "../causes/accounts_tests.rs"]
+mod account_cause_tests;
+
+#[cfg(test)]
 mod tests {
     mod quota_retry_tests;
     use super::*;
@@ -2070,12 +2139,16 @@ mod tests {
             Some(&json!({"code": "account_hold", "retry_after_s": 30, "decision_id": "x"})),
         );
         assert!(hold.wait_until_ms().is_some_and(|until| until > now_ms()));
-        let conflict = account_refusal(
+        let mut conflict = account_refusal(
             "admission_conflict",
             "conflict".into(),
             Some(&json!({"code": "admission_conflict", "decision_id": "x", "exclusions": []})),
         );
         assert_eq!(conflict.code, RefusalCode::AdmissionConflict);
+        assert_eq!(
+            conflict.detail.remove("causes"),
+            Some(json!([{"code":"admission_conflict","group":"defect"}]))
+        );
         assert!(conflict.detail.is_empty());
     }
 

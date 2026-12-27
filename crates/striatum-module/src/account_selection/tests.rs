@@ -260,6 +260,46 @@ fn listing() -> ScopedCredentialListing {
     }
 }
 
+#[test]
+fn shared_copy_marks_reach_both_live_and_restored_quota_rosters() {
+    let fixture = fixture("shared-copy-roster");
+    let mut listing = listing();
+    let mut base = listing.credentials.remove(0);
+    base.provider_ids = vec!["anthropic".into()];
+    listing.credentials = [
+        ("oauth:anthropic:copy", Some(true)),
+        ("oauth:anthropic:false", Some(false)),
+        ("oauth:anthropic:unmarked", None),
+    ]
+    .map(|(id, shared_copy)| ListedCredential {
+        id: id.into(),
+        shared_copy,
+        ..base.clone()
+    })
+    .to_vec();
+    let mut live = account_quota::AccountQuotaState::default();
+    let saved = apply_roster_listing(&mut live, &listing, NOW).unwrap();
+    crate::account_writer::put_account_vault_roster(fixture.store(), &saved).unwrap();
+    let restored = account_quota::restore_account_state(fixture.store());
+    for state in [&live, &restored] {
+        let roster = allocator_roster(state, "anthropic", NOW).roster.unwrap();
+        assert_eq!(roster.accounts.len(), 1);
+        assert_eq!(roster.accounts[0].account_id, ACCOUNT_A);
+        assert_eq!(
+            roster.accounts[0]
+                .credentials
+                .iter()
+                .map(|record| (record.credential_id.as_str(), record.shared_copy))
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("oauth:anthropic:copy", true),
+                ("oauth:anthropic:false", false),
+                ("oauth:anthropic:unmarked", false),
+            ])
+        );
+    }
+}
+
 fn fixture(label: &str) -> Fixture {
     let id = NEXT_RIG.fetch_add(1, Ordering::Relaxed);
     let dir = cortexkit_test_support::scratch_root().join(format!(
@@ -1021,7 +1061,13 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
     let windows: Vec<striatum_core::ProviderUsage> =
         serde_json::from_value(json!([exhausted, healthy])).unwrap();
     striatum_core::merge_quota_overlay(&mut snapshot, &windows, &facts, &shipped_model_pools());
-    assert_eq!(snapshot.by_capacity[route].quota_exhausted_until, None);
+    assert_eq!(
+        snapshot.by_capacity[&striatum_core::CapacityId::from_legacy_key(route)
+            .unwrap()
+            .to_owned_id()]
+            .quota_exhausted_until,
+        None
+    );
     let seat = |snapshot| {
         let input = striatum_core::SelectPanelInput {
             package_tokens: None,
@@ -1032,9 +1078,14 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
             facts: facts.clone(),
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: vec![],
+            computed_operator_exclusions: Vec::new(),
             operator_exclude_keys: vec![],
             required_capabilities: None,
-            available_models: [route.to_string()].into_iter().collect(),
+            available_models: striatum_core::RouteSet::from_capacities([
+                striatum_core::CapacityId::from_legacy_key(route)
+                    .unwrap()
+                    .to_owned_id(),
+            ]),
             availability_substrate: striatum_core::AvailabilitySubstrate::Broca,
             availability_label: crate::legacy_wire::availability_label(
                 striatum_core::AvailabilitySubstrate::Broca,
@@ -1051,7 +1102,7 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
         )
         .unwrap()
     };
-    assert_eq!(seat(snapshot.clone()).members[0].route_key, route);
+    assert_eq!(seat(snapshot.clone()).members[0].legacy_route_key(), route);
     // The all-exhausted control proves seating still honors a real pool wall.
     healthy["usage"]["secondary"]["usedPercent"] = json!(100);
     let windows: Vec<striatum_core::ProviderUsage> =
@@ -2158,6 +2209,148 @@ fn admission_fingerprint_ignores_advisory_inputs_but_covers_identity() {
     let renewing = fingerprint(&parse_account_for(&renew).unwrap());
     renew["mode"] = json!("reassign");
     assert_ne!(fingerprint(&parse_account_for(&renew).unwrap()), renewing);
+}
+
+#[test]
+fn admission_replay_distinguishes_case_siblings_even_after_reopen() {
+    let mut rig = fixture("admission-case-siblings");
+    let credentials = admission_identity_catalog(&rig);
+    let original = identity_admit_params("case-original", "identity-catalog", "Team-Model");
+    let sibling = identity_admit_params("case-sibling", "identity-catalog", "team-model");
+    let mut conflict = original.clone();
+    conflict["model"] = sibling["model"].clone();
+    let fingerprint_of = |params| fingerprint(&parse_account_for(params).unwrap());
+    let expected_fingerprint = fingerprint_of(&original);
+    assert_eq!(fingerprint_of(&conflict), expected_fingerprint);
+
+    let admitted = result(admit_with_identity_catalog(&rig, &credentials, &original));
+    result(admit_with_identity_catalog(&rig, &credentials, &sibling));
+    assert_eq!(identity_admission(&rig, "case-sibling").model, "team-model");
+    for reopened in [false, true] {
+        if reopened {
+            rig.reopen();
+        }
+        let row = identity_admission(&rig, "case-original");
+        assert_eq!(row.model, "Team-Model");
+        assert_eq!(row.request_fingerprint, expected_fingerprint);
+        assert_eq!(
+            admit_with_identity_catalog(&rig, &credentials, &conflict).code(),
+            Some("admission_conflict"),
+            "reopened={reopened}"
+        );
+        assert_eq!(
+            result(admit_with_identity_catalog(&rig, &credentials, &original)),
+            admitted,
+            "reopened={reopened}"
+        );
+    }
+}
+
+#[test]
+fn admission_recovers_a_unique_catalog_spelling() {
+    let rig = fixture("admission-unique-spelling");
+    let credentials = admission_identity_catalog(&rig);
+    let request = identity_admit_params("unique", "identity-catalog", "unique-model");
+    result(admit_with_identity_catalog(&rig, &credentials, &request));
+    assert_eq!(identity_admission(&rig, "unique").model, "Unique-Model");
+}
+
+#[test]
+fn admission_replays_a_serving_alias_after_reopen() {
+    let mut rig = fixture("admission-serving-alias");
+    let credentials = admission_identity_catalog(&rig);
+    let request = identity_admit_params("alias", "identity-serving", "Unique-Model");
+    let admitted = result(admit_with_identity_catalog(&rig, &credentials, &request));
+    assert_eq!(admitted["account"]["provider"], "identity-serving");
+    assert_eq!(
+        admitted["account"]["credential_id"],
+        "apikey:identity-serving"
+    );
+
+    rig.reopen();
+    let row = identity_admission(&rig, "alias");
+    assert_eq!(row.provider, "identity-serving");
+    assert_eq!(row.model, "Unique-Model");
+    assert_eq!(
+        row.request_fingerprint,
+        fingerprint(&parse_account_for(&request).unwrap())
+    );
+    assert_eq!(
+        result(admit_with_identity_catalog(&rig, &credentials, &request)),
+        admitted
+    );
+}
+
+fn admission_identity_catalog(rig: &Fixture) -> crate::SharedBrocaCredentials {
+    use striatum_core::{FactSource, RouteStateStore};
+
+    let mut fact = striatum_core::model_facts_seed()[0].clone();
+    fact.provider_id = "identity-catalog".into();
+    fact.auth_methods = Some(vec!["apikey".into()]);
+    fact.variant = None;
+    fact.mode_of = None;
+    for model in ["Team-Model", "team-model", "Unique-Model"] {
+        fact.model_id = model.into();
+        rig.store()
+            .upsert_fact(&fact, FactSource::Override)
+            .unwrap();
+    }
+    let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "identity-admission".into(),
+            credentials: ["identity-catalog", "identity-serving"]
+                .into_iter()
+                .map(|provider| ListedCredential {
+                    id: format!("apikey:{provider}"),
+                    provider_ids: vec![provider.into()],
+                    serves: vec!["identity-catalog".into()],
+                    categories: vec!["llm-provider".into()],
+                    state: "active".into(),
+                    credential_type: "apikey".into(),
+                    auth_method: Some("apikey".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        NOW as u64,
+    );
+    Arc::new(Mutex::new(credentials))
+}
+
+fn identity_admit_params(admission_id: &str, provider: &str, model: &str) -> Value {
+    let mut params = admit_params(admission_id, admission_id, "broca");
+    params["provider"] = json!(provider);
+    params["model"] = json!(model);
+    params["affinity_model"] = json!(model);
+    params
+}
+
+fn admit_with_identity_catalog(
+    rig: &Fixture,
+    credentials: &crate::SharedBrocaCredentials,
+    request: &Value,
+) -> OpReply {
+    let mut ctx = rig.ctx(true, NOW);
+    ctx.classes = Some(
+        ClassContext::load(
+            rig.store(),
+            credentials,
+            Default::default(),
+            ctx.accounts,
+            NOW,
+        )
+        .unwrap(),
+    );
+    rig.call(&ctx, ACCOUNT_FOR_OP, BROCA, request.clone())
+}
+
+fn identity_admission(rig: &Fixture, admission_id: &str) -> AccountAdmissionRow {
+    rig.store()
+        .account_read(|tx| tx.admission(BROCA, admission_id))
+        .unwrap()
+        .expect("committed admission")
 }
 
 #[test]

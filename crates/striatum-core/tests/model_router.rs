@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::collections::HashMap;
 
 use striatum_core::model_facts::{
-    make_capacity_key, make_route_key, Confidence, ModelFact, ModelPromptDefaults,
-    ModelRequirements, ModelRoute, ModelScores, ReasoningEffort, ScoreProvenance,
+    make_route_key, Confidence, ModelFact, ModelPromptDefaults, ModelRequirements, ModelRoute,
+    ModelScores, ReasoningEffort, ScoreProvenance,
 };
 use striatum_core::model_facts_seed::model_facts_seed;
 use striatum_core::model_router::{
@@ -21,6 +21,9 @@ use striatum_core::model_router::{
     RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
 };
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
+
+#[path = "model_router/identity_ranking_tests.rs"]
+mod identity_ranking_tests;
 use striatum_core::{
     select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, ExclusionPolicy,
     ModelMetric, OverqualificationConfig, PanelCauseReason, PanelClass, PanelOrder,
@@ -112,22 +115,13 @@ fn req(iq: f64, eq: f64) -> ModelRequirements {
     ModelRequirements { iq, eq }
 }
 
-fn availability_of(facts: &[ModelFact]) -> HashSet<String> {
-    let mut s = HashSet::new();
-    for f in facts {
-        s.insert(make_route_key(
-            &f.provider_id,
-            &f.model_id,
-            f.variant.as_deref(),
-        ));
-        s.insert(make_capacity_key(&f.provider_id, &f.model_id));
-    }
-    s
+fn availability_of(facts: &[ModelFact]) -> striatum_core::RouteSet {
+    facts.iter().map(ModelFact::route_id).collect()
 }
 
 #[derive(Default)]
 struct Extra<'a> {
-    available_models: Option<HashSet<String>>,
+    available_models: Option<striatum_core::RouteSet>,
     runtime_snapshot: Option<ModelRouteStateSnapshot>,
     required_capabilities: Option<striatum_core::model_router::RequiredCapabilities>,
     is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
@@ -152,6 +146,7 @@ fn input<'a>(
         facts,
         runtime_snapshot: extra.runtime_snapshot,
         exclude_route_keys: Vec::new(),
+        computed_operator_exclusions: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: extra.required_capabilities,
         is_subscription_route: extra.is_subscription_route,
@@ -192,7 +187,7 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 &DEFAULT_ROUTING_CONFIG,
                 None,
                 &[],
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
                 None,
                 None,
@@ -212,7 +207,8 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 let cooldown = ModelRouteStateSnapshot {
                     now: 10.0,
                     by_route: HashMap::from([(
-                        key.into(),
+                        striatum_core::RouteId::from_parts("fixture", "unscored", None)
+                            .to_owned_id(),
                         RouteRuntimeState {
                             cooldown_until: Some(20.0),
                             ..Default::default()
@@ -222,7 +218,14 @@ fn only_classifier_decision_admission_can_use_unscored_rows_and_report_their_coo
                 };
                 let refusal = route(true, Some(cooldown)).unwrap_err();
                 assert_eq!(refusal.rejected[0].reason, "cooldown_active");
-                assert_eq!(refusal.adequate_blockers.get(key), Some(&Some(20.0)));
+                assert_eq!(
+                    refusal
+                        .adequate_blockers
+                        .iter()
+                        .find(|(route, _)| route.legacy_route_key() == key)
+                        .map(|(_, reset)| reset),
+                    Some(&Some(20.0))
+                );
                 assert_eq!(refusal.earliest_reset, Some(20.0));
             } else {
                 let refusal = route(allow, None).unwrap_err();
@@ -261,7 +264,7 @@ fn specialist_catalog_types_only_bypass_chat_admission_for_classifiers() {
                 &availability_of(&facts),
                 &req(0.0, 0.0),
                 &DEFAULT_ROUTING_CONFIG,
-                &HashMap::new(),
+                &Default::default(),
                 classifier,
             );
             if classifier && serves_classifier {
@@ -275,6 +278,46 @@ fn specialist_catalog_types_only_bypass_chat_admission_for_classifiers() {
             }
         }
     }
+}
+
+#[test]
+fn availability_identity_request_capacity_admits_all_efforts_but_not_its_slash_sibling() {
+    let mut small = fact(FactBuilder {
+        provider_id: "p".into(),
+        model_id: "team".into(),
+        ..Default::default()
+    });
+    small.variant = Some("small".into());
+    let mut large = small.clone();
+    large.variant = Some("large".into());
+    let slash = fact(FactBuilder {
+        provider_id: "p".into(),
+        model_id: "team/small".into(),
+        ..Default::default()
+    });
+    let facts = [small, large, slash];
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+            "p", "team",
+        )
+        .to_owned_id()]);
+    let outcome = striatum_core::admit_routes(
+        &facts,
+        None,
+        ExclusionPolicy::none(),
+        None,
+        &available,
+        &req(0.0, 0.0),
+        &DEFAULT_ROUTING_CONFIG,
+    );
+    let admitted: Vec<_> = outcome
+        .admitted
+        .iter()
+        .map(|row| row.route.id().as_view())
+        .collect();
+    assert_eq!(admitted, [facts[0].route_id(), facts[1].route_id()]);
+    assert_eq!(outcome.rejected.len(), 1);
+    assert_eq!(outcome.rejected[0].reason, "not_available");
 }
 
 // ── exclusion spec-list semantics ───────────────────────────────────────────
@@ -573,7 +616,7 @@ fn a_subscription_route_without_a_pressure_reading_says_the_signal_is_absent() {
     });
     let extra = Extra {
         is_subscription_route: Some(Box::new(|route: &ModelRoute| {
-            route.provider_id == "opencode-go"
+            route.id().capacity().provider() == "opencode-go"
         })),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
             now: 1_000_000.0,
@@ -606,7 +649,7 @@ fn a_subscription_route_with_a_pressure_reading_does_not_claim_the_signal_is_abs
     });
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("opencode-go", "qwen3.7-max"),
+        striatum_core::CapacityId::from_parts("opencode-go", "qwen3.7-max").to_owned_id(),
         RouteRuntimeState {
             quota_pressure: Some(0.4),
             ..Default::default()
@@ -614,7 +657,7 @@ fn a_subscription_route_with_a_pressure_reading_does_not_claim_the_signal_is_abs
     );
     let extra = Extra {
         is_subscription_route: Some(Box::new(|route: &ModelRoute| {
-            route.provider_id == "opencode-go"
+            route.id().capacity().provider() == "opencode-go"
         })),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
             now: 1_000_000.0,
@@ -682,12 +725,12 @@ fn quota_exhaustion_does_not_change_the_request_frontier() {
     let baseline_luna = baseline
         .admitted
         .iter()
-        .find(|route| route.route.route_key == "p/luna")
+        .find(|route| route.route.id().legacy_route_key() == "p/luna")
         .unwrap();
     let pressured_luna = pressured
         .admitted
         .iter()
-        .find(|route| route.route.route_key == "p/luna")
+        .find(|route| route.route.id().legacy_route_key() == "p/luna")
         .unwrap();
     assert_eq!(baseline_luna.adequacy, pressured_luna.adequacy);
 }
@@ -717,17 +760,17 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
     })
     .collect();
     let operator = vec!["p/pin-only".to_string()];
-    let available = HashSet::from([
-        "p/top".to_string(),
-        "p/weak".to_string(),
-        "p/pin-only".to_string(),
-    ]);
+    let available = striatum_core::RouteSet::from_capacities(
+        ["top", "weak", "pin-only"]
+            .map(|model| striatum_core::CapacityId::from_parts("p", model).to_owned_id()),
+    );
     let demand = req(90.0, 0.0);
     let baseline = admit_routes_with_availability(
         &facts,
         None,
         ExclusionPolicy {
             operator: &operator,
+            computed_operator: &[],
             caller: &[],
         },
         &[],
@@ -735,12 +778,12 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         &available,
         &demand,
         &DEFAULT_ROUTING_CONFIG,
-        &HashMap::new(),
+        &Default::default(),
     );
     let baseline_weak = &baseline
         .admitted
         .iter()
-        .find(|r| r.route.route_key == "p/weak")
+        .find(|r| r.route.id().legacy_route_key() == "p/weak")
         .unwrap()
         .adequacy;
     assert_eq!(baseline.top_routable.elo, 1_800.0);
@@ -758,9 +801,9 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         (None, Some("credential_billing_exhausted"), false),
     ] {
         let mut snapshot = ModelRouteStateSnapshot::default();
-        for key in ["p/top", "p/pin-only"] {
+        for model in ["top", "pin-only"] {
             snapshot.by_route.insert(
-                key.into(),
+                striatum_core::RouteId::from_parts("p", model, None).to_owned_id(),
                 RouteRuntimeState {
                     statically_routable: Some(true),
                     credential_refusal: refusal.map(|reason| CredentialRefusalMark {
@@ -773,16 +816,21 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         }
         let mut current = available.clone();
         if !keep_available {
-            current.remove("p/top");
+            current.remove_row(striatum_core::RouteId::from_parts("p", "top", None));
         }
-        let rejections = detail
-            .map(|detail| HashMap::from([("p/top".into(), detail.to_string())]))
-            .unwrap_or_default();
+        let mut rejections = striatum_core::AvailabilityRejections::default();
+        if let Some(detail) = detail {
+            rejections.insert_row(
+                striatum_core::RouteId::from_parts("p", "top", None),
+                detail.to_string(),
+            );
+        }
         let blocked = admit_routes_with_availability(
             &facts,
             Some(&snapshot),
             ExclusionPolicy {
                 operator: &operator,
+                computed_operator: &[],
                 caller: &[],
             },
             &[],
@@ -797,7 +845,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
             &blocked
                 .admitted
                 .iter()
-                .find(|r| r.route.route_key == "p/weak")
+                .find(|r| r.route.id().legacy_route_key() == "p/weak")
                 .unwrap()
                 .adequacy,
             baseline_weak
@@ -806,7 +854,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         let rejection = blocked
             .rejected
             .iter()
-            .find(|r| r.route_key == "p/top")
+            .find(|r| r.route_id.legacy_route_key() == "p/top")
             .unwrap();
         assert_eq!(rejection.reason, refusal.unwrap_or("not_available"));
         assert_eq!(rejection.detail.as_deref(), detail);
@@ -821,11 +869,12 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
         assert!(blocked
             .rejected
             .iter()
-            .any(|r| r.route_key == "p/pin-only" && r.reason == "excluded_by_operator"));
+            .any(|r| r.route_id.legacy_route_key() == "p/pin-only"
+                && r.reason == "excluded_by_operator"));
         assert!(blocked
             .rejected
             .iter()
-            .any(|r| r.route_key == "p/unreachable"
+            .any(|r| r.route_id.legacy_route_key() == "p/unreachable"
                 && r.reason == "not_available"
                 && r.detail.is_none()));
         let mut request = input(
@@ -874,7 +923,7 @@ fn confirmed_cooldown_blocks_a_route() {
     let now = 1_000_000.0;
     let mut by_route = std::collections::HashMap::new();
     by_route.insert(
-        make_route_key("p", "strong", None),
+        striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id(),
         RouteRuntimeState {
             cooldown_until: Some(now + 60_000.0),
             ..Default::default()
@@ -898,7 +947,7 @@ fn confirmed_cooldown_blocks_a_route() {
     assert_eq!(
         r.rejected
             .iter()
-            .find(|x| x.route_key == "p/strong")
+            .find(|x| x.route_id.legacy_route_key() == "p/strong")
             .map(|x| x.reason.as_str()),
         Some("cooldown_active")
     );
@@ -909,7 +958,7 @@ fn confirmed_quota_exhaustion_blocks_a_route() {
     let now = 1_000_000.0;
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "strong"),
+        striatum_core::CapacityId::from_parts("p", "strong").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -935,10 +984,10 @@ fn confirmed_quota_exhaustion_blocks_a_route() {
 #[test]
 fn undefined_route_telemetry_does_not_erase_capacity_quota_blocks() {
     let now = 1_000_000.0;
-    let route_key = make_route_key("p", "strong", None);
+    let route_key = striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id();
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "strong"),
+        striatum_core::CapacityId::from_parts("p", "strong").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -977,8 +1026,8 @@ fn undefined_route_telemetry_does_not_erase_capacity_quota_blocks() {
 #[test]
 fn expired_route_deadlines_do_not_mask_live_capacity_blocks() {
     let now = 50.0;
-    let route_key = make_route_key("p", "strong", None);
-    let capacity_key = make_capacity_key("p", "strong");
+    let route_key = striatum_core::RouteId::from_parts("p", "strong", None).to_owned_id();
+    let capacity_key = striatum_core::CapacityId::from_parts("p", "strong").to_owned_id();
     let snapshot = ModelRouteStateSnapshot {
         now,
         by_route: std::collections::HashMap::from([(
@@ -1032,7 +1081,7 @@ fn soft_quota_pressure_shifts_selection_to_unpressured_peer() {
     let now = 1_000_000.0;
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "aa"),
+        striatum_core::CapacityId::from_parts("p", "aa").to_owned_id(),
         RouteRuntimeState {
             quota_pressure: Some(1.0),
             ..Default::default()
@@ -1108,7 +1157,7 @@ fn ok_fact() -> ModelFact {
 #[test]
 fn no_available_model_typed_failure() {
     let extra = Extra {
-        available_models: Some(HashSet::new()),
+        available_models: Some(Default::default()),
         ..Default::default()
     };
     let err = select_model_route(input(vec![ok_fact()], req(50.0, 10.0), extra)).unwrap_err();
@@ -1146,7 +1195,7 @@ fn mixed_rejections_classify_as_quota_cooldown() {
     });
     let mut by_capacity = std::collections::HashMap::new();
     by_capacity.insert(
-        make_capacity_key("p", "blocked"),
+        striatum_core::CapacityId::from_parts("p", "blocked").to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(now + 60_000.0),
             ..Default::default()
@@ -1157,9 +1206,11 @@ fn mixed_rejections_classify_as_quota_cooldown() {
         by_capacity,
         ..Default::default()
     };
-    let mut available = HashSet::new();
-    available.insert(make_route_key("p", "blocked", None));
-    available.insert(make_capacity_key("p", "blocked"));
+    let available =
+        striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+            "p", "blocked",
+        )
+        .to_owned_id()]);
     let extra = Extra {
         available_models: Some(available),
         runtime_snapshot: Some(snapshot),
@@ -1320,7 +1371,10 @@ fn deterministic_tie_break_stable_by_route_key() {
     ))
     .unwrap();
     let r2 = select_model_route(input(vec![b, a], req(60.0, 40.0), Extra::default())).unwrap();
-    assert_eq!(r1.route_key, r2.route_key);
+    assert_eq!(
+        r1.route_id.legacy_route_key(),
+        r2.route_id.legacy_route_key()
+    );
     assert_eq!(r1.model.model_id, "aaa");
 }
 
@@ -1341,7 +1395,7 @@ fn prompt_defaults_variant_reasoning_from_selected_fact() {
     let r = select_model_route(input(vec![m], req(80.0, 20.0), Extra::default())).unwrap();
     assert_eq!(r.prompt_params.variant.as_deref(), Some("high"));
     assert_eq!(r.prompt_params.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(r.route_key, "openai/gpt-5.4/high");
+    assert_eq!(r.route_id.legacy_route_key(), "openai/gpt-5.4/high");
     assert!(r.explanation.iter().any(|l| l.contains("elo:")));
 }
 
@@ -1367,13 +1421,15 @@ fn subscription_coverage_is_reported_but_does_not_zero_cost() {
         ..Default::default()
     });
     let extra = Extra {
-        is_subscription_route: Some(Box::new(|route: &ModelRoute| route.provider_id == "sub")),
+        is_subscription_route: Some(Box::new(|route: &ModelRoute| {
+            route.id().capacity().provider() == "sub"
+        })),
         ..Default::default()
     };
     let r =
         select_model_route(input(vec![cheap_metered, pricy_sub], req(40.0, 0.0), extra)).unwrap();
     // The cheap metered route wins on real price; the subscription is NOT zeroed.
-    assert_eq!(r.route_key, "metered/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "metered/cheap");
     assert!(r.score.selection_cost > 0.0);
 }
 
@@ -1389,11 +1445,13 @@ fn subscription_coverage_appears_in_the_explanation_of_a_winning_sub_route() {
         ..Default::default()
     });
     let extra = Extra {
-        is_subscription_route: Some(Box::new(|route: &ModelRoute| route.provider_id == "sub")),
+        is_subscription_route: Some(Box::new(|route: &ModelRoute| {
+            route.id().capacity().provider() == "sub"
+        })),
         ..Default::default()
     };
     let r = select_model_route(input(vec![pricy_sub], req(40.0, 0.0), extra)).unwrap();
-    assert_eq!(r.route_key, "sub/pricy");
+    assert_eq!(r.route_id.legacy_route_key(), "sub/pricy");
     let explanation = r.explanation.join("\n");
     assert!(
         explanation.contains("subscription-covered"),
@@ -1424,7 +1482,7 @@ fn without_subscription_predicate_cheap_metered_wins() {
         Extra::default(),
     ))
     .unwrap();
-    assert_eq!(r.route_key, "metered/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "metered/cheap");
 }
 
 #[test]
@@ -1448,7 +1506,7 @@ fn unknown_metered_price_loses_to_known_cheap_on_primary_objective() {
         Extra::default(),
     ))
     .unwrap();
-    assert_eq!(r.route_key, "m1/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "m1/cheap");
 }
 
 #[test]
@@ -1476,7 +1534,7 @@ fn unknown_metered_price_does_not_win_cost_proxy_tiebreak_over_known_cheap_sub()
         extra,
     ))
     .unwrap();
-    assert_eq!(r.route_key, "aaa/known");
+    assert_eq!(r.route_id.legacy_route_key(), "aaa/known");
 }
 
 #[test]
@@ -1502,7 +1560,7 @@ fn cost_proxy_tiebreak_orders_by_cheaper_if_metered_not_alphabetical() {
     let r = select_model_route(input(vec![asub, zsub], req(40.0, 0.0), extra)).unwrap();
     // Subscription coverage no longer zeroes cost, so the cheaper list price wins
     // on real price (not alphabetically, and not via a 0-cost tie).
-    assert_eq!(r.route_key, "zsub/m");
+    assert_eq!(r.route_id.legacy_route_key(), "zsub/m");
     assert!(
         r.score.selection_cost > 0.0,
         "subscription routes carry their real price, got {}",
@@ -1643,12 +1701,12 @@ fn unpriced_high_elo_subscription_loses_iq30_and_names_unknown_price() {
         vec![plan.clone(), metered],
         req(30.0, 0.0),
         Extra {
-            is_subscription_route: Some(Box::new(|r| r.provider_id == "meta")),
+            is_subscription_route: Some(Box::new(|r| r.id().capacity().provider() == "meta")),
             ..Default::default()
         },
     ))
     .unwrap();
-    assert_eq!(selected.route_key, "meta/priced-reader");
+    assert_eq!(selected.route_id.legacy_route_key(), "meta/priced-reader");
     assert!(selected
         .explanation
         .join("\n")
@@ -1691,7 +1749,7 @@ fn unknown_subscription_cannot_borrow_pool_price_or_win_a_clamped_cost_tie() {
             },
         ))
         .unwrap();
-        assert_eq!(selected.route_key, "meta/priced");
+        assert_eq!(selected.route_id.legacy_route_key(), "meta/priced");
     }
 }
 
@@ -1860,7 +1918,11 @@ fn speed_multiplier_explanation_surfaces_multiplier() {
 fn snapshot_with_quota_exhausted(route_key: &str, until: f64) -> ModelRouteStateSnapshot {
     let mut by_route = HashMap::new();
     by_route.insert(
-        route_key.to_string(),
+        striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(route_key).unwrap(),
+            None,
+        )
+        .to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(until),
             cooldown_until: None,
@@ -2019,7 +2081,10 @@ fn below_bar_policy_refuses_retry_survivor_instead_of_best_effort() {
         attempt
     };
     let selected = select_model_route_with_config(attempt(), &DEFAULT_ROUTING_CONFIG).unwrap();
-    assert_eq!(selected.route_key, "cerebras/qwen-3.8-27b");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "cerebras/qwen-3.8-27b"
+    );
     assert!((selected.score.adequacy - 0.67).abs() < 0.01);
     assert!(selected.below_floor.is_some());
 
@@ -2116,7 +2181,7 @@ fn best_effort_in_band_gets_below_floor_warning() {
         &DEFAULT_ROUTING_CONFIG,
     )
     .unwrap();
-    assert_eq!(result.route_key, "p/medium");
+    assert_eq!(result.route_id.legacy_route_key(), "p/medium");
     assert!(result.score.adequacy < striatum_core::ADEQUACY_FLOOR);
     assert!(result.score.adequacy >= MIN_BEST_EFFORT_ADEQUACY);
     let warning = result.below_floor.as_ref().expect("below-floor warning");
@@ -2167,7 +2232,7 @@ fn survivor_below_default_band_rejected_above_configured_band_selected() {
         &DEFAULT_ROUTING_CONFIG,
     )
     .unwrap();
-    assert_eq!(result.route_key, "p/weak");
+    assert_eq!(result.route_id.legacy_route_key(), "p/weak");
     assert!(result.score.adequacy < striatum_core::ADEQUACY_FLOOR);
     assert!(result.score.adequacy >= 0.1);
     assert!(result.below_floor.is_some());
@@ -2303,7 +2368,7 @@ fn all_routes_inadequate_reset_is_scoped_to_the_requests_own_rejections() {
     });
     let mut snapshot = snapshot_with_quota_exhausted("p/blocked", 5000.0);
     snapshot.by_route.insert(
-        "q/outsider".to_string(),
+        striatum_core::RouteId::from_parts("q", "outsider", None).to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(2000.0),
             cooldown_until: None,
@@ -2412,7 +2477,7 @@ fn iq_endpoints_admit_all_at_zero_and_clear_only_the_top_at_100() {
         .admitted
         .iter()
         .filter(|route| route.adequacy.clears_adequacy_floor())
-        .map(|route| route.route.route_key.as_str())
+        .map(|route| route.route.id().legacy_route_key())
         .collect();
     assert_eq!(cleared, vec!["p/top"]);
 }
@@ -2444,8 +2509,10 @@ fn unscored_rows_are_rejected_while_scored_rows_are_admitted() {
     assert!(selected
         .rejected
         .iter()
-        .any(|rejected| rejected.route_key == "p/unscored"
-            && rejected.reason == "unscored_awaiting_placement"));
+        .any(
+            |rejected| rejected.route_id.legacy_route_key() == "p/unscored"
+                && rejected.reason == "unscored_awaiting_placement"
+        ));
 }
 
 #[test]
@@ -2551,7 +2618,7 @@ fn select_with_token_profile(
         .iter()
         .map(|fact| {
             (
-                striatum_core::fact_route_key(fact),
+                fact.route_id().to_owned_id(),
                 TaskProfile {
                     tokens,
                     level: ProfileLevel::OwnCell,
@@ -2563,7 +2630,8 @@ fn select_with_token_profile(
             )
         })
         .collect();
-    select_model_route_with_profiles(input, config, None, &[], &HashMap::new(), &profiles).unwrap()
+    select_model_route_with_profiles(input, config, None, &[], &Default::default(), &profiles)
+        .unwrap()
 }
 
 fn select_subscription_task(input: SelectModelRouteInput<'_>) -> striatum_core::SelectedModelRoute {
@@ -2596,7 +2664,7 @@ fn complete_task_profile_prices_each_dimension_and_only_the_unpriced_route_degra
         tokens,
         &term_off(),
     );
-    assert_eq!(selected.route_key, "p/complete");
+    assert_eq!(selected.route_id.legacy_route_key(), "p/complete");
     assert_eq!(selected.score.pricing_mode, PricingMode::Basket);
     let pricing = selected.score.objective.task_pricing.unwrap();
     assert!((pricing.list_cost_usd.unwrap() - 0.008875).abs() < 1e-12);
@@ -2671,13 +2739,13 @@ fn generated_shortlists_select_one_winner_in_any_arrival_order() {
                     req(80.0, 0.0),
                     Extra {
                         is_subscription_route: Some(Box::new(move |route: &ModelRoute| {
-                            covered.contains(&route.provider_id)
+                            covered.contains(route.id().capacity().provider())
                         })),
                         ..Default::default()
                     },
                 ));
                 let Ok(selected) = selected else { continue };
-                let key = selected.route_key.clone();
+                let key = selected.route_id.legacy_route_key();
                 match &winner {
                     None => winner = Some(key),
                     Some(first) => assert_eq!(
@@ -2774,12 +2842,16 @@ fn overqualification_at_demand_30_hands_flash_the_work_opus_won_on_speed() {
     )
     .unwrap();
     assert_eq!(
-        without.route_key, "anthropic/claude-opus-5-5",
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5",
         "fixture must reproduce the incident: opus wins the free bucket on speed"
     );
 
     let with = select_model_route(input(facts.clone(), req(30.0, 0.0), covered())).unwrap();
-    assert_eq!(with.route_key, "google/antigravity-gemini-3.8-flash");
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        "google/antigravity-gemini-3.8-flash"
+    );
     assert_eq!(with.score.objective.overqualification, 0.0);
     assert!(!has_term_line(&with.explanation), "{:?}", with.explanation);
 
@@ -2810,8 +2882,14 @@ fn overqualification_leaves_opus_at_demand_70_as_it_was() {
     )
     .unwrap();
     let with = select_model_route(input(facts, req(70.0, 0.0), covered())).unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
-    assert_eq!(with.route_key, without.route_key);
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        without.route_id.legacy_route_key()
+    );
     assert_eq!(with.score, without.score);
     assert_eq!(with.explanation, without.explanation);
 }
@@ -2819,7 +2897,10 @@ fn overqualification_leaves_opus_at_demand_70_as_it_was() {
 #[test]
 fn overqualification_is_soft_opus_alone_at_demand_30_still_wins_and_says_why() {
     let selected = select_model_route(input(vec![opus()], req(30.0, 0.0), covered())).unwrap();
-    assert_eq!(selected.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     assert!((selected.score.objective.overqualification - 0.35).abs() < 1e-9);
     assert!(
         (selected.score.selection_cost - (1.11 / 30.0 + 0.35)).abs() < 1e-9,
@@ -2856,7 +2937,10 @@ fn overqualification_has_no_term_when_iq_demand_is_zero() {
     )
     .unwrap();
     let with = select_model_route(input(facts, req(0.0, 30.0), covered())).unwrap();
-    assert_eq!(with.route_key, without.route_key);
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        without.route_id.legacy_route_key()
+    );
     assert!(!has_term_line(&with.explanation));
 }
 
@@ -2869,7 +2953,10 @@ fn overqualification_guard_keeps_opus_when_the_term_would_pick_a_route_short_on_
         &term_off(),
     )
     .unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
 
     let priced = price_selection_shortlist(
         input(facts.clone(), req(55.0, 40.0), covered()),
@@ -2888,7 +2975,10 @@ fn overqualification_guard_keeps_opus_when_the_term_would_pick_a_route_short_on_
     );
 
     let with = select_model_route(input(facts, req(55.0, 40.0), covered())).unwrap();
-    assert_eq!(with.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     assert!(
         with.explanation.iter().any(|line| line
             == "overqualification guard: kept anthropic/claude-opus-5-5 (adequacy 1.00); the term would have picked openai/gpt-6-luna, which fits the demand less well (adequacy 0.99)"),
@@ -2906,9 +2996,12 @@ fn overqualification_guard_lets_the_term_move_work_to_a_route_that_fits_as_well(
         &term_off(),
     )
     .unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     let with = select_model_route(input(facts, req(55.0, 40.0), covered())).unwrap();
-    assert_eq!(with.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(with.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert!(!with
         .explanation
         .iter()
@@ -2983,11 +3076,11 @@ mod slot_saturation {
         let slots = ConcurrencySlots::new([slot("anthropic/opus", 50, 40)]);
         let selected = select(Some(&slots));
 
-        assert_eq!(selected.route_key, "openai/sol");
+        assert_eq!(selected.route_id.legacy_route_key(), "openai/sol");
         let skip = selected
             .rejected
             .iter()
-            .find(|rejected| rejected.route_key == "anthropic/opus")
+            .find(|rejected| rejected.route_id.legacy_route_key() == "anthropic/opus")
             .expect("the skipped route is in the rejected list");
         assert_eq!(skip.reason, "provider_saturated");
         assert_eq!(skip.detail.as_deref(), Some("anthropic/opus 50/40"));
@@ -3009,7 +3102,8 @@ mod slot_saturation {
         let selected = select(Some(&slots));
 
         assert_eq!(
-            selected.route_key, "anthropic/opus",
+            selected.route_id.legacy_route_key(),
+            "anthropic/opus",
             "the normal winner is kept; the inadequate route with room is never chosen"
         );
         assert!(
@@ -3041,7 +3135,7 @@ mod slot_saturation {
             &DEFAULT_ROUTING_CONFIG,
         )
         .unwrap();
-        assert_eq!(baseline.route_key, "anthropic/opus");
+        assert_eq!(baseline.route_id.legacy_route_key(), "anthropic/opus");
         assert_eq!(baseline.slot_saturation, None);
 
         assert_eq!(select(None), baseline);
@@ -3141,7 +3235,7 @@ fn subscription_scenario(
             }));
         }
         snapshot.by_capacity.insert(
-            make_capacity_key(&f.provider_id, &f.model_id),
+            f.route_id().capacity().to_owned_id(),
             RouteRuntimeState {
                 subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                     provider: f.provider_id.clone(),
@@ -3172,11 +3266,12 @@ fn subscription_scenario(
 #[test]
 fn subscription_margin_blocks_workers_but_not_heads() {
     let worker = select_model_route(subscription_scenario(&[81.0], 20.0, "mason")).unwrap();
-    assert_eq!(worker.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(worker.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert!(worker
         .rejected
         .iter()
-        .any(|r| r.route_key == "anthropic/claude-opus" && r.reason == "subscription_reserve"));
+        .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus"
+            && r.reason == "subscription_reserve"));
     let rejection = worker
         .rejected
         .iter()
@@ -3197,7 +3292,7 @@ fn subscription_margin_blocks_workers_but_not_heads() {
     assert!(!head
         .rejected
         .iter()
-        .any(|r| r.route_key == "anthropic/claude-opus"));
+        .any(|r| r.route_id.legacy_route_key() == "anthropic/claude-opus"));
     let unknown_worker =
         select_model_route(subscription_scenario(&[81.0], 20.0, "hire_research")).unwrap();
     assert!(unknown_worker
@@ -3238,6 +3333,7 @@ fn subscription_panel(
         availability_substrate: AvailabilitySubstrate::Host,
         availability_label: "host".to_string(),
         exclude_route_keys: input.exclude_route_keys,
+        computed_operator_exclusions: input.computed_operator_exclusions,
         operator_exclude_keys: input.operator_exclude_keys,
         required_capabilities: input.required_capabilities,
         is_subscription_route: input.is_subscription_route,
@@ -3254,7 +3350,7 @@ fn subscription_panel(
             floor,
         },
         &PanelSelectionContext::default(),
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap()
 }
@@ -3284,7 +3380,7 @@ fn all_reserved_panel_reports_each_reserve_before_iq_package_and_diversity() {
                 .iter()
                 .zip(["anthropic/claude-opus", "openai/gpt-6.1-sol"])
             {
-                assert_eq!(cause.model, model);
+                assert_eq!(cause.subject.legacy_model(), model);
                 assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
                 assert_eq!(
                     cause.detail.as_deref(),
@@ -3313,7 +3409,10 @@ fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
         20.0,
         "mason",
     ));
-    assert_eq!(selected.route_key, "anthropic/claude-opus");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "anthropic/claude-opus"
+    );
     let pricing = selected.score.objective.subscription_pricing.unwrap();
     assert_eq!(pricing.available_points, Some(210.0));
     assert_eq!(pricing.banked_resets_applied, 0);
@@ -3330,7 +3429,7 @@ fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
         20.0,
         "mason",
     ));
-    assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert_eq!(
         selected
             .score
@@ -3376,7 +3475,10 @@ fn subscription_stale_or_absent_measurement_uses_operator_then_one() {
             let snapshot = input.runtime_snapshot.as_mut().unwrap();
             let runtime = snapshot
                 .by_capacity
-                .get_mut("anthropic/claude-opus")
+                .get_mut(&striatum_core::CapacityId::from_parts(
+                    "anthropic".to_owned(),
+                    "claude-opus".to_owned(),
+                ))
                 .unwrap();
             let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
             if stale {
@@ -3442,12 +3544,16 @@ fn subscription_task_cost_examples_and_api_list_cost() {
                     rates: [("rate.output".into(), BillingRate::Priced { rate: 1.0 })].into(),
                 });
             }
-            input.available_models = [make_capacity_key(provider, model)].into();
+            input.available_models =
+                striatum_core::RouteSet::from_capacities([striatum_core::CapacityId::from_parts(
+                    provider, model,
+                )
+                .to_owned_id()]);
             input.is_subscription_route = Some(Box::new(move |_| multiplier.is_some()));
             let snapshot = input.runtime_snapshot.as_mut().unwrap();
             snapshot.by_capacity.clear();
             snapshot.by_capacity.insert(
-                make_capacity_key(provider, model),
+                striatum_core::CapacityId::from_parts(provider, model).to_owned_id(),
                 RouteRuntimeState {
                     subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
                         provider: provider.into(),
@@ -3532,7 +3638,10 @@ fn subscription_close_economic_prices_preserve_quality_tiebreak() {
         .as_mut()
         .unwrap()
         .by_capacity
-        .get_mut("openai/gpt-6.1-sol")
+        .get_mut(&striatum_core::CapacityId::from_parts(
+            "openai".to_owned(),
+            "gpt-6.1-sol".to_owned(),
+        ))
         .unwrap();
     let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
     let mut measured = pool.plans[0].measured.clone().unwrap();
@@ -3540,7 +3649,7 @@ fn subscription_close_economic_prices_preserve_quality_tiebreak() {
     pool.plans = vec![subscription_plan("pro_200", 200.0, &[3.0])];
     pool.plans[0].measured = Some(measured);
     let selected = select_subscription_task(input);
-    assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
 }
 
 #[test]
@@ -3554,7 +3663,10 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
     snapshot.now = now;
     let runtime = snapshot
         .by_capacity
-        .get_mut("anthropic/claude-opus")
+        .get_mut(&striatum_core::CapacityId::from_parts(
+            "anthropic".to_owned(),
+            "claude-opus".to_owned(),
+        ))
         .unwrap();
     let pool = std::sync::Arc::make_mut(runtime.subscription_pool.as_mut().unwrap());
     for plan in &mut pool.plans {
@@ -3563,7 +3675,7 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
         }
     }
     snapshot.by_route.insert(
-        "xai/grok-4.7".into(),
+        striatum_core::RouteId::from_parts("xai", "grok-4.7", None).to_owned_id(),
         RouteRuntimeState {
             quota_exhausted_until: Some(until),
             ..Default::default()
@@ -3584,16 +3696,21 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
         }));
         input.operator_exclude_keys.push(format!("google/{model}"));
     }
-    input.available_models = input
-        .facts
-        .iter()
-        .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
-        .collect();
-    input.is_subscription_route = Some(Box::new(|route| route.provider_id == "anthropic"));
+    input.available_models = input.facts.iter().map(ModelFact::route_id).collect();
+    input.is_subscription_route = Some(Box::new(|route| {
+        route.id().capacity().provider() == "anthropic"
+    }));
     let error = select_model_route(input).unwrap_err();
     assert_eq!(error.reason, RouteFailureReason::QuotaOrCooldownExhausted);
     assert_eq!(error.earliest_reset, Some(until));
-    assert_eq!(error.earliest_reset_route.as_deref(), Some("xai/grok-4.7"));
+    assert_eq!(
+        error
+            .earliest_reset_route
+            .as_ref()
+            .map(striatum_core::RouteId::legacy_route_key)
+            .as_deref(),
+        Some("xai/grok-4.7")
+    );
     let message = error.refusal_message();
     for expected in [
         "excluded by operator: 10",

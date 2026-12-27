@@ -200,8 +200,11 @@ mod account_writer {
         // quota_exhausted_until null; provider blocking comes from the snapshot.
         let inherited = striatum_core::RouteStateStore::build_snapshot(store.as_ref(), now as f64)
             .unwrap()
-            .by_route
-            .get(&format!("{BORROWED}/writer-new-model"))
+            .route_state(striatum_core::RouteId::from_parts(
+                BORROWED,
+                "writer-new-model",
+                None,
+            ))
             .and_then(|row| row.cooldown_until)
             .is_some_and(|until| until > now as f64);
         assert!(
@@ -1335,7 +1338,10 @@ async fn a_slow_billing_plane_answers_routing_not_ready_within_the_v1_bound() {
     assert_eq!(reply.1["code"], "routing_not_ready", "{}", reply.1);
     assert_eq!(
         reply.1["detail"],
-        json!({"retryable": true, "retry_after_ms": 1000}),
+        json!({
+            "retryable":true, "retry_after_ms":1000,
+            "causes":[{"code":"prices_pending", "group":"wait"}]
+        }),
         "{}",
         reply.1
     );
