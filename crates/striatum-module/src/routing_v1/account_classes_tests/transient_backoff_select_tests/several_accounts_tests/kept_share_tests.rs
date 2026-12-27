@@ -101,6 +101,33 @@ async fn new_work_passes_over_an_account_inside_the_share() {
 }
 
 #[tokio::test]
+async fn fixed_order_keeps_only_weekly_quota_without_lifting_the_short_limit() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    keep(&fixture.harness, 15);
+    for (id, short, week, expected) in [
+        ("short-near-limit", 90.0, 40.0, LOGINS[0].0),
+        ("week-in-kept-share", 10.0, 90.0, LOGINS[1].0),
+        ("short-at-limit", 100.0, 40.0, LOGINS[1].0),
+    ] {
+        let first = Reading {
+            five_hours: (short, 4 * 60 * MINUTE),
+            ..used(week)
+        };
+        let _pools = publish(
+            &fixture.harness,
+            &[
+                Some(entry(LOGINS[0].0, &first)),
+                Some(entry(LOGINS[1].0, &used(40.0))),
+            ],
+            true,
+        );
+        let selected = fixture.selected().await;
+        assert_eq!(fixture.served(&selected, id).await, expected, "{id}");
+    }
+}
+
+#[tokio::test]
 async fn a_changed_share_counts_for_a_decision_made_before() {
     let _clock = crate::InjectedClock::set(NOW);
     let fixture = ordered(2).await;

@@ -445,7 +445,7 @@ fn account_field(node: &mut Map<String, Value>, owner: &str, field: &str) {
             (
                 "ordered",
                 "Fixed order",
-                "Try accounts in order for every run, even in an existing chat, and skip blocked accounts.",
+                "Keep chats on their account while it can serve them. Use the first usable account in order for new chats or when a chat has to move.",
             ),
         ],
         "ordered" => &[

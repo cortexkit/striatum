@@ -445,7 +445,7 @@ pub struct DefaultAccountsPolicy {
     /// How routing chooses which of your accounts serves each conversation.
     #[schemars(title = "Account selection")]
     pub strategy: Option<String>,
-    /// With Fixed order, a chat can change accounts at its next run.
+    /// Fixed order uses this list for new chats and when a chat must change accounts.
     #[schemars(title = "Preferred account order")]
     pub order: Option<Vec<String>>,
     /// For the ordered strategy, whether your preferred account order is tried from the first account or from the last.
