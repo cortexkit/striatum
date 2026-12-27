@@ -174,12 +174,22 @@ class ReleaseGlibcTests(unittest.TestCase):
         self.assertFalse((self.archives / "ck-striatum-linux-arm64.zip.sha256").exists())
 
 
+def release_program():
+    manifest = {"manifest": {"module_version": VERSION, "provenance": {"build_git_sha": REVISION}}}
+    return (
+        "#!/bin/sh\ncase \"$1\" in\n"
+        f"  --causes) printf '%s' '{CAUSES_BYTES.decode()}' ;;\n"
+        f"  --print-manifest) printf '%s\\n' '{json.dumps(manifest)}' ;;\n"
+        "  *) exit 2 ;;\nesac\n"
+    ).encode("utf-8")
+
+
 def write_mac_app(path, *, left_out=None, beside=None, mode=0o100755):
     program = ZipInfo(assets.member_name(assets.MAC_TARGET))
     program.create_system = 3
     program.external_attr = mode << 16
     files = {
-        program: b"fixture program",
+        program: release_program(),
         ZipInfo(f"{assets.MAC_APP}/Contents/Info.plist"): b"<plist/>",
         ZipInfo(f"{assets.MAC_APP}/Contents/Resources/{NOTICES}"): b"Fixture notices\n",
     }
@@ -240,13 +250,7 @@ class ReleaseManifestTests(unittest.TestCase):
                 write_mac_app(path)
             else:
                 program = self.root / assets.member_name(target)
-                manifest = {"manifest": {"module_version": VERSION, "provenance": {"build_git_sha": REVISION}}}
-                program.write_text(
-                    "#!/bin/sh\ncase \"$1\" in\n"
-                    f"  --causes) printf '%s' '{CAUSES_BYTES.decode()}' ;;\n"
-                    f"  --print-manifest) printf '%s\\n' '{json.dumps(manifest)}' ;;\n"
-                    "  *) exit 2 ;;\nesac\n", encoding="utf-8",
-                )
+                program.write_bytes(release_program())
                 program.chmod(0o755)
                 self.invoke("pack", self.root, directory, target)
             self.write_checksum(path)
@@ -283,6 +287,18 @@ class ReleaseManifestTests(unittest.TestCase):
 
     def check_release(self):
         return self.invoke("check-release", self.output, REVISION, "--page", self.page, check=False)
+
+    def test_check_release_uses_the_native_archive_to_verify_causes(self):
+        self.assemble()
+        args = argparse.Namespace(directory=self.output, revision=REVISION, page=self.page)
+        for platform, target in (("linux", "linux-x64"), ("darwin", "darwin-arm64")):
+            with self.subTest(platform=platform), mock.patch.object(assets.sys, "platform", platform), \
+                    mock.patch.object(assets, "CAUSES_BASELINE", self.baseline), \
+                    mock.patch.dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"), \
+                    mock.patch.object(assets, "packaged_causes", return_value=CAUSES_BYTES) as probe, \
+                    redirect_stdout(io.StringIO()):
+                assets.check_release(args)
+                probe.assert_called_once_with(self.output / f"ck-striatum-{target}.zip", target, REVISION)
 
     def test_a_tag_publishes_only_the_assembled_files_unchanged(self):
         self.assemble()
@@ -385,7 +401,8 @@ class ReleaseManifestTests(unittest.TestCase):
         self.write_checksum(causes)
         result = self.check_release()
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("differs from ck-striatum-linux-x64.zip --causes", result.stderr)
+        target = "darwin-arm64" if sys.platform == "darwin" else "linux-x64"
+        self.assertIn(f"differs from ck-striatum-{target}.zip --causes", result.stderr)
 
     def test_assemble_and_check_release_refuse_duplicate_zip_members(self):
         self.assemble()

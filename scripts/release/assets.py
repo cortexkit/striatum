@@ -276,9 +276,9 @@ def check_archive(path, target):
     return sidecar
 
 
-def reference_causes(path, revision):
-    with tempfile.TemporaryDirectory() as scratch:
-        executable = extract(path, REFERENCE_TARGET, Path(scratch))
+def packaged_causes(path, target, revision):
+    with tempfile.TemporaryDirectory(dir="/tmp" if target == MAC_TARGET else None) as scratch:
+        executable = extract(path, target, Path(scratch))
         check_program_manifest(executable, path, revision)
         return probe_causes(executable, path)
 
@@ -297,7 +297,7 @@ def assemble(args):
         check_inventory(directory, {path.name, f"{path.name}.sha256", CAUSES})
         checked.extend((path, check_archive(path, target)))
     reference = archive_path(args.directory / f"build-{REFERENCE_TARGET}", REFERENCE_TARGET)
-    causes = reference_causes(reference, args.revision)
+    causes = packaged_causes(reference, REFERENCE_TARGET, args.revision)
     for target in TARGETS:
         capture = args.directory / f"build-{target}" / CAUSES
         if capture.read_bytes() != causes:
@@ -335,9 +335,10 @@ def check_release(args):
     causes = args.directory / CAUSES
     if (args.directory / f"{CAUSES}.sha256").read_bytes() != checksum(causes):
         raise ValueError(f"{causes}.sha256: checksum does not match the causes list")
-    reference = archive_path(args.directory, REFERENCE_TARGET)
-    if causes.read_bytes() != reference_causes(reference, args.revision):
-        raise ValueError(f"{causes}: differs from {reference.name} --causes")
+    target = MAC_TARGET if sys.platform == "darwin" else REFERENCE_TARGET
+    native = archive_path(args.directory, target)
+    if causes.read_bytes() != packaged_causes(native, target, args.revision):
+        raise ValueError(f"{causes}: differs from {native.name} --causes")
     for path in [manifest, causes, *checked]:
         print(checksum(path).decode("ascii"), end="")
 
