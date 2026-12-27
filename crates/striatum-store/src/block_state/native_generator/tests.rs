@@ -384,6 +384,10 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                     let class = parent.as_ref().and_then(|row| row.wall_class.as_deref());
                     let unscoped = parent.as_ref().is_some_and(|row| row.wall_unscoped);
                     let key = format!("{p}/{m}");
+                    let identity = crate::route_identity::RouteIdentity::Typed(
+                        striatum_core::RouteId::from_parts(p, m, None),
+                    )
+                    .key();
                     conn.execute("INSERT OR REPLACE INTO model_route_state(route_key,capacity_key,provider_id,model_id,last_error,last_error_at,updated_at,wall_observed_at)
                         VALUES (?1,?1,?2,?3,?4,?5,?6,?7)",rusqlite::params![key,p,m,error,error_at,updated,observed])?;
                     if !fence_rechecks::quarantined_row(unscoped, error.as_deref(), class) {
@@ -405,12 +409,12 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                         )? {
                             put(conn, &row, true)?;
                         } else {
-                            remove(conn, "route", &key)?;
+                            remove(conn, "route", &identity)?;
                         }
                     } else {
-                        remove(conn, "route", &key)?;
+                        remove(conn, "route", &identity)?;
                     }
-                    remove(conn, "failure", &key)
+                    remove(conn, "failure", &identity)
                 });
             } else {
                 let (cooldown, quota, failure) = (
@@ -422,15 +426,18 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                 let unscoped = rng.below(2);
                 write(rig, move |conn| {
                     let key = format!("{p}/{m}");
-                    let prior = source(conn, "route", &serde_json::json!([key]).to_string())?;
-                    let prior_failure =
-                        source(conn, "failure", &serde_json::json!([key]).to_string())?;
+                    let identity = crate::route_identity::RouteIdentity::Typed(
+                        striatum_core::RouteId::from_parts(p, m, None),
+                    )
+                    .key();
+                    let prior = source(conn, "route", &identity)?;
+                    let prior_failure = source(conn, "failure", &identity)?;
                     let class = prior
                         .as_ref()
                         .or(prior_failure.as_ref())
                         .and_then(|row| row.wall_class.as_deref());
                     conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,wall_observed_at,last_error,last_error_at,updated_at,failure_observed_at)
-                        VALUES (?1,?1,?2,?3,?4,?5,?4,?4,?4) ON CONFLICT(route_key) DO UPDATE SET wall_observed_at=excluded.wall_observed_at,last_error=excluded.last_error",
+                         VALUES (?1,?1,?2,?3,?4,?5,?4,?4,?4) ON CONFLICT(identity_key) DO UPDATE SET wall_observed_at=excluded.wall_observed_at,last_error=excluded.last_error",
                         rusqlite::params![key,p,m,at,literal(error)])?;
                     if !fence_rechecks::quarantined_row(unscoped != 0, literal(error), class) {
                         if let Some(row) = block_storage::wall_source(
@@ -451,10 +458,10 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                         )? {
                             put(conn, &row, false)?;
                         } else {
-                            remove(conn, "route", &key)?;
+                            remove(conn, "route", &identity)?;
                         }
                     } else {
-                        remove(conn, "route", &key)?;
+                        remove(conn, "route", &identity)?;
                     }
                     let failure_at=conn.query_row("SELECT COALESCE(failure_observed_at,last_error_at,updated_at) FROM model_route_state WHERE route_key=?1",[&key],|row|row.get(0))?;
                     if let Some(row) = block_storage::failure_source(
@@ -462,7 +469,7 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                         block_storage::FailureSource {
                             key: &key,
                             provider: p,
-                            model: m,
+                            model: Some(m),
                             deadline: time(&failure).map(|v| v as f64),
                             reason: prior_failure
                                 .as_ref()
@@ -476,7 +483,7 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                     )? {
                         put(conn, &row, false)?;
                     } else {
-                        remove(conn, "failure", &key)?;
+                        remove(conn, "failure", &identity)?;
                     }
                     Ok(())
                 });
@@ -584,10 +591,10 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                         }
                     }
                     "provider_cooldown_state" | "model_route_state" => {
-                        let (column, kinds) = if table == "provider_cooldown_state" {
-                            ("provider_key", "'provider'")
+                        let (column, kinds, origin) = if table == "provider_cooldown_state" {
+                            ("provider_key", "'provider'", "json_array(?1)")
                         } else {
-                            ("route_key", "'route','failure'")
+                            ("identity_key", "'route','failure'", "?1")
                         };
                         let key: Option<String> = conn
                             .query_row(
@@ -603,7 +610,7 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                                 &format!("DELETE FROM {table} WHERE {column}=?1"),
                                 [&key],
                             )?;
-                            conn.execute(&format!("DELETE FROM block WHERE kind IN ({kinds}) AND origin_key=json_array(?1)"),[&key])?;
+                            conn.execute(&format!("DELETE FROM block WHERE kind IN ({kinds}) AND origin_key={origin}"),[&key])?;
                         }
                     }
                     "account_eligibility" => {
@@ -776,7 +783,7 @@ fn source(conn: &Connection, kind: &str, key: &str) -> rusqlite::Result<Option<S
 }
 fn remove(conn: &Connection, kind: &str, key: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM block WHERE kind=?1 AND origin_key=json_array(?2)",
+        "DELETE FROM block WHERE kind=?1 AND origin_key=?2",
         rusqlite::params![kind, key],
     )
     .map(|_| ())

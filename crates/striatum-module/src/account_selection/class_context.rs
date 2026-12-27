@@ -894,6 +894,7 @@ impl ClassContext {
         model: &str,
         account: &str,
         credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> bool {
         let origins: Vec<_> = self
             .rechecks
@@ -903,9 +904,10 @@ impl ClassContext {
                     || self.console_credit_binds_origin(origin)
             })
             .filter(|origin| {
-                providers.iter().any(|provider| {
-                    self.origin_applies(origin, provider, account, credential, model)
-                })
+                origin.applies_to_probe_route(route)
+                    && providers.iter().any(|provider| {
+                        self.origin_applies(origin, provider, account, credential, model)
+                    })
             })
             .collect();
         let quota_due = striatum_store::FenceRecheck::quota_group_due(
@@ -934,11 +936,13 @@ impl ClassContext {
         model: &str,
         account: &str,
         credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> Vec<striatum_store::RecoveredOrigin> {
         self.rechecks
             .iter()
             .filter(|origin| {
-                self.origin_applies(origin, provider, account, credential, model)
+                origin.applies_to_probe_route(route)
+                    && self.origin_applies(origin, provider, account, credential, model)
                     && self.origin_recovered(origin, account)
             })
             .map(|origin| {
@@ -1757,6 +1761,7 @@ impl ClassContext {
 
     /// Report when scoring lost its probe, leaving a timed hold for a
     /// fresh selection attempt. Store failures remain errors, not probe losses.
+    #[cfg(test)]
     pub(crate) fn bind_selected_probe(
         &self,
         store: &SqliteRouteStateStore,
@@ -1764,6 +1769,35 @@ impl ClassContext {
         model: &str,
         priced: bool,
         decision: &str,
+    ) -> RouteStateResult<ProbeBinding> {
+        self.bind_route_probe(store, provider, model, priced, decision, None)
+    }
+
+    pub(crate) fn bind_selected_route_probe(
+        &self,
+        store: &SqliteRouteStateStore,
+        route: striatum_core::RouteId<&str>,
+        priced: bool,
+        decision: &str,
+    ) -> RouteStateResult<ProbeBinding> {
+        self.bind_route_probe(
+            store,
+            route.capacity().provider(),
+            route.capacity().model(),
+            priced,
+            decision,
+            Some(route),
+        )
+    }
+
+    fn bind_route_probe(
+        &self,
+        store: &SqliteRouteStateStore,
+        provider: &str,
+        model: &str,
+        priced: bool,
+        decision: &str,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> RouteStateResult<ProbeBinding> {
         let Outcome::Admit(admission) = self
             .probe(provider, model, priced, false, None, "probe-reservation")
@@ -1800,20 +1834,22 @@ impl ClassContext {
                     })
                 })
                 .filter(|origin| {
-                    self.origin_applies_with(
-                        &fences,
-                        origin,
-                        provider,
-                        &admission.account_id,
-                        &admission.credential_id,
-                        model,
-                    ) && !self.origin_recovered(origin, &admission.account_id)
+                    origin.applies_to_probe_route(route)
+                        && self.origin_applies_with(
+                            &fences,
+                            origin,
+                            provider,
+                            &admission.account_id,
+                            &admission.credential_id,
+                            model,
+                        )
+                        && !self.origin_recovered(origin, &admission.account_id)
                 })
                 .collect())
         };
         let owner = match &self.selection_probes {
             Some(hold) => {
-                if !self.probe_eligible(provider, model, &admission.credential_id)
+                if !self.probe_eligible_for_route(provider, model, &admission.credential_id, route)
                     && applies_now()?.is_empty()
                 {
                     return Ok(ProbeBinding::Bound(None));
@@ -1828,7 +1864,15 @@ impl ClassContext {
                 // decision here: a legacy send has no later admission or
                 // launch claim to take it, and would otherwise go ahead
                 // without claiming that due probe.
-                if self.probe_eligible(provider, model, &admission.credential_id) {
+                let needs_exact_probe = route.is_some()
+                    && self.rechecks.iter().any(|origin| {
+                        matches!(origin.kind.as_str(), "route" | "failure")
+                            && origin.applies_to_probe_route(route)
+                            && self.origin_due(origin, &admission.account_id, model)
+                    });
+                if !needs_exact_probe
+                    && self.probe_eligible(provider, model, &admission.credential_id)
+                {
                     return Ok(ProbeBinding::Bound(None));
                 }
                 let unseen = applies_now()?;
@@ -1842,7 +1886,7 @@ impl ClassContext {
                         retry_at: lost_probe_retry_at(&waiting, None, self.now_ms),
                     });
                 }
-                if unseen.is_empty() {
+                if unseen.is_empty() && !needs_exact_probe {
                     return Ok(ProbeBinding::Bound(None));
                 }
                 // With no reservation owner, the decision claims directly.
@@ -1856,6 +1900,7 @@ impl ClassContext {
         let owned_model = model.to_owned();
         let decision = decision.to_owned();
         let claimed_admission = admission.clone();
+        let route = route.map(|route| route.to_owned_id());
         let release_at = self.now_ms;
         let (claimed, has_origins, retry_at) = crate::account_writer::repair(store, move |tx| {
             // What the selection read as released is released first.
@@ -1866,20 +1911,22 @@ impl ClassContext {
             // The command's own fences, not the context's: a block
             // recorded after the context was read is claimed too.
             let fences = load_fences(&*tx, provider)?;
-            let mut origins: Vec<_> = tx
-                .fence_rechecks()?
-                .into_iter()
-                .filter(|origin| {
-                    context.origin_applies_with(
-                        &fences,
-                        origin,
-                        &provider,
-                        &admission.account_id,
-                        &admission.credential_id,
-                        &model,
-                    ) && !context.origin_recovered(origin, &admission.account_id)
-                })
-                .collect();
+            let mut origins: Vec<_> =
+                tx.fence_rechecks()?
+                    .into_iter()
+                    .filter(|origin| {
+                        origin.applies_to_probe_route(
+                            route.as_ref().map(striatum_core::RouteId::as_view),
+                        ) && context.origin_applies_with(
+                            &fences,
+                            origin,
+                            &provider,
+                            &admission.account_id,
+                            &admission.credential_id,
+                            &model,
+                        ) && !context.origin_recovered(origin, &admission.account_id)
+                    })
+                    .collect();
             // The block rows these origins were chosen from (and the rows
             // that ruled others out) are checked against SQL before the
             // claim, because the claim names only the chosen origins.
@@ -2380,13 +2427,24 @@ impl ClassContext {
     }
 
     pub(super) fn probe_eligible(&self, provider: &str, model: &str, credential: &str) -> bool {
+        self.probe_eligible_for_route(provider, model, credential, None)
+    }
+
+    fn probe_eligible_for_route(
+        &self,
+        provider: &str,
+        model: &str,
+        credential: &str,
+        route: Option<striatum_core::RouteId<&str>>,
+    ) -> bool {
         let account =
             crate::credential_fences::credential_account_id(&self.account_ids, credential)
                 .unwrap_or_else(|| credential.into());
         self.indexed_origins(provider, &account, credential, model)
             .any(|origin| {
                 striatum_core::blocks::probe_eligible(
-                    self.origin_applies(origin, provider, &account, credential, model),
+                    origin.applies_to_probe_route(route)
+                        && self.origin_applies(origin, provider, &account, credential, model),
                     || self.indexed_origin_due(origin, &account, model),
                 )
             })

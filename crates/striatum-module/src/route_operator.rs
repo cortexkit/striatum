@@ -369,6 +369,20 @@ pub(super) async fn handle_clear_cooldown(
             )
             .await;
         }
+        Err(error)
+            if error.kind == striatum_core::route_state_store::StoreErrorKind::RefusedInput =>
+        {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "invalid_request",
+                &error.text,
+            )
+            .await;
+        }
         Err(error) => {
             return send_route_error_body(
                 writer,

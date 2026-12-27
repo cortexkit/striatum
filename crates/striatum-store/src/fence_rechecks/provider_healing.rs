@@ -22,7 +22,7 @@ pub(super) fn heal_provider(
             blocks.routes_stamped_by_provider(provider, observed_at, admitted_at)
         {
             let changed = tx.conn.execute("UPDATE block SET source_present=0,cleared_at=?5,cleared_by='removed',claim_owner=NULL
-                WHERE kind='route' AND origin_key=json_array(?1) AND source_present=1 AND evidence=?2
+                 WHERE kind='route' AND origin_key=?1 AND source_present=1 AND evidence=?2
                 AND scope_error IS ?3 AND observed_at=?4",
                 params![route,evidence,last_error,observed,now]).map_err(err)?;
             expect_changes(changed, 1, format_args!("{what}: route {route}")).map_err(err)?;

@@ -304,6 +304,7 @@ pub(crate) fn pool_acquire_for_route(
     model: &str,
     recovered: &[striatum_store::RecoveredOrigin],
     accounts: &BTreeMap<String, String>,
+    route: Option<striatum_core::RouteId<&str>>,
 ) -> RouteStateResult<PoolAcquireOutcome> {
     #[cfg(test)]
     let _writer_entry =
@@ -319,6 +320,7 @@ pub(crate) fn pool_acquire_for_route(
     let model = model.to_owned();
     let recovered = recovered.to_vec();
     let accounts = accounts.clone();
+    let route = route.map(|route| route.to_owned_id());
     execute(store, AccountCommandKind::Maintenance, move |tx| {
         tx.release_expired(now_ms)?;
         let providers: Vec<&str> = providers.iter().map(String::as_str).collect();
@@ -335,6 +337,7 @@ pub(crate) fn pool_acquire_for_route(
             &model,
             &recovered,
             &accounts,
+            route.as_ref().map(striatum_core::RouteId::as_view),
         )
     })
 }

@@ -838,7 +838,9 @@ pub(crate) fn merged_runtime_state(
     let Some(snapshot) = snapshot else {
         return RouteRuntimeState::default();
     };
-    let by_route = snapshot.route_state(route);
+    let by_route = snapshot
+        .by_route
+        .get(&route as &dyn crate::model_identity::RouteLookup);
     let by_capacity = snapshot.capacity_state(*route.capacity());
     let mut merged = by_capacity.cloned().unwrap_or_default();
     if let Some(route_state) = by_route {
@@ -883,6 +885,23 @@ pub(crate) fn merged_runtime_state(
     {
         merged.clear_account_state();
     }
+    if let Some(unresolved) = snapshot.unresolved_route_state(route) {
+        // Restriction deadlines compose without lending this opaque source's
+        // telemetry or eligibility flags to either typed identity.
+        merged.cooldown_until = latest_deadline(merged.cooldown_until, unresolved.cooldown_until);
+        merged.quota_exhausted_until = latest_deadline(
+            merged.quota_exhausted_until,
+            unresolved.quota_exhausted_until,
+        );
+        if unresolved.failure_backoff_until.is_some_and(|until| {
+            merged
+                .failure_backoff_until
+                .is_none_or(|current| until > current)
+        }) {
+            merged.failure_backoff_until = unresolved.failure_backoff_until;
+            merged.failure_backoff_reason = unresolved.failure_backoff_reason.clone();
+        }
+    }
     merged
 }
 
@@ -909,8 +928,11 @@ pub fn route_wall_until(
     snapshot: &ModelRouteStateSnapshot,
     route: crate::RouteId<&str>,
 ) -> Option<f64> {
-    let by_route = snapshot.route_state(route);
+    let by_route = snapshot
+        .by_route
+        .get(&route as &dyn crate::model_identity::RouteLookup);
     let by_capacity = snapshot.capacity_state(*route.capacity());
+    let unresolved = snapshot.unresolved_route_state(route);
     let keyless = snapshot
         .keyless_mixed_routes
         .contains(&route as &dyn crate::model_identity::RouteLookup);
@@ -934,6 +956,13 @@ pub fn route_wall_until(
             ]
         })
         .chain([backoff])
+        .chain(unresolved.into_iter().flat_map(|state| {
+            [
+                state.cooldown_until,
+                state.quota_exhausted_until,
+                state.failure_backoff_until,
+            ]
+        }))
         .flatten()
         .filter(|until| *until > snapshot.now)
         .max_by(f64::total_cmp)
@@ -3087,6 +3116,10 @@ pub fn recovery_candidates(
     };
     for state in recovered.by_capacity.values_mut() {
         lift_timed_walls(state);
+    }
+    for row in recovered.unresolved_routes.values_mut() {
+        // A typed route does not own the independent exact-spelling wall.
+        lift_timed_walls(&mut row.state);
     }
     let mut deadlines = HashMap::new();
     for fact in &input.facts {

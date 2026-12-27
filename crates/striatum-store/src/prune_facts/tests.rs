@@ -432,7 +432,7 @@ fn prune_ends_route_and_failure_sources_atomically_like_the_old_schema() {
                 crate::block_storage::FailureSource {
                     key: "p/unpicked",
                     provider: "p",
-                    model: "unpicked",
+                    model: Some("unpicked"),
                     deadline: Some((now + 3600000) as f64),
                     reason: Some("send failure"),
                     observed_at: now,

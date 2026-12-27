@@ -136,24 +136,37 @@ impl SqliteRouteStateStore {
             // unrelated provider_id telemetry that may name another provider.
             let mut statement=c.prepare("SELECT 0 AS record_kind,m.route_key,m.capacity_key,m.provider_id,m.model_id,b.cooldown_until,
                     b.quota_exhausted_until,f.deadline,f.reason,m.last_error,m.last_error_at,
-                    CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,b.kind IS NOT NULL,NULL
+                    CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,b.kind IS NOT NULL,NULL,m.spelling_only
                 FROM model_route_state m
-                LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1
-                LEFT JOIN block f ON f.kind='failure' AND f.origin_key=json_array(m.route_key) AND f.is_origin=1 AND f.source_present=1
+                LEFT JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key AND b.is_origin=1 AND b.source_present=1 AND (m.spelling_only=0 OR b.cleared_at IS NULL)
+                LEFT JOIN block f ON f.kind='failure' AND f.origin_key=m.identity_key AND f.is_origin=1 AND f.source_present=1 AND (m.spelling_only=0 OR f.cleared_at IS NULL)
                 UNION ALL
-                SELECT 1,p.origin_key,NULL,NULL,NULL,p.cooldown_until,p.quota_exhausted_until,NULL,NULL,NULL,NULL,p.wall_class,0,p.cleared_models
+                SELECT 2,k.origin_key,'',COALESCE(b.provider,f.provider),COALESCE(b.model,f.model,''),b.cooldown_until,
+                    b.quota_exhausted_until,f.deadline,f.reason,COALESCE(b.scope_error,f.scope_error),COALESCE(b.observed_at,f.observed_at),
+                    CASE WHEN b.kind IS NOT NULL THEN b.wall_class ELSE f.wall_class END,b.kind IS NOT NULL,NULL,1
+                FROM (SELECT DISTINCT origin_key FROM block WHERE kind IN ('route','failure') AND is_origin=1 AND source_present=1 AND cleared_at IS NULL AND json_array_length(origin_key)=1) k
+                LEFT JOIN block b ON b.kind='route' AND b.origin_key=k.origin_key AND b.is_origin=1 AND b.source_present=1 AND b.cleared_at IS NULL
+                LEFT JOIN block f ON f.kind='failure' AND f.origin_key=k.origin_key AND f.is_origin=1 AND f.source_present=1 AND f.cleared_at IS NULL
+                WHERE NOT EXISTS (SELECT 1 FROM model_route_state m WHERE m.identity_key=k.origin_key)
+                UNION ALL
+                SELECT 1,p.origin_key,NULL,NULL,NULL,p.cooldown_until,p.quota_exhausted_until,NULL,NULL,NULL,NULL,p.wall_class,0,p.cleared_models,0
                 FROM block p WHERE p.kind='provider' AND p.is_origin=1 AND p.source_present=1
                 ORDER BY record_kind,3,2")?;
             let mut cursor=statement.query([])?;
             let mut routes=Vec::new();
             let mut providers=std::collections::HashMap::<String,ProviderWall>::new();
             while let Some(row)=cursor.next()? {
-                if row.get::<_,i64>(0)?==0 {
+                let kind = row.get::<_,i64>(0)?;
+                if kind!=1 {
+                    let mut route_key: String = row.get(1)?;
+                    if kind==2 {
+                        route_key = crate::route_identity::RouteIdentity::decode(&route_key)?.route_key();
+                    }
                     routes.push((DiagnosticRouteWall {
-                        route_key:row.get(1)?,capacity_key:row.get(2)?,provider_id:row.get(3)?,model_id:row.get(4)?,
+                        route_key,capacity_key:row.get(2)?,provider_id:row.get(3)?,model_id:row.get(4)?,
                         cooldown_until:row.get(5)?,quota_exhausted_until:row.get(6)?,failure_backoff_until:row.get(7)?,
                         failure_backoff_reason:row.get(8)?,last_error:row.get(9)?,last_error_at:row.get(10)?,wall_class:None,
-                    },row.get::<_,bool>(12)?,row.get::<_,Option<String>>(11)?));
+                    },row.get::<_,bool>(12)?,row.get::<_,Option<String>>(11)?,row.get::<_,bool>(14)?));
                 } else {
                     let text:String=row.get(13)?;
                     let cleared_models=serde_json::from_str(&text).map_err(|error|rusqlite::Error::FromSqlConversionFailure(13,rusqlite::types::Type::Text,Box::new(error)))?;
@@ -161,17 +174,14 @@ impl SqliteRouteStateStore {
                 }
             }
             let mut result=Vec::new();
-            for (mut row,own_wall,mut stored_class) in routes {
-                if !own_wall {
-                    if let Ok(provider)=crate::route_snapshot::provider_lookup_key(&row.route_key) {
-                        let key=serde_json::json!([provider]).to_string();
-                        if let Some(wall)=providers.get(&key) {
-                            let model=row.capacity_key.strip_prefix(provider).and_then(|key|key.strip_prefix('/')).unwrap_or("");
-                            if !wall.cleared_models.iter().any(|cleared|cleared==model) {
-                                row.cooldown_until=wall.cooldown;
-                                row.quota_exhausted_until=wall.quota;
-                                stored_class=wall.class.clone();
-                            }
+            for (mut row,own_wall,mut stored_class,spelling_only) in routes {
+                if !own_wall && !spelling_only {
+                    let key=serde_json::json!([row.provider_id]).to_string();
+                    if let Some(wall)=providers.get(&key) {
+                        if !wall.cleared_models.iter().any(|cleared|cleared==&row.model_id) {
+                            row.cooldown_until=wall.cooldown;
+                            row.quota_exhausted_until=wall.quota;
+                            stored_class=wall.class.clone();
                         }
                     }
                 }
@@ -186,6 +196,7 @@ impl SqliteRouteStateStore {
                     result.push(row);
                 }
             }
+            result.sort_by(|a,b| (&a.capacity_key,&a.route_key).cmp(&(&b.capacity_key,&b.route_key)));
             Ok(result)
         }).map_err(err)
     }
@@ -448,11 +459,11 @@ mod tests {
                  ('p/passed', 'p/passed', 'p', 'passed', NULL, NULL, 0);
                  INSERT INTO block(kind,origin_key,provider,model,evidence,evidence_at,quota,deadline,
                    cooldown_until,quota_exhausted_until,wall_class,next_recheck_at) VALUES
-                 ('route',json_array('p/live'),'p','live',json_array(NULL,{ahead},NULL),{NOW},0,{ahead},NULL,{ahead},'billing',{ahead}),
-                 ('route',json_array('p/passed'),'p','passed',json_array({NOW},{NOW},NULL),0,0,{NOW},{NOW},{NOW},NULL,{NOW});
+                 ('route',json_array('p','live',NULL),'p','live',json_array(NULL,{ahead},NULL),{NOW},0,{ahead},NULL,{ahead},'billing',{ahead}),
+                 ('route',json_array('p','passed',NULL),'p','passed',json_array({NOW},{NOW},NULL),0,0,{NOW},{NOW},{NOW},NULL,{NOW});
                  INSERT INTO block(kind,origin_key,provider,model,evidence,evidence_at,quota,deadline,next_recheck_at) VALUES
-                 ('failure',json_array('p/backoff'),'p','backoff',json_array({ahead},NULL,NULL),0,0,{ahead},{ahead}),
-                 ('failure',json_array('p/passed'),'p','passed',json_array({NOW},NULL,NULL),0,0,{NOW},{NOW});",
+                 ('failure',json_array('p','backoff',NULL),'p','backoff',json_array({ahead},NULL,NULL),0,0,{ahead},{ahead}),
+                 ('failure',json_array('p','passed',NULL),'p','passed',json_array({NOW},NULL,NULL),0,0,{NOW},{NOW});",
                 ahead = NOW + 60_000
             ),
         );

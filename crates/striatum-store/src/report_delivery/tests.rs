@@ -40,6 +40,59 @@ fn report_outcome_for_run(
         .unwrap();
 }
 
+#[test]
+fn completed_v1_report_heals_only_older_corroborated_route_cooldown() {
+    const KEY: &str = "example/model/small";
+    for (newer, binding_matches) in [(false, true), (true, true), (false, false)] {
+        let scratch = cortexkit_test_support::ScratchDir::new("v1-route-cooldown");
+        let store = SqliteRouteStateStore::open(&dev_descriptor(
+            "v1-route-cooldown",
+            scratch.path().join("store.db").to_string_lossy(),
+        ))
+        .unwrap();
+        seed(&store, "d", "p");
+        let at = crate::now_ms();
+        store.with_writer_for_test(|conn| {
+            conn.execute("UPDATE model_route_decisions SET selected_route_key=?1,selected_provider_id='example',selected_model_id='model' WHERE id='d'",[KEY])?;
+            conn.execute("UPDATE routing_v1_decision SET created_at_ms=?1,model=?2 WHERE decision_id='d'", params![at,if binding_matches {"model"} else {"unrelated"}])?;
+            Ok(())
+        }).unwrap();
+        for (capacity, stamp) in [
+            ("example/model", if newer { at + 1 } else { at - 1 }),
+            (KEY, at - 2),
+        ] {
+            store
+                .update_route_state(
+                    KEY,
+                    capacity,
+                    &striatum_core::RouteStateUpdate {
+                        observed_at_ms: Some(stamp),
+                        cooldown_until: Some((at + 30_000) as f64),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        report_outcome_for_run(&store, "fixture-run", RouteOutcome::Completed, at + 2);
+        let snapshot = store
+            .build_snapshot_at_for_test((at + 2) as f64, at + 2)
+            .unwrap();
+        for (route, live) in [
+            (
+                RouteId::from_parts("example", "model", Some("small")),
+                newer || !binding_matches,
+            ),
+            (RouteId::from_parts("example", "model/small", None), true),
+        ] {
+            assert_eq!(
+                snapshot.route_state(route).unwrap().cooldown_until,
+                live.then_some((at + 30_000) as f64),
+                "{route:?}, newer={newer}, binding_matches={binding_matches}"
+            );
+        }
+    }
+}
+
 fn claim_decision_probe(store: &SqliteRouteStateStore, at: i64) {
     store
         .record_billing_account_route_fence(&AccountRouteFence {
