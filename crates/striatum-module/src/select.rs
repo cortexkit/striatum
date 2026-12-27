@@ -21,7 +21,7 @@ pub(crate) fn task_profiles_for(
 ) -> TaskProfileLookup {
     let snapshot = task_profile_refresh::cache().snapshot();
     TaskProfileLookup {
-        profiles: snapshot.lookup(workload, iq, shortlist),
+        profiles: snapshot.lookup_facts(workload, iq, shortlist),
         providers_without_cache_write_reports: snapshot
             .providers_without_cache_write_reports
             .clone(),
@@ -1016,9 +1016,9 @@ pub(super) fn decision_input_for(
             send_id: params.send_id.clone(),
             target_agent: target_agent.to_string(),
             requirements_json,
-            selected_route_key: Some(sel.route_key.clone()),
-            selected_provider_id: Some(sel.model.provider_id.clone()),
-            selected_model_id: Some(sel.model.model_id.clone()),
+            selected_route_key: Some(sel.route_id.legacy_route_key()),
+            selected_provider_id: Some(sel.route_id.capacity().provider().to_owned()),
+            selected_model_id: Some(sel.route_id.capacity().model().to_owned()),
             selected_variant: sel.prompt_params.variant.clone(),
             score_json: serde_json::to_string(&sel.score).unwrap_or_else(|_| "null".into()),
             rejected_json: serde_json::to_string(&sel.rejected).unwrap_or_else(|_| "[]".into()),

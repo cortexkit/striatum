@@ -1110,17 +1110,20 @@ fn select_panel_admitted(
     };
 
     let eligible_keys: HashSet<_> = eligible.iter().map(|c| c.route.id().as_view()).collect();
-    let mut quality_candidates = considered_facts
+    let mut quality_facts: Vec<_> = considered_facts
         .iter()
         .filter(|fact| !fact.decommissioned)
+        .collect();
+    quality_facts.sort_by(|a, b| compare_legacy_route_keys(&a.route_id(), &b.route_id()));
+    let quality_candidates = quality_facts
+        .into_iter()
         .map(|fact| {
             crate::model_router::CandidateQualityScore::from_fact(
                 fact,
                 eligible_keys.contains(&fact.route_id()),
             )
         })
-        .collect::<Vec<_>>();
-    quality_candidates.sort_by(|a, b| a.route_key.cmp(&b.route_key));
+        .collect();
     Ok(SelectedPanel {
         candidates: quality_candidates,
         availability_rejections: availability_causes,

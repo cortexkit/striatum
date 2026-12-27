@@ -153,9 +153,13 @@ impl<S: AsRef<str>> RouteId<S> {
     }
 }
 
-/// Compare historical keys without allocating either rendering.
-pub(crate) fn compare_legacy_route_keys(a: &RouteId, b: &RouteId) -> Ordering {
-    fn bytes(route: &RouteId) -> impl Iterator<Item = u8> + '_ {
+/// Compare historical route keys without allocating either rendering. Distinct
+/// routes with the same spelling still have a deterministic order.
+pub fn compare_legacy_route_keys<A: AsRef<str>, B: AsRef<str>>(
+    a: &RouteId<A>,
+    b: &RouteId<B>,
+) -> Ordering {
+    fn bytes<S: AsRef<str>>(route: &RouteId<S>) -> impl Iterator<Item = u8> + '_ {
         let capacity = route.capacity();
         capacity
             .provider()
@@ -169,19 +173,26 @@ pub(crate) fn compare_legacy_route_keys(a: &RouteId, b: &RouteId) -> Ordering {
                     .flat_map(|variant| std::iter::once(b'/').chain(variant.bytes())),
             )
     }
-    bytes(a).cmp(bytes(b))
+    bytes(a)
+        .cmp(bytes(b))
+        .then_with(|| a.as_view().cmp(&b.as_view()))
 }
 
 /// Preserve the order of rendered capacity keys, even when a model contains slashes.
-pub fn compare_legacy_capacity_keys(a: &CapacityId, b: &CapacityId) -> Ordering {
-    fn bytes(capacity: &CapacityId) -> impl Iterator<Item = u8> + '_ {
+pub fn compare_legacy_capacity_keys<A: AsRef<str>, B: AsRef<str>>(
+    a: &CapacityId<A>,
+    b: &CapacityId<B>,
+) -> Ordering {
+    fn bytes<S: AsRef<str>>(capacity: &CapacityId<S>) -> impl Iterator<Item = u8> + '_ {
         capacity
             .provider()
             .bytes()
             .chain(std::iter::once(b'/'))
             .chain(capacity.model().bytes())
     }
-    bytes(a).cmp(bytes(b)).then_with(|| a.cmp(b))
+    bytes(a)
+        .cmp(bytes(b))
+        .then_with(|| a.as_view().cmp(&b.as_view()))
 }
 
 /// Historical slash-format route key. A slash in a model name is not escaped.

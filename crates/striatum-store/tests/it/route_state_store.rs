@@ -1760,7 +1760,10 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
         state.quota_exhausted_until = None;
         state.cooldown_until = None;
     }
-    assert_eq!(select(cleared).unwrap().route_key, route_key);
+    assert_eq!(
+        select(cleared).unwrap().route_id.legacy_route_key(),
+        route_key
+    );
 }
 
 // ── Observed generation speed ──────────────────────────────────

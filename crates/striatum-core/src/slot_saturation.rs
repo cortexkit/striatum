@@ -18,6 +18,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{model_identity::CapacityLookup, CapacityId, RouteId};
+
 /// Rejection reason for a candidate passed over because its concurrency slot
 /// was full when this decision was made. Distinct from quota and cooldown
 /// reasons: it is read from the caller's live counts and never persisted.
@@ -27,8 +29,7 @@ pub const REASON_PROVIDER_SATURATED: &str = "provider_saturated";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConcurrencySlotState {
-    /// The caller's slot key, `provider/model`. It is the same string as a
-    /// route's capacity key, which is how a candidate finds its slot.
+    /// The caller's `provider/model` spelling, retained verbatim for replies.
     pub key: String,
     /// Tasks currently holding a slot under this key.
     pub running: u32,
@@ -61,27 +62,33 @@ impl ConcurrencySlotState {
     }
 }
 
-/// The caller's slot counts for one decision, indexed by slot key.
+/// The caller's slot counts for one decision, indexed by model capacity.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConcurrencySlots {
-    by_key: HashMap<String, ConcurrencySlotState>,
+    by_capacity: HashMap<CapacityId, ConcurrencySlotState>,
 }
 
 impl ConcurrencySlots {
     pub fn new(states: impl IntoIterator<Item = ConcurrencySlotState>) -> Self {
         Self {
-            by_key: states
+            by_capacity: states
                 .into_iter()
-                .map(|state| (state.key.clone(), state))
+                .filter_map(|state| {
+                    let capacity = CapacityId::from_legacy_key(&state.key)?.to_owned_id();
+                    Some((capacity, state))
+                })
                 .collect(),
         }
     }
 
-    /// The slot for `capacity_key` when it is full; `None` when it has room or
+    /// The slot for this capacity when it is full; `None` when it has room or
     /// the caller reported nothing for it (an unreported slot holds no tasks).
-    pub fn saturated(&self, capacity_key: &str) -> Option<&ConcurrencySlotState> {
-        self.by_key
-            .get(capacity_key)
+    pub fn saturated<S: AsRef<str>>(
+        &self,
+        capacity: &CapacityId<S>,
+    ) -> Option<&ConcurrencySlotState> {
+        self.by_capacity
+            .get(capacity as &dyn CapacityLookup)
             .filter(|state| state.is_saturated())
     }
 }
@@ -132,23 +139,22 @@ impl SlotSaturation {
     }
 }
 
-/// Pick the winner from candidates already sorted best-first, each given as
-/// `(route_key, capacity_key)`. Returns the index of the first candidate whose
+/// Pick the winner from candidates already sorted best-first. Returns the index of the first candidate whose
 /// slot has room. When every candidate is full, returns index 0 with
 /// `queued_on` set. With no slot counts, or when the best candidate has room,
 /// returns index 0 and no saturation record: the decision is unchanged.
-pub fn pick_unsaturated(
-    ordered: &[(&str, &str)],
+pub fn pick_unsaturated<'a, S: AsRef<str> + 'a>(
+    ordered: impl IntoIterator<Item = &'a RouteId<S>>,
     slots: Option<&ConcurrencySlots>,
 ) -> (usize, Option<SlotSaturation>) {
     let Some(slots) = slots else {
         return (0, None);
     };
     let mut skipped = Vec::new();
-    for (index, (route_key, capacity_key)) in ordered.iter().enumerate() {
-        match slots.saturated(capacity_key) {
+    for (index, route) in ordered.into_iter().enumerate() {
+        match slots.saturated(route.capacity()) {
             Some(slot) => skipped.push(SkippedSaturatedRoute {
-                route_key: (*route_key).to_string(),
+                route_key: route.legacy_route_key(),
                 slot: slot.clone(),
             }),
             None if index == 0 => return (0, None),
@@ -199,7 +205,13 @@ mod tests {
     #[test]
     fn no_slot_counts_keep_the_first_candidate_and_record_nothing() {
         assert_eq!(
-            pick_unsaturated(&[("a/m", "a/m"), ("b/m", "b/m")], None),
+            pick_unsaturated(
+                &[
+                    RouteId::from_parts("a", "m", None),
+                    RouteId::from_parts("b", "m", None)
+                ],
+                None
+            ),
             (0, None)
         );
     }
@@ -207,8 +219,13 @@ mod tests {
     #[test]
     fn a_full_first_candidate_yields_to_the_next_with_room() {
         let slots = ConcurrencySlots::new([slot("a/m", 50, 40)]);
-        let (index, saturation) =
-            pick_unsaturated(&[("a/m/high", "a/m"), ("b/m", "b/m")], Some(&slots));
+        let (index, saturation) = pick_unsaturated(
+            &[
+                RouteId::from_parts("a", "m", Some("high")),
+                RouteId::from_parts("b", "m", None),
+            ],
+            Some(&slots),
+        );
         assert_eq!(index, 1);
         let saturation = saturation.expect("a skip is recorded");
         assert_eq!(saturation.skipped.len(), 1);
@@ -223,7 +240,13 @@ mod tests {
     #[test]
     fn every_candidate_full_keeps_the_first_and_names_its_queue() {
         let slots = ConcurrencySlots::new([slot("a/m", 50, 40), slot("b/m", 3, 3)]);
-        let (index, saturation) = pick_unsaturated(&[("a/m", "a/m"), ("b/m", "b/m")], Some(&slots));
+        let (index, saturation) = pick_unsaturated(
+            &[
+                RouteId::from_parts("a", "m", None),
+                RouteId::from_parts("b", "m", None),
+            ],
+            Some(&slots),
+        );
         assert_eq!(index, 0);
         let saturation = saturation.expect("the queue is recorded");
         assert!(saturation.skipped.is_empty());

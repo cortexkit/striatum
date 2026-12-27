@@ -1757,7 +1757,7 @@ mod in_memory_tests {
         )
         .unwrap_or_else(|refusal| panic!("{}: {}", refusal.code, refusal.message));
         let pin_calls = FACT_TO_ROUTE_CALLS.with(|count| count.replace(0));
-        assert_eq!(pin.route_key, "p/team/small");
+        assert_eq!(pin.route_id.legacy_route_key(), "p/team/small");
         println!("fact_to_route calls: core={core_calls}, panel={panel_calls}, pin={pin_calls}");
         assert!(core_calls <= 2 && panel_calls <= 2 && pin_calls <= 3);
 

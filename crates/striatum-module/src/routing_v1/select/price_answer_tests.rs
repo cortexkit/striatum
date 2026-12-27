@@ -8,7 +8,6 @@ use striatum_core::RouteStateStore;
 use striatum_core::{
     fact_route_key,
     task_profile::{ProfileLevel, TaskProfile, TokenVector},
-    ModelFact,
 };
 use subc_protocol::FrameType;
 
@@ -63,7 +62,8 @@ fn declare_price_harness(
 
 fn lookup(
     tokens: TokenVector,
-) -> impl Fn(&str, f64, &[ModelFact]) -> crate::select::TaskProfileLookup + Sync {
+) -> impl Fn(&str, f64, &[striatum_core::RouteId<&str>]) -> crate::select::TaskProfileLookup + Sync
+{
     move |workload, iq, facts| {
         assert_eq!(workload, fixture::SUMMARY);
         assert_eq!(iq, 50.0);
@@ -72,7 +72,7 @@ fn lookup(
                 .iter()
                 .map(|fact| {
                     (
-                        fact_route_key(fact),
+                        fact.to_owned_id(),
                         TaskProfile {
                             tokens,
                             level: ProfileLevel::OwnCell,
@@ -265,9 +265,11 @@ async fn kit_estimate_facts_become_tokens_not_an_echoed_reserve() {
     input.multipliers.insert(C.into(), 20.into());
     input.estimates.insert(C.into(), 1.into());
     let profiles = selection_facts(&h, &input);
-    let lookup = move |_: &str, _: f64, _: &[ModelFact]| crate::select::TaskProfileLookup {
-        profiles: profiles.clone(),
-        providers_without_cache_write_reports: Default::default(),
+    let lookup = move |_: &str, _: f64, _: &[striatum_core::RouteId<&str>]| {
+        crate::select::TaskProfileLookup {
+            profiles: profiles.clone(),
+            providers_without_cache_write_reports: Default::default(),
+        }
     };
     let params = request(C);
     let first = route.select_with_profiles(&params, &lookup).await.unwrap();
@@ -338,28 +340,30 @@ async fn mixed_credentials_quote_subscription_or_metered_and_fallback_uses_list_
         config["providers"]["synthetic"]["subscription_multiplier"] = json!(22);
     });
     let route = h.bind(reserved("class-owner"), None).await;
-    let profiles = |_: &str, _: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
-        profiles: facts
-            .iter()
-            .map(|fact| {
-                (
-                    fact_route_key(fact),
-                    TaskProfile {
-                        tokens: TokenVector {
-                            fresh_input: 1_000_000.0,
-                            output_excluding_reasoning: 1_000_000.0,
-                            ..Default::default()
+    let profiles = |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
+        crate::select::TaskProfileLookup {
+            profiles: facts
+                .iter()
+                .map(|fact| {
+                    (
+                        fact.to_owned_id(),
+                        TaskProfile {
+                            tokens: TokenVector {
+                                fresh_input: 1_000_000.0,
+                                output_excluding_reasoning: 1_000_000.0,
+                                ..Default::default()
+                            },
+                            level: ProfileLevel::OwnCell,
+                            task_count: 20,
+                            own_task_count: 20,
+                            own_weight: 1.0,
+                            keeps_tokenizer: true,
                         },
-                        level: ProfileLevel::OwnCell,
-                        task_count: 20,
-                        own_task_count: 20,
-                        own_weight: 1.0,
-                        keeps_tokenizer: true,
-                    },
-                )
-            })
-            .collect(),
-        providers_without_cache_write_reports: Default::default(),
+                    )
+                })
+                .collect(),
+            providers_without_cache_write_reports: Default::default(),
+        }
     };
     let body =
         |consumer| json!({"consumer":consumer,"requirements":{"iq":50},"pin":"synthetic/model"});
@@ -720,15 +724,21 @@ async fn real_history_lends_the_answered_routes_workload_and_iq_profile() {
             .iter()
             .find(|fact| fact.provider_id == "example-provider" && fact.model_id == "model-a")
             .unwrap()
-            .clone()],
+            .route_id()],
     );
-    assert_ne!(borrowed[A].level, ProfileLevel::OwnCell);
-    assert_eq!(borrowed[A].tokens.output_excluding_reasoning, 10_000.0);
-    let lookup =
-        move |workload: &str, iq: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
+    let key = striatum_core::RouteId::from_parts(
+        "example-provider".to_owned(),
+        "model-a".to_owned(),
+        None,
+    );
+    assert_ne!(borrowed[&key].level, ProfileLevel::OwnCell);
+    assert_eq!(borrowed[&key].tokens.output_excluding_reasoning, 10_000.0);
+    let lookup = move |workload: &str, iq: f64, facts: &[striatum_core::RouteId<&str>]| {
+        crate::select::TaskProfileLookup {
             profiles: snapshot.lookup(workload, iq, facts),
             providers_without_cache_write_reports: Default::default(),
-        };
+        }
+    };
     let params = request(A);
     let answer = route.select_with_profiles(&params, &lookup).await.unwrap();
     assert!((answer["price"]["estimated_task_usd"].as_f64().unwrap() - 0.204).abs() < 1e-12);

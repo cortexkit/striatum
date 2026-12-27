@@ -115,10 +115,10 @@ fn profiles(consumer: &str, fixture: &Value) -> RouteTaskProfiles {
                 .or_else(|| row["task_scale"][consumer].as_f64())
                 .unwrap();
             (
-                format!(
-                    "{}/{}",
-                    row["provider"].as_str().unwrap(),
-                    row["model"].as_str().unwrap()
+                striatum_core::RouteId::from_parts(
+                    row["provider"].as_str().unwrap().to_owned(),
+                    row["model"].as_str().unwrap().to_owned(),
+                    None,
                 ),
                 TaskProfile {
                     tokens: TokenVector {
@@ -252,7 +252,8 @@ fn publish_kimi_state(state: crate::account_quota::AccountQuotaState) {
 fn kimi_lookup(
     consumer: &str,
     fixture: &Value,
-) -> impl Fn(&str, f64, &[striatum_core::ModelFact]) -> crate::select::TaskProfileLookup + Sync {
+) -> impl Fn(&str, f64, &[striatum_core::RouteId<&str>]) -> crate::select::TaskProfileLookup + Sync
+{
     let profile_consumer = if consumer == "prefrontal.mason" {
         "mason"
     } else {
@@ -261,7 +262,12 @@ fn kimi_lookup(
     let mut profiles = profiles(profile_consumer, fixture);
     let tokens = &fixture["task_tokens"][profile_consumer];
     profiles.insert(
-        KIMI_ROUTE.into(),
+        striatum_core::RouteId::with_capacity(
+            striatum_core::CapacityId::from_legacy_key(KIMI_ROUTE)
+                .unwrap()
+                .to_owned_id(),
+            None,
+        ),
         TaskProfile {
             tokens: TokenVector {
                 fresh_input: tokens["freshInput"].as_f64().unwrap(),
@@ -277,14 +283,17 @@ fn kimi_lookup(
             keeps_tokenizer: true,
         },
     );
-    let lookup = move |_: &str, _: f64, facts: &[striatum_core::ModelFact]| {
+    let lookup = move |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
         crate::select::TaskProfileLookup {
             profiles: facts
                 .iter()
                 .filter_map(|fact| {
                     profiles
-                        .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                        .map(|profile| (striatum_core::fact_route_key(fact), profile.clone()))
+                        .get(&striatum_core::RouteId::with_capacity(
+                            fact.capacity().to_owned_id(),
+                            None,
+                        ))
+                        .map(|profile| (fact.to_owned_id(), profile.clone()))
                 })
                 .collect(),
             providers_without_cache_write_reports: Default::default(),
@@ -372,9 +381,14 @@ async fn account_status_and_what_if_use_the_polled_key_only_monthly_window() {
 
     let route = operator(&harness).await;
     let status_params = json!({"provider":provider,"account_id":credential});
-    let profile_key = route_key.clone();
-    let profiles =
-        move |_: &str, _: f64, _: &[striatum_core::ModelFact]| crate::select::TaskProfileLookup {
+    let profile_key = striatum_core::RouteId::with_capacity(
+        striatum_core::CapacityId::from_legacy_key(&route_key)
+            .unwrap()
+            .to_owned_id(),
+        None,
+    );
+    let profiles = move |_: &str, _: f64, _: &[striatum_core::RouteId<&str>]| {
+        crate::select::TaskProfileLookup {
             profiles: [(
                 profile_key.clone(),
                 TaskProfile {
@@ -392,7 +406,8 @@ async fn account_status_and_what_if_use_the_polled_key_only_monthly_window() {
             )]
             .into(),
             providers_without_cache_write_reports: Default::default(),
-        };
+        }
+    };
     let mut statuses = Vec::new();
     let mut pressure = Vec::new();
     for used in [0.0, 80.0, 100.0] {
@@ -823,14 +838,17 @@ async fn what_if_pricing_patch_reproduces_cost_scaled_after_table_without_live_w
     let writes = harness.store().account_write_transaction_count_for_test();
     for consumer in ["mason", "sidekick"] {
         let profiles = profiles(consumer, &fixture);
-        let lookup = move |_: &str, _: f64, facts: &[striatum_core::ModelFact]| {
+        let lookup = move |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
             crate::select::TaskProfileLookup {
                 profiles: facts
                     .iter()
                     .filter_map(|fact| {
                         profiles
-                            .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                            .map(|profile| (striatum_core::fact_route_key(fact), profile.clone()))
+                            .get(&striatum_core::RouteId::with_capacity(
+                                fact.capacity().to_owned_id(),
+                                None,
+                            ))
+                            .map(|profile| (fact.to_owned_id(), profile.clone()))
                     })
                     .collect(),
                 providers_without_cache_write_reports: Default::default(),
@@ -895,15 +913,22 @@ async fn task_preview_agrees_when_prices_change_by_iq_band() {
     let (harness, _pools, fixture) = setup();
     for consumer in ["mason", "sidekick"] {
         let profiles = profiles(consumer, &fixture);
-        let missing = profiles.keys().min().unwrap().clone();
-        let lookup = move |_: &str, iq: f64, facts: &[striatum_core::ModelFact]| {
+        let missing = profiles
+            .keys()
+            .min_by(|a, b| striatum_core::model_identity::compare_legacy_route_keys(a, b))
+            .unwrap()
+            .clone();
+        let lookup = move |_: &str, iq: f64, facts: &[striatum_core::RouteId<&str>]| {
             let band = usize::from(striatum_core::task_profile::iq_bucket(iq).unwrap());
             crate::select::TaskProfileLookup {
                 profiles: facts
                     .iter()
                     .enumerate()
                     .filter_map(|(at, fact)| {
-                        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+                        let key = striatum_core::RouteId::with_capacity(
+                            fact.capacity().to_owned_id(),
+                            None,
+                        );
                         let mut profile = profiles
                             .get(&key)
                             .filter(|_| band != 3 || key != missing)?
@@ -911,7 +936,7 @@ async fn task_preview_agrees_when_prices_change_by_iq_band() {
                         let scale = 1.0 + ((band + at) * 7 % 5) as f64 * 3.0;
                         profile.tokens.fresh_input *= scale;
                         profile.tokens.output_excluding_reasoning *= scale;
-                        Some((striatum_core::fact_route_key(fact), profile))
+                        Some((fact.to_owned_id(), profile))
                     })
                     .collect(),
                 providers_without_cache_write_reports: Default::default(),

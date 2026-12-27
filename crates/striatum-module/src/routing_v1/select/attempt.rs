@@ -3,13 +3,14 @@
 
 use super::*;
 use cortexkit_role_routing::service_tier::ServiceTier;
+use striatum_core::model_identity::CapacityLookup;
 
 pub(super) struct Attempt {
     pub facts: Vec<ModelFact>,
     pub snapshot: ModelRouteStateSnapshot,
     pub priced: crate::select::PricedSelection,
     /// The tier the settings give each model, when the request names none.
-    pub configured_tiers: std::collections::BTreeMap<String, ServiceTier>,
+    pub configured_tiers: HashMap<CapacityId, ServiceTier>,
     pub keyless_routes: HashSet<RouteId>,
     pub other_harness_routes: HashSet<RouteId>,
     pub statically_available: HashSet<RouteId>,
@@ -154,7 +155,7 @@ pub(super) struct AtTier<'a> {
     facts: &'a [ModelFact],
     classes: Option<&'a account_selection::ClassContext>,
     service_tier: Option<ServiceTier>,
-    configured_tiers: &'a std::collections::BTreeMap<String, ServiceTier>,
+    configured_tiers: &'a HashMap<CapacityId, ServiceTier>,
     catalog: std::sync::OnceLock<tier_catalog::TierCatalog<'a>>,
 }
 
@@ -164,7 +165,7 @@ impl<'a> AtTier<'a> {
         facts: &'a [ModelFact],
         classes: Option<&'a account_selection::ClassContext>,
         service_tier: Option<ServiceTier>,
-        configured_tiers: &'a std::collections::BTreeMap<String, ServiceTier>,
+        configured_tiers: &'a HashMap<CapacityId, ServiceTier>,
     ) -> Self {
         Self {
             registry,
@@ -178,15 +179,19 @@ impl<'a> AtTier<'a> {
 
     pub fn runs(&self, runner: &RunnerPolicy, route: RouteId<&str>) -> bool {
         self.registry.runs(runner, route) && {
-            let capacity_key = &route.capacity().legacy_capacity_key();
+            let capacity = route.capacity();
             self.service_tier
-                .or_else(|| self.configured_tiers.get(capacity_key).copied())
+                .or_else(|| {
+                    self.configured_tiers
+                        .get(capacity as &dyn CapacityLookup)
+                        .copied()
+                })
                 .filter(|tier| !tier.is_standard())
                 .is_none_or(|tier| {
                     self.classes.is_some_and(|classes| {
                         self.catalog
                             .get_or_init(|| tier_catalog::TierCatalog::new(self.facts))
-                            .get(capacity_key)
+                            .get(capacity)
                             .is_some_and(|fact| {
                                 self.registry.get(runner).is_some_and(|runner| {
                                     !runner.keyless(route)

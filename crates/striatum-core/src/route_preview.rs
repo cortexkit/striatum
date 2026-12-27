@@ -32,6 +32,7 @@ use crate::routing_config::{
     QualityScale, QualityScaleRecord, RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY,
 };
 use crate::task_profile::TaskProfile;
+use crate::RouteId;
 
 /// How many routes after the pick a preview names.
 const FOLLOWING: usize = 4;
@@ -100,7 +101,7 @@ pub struct RoutePreview<'a> {
 pub struct PreviewPick {
     pub selected: SelectedModelRoute,
     /// Keys of the routes that follow it, best first.
-    pub following: Vec<String>,
+    pub following: Vec<RouteId>,
     /// No route clears the quality bar, so the closest one was picked.
     pub below_bar: bool,
 }
@@ -265,7 +266,7 @@ impl<'a> RoutePreview<'a> {
             routes: self
                 .admitted
                 .iter()
-                .map(|route| profiles.get(&route.route.id().legacy_route_key()).cloned())
+                .map(|route| profiles.get(route.route.id()).cloned())
                 .collect(),
             providers_without_cache_write_reports,
         };
@@ -442,8 +443,6 @@ impl<'a> RoutePreview<'a> {
             selected: SelectedModelRoute {
                 model: selected_model(&chosen.route.fact),
                 route_id: chosen.route.id().clone(),
-                route_key: chosen.route.id().legacy_route_key(),
-                capacity_key: chosen.route.id().capacity().legacy_capacity_key(),
                 score: SelectedRouteScore {
                     candidates: Vec::new(),
                     adequacy: chosen.adequacy,
@@ -469,7 +468,7 @@ impl<'a> RoutePreview<'a> {
             },
             following: ranking.order[1..]
                 .iter()
-                .map(|&position| candidates[position].route.id().legacy_route_key())
+                .map(|&position| candidates[position].route.id().clone())
                 .collect(),
             below_bar: gate.best_effort,
         })
@@ -614,16 +613,16 @@ impl<'a> RoutePreview<'a> {
         &'s self,
         eq: f64,
         fixed_iq: Option<f64>,
-        includes: impl Fn(&str) -> bool + 's,
-    ) -> impl Iterator<Item = (String, FixedEqReach)> + 's {
+        includes: impl Fn(&RouteId) -> bool + 's,
+    ) -> impl Iterator<Item = (&'s RouteId, FixedEqReach)> + 's {
         use crate::routing_config::{demand_bar, fit_ratio, UNKNOWN_FACT_CONFIDENCE_PENALTY};
         self.admitted.iter().filter_map(move |route| {
             let fact = &route.route.fact;
             if fact.score_provenance == ScoreProvenance::Unscored || route.full {
                 return None;
             }
-            let route_key = route.route.id().legacy_route_key();
-            if !includes(&route_key) {
+            let id = route.route.id();
+            if !includes(id) {
                 return None;
             }
             let iq = highest_clearing(|iq| {
@@ -636,7 +635,7 @@ impl<'a> RoutePreview<'a> {
                 )
             });
             Some((
-                route_key,
+                id,
                 FixedEqReach {
                     iq,
                     elo: fact.scores.elo,
@@ -700,7 +699,7 @@ impl<'a> RoutePreview<'a> {
         requirements: &ModelRequirements,
         set: ProfileSet,
         others: &RouteTaskProfiles,
-    ) -> HashMap<String, PreviewCost> {
+    ) -> HashMap<RouteId, PreviewCost> {
         let profiles = self.profiles.borrow()[set.0].clone();
         let bars = self.bars(requirements);
         let fits: Vec<Fit> = self.grades.iter().map(|grade| bars.fit(grade)).collect();
@@ -711,22 +710,21 @@ impl<'a> RoutePreview<'a> {
             gate.shortlist
         };
         let use_profiles = self.use_task_profiles(&shortlist, &profiles);
-        let usable: HashMap<String, usize> = self
+        let usable: HashMap<_, usize> = self
             .admitted
             .iter()
             .enumerate()
-            .map(|(idx, route)| (route.route.id().legacy_route_key(), idx))
+            .map(|(idx, route)| (route.route.id(), idx))
             .collect();
         self.input
             .facts
             .iter()
             .filter_map(|fact| {
                 let route = fact_to_route(fact);
-                let route_key = route.id().legacy_route_key();
                 let profile = usable
-                    .get(&route_key)
+                    .get(route.id())
                     .and_then(|&idx| profiles.routes[idx].as_ref())
-                    .or_else(|| others.get(&route_key));
+                    .or_else(|| others.get(route.id()));
                 if use_profiles && profile.is_none() {
                     return None;
                 }
@@ -755,7 +753,7 @@ impl<'a> RoutePreview<'a> {
                         .filter(|price| price.price_unit == "task")
                         .and_then(|price| price.final_cost_usd);
                     (
-                        route_key,
+                        route.id().clone(),
                         PreviewCost {
                             normalized: objective.cost + objective.quota,
                             task_usd,

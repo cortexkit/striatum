@@ -282,9 +282,10 @@ impl Selection<'_> {
             let order = routes
                 .pick(self.demand, scoring.profiles(self), None)
                 .map(|pick| {
-                    let mut order = vec![pick.selected.route_key];
-                    order.extend(pick.following);
-                    order
+                    std::iter::once(pick.selected.route_id)
+                        .chain(pick.following)
+                        .map(|id| id.legacy_route_key())
+                        .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
             good.sort_by_key(|(key, _)| {

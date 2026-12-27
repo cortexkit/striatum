@@ -61,7 +61,7 @@ struct ScoringKey {
 pub(super) struct Prepared {
     scorings: RefCell<Vec<(ScoringKey, Rc<Scoring>)>>,
     /// Routes that followed the last successful automatic pick.
-    following: RefCell<Vec<String>>,
+    following: RefCell<Vec<RouteId>>,
     /// Whether that pick was the closest one below the quality bar.
     below_bar: Cell<bool>,
     harness_emptied: OnceCell<bool>,
@@ -498,7 +498,7 @@ fn fit(
 /// Resolved routes by key and named effort, so a route that wins hundreds of
 /// demands is looked up once.
 #[derive(Default)]
-struct RouteChoices(HashMap<(String, Option<String>), Option<RouteChoice>>);
+struct RouteChoices(HashMap<(RouteId, Option<String>), Option<RouteChoice>>);
 
 impl<'a> Selection<'a> {
     /// What a preview prepared for the marks in force, with or without the
@@ -650,7 +650,7 @@ impl<'a> Selection<'a> {
         let mut resolve = |selected: &SelectedModelRoute, basis, explicit: Option<&str>| {
             routes
                 .0
-                .entry((selected.route_key.clone(), explicit.map(str::to_owned)))
+                .entry((selected.route_id.clone(), explicit.map(str::to_owned)))
                 .or_insert_with(|| self.route_choice(selected, basis, explicit))
                 .clone()
         };
@@ -700,7 +700,10 @@ impl<'a> Selection<'a> {
         };
         // Decision models that the task's order doesn't name follow by price.
         let ordered = match &self.classifier_order {
-            Some(order) => order.named(&decided.selected.route_key, &decided.selected.capacity_key),
+            Some(order) => order.named(
+                &decided.selected.route_id.legacy_route_key(),
+                &decided.selected.route_id.capacity().legacy_capacity_key(),
+            ),
             None => self.laddered(),
         };
         let why = if decided.basis != Basis::Automatic || ordered {
@@ -776,7 +779,7 @@ impl<'a> Selection<'a> {
         let (choice, fact) = self.catalog_choice(selected, basis, explicit);
         let (_, keyless) = self.runner(selected.route_id.as_view())?;
         Some(RouteChoice {
-            route_key: selected.route_key.clone(),
+            route_key: selected.route_id.legacy_route_key(),
             provider: selected.model.provider_id.clone(),
             model: selected.model.model_id.clone(),
             variant: choice.variant,
@@ -788,12 +791,12 @@ impl<'a> Selection<'a> {
         })
     }
 
-    fn automatic_choice(&self, route_key: &str) -> Option<RouteChoice> {
+    fn automatic_choice(&self, id: &RouteId) -> Option<RouteChoice> {
         let scoring = self.prepared()?.automatic(self);
         let fact = self
             .facts
             .iter()
-            .find(|fact| fact_route_key(fact) == route_key)?;
+            .find(|fact| fact.route_id() == id.as_view())?;
         let route = fact_route_keys(fact);
         let legacy_route = route.id.legacy_route_key();
         let choice = self.effort(fact, false, None).ok()?;
@@ -858,7 +861,8 @@ impl<'a> Selection<'a> {
         order
             .entries()
             .skip_while(|(route, exact)| {
-                !(selected.route_key == *route || (!exact && selected.capacity_key == *route))
+                !(selected.route_id.legacy_route_key() == *route
+                    || (!exact && selected.route_id.capacity().legacy_capacity_key() == *route))
             })
             .skip(1)
             .filter_map(|(route, exact)| self.score_decision_models(self.usable, route, exact).ok())
@@ -1060,7 +1064,10 @@ impl<'a> Selection<'a> {
             let route = fact_route_keys(fact);
             let legacy_route = route.id.legacy_route_key();
             routes
-                .fixed_eq_reaches(eq, iq, |key| key == step.route_key || key == legacy_route)
+                .fixed_eq_reaches(eq, iq, |id| {
+                    let key = id.legacy_route_key();
+                    key == step.route_key || key == legacy_route
+                })
                 .map(|(_, reach)| (reach, self.billing(fact, routes)))
                 .max_by_key(|(reach, _)| reach.iq)
         });
@@ -1179,28 +1186,20 @@ impl<'a> Selection<'a> {
         let fixed: HashMap<_, _> = fixed_eq
             .into_iter()
             .flat_map(|(eq, iq)| scoring.routes.fixed_eq_reaches(eq, iq, |_| true))
+            .map(|(id, reach)| (id.as_view(), reach))
             .collect();
-        let costs: HashMap<String, PreviewCost> = if priced {
+        let costs: HashMap<RouteId, PreviewCost> = if priced {
             let unusable = ProfileShortlist {
                 identities: self
                     .facts
                     .iter()
-                    .filter_map(|fact| {
-                        let route = fact_route_key(fact);
-                        let mut served = fact.clone();
-                        served.variant = self.effort(fact, false, None).ok()?.variant;
-                        (!self.usable.contains_exact(fact.route_id()))
-                            .then(|| (route, fact_route_key(&served)))
-                    })
-                    .collect(),
-                served: self
-                    .facts
-                    .iter()
                     .filter(|fact| !self.usable.contains_exact(fact.route_id()))
                     .filter_map(|fact| {
-                        let mut served = fact.clone();
-                        served.variant = self.effort(fact, false, None).ok()?.variant;
-                        Some(served)
+                        let route = fact.route_id();
+                        let variant = self.effort(fact, false, None).ok()?.variant;
+                        let served =
+                            RouteId::with_capacity(route.capacity().to_owned_id(), variant);
+                        Some((route.to_owned_id(), served))
                     })
                     .collect(),
             };
@@ -1235,11 +1234,11 @@ impl<'a> Selection<'a> {
                         .routes
                         .reach(&graded)
                         .map(|(iq, eq)| Reach { iq, eq }),
-                    fixed_eq: fixed.get(legacy_route.as_str()).copied(),
+                    fixed_eq: fixed.get(&route.id).copied(),
                     readiness,
                     billing: self.billing(fact, &scoring.routes),
                     fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),
-                    cost: costs.get(&legacy_route).copied(),
+                    cost: costs.get(&route.id as &dyn RouteLookup).copied(),
                     variant,
                     provider: fact.provider_id.clone(),
                     model: fact.model_id.clone(),

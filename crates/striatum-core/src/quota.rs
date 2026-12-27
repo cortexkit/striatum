@@ -1548,7 +1548,8 @@ mod tests {
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
         )
         .expect("fixture has an admissible route")
-        .route_key
+        .route_id
+        .legacy_route_key()
     }
 
     fn assert_near(actual: Option<f64>, expected: f64) {

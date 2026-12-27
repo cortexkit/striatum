@@ -147,6 +147,50 @@ fn snapshot_quota_audit_retains_literal_keys_and_legacy_order() {
 }
 
 #[test]
+fn identity_ranking_quota_signal_json_orders_capacity_bytes() {
+    let snapshot = ModelRouteStateSnapshot {
+        by_capacity: [("acme", 0.6), ("acme-x", 0.8)]
+            .into_iter()
+            .map(|(provider, pressure)| {
+                (
+                    striatum_core::CapacityId::from_parts(provider.to_owned(), "m".to_owned()),
+                    striatum_core::RouteRuntimeState {
+                        quota_pressure: Some(pressure),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let windows: Vec<ProviderUsage> = serde_json::from_value(json!([{
+        "provider": "fixture-quota", "apiProvider": "acme",
+        "usage": { "primary": { "usedPercent": 25.0 } }
+    }]))
+    .unwrap();
+    let raw = quota_signal_json(
+        &snapshot,
+        &QuotaSignalView {
+            windows: &windows,
+            available: true,
+            refreshed_at_ms: 1_000,
+            retained_degraded_count: 0,
+            last_error: None,
+            restored_from_ms: None,
+            stale_age_ms: None,
+        },
+    );
+    assert_eq!(
+        raw,
+        concat!(
+            r#"{"available":true,"healthyProviderCount":1,"refreshedAtMs":1000,"retainedDegradedCount":0,"signals":["#,
+            r#"{"capacityKey":"acme-x/m","exhaustedUntil":null,"pressure":0.8,"windowModel":null},"#,
+            r#"{"capacityKey":"acme/m","exhaustedUntil":null,"pressure":0.6,"windowModel":null}],"state":"present"}"#,
+        )
+    );
+}
+
+#[test]
 fn quota_provenance_records_the_pacing_window_model() {
     let snapshot = ModelRouteStateSnapshot {
         now: 0.0,

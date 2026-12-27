@@ -1,6 +1,8 @@
 //! Request-local account classes and indexes.
 //! Keep credential coverage and eligibility together so selection and allocation use the same snapshot.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::storage_answers::StoreFailure;
 use striatum_core::blocks::QuotaWindows;
@@ -996,19 +998,19 @@ impl ClassContext {
         runners: &[crate::config_policy::RunnerPolicy],
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
-    ) -> BTreeMap<String, cortexkit_role_routing::service_tier::ServiceTier> {
+    ) -> HashMap<striatum_core::CapacityId, cortexkit_role_routing::service_tier::ServiceTier> {
         use cortexkit_role_routing::service_tier::fallback;
-        let mut chosen = BTreeMap::new();
+        let mut chosen = HashMap::new();
         let mut accounts = BTreeMap::new();
         facts.retain_mut(|fact| {
             self.tier_accounts = None;
-            let key = fact.route_id().capacity().legacy_capacity_key();
             let requested = resolve(fact);
             for tier in fallback(requested.unwrap_or_default()) {
                 self.tier_accounts = None;
                 if tier.is_standard() {
+                    let route = fact.route_id();
                     accounts.insert(
-                        key.clone(),
+                        route.capacity().legacy_capacity_key(),
                         self.class(fact, priced)
                             .rows
                             .iter()
@@ -1016,7 +1018,7 @@ impl ClassContext {
                             .collect(),
                     );
                     if requested.is_some() {
-                        chosen.insert(key, tier);
+                        chosen.insert(route.capacity().to_owned_id(), tier);
                     }
                     return true;
                 }
@@ -1031,8 +1033,9 @@ impl ClassContext {
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
-                    accounts.insert(key.clone(), eligible);
-                    chosen.insert(key, tier);
+                    let route = fact.route_id();
+                    accounts.insert(route.capacity().legacy_capacity_key(), eligible);
+                    chosen.insert(route.capacity().to_owned_id(), tier);
                     return true;
                 }
             }

@@ -92,9 +92,14 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         model(PLAN, "covered", 1900.0, 20.0),
         model("paid", "cheap", 1900.0, 1.0),
     ];
-    assert_eq!(pick(&facts, on(false), None, None).route_key, "paid/cheap");
+    assert_eq!(
+        pick(&facts, on(false), None, None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
     let selected = pick(&facts, on(true), None, None);
-    assert_eq!(selected.route_key, "plan/covered");
+    assert_eq!(selected.route_id.legacy_route_key(), "plan/covered");
     let passed = selected
         .rejected
         .iter()
@@ -112,7 +117,7 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
 
     // The plan's accounts are at their limit of parallel requests.
     let full = pick(&facts, on(true), Some("plan/covered"), None);
-    assert_eq!(full.route_key, "paid/cheap");
+    assert_eq!(full.route_id.legacy_route_key(), "paid/cheap");
     // Another model of the plan has room, although its id begins with the full one's.
     let below = [
         model(PLAN, "covered", 1900.0, 20.0),
@@ -120,10 +125,15 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
         facts[1].clone(),
     ];
     let room = pick(&below, on(true), Some("plan/covered"), None);
-    assert_eq!(room.route_key, "plan/covered/small");
+    assert_eq!(room.route_id.legacy_route_key(), "plan/covered/small");
     // The plan has only a model that isn't good enough.
     let weak = [model(PLAN, "covered", 1000.0, 20.0), facts[1].clone()];
-    assert_eq!(pick(&weak, on(true), None, None).route_key, "paid/cheap");
+    assert_eq!(
+        pick(&weak, on(true), None, None)
+            .route_id
+            .legacy_route_key(),
+        "paid/cheap"
+    );
 }
 
 /// The module asks once more without the paid routes when one was picked. What
@@ -158,7 +168,10 @@ fn paid_routes_that_are_left_out_still_set_the_bar() {
         };
         select_model_route_with_config(input, &config)
     };
-    assert_eq!(without(1900.0).unwrap().route_key, "plan/covered");
+    assert_eq!(
+        without(1900.0).unwrap().route_id.legacy_route_key(),
+        "plan/covered"
+    );
     let refused = without(1000.0).unwrap_err();
     assert_eq!(refused.reason, RouteFailureReason::NoAdequateRoute);
     let paid = refused
@@ -175,9 +188,14 @@ fn a_free_route_is_no_paid_route() {
         model("keyless", "listed-price", 1900.0, 1.0),
     ];
     let keyless = pick(&facts, on(true), None, Some("keyless/listed-price"));
-    assert_eq!(keyless.route_key, "keyless/listed-price");
+    assert_eq!(keyless.route_id.legacy_route_key(), "keyless/listed-price");
     let facts = [facts[0].clone(), model("zero", "price", 1900.0, 0.0)];
-    assert_eq!(pick(&facts, on(true), None, None).route_key, "zero/price");
+    assert_eq!(
+        pick(&facts, on(true), None, None)
+            .route_id
+            .legacy_route_key(),
+        "zero/price"
+    );
 }
 
 /// Models that a plan covers although their provider has paid ones as well.

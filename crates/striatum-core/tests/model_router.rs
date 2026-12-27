@@ -21,6 +21,9 @@ use striatum_core::model_router::{
     RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
 };
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
+
+#[path = "model_router/identity_ranking_tests.rs"]
+mod identity_ranking_tests;
 use striatum_core::{
     select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, ExclusionPolicy,
     ModelMetric, OverqualificationConfig, PanelCauseReason, PanelClass, PanelOrder,
@@ -1357,7 +1360,10 @@ fn deterministic_tie_break_stable_by_route_key() {
     ))
     .unwrap();
     let r2 = select_model_route(input(vec![b, a], req(60.0, 40.0), Extra::default())).unwrap();
-    assert_eq!(r1.route_key, r2.route_key);
+    assert_eq!(
+        r1.route_id.legacy_route_key(),
+        r2.route_id.legacy_route_key()
+    );
     assert_eq!(r1.model.model_id, "aaa");
 }
 
@@ -1378,7 +1384,7 @@ fn prompt_defaults_variant_reasoning_from_selected_fact() {
     let r = select_model_route(input(vec![m], req(80.0, 20.0), Extra::default())).unwrap();
     assert_eq!(r.prompt_params.variant.as_deref(), Some("high"));
     assert_eq!(r.prompt_params.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(r.route_key, "openai/gpt-5.4/high");
+    assert_eq!(r.route_id.legacy_route_key(), "openai/gpt-5.4/high");
     assert!(r.explanation.iter().any(|l| l.contains("elo:")));
 }
 
@@ -1412,7 +1418,7 @@ fn subscription_coverage_is_reported_but_does_not_zero_cost() {
     let r =
         select_model_route(input(vec![cheap_metered, pricy_sub], req(40.0, 0.0), extra)).unwrap();
     // The cheap metered route wins on real price; the subscription is NOT zeroed.
-    assert_eq!(r.route_key, "metered/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "metered/cheap");
     assert!(r.score.selection_cost > 0.0);
 }
 
@@ -1434,7 +1440,7 @@ fn subscription_coverage_appears_in_the_explanation_of_a_winning_sub_route() {
         ..Default::default()
     };
     let r = select_model_route(input(vec![pricy_sub], req(40.0, 0.0), extra)).unwrap();
-    assert_eq!(r.route_key, "sub/pricy");
+    assert_eq!(r.route_id.legacy_route_key(), "sub/pricy");
     let explanation = r.explanation.join("\n");
     assert!(
         explanation.contains("subscription-covered"),
@@ -1465,7 +1471,7 @@ fn without_subscription_predicate_cheap_metered_wins() {
         Extra::default(),
     ))
     .unwrap();
-    assert_eq!(r.route_key, "metered/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "metered/cheap");
 }
 
 #[test]
@@ -1489,7 +1495,7 @@ fn unknown_metered_price_loses_to_known_cheap_on_primary_objective() {
         Extra::default(),
     ))
     .unwrap();
-    assert_eq!(r.route_key, "m1/cheap");
+    assert_eq!(r.route_id.legacy_route_key(), "m1/cheap");
 }
 
 #[test]
@@ -1517,7 +1523,7 @@ fn unknown_metered_price_does_not_win_cost_proxy_tiebreak_over_known_cheap_sub()
         extra,
     ))
     .unwrap();
-    assert_eq!(r.route_key, "aaa/known");
+    assert_eq!(r.route_id.legacy_route_key(), "aaa/known");
 }
 
 #[test]
@@ -1543,7 +1549,7 @@ fn cost_proxy_tiebreak_orders_by_cheaper_if_metered_not_alphabetical() {
     let r = select_model_route(input(vec![asub, zsub], req(40.0, 0.0), extra)).unwrap();
     // Subscription coverage no longer zeroes cost, so the cheaper list price wins
     // on real price (not alphabetically, and not via a 0-cost tie).
-    assert_eq!(r.route_key, "zsub/m");
+    assert_eq!(r.route_id.legacy_route_key(), "zsub/m");
     assert!(
         r.score.selection_cost > 0.0,
         "subscription routes carry their real price, got {}",
@@ -1689,7 +1695,7 @@ fn unpriced_high_elo_subscription_loses_iq30_and_names_unknown_price() {
         },
     ))
     .unwrap();
-    assert_eq!(selected.route_key, "meta/priced-reader");
+    assert_eq!(selected.route_id.legacy_route_key(), "meta/priced-reader");
     assert!(selected
         .explanation
         .join("\n")
@@ -1732,7 +1738,7 @@ fn unknown_subscription_cannot_borrow_pool_price_or_win_a_clamped_cost_tie() {
             },
         ))
         .unwrap();
-        assert_eq!(selected.route_key, "meta/priced");
+        assert_eq!(selected.route_id.legacy_route_key(), "meta/priced");
     }
 }
 
@@ -2064,7 +2070,10 @@ fn below_bar_policy_refuses_retry_survivor_instead_of_best_effort() {
         attempt
     };
     let selected = select_model_route_with_config(attempt(), &DEFAULT_ROUTING_CONFIG).unwrap();
-    assert_eq!(selected.route_key, "cerebras/qwen-3.8-27b");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "cerebras/qwen-3.8-27b"
+    );
     assert!((selected.score.adequacy - 0.67).abs() < 0.01);
     assert!(selected.below_floor.is_some());
 
@@ -2161,7 +2170,7 @@ fn best_effort_in_band_gets_below_floor_warning() {
         &DEFAULT_ROUTING_CONFIG,
     )
     .unwrap();
-    assert_eq!(result.route_key, "p/medium");
+    assert_eq!(result.route_id.legacy_route_key(), "p/medium");
     assert!(result.score.adequacy < striatum_core::ADEQUACY_FLOOR);
     assert!(result.score.adequacy >= MIN_BEST_EFFORT_ADEQUACY);
     let warning = result.below_floor.as_ref().expect("below-floor warning");
@@ -2212,7 +2221,7 @@ fn survivor_below_default_band_rejected_above_configured_band_selected() {
         &DEFAULT_ROUTING_CONFIG,
     )
     .unwrap();
-    assert_eq!(result.route_key, "p/weak");
+    assert_eq!(result.route_id.legacy_route_key(), "p/weak");
     assert!(result.score.adequacy < striatum_core::ADEQUACY_FLOOR);
     assert!(result.score.adequacy >= 0.1);
     assert!(result.below_floor.is_some());
@@ -2596,7 +2605,7 @@ fn select_with_token_profile(
         .iter()
         .map(|fact| {
             (
-                striatum_core::fact_route_key(fact),
+                fact.route_id().to_owned_id(),
                 TaskProfile {
                     tokens,
                     level: ProfileLevel::OwnCell,
@@ -2642,7 +2651,7 @@ fn complete_task_profile_prices_each_dimension_and_only_the_unpriced_route_degra
         tokens,
         &term_off(),
     );
-    assert_eq!(selected.route_key, "p/complete");
+    assert_eq!(selected.route_id.legacy_route_key(), "p/complete");
     assert_eq!(selected.score.pricing_mode, PricingMode::Basket);
     let pricing = selected.score.objective.task_pricing.unwrap();
     assert!((pricing.list_cost_usd.unwrap() - 0.008875).abs() < 1e-12);
@@ -2723,7 +2732,7 @@ fn generated_shortlists_select_one_winner_in_any_arrival_order() {
                     },
                 ));
                 let Ok(selected) = selected else { continue };
-                let key = selected.route_key.clone();
+                let key = selected.route_id.legacy_route_key();
                 match &winner {
                     None => winner = Some(key),
                     Some(first) => assert_eq!(
@@ -2820,12 +2829,16 @@ fn overqualification_at_demand_30_hands_flash_the_work_opus_won_on_speed() {
     )
     .unwrap();
     assert_eq!(
-        without.route_key, "anthropic/claude-opus-5-5",
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5",
         "fixture must reproduce the incident: opus wins the free bucket on speed"
     );
 
     let with = select_model_route(input(facts.clone(), req(30.0, 0.0), covered())).unwrap();
-    assert_eq!(with.route_key, "google/antigravity-gemini-3.8-flash");
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        "google/antigravity-gemini-3.8-flash"
+    );
     assert_eq!(with.score.objective.overqualification, 0.0);
     assert!(!has_term_line(&with.explanation), "{:?}", with.explanation);
 
@@ -2856,8 +2869,14 @@ fn overqualification_leaves_opus_at_demand_70_as_it_was() {
     )
     .unwrap();
     let with = select_model_route(input(facts, req(70.0, 0.0), covered())).unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
-    assert_eq!(with.route_key, without.route_key);
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        without.route_id.legacy_route_key()
+    );
     assert_eq!(with.score, without.score);
     assert_eq!(with.explanation, without.explanation);
 }
@@ -2865,7 +2884,10 @@ fn overqualification_leaves_opus_at_demand_70_as_it_was() {
 #[test]
 fn overqualification_is_soft_opus_alone_at_demand_30_still_wins_and_says_why() {
     let selected = select_model_route(input(vec![opus()], req(30.0, 0.0), covered())).unwrap();
-    assert_eq!(selected.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     assert!((selected.score.objective.overqualification - 0.35).abs() < 1e-9);
     assert!(
         (selected.score.selection_cost - (1.11 / 30.0 + 0.35)).abs() < 1e-9,
@@ -2902,7 +2924,10 @@ fn overqualification_has_no_term_when_iq_demand_is_zero() {
     )
     .unwrap();
     let with = select_model_route(input(facts, req(0.0, 30.0), covered())).unwrap();
-    assert_eq!(with.route_key, without.route_key);
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        without.route_id.legacy_route_key()
+    );
     assert!(!has_term_line(&with.explanation));
 }
 
@@ -2915,7 +2940,10 @@ fn overqualification_guard_keeps_opus_when_the_term_would_pick_a_route_short_on_
         &term_off(),
     )
     .unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
 
     let priced = price_selection_shortlist(
         input(facts.clone(), req(55.0, 40.0), covered()),
@@ -2934,7 +2962,10 @@ fn overqualification_guard_keeps_opus_when_the_term_would_pick_a_route_short_on_
     );
 
     let with = select_model_route(input(facts, req(55.0, 40.0), covered())).unwrap();
-    assert_eq!(with.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        with.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     assert!(
         with.explanation.iter().any(|line| line
             == "overqualification guard: kept anthropic/claude-opus-5-5 (adequacy 1.00); the term would have picked openai/gpt-6-luna, which fits the demand less well (adequacy 0.99)"),
@@ -2952,9 +2983,12 @@ fn overqualification_guard_lets_the_term_move_work_to_a_route_that_fits_as_well(
         &term_off(),
     )
     .unwrap();
-    assert_eq!(without.route_key, "anthropic/claude-opus-5-5");
+    assert_eq!(
+        without.route_id.legacy_route_key(),
+        "anthropic/claude-opus-5-5"
+    );
     let with = select_model_route(input(facts, req(55.0, 40.0), covered())).unwrap();
-    assert_eq!(with.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(with.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert!(!with
         .explanation
         .iter()
@@ -3029,7 +3063,7 @@ mod slot_saturation {
         let slots = ConcurrencySlots::new([slot("anthropic/opus", 50, 40)]);
         let selected = select(Some(&slots));
 
-        assert_eq!(selected.route_key, "openai/sol");
+        assert_eq!(selected.route_id.legacy_route_key(), "openai/sol");
         let skip = selected
             .rejected
             .iter()
@@ -3055,7 +3089,8 @@ mod slot_saturation {
         let selected = select(Some(&slots));
 
         assert_eq!(
-            selected.route_key, "anthropic/opus",
+            selected.route_id.legacy_route_key(),
+            "anthropic/opus",
             "the normal winner is kept; the inadequate route with room is never chosen"
         );
         assert!(
@@ -3087,7 +3122,7 @@ mod slot_saturation {
             &DEFAULT_ROUTING_CONFIG,
         )
         .unwrap();
-        assert_eq!(baseline.route_key, "anthropic/opus");
+        assert_eq!(baseline.route_id.legacy_route_key(), "anthropic/opus");
         assert_eq!(baseline.slot_saturation, None);
 
         assert_eq!(select(None), baseline);
@@ -3218,7 +3253,7 @@ fn subscription_scenario(
 #[test]
 fn subscription_margin_blocks_workers_but_not_heads() {
     let worker = select_model_route(subscription_scenario(&[81.0], 20.0, "mason")).unwrap();
-    assert_eq!(worker.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(worker.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert!(worker
         .rejected
         .iter()
@@ -3359,7 +3394,10 @@ fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
         20.0,
         "mason",
     ));
-    assert_eq!(selected.route_key, "anthropic/claude-opus");
+    assert_eq!(
+        selected.route_id.legacy_route_key(),
+        "anthropic/claude-opus"
+    );
     let pricing = selected.score.objective.subscription_pricing.unwrap();
     assert_eq!(pricing.available_points, Some(210.0));
     assert_eq!(pricing.banked_resets_applied, 0);
@@ -3376,7 +3414,7 @@ fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
         20.0,
         "mason",
     ));
-    assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
     assert_eq!(
         selected
             .score
@@ -3596,7 +3634,7 @@ fn subscription_close_economic_prices_preserve_quality_tiebreak() {
     pool.plans = vec![subscription_plan("pro_200", 200.0, &[3.0])];
     pool.plans[0].measured = Some(measured);
     let selected = select_subscription_task(input);
-    assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+    assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
 }
 
 #[test]

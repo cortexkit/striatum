@@ -35,8 +35,8 @@ use striatum_core::provider_model_spec::{ExclusionSpecs, RequestEntry};
 use striatum_core::route_state_store::ChosenBy;
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
 use striatum_core::{
-    fact_route_key, fact_route_keys, AvailabilityRejections, ModelFact, ModelRequirements, RouteId,
-    RouteSet, RoutingConfig,
+    fact_route_key, fact_route_keys, AvailabilityRejections, CapacityId, ModelFact,
+    ModelRequirements, RouteId, RouteSet, RoutingConfig,
 };
 use striatum_store::{
     BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
@@ -259,28 +259,28 @@ async fn select_kind(
 pub(super) fn live_profile_lookup(
     workload: &str,
     iq: f64,
-    facts: &[ModelFact],
+    routes: &[RouteId<&str>],
 ) -> crate::select::TaskProfileLookup {
     let snapshot = crate::task_profile_refresh::cache().snapshot();
-    profiles_from(&snapshot, workload, iq, facts)
+    profiles_from(&snapshot, workload, iq, routes)
 }
 
 pub(super) fn profiles_from(
     snapshot: &crate::task_profile_refresh::ProfileSnapshot,
     workload: &str,
     iq: f64,
-    facts: &[ModelFact],
+    routes: &[RouteId<&str>],
 ) -> crate::select::TaskProfileLookup {
-    let complete = snapshot.lookup(workload, iq, facts);
+    let complete = snapshot.lookup(workload, iq, routes);
     // Resolve each route from one refresh snapshot. The core scorer, which
     // knows the final adequate shortlist, enforces all-or-nothing pricing;
     // an excluded or inadequate route must not prevent the remaining routes
     // from using profile pricing.
     crate::select::TaskProfileLookup {
-        profiles: if complete.is_empty() && facts.len() > 1 {
-            facts
+        profiles: if complete.is_empty() && routes.len() > 1 {
+            routes
                 .iter()
-                .flat_map(|fact| snapshot.lookup(workload, iq, std::slice::from_ref(fact)))
+                .flat_map(|route| snapshot.lookup(workload, iq, std::slice::from_ref(route)))
                 .collect()
         } else {
             complete
@@ -292,7 +292,7 @@ pub(super) fn profiles_from(
 }
 
 pub(super) type ProfileLookup =
-    dyn Fn(&str, f64, &[ModelFact]) -> crate::select::TaskProfileLookup + Sync;
+    dyn Fn(&str, f64, &[RouteId<&str>]) -> crate::select::TaskProfileLookup + Sync;
 
 pub(super) struct Evaluation<'a> {
     pub accounts: &'a crate::account_selection::Sweep,
@@ -2009,14 +2009,8 @@ async fn select_at_tier_attempt(
         selection.catalog_choice(&selected, basis, explicit_variant.as_deref());
     catalog_choice.apply_selection(&mut selected);
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
-    let chosen_tier = service_tier.or_else(|| {
-        configured_tiers
-            .get(&striatum_core::make_capacity_key(
-                &selected.model.provider_id,
-                &selected.model.model_id,
-            ))
-            .copied()
-    });
+    let chosen_tier =
+        service_tier.or_else(|| configured_tiers.get(selected.route_id.capacity()).copied());
     let quote = |tier| {
         price_answer::for_selection(
             &selected,
@@ -2053,7 +2047,7 @@ async fn select_at_tier_attempt(
 
     if evaluation.is_some() {
         let mut preview = json!({
-            "route": selected.route_key,
+            "route": selected.route_id.legacy_route_key(),
             "variant": selected.prompt_params.variant,
             "cost_usd": selected.score.objective.task_pricing.as_ref().filter(|price| price.price_unit == "task").and_then(|price| price.final_cost_usd),
         });
@@ -2423,7 +2417,7 @@ async fn select_at_tier_attempt(
             |error| {
                 crate::warn_operator(format!(
                     "[striatum] WARN: v1 decision {} for {} has no remembered serving identity: {error}",
-                    binding.decision_id, selected.route_key
+                    binding.decision_id, selected.route_id.legacy_route_key()
                 ));
                 None
             },
@@ -2660,7 +2654,7 @@ impl<'a> Selection<'a> {
                                 .and_then(Value::as_str)
                                 .unwrap_or_else(|| refusal.code.as_str());
                             rejected.push(striatum_core::model_router::RejectedRoute {
-                                route_key: selected.route_key,
+                                route_key: selected.route_id.legacy_route_key(),
                                 reason: reason.into(),
                                 detail: None,
                                 credential_ids: Vec::new(),
@@ -3200,13 +3194,18 @@ impl<'a> Selection<'a> {
         // never on what tasks of one difficulty used. An entry of that order can
         // stand for several routes, and the scorer then picks one by its cost,
         // so there the profiles must not follow the difficulty.
-        let iq = if ranks && shortlist.served.len() > 1 {
+        let iq = if ranks && shortlist.identities.len() > 1 {
             self.demand.iq
         } else {
             self.asked_demand().iq
         };
         // The lookup reads a refresh snapshot, never task history on the select path.
-        let lookup = (self.profile_lookup)(self.consumer, iq, &shortlist.served);
+        let served: Vec<_> = shortlist
+            .identities
+            .iter()
+            .map(|(_, served)| served.as_view())
+            .collect();
+        let lookup = (self.profile_lookup)(self.consumer, iq, &served);
         let profiles = shortlist
             .identities
             .iter()
@@ -3227,14 +3226,12 @@ impl<'a> Selection<'a> {
         basis: Basis,
         explicit_variant: Option<&str>,
     ) -> (efforts::Choice, &'a ModelFact) {
+        let admitted = selected.route_id.as_view();
         let fact = self
             .facts
             .iter()
-            .filter(|fact| {
-                fact.provider_id == selected.model.provider_id
-                    && fact.model_id == selected.model.model_id
-            })
-            .min_by_key(|fact| fact.route_id() != selected.route_id.as_view())
+            .filter(|fact| fact.route_id().capacity() == admitted.capacity())
+            .min_by_key(|fact| fact.route_id() != admitted)
             .expect("selection has a model fact");
         let pinned = !self.panel_seat
             && (matches!(
@@ -3877,9 +3874,9 @@ impl<'a> Selection<'a> {
 
 /// The routes whose task profiles price one candidate set.
 struct ProfileShortlist {
-    /// Each route's key, with the key of the variant that will run.
-    identities: Vec<(String, String)>,
-    served: Vec<ModelFact>,
+    /// Price each admitted row using the reasoning effort that will actually
+    /// run, which may come from a task default instead of the catalog row.
+    identities: Vec<(RouteId, RouteId)>,
 }
 
 impl ProfileShortlist {
@@ -3887,29 +3884,25 @@ impl ProfileShortlist {
         input: &striatum_core::SelectModelRouteInput<'_>,
         catalog_variants: &HashMap<RouteId, Option<String>>,
     ) -> Self {
-        let mut identities = Vec::new();
-        let mut served_facts = Vec::new();
-        for fact in &input.facts {
-            let route = fact_route_keys(fact);
-            let legacy_route = route.id.legacy_route_key();
-            if !input.available_models.contains(route.id) {
-                continue;
-            }
-            let variant = catalog_variants
-                .get(&route.id as &dyn RouteLookup)
-                .cloned()
-                .flatten();
-            let mut served = fact.clone();
-            served.variant = variant;
-            // Profiles follow the variant that will run, while routing keeps
-            // the original keys for exclusions, availability and reservations.
-            identities.push((legacy_route, fact_route_key(&served)));
-
-            served_facts.push(served);
-        }
         Self {
-            identities,
-            served: served_facts,
+            identities: input
+                .facts
+                .iter()
+                .map(ModelFact::route_id)
+                .filter(|&route| input.available_models.contains(route))
+                .map(|route| {
+                    let variant = catalog_variants
+                        .get(&route as &dyn RouteLookup)
+                        .and_then(|effort| effort.as_deref());
+                    (
+                        route.to_owned_id(),
+                        RouteId::with_capacity(
+                            route.capacity().to_owned_id(),
+                            variant.map(str::to_owned),
+                        ),
+                    )
+                })
+                .collect(),
         }
     }
 }

@@ -520,10 +520,9 @@ impl Selection<'_> {
             && !choice.preferred
             && !selected.score.objective.subscription_covered
             && !self.keyless_routes.contains(&selected.route_id)
-            && !self
-                .facts
-                .iter()
-                .any(|fact| fact.states_free_rates() && fact_route_key(fact) == selected.route_key)
+            && !self.facts.iter().any(|fact| {
+                fact.states_free_rates() && fact.route_id() == selected.route_id.as_view()
+            })
             && self.has_plan_route()
     }
 

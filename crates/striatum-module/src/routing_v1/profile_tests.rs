@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
-use striatum_core::{fact_route_key, ModelFact};
+use striatum_core::RouteId;
 use subc_protocol::FrameType;
 
 use super::dispatch_tests::configured;
@@ -27,7 +27,7 @@ pub(super) fn lookup(
     workload: &'static str,
     iq: f64,
     outputs: &[(&str, f64)],
-) -> impl Fn(&str, f64, &[ModelFact]) -> crate::select::TaskProfileLookup + Sync {
+) -> impl Fn(&str, f64, &[RouteId<&str>]) -> crate::select::TaskProfileLookup + Sync {
     let profiles: HashMap<_, _> = outputs
         .iter()
         .map(|(key, output)| {
@@ -47,15 +47,16 @@ pub(super) fn lookup(
             )
         })
         .collect();
-    move |actual_workload, actual_iq, facts| {
+    move |actual_workload, actual_iq, routes| {
         assert_eq!(actual_workload, workload);
         assert_eq!(actual_iq, iq);
         crate::select::TaskProfileLookup {
-            profiles: facts
+            profiles: routes
                 .iter()
-                .filter_map(|fact| {
-                    let key = fact_route_key(fact);
-                    profiles.get(&key).map(|profile| (key, profile.clone()))
+                .filter_map(|route| {
+                    profiles
+                        .get(&route.legacy_route_key())
+                        .map(|profile| (route.to_owned_id(), profile.clone()))
                 })
                 .collect(),
             providers_without_cache_write_reports: Default::default(),

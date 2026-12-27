@@ -327,8 +327,8 @@ async fn answer(
     deps: &Deps<'_>,
 ) -> Result<(usize, Done), Refusal> {
     let snapshot = shown.profiles.clone();
-    let profiles = move |task: &str, iq, facts: &[striatum_core::ModelFact]| {
-        select::profiles_from(&snapshot, task, iq, facts)
+    let profiles = move |task: &str, iq, routes: &[striatum_core::RouteId<&str>]| {
+        select::profiles_from(&snapshot, task, iq, routes)
     };
     match part {
         Part::Picks { task, notice_eq } => {
@@ -406,7 +406,10 @@ async fn seated(
                 .seats
                 .into_iter()
                 .map(|seat| Seat {
-                    model: format!("{}/{}", seat.answer.route.provider, seat.answer.route.model),
+                    model: striatum_core::make_capacity_key(
+                        &seat.answer.route.provider,
+                        &seat.answer.route.model,
+                    ),
                     variant: seat.answer.route.variant,
                 })
                 .collect(),
@@ -666,7 +669,10 @@ struct Replayed {
 
 fn picked(outcome: &PointOutcome) -> Option<String> {
     let route = &outcome.as_ref().ok()?.route;
-    Some(format!("{}/{}", route.provider, route.model))
+    Some(striatum_core::make_capacity_key(
+        &route.provider,
+        &route.model,
+    ))
 }
 
 pub(super) fn percent(part: u64, total: u64) -> f64 {
@@ -750,7 +756,7 @@ fn order(task: &Task, preview: Option<&TaskPreview>, shown: &Shown, view: &View<
         .into_iter()
         .map(|value| {
             let pin = shown.known.entry(&value);
-            let model = format!("{}/{}", pin.provider, pin.model);
+            let model = striatum_core::make_capacity_key(&pin.provider, &pin.model);
             let fixed = shown.known.fixed(&model, task.kind);
             // A task that follows its order gets the state of each entry with
             // its picks. A list that waits unused is read from the models.

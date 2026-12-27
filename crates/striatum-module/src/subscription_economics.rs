@@ -3170,7 +3170,7 @@ mod tests {
     #[test]
     fn realistic_outage_snapshot_leaves_iq70_worker_route_without_spending_saved_resets() {
         let selected = outage_selection().expect("pooled quota can serve a worker");
-        assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
+        assert_eq!(selected.route_id.legacy_route_key(), "openai/gpt-6.1-sol");
         assert!(selected
             .rejected
             .iter()

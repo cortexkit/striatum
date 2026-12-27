@@ -130,7 +130,9 @@ pub(super) fn record_rejections(rejected: &mut Vec<RejectedRoute>, unpriceable: 
         .iter()
         .map(|(route, refusal)| (route.legacy_route_key(), route, refusal))
         .collect();
-    rendered.sort_by(|(a, ar, _), (b, br, _)| a.cmp(b).then_with(|| ar.cmp(br)));
+    rendered.sort_by(|(_, a, _), (_, b, _)| {
+        striatum_core::model_identity::compare_legacy_route_keys(a, b)
+    });
     rejected.retain(|row| {
         rendered
             .binary_search_by(|(key, _, _)| key.cmp(&row.route_key))
@@ -195,18 +197,17 @@ pub(super) fn for_selection(
     }
     // Tier ranking can scale subscription rates by quota draw. Start with the
     // pre-tier catalog plane instead, then resolve the class that actually served.
+    let admitted = selected.route_id.as_view();
     let mut model = facts
         .iter()
-        .filter(|fact| {
-            fact.provider_id == selected.model.provider_id
-                && fact.model_id == selected.model.model_id
-        })
-        .min_by_key(|fact| u8::from(fact.variant != selected.model.variant))?
+        .filter(|fact| fact.route_id().capacity() == admitted.capacity())
+        .min_by_key(|fact| fact.route_id() != admitted)?
         .clone();
     model.variant = selected.prompt_params.variant.clone();
-    let profile = lookup(&request.consumer, iq, std::slice::from_ref(&model))
+    let served = model.route_id();
+    let profile = lookup(&request.consumer, iq, &[served])
         .profiles
-        .remove(&striatum_core::fact_route_key(&model));
+        .remove(&served as &dyn striatum_core::model_identity::RouteLookup);
     // A caller with a cap needs a price to keep it, and refuses to send without
     // one. For a plan without a measured value or prices of its own, that is the
     // price the catalog states, which the cap itself was checked with.
@@ -250,7 +251,7 @@ pub(super) fn for_selection(
             // Resolve each route's tier on its own billing plane, falling back
             // to catalog modes only when the page carries none. These prices
             // are separate from a plan's extra quota consumption.
-            let key = format!("{}/{}", model.provider_id, model.model_id);
+            let key = model.route_id().capacity().legacy_capacity_key();
             for fact in [&mut model, &mut metered] {
                 if let Some(plane) = &mut fact.billing_plane {
                     classes.credentials.billing_catalog.attach_mode_rates(

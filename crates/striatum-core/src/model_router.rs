@@ -46,7 +46,7 @@ pub use runtime_state::{resolve_legacy_route_states, LegacyRouteState, ModelRout
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection
 /// never loads or recomputes task statistics.
-pub type RouteTaskProfiles = HashMap<String, TaskProfile>;
+pub type RouteTaskProfiles = HashMap<crate::RouteId, TaskProfile>;
 
 /// A route the operator's standing policy fences off. Distinct from [`REASON_EXCLUDED`]
 /// so a reader of a rejection can tell "the machine owner said never" from "this
@@ -383,14 +383,11 @@ pub struct CandidateQualityScore {
 
 impl CandidateQualityScore {
     pub fn from_fact(fact: &ModelFact, eligible: bool) -> Self {
+        let route = fact.route_id();
         Self {
-            model: fact.route_id().capacity().legacy_capacity_key(),
+            model: route.capacity().legacy_capacity_key(),
             eligible,
-            route_key: crate::model_facts::make_route_key(
-                &fact.provider_id,
-                &fact.model_id,
-                fact.variant.as_deref(),
-            ),
+            route_key: route.legacy_route_key(),
             elo: fact.scores.elo,
             eq: fact.scores.eq,
             elo_source: match fact.score_provenance {
@@ -417,10 +414,14 @@ fn candidate_quality_scores(
     let mut candidates = facts
         .iter()
         .filter(|fact| !fact.decommissioned)
-        .map(|fact| CandidateQualityScore::from_fact(fact, admitted.contains(fact.route_id())))
         .collect::<Vec<_>>();
-    candidates.sort_by(|a, b| a.route_key.cmp(&b.route_key));
+    candidates.sort_by(|a, b| {
+        crate::model_identity::compare_legacy_route_keys(&a.route_id(), &b.route_id())
+    });
     candidates
+        .into_iter()
+        .map(|fact| CandidateQualityScore::from_fact(fact, admitted.contains(fact.route_id())))
+        .collect()
 }
 
 fn admitted_keys(admitted: &[AdmittedRoute]) -> AdmittedKeys<'_> {
@@ -430,14 +431,10 @@ fn admitted_keys(admitted: &[AdmittedRoute]) -> AdmittedKeys<'_> {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectedModelRoute {
     pub model: SelectedModel,
-    #[serde(skip)]
     pub route_id: crate::RouteId,
-    pub route_key: String,
-    pub capacity_key: String,
     pub score: SelectedRouteScore,
     pub prompt_params: PromptParams,
     pub rejected: Vec<RejectedRoute>,
@@ -456,8 +453,34 @@ pub struct SelectedModelRoute {
     /// a full slot was passed over, or every adequate candidate was full and
     /// the normal winner will queue. Absent when no counts were sent or they
     /// changed nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_saturation: Option<SlotSaturation>,
+}
+
+impl serde::Serialize for SelectedModelRoute {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut wire = serializer.serialize_struct(
+            "SelectedModelRoute",
+            9 + usize::from(self.slot_saturation.is_some()),
+        )?;
+        wire.serialize_field("model", &self.model)?;
+        wire.serialize_field("routeKey", &self.route_id.legacy_route_key())?;
+        wire.serialize_field(
+            "capacityKey",
+            &self.route_id.capacity().legacy_capacity_key(),
+        )?;
+        wire.serialize_field("score", &self.score)?;
+        wire.serialize_field("promptParams", &self.prompt_params)?;
+        wire.serialize_field("rejected", &self.rejected)?;
+        wire.serialize_field("explanation", &self.explanation)?;
+        wire.serialize_field("belowFloor", &self.below_floor)?;
+        wire.serialize_field("pricedWithBasket", &self.priced_with_basket)?;
+        if let Some(saturation) = &self.slot_saturation {
+            wire.serialize_field("slotSaturation", saturation)?;
+        }
+        wire.end()
+    }
 }
 
 /// One shortlisted route priced in the selection it actually sat in.
@@ -2239,11 +2262,9 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let full = (concurrency.is_some() || slots.is_some()) && {
-            let capacity = route.id().capacity().legacy_capacity_key();
-            concurrency.is_some_and(|c| c.is_full(&capacity))
-                || slots.is_some_and(|slots| slots.saturated(&capacity).is_some())
-        };
+        let capacity = route.id().capacity();
+        let full = concurrency.is_some_and(|c| c.is_full(&capacity.legacy_capacity_key()))
+            || slots.is_some_and(|slots| slots.saturated(capacity).is_some());
         (
             covered && !full,
             route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
@@ -2322,7 +2343,7 @@ fn admit_and_price_shortlist(
     }
 
     let use_basket = shortlist_has_task_profiles(&shortlist, |idx| {
-        profiles.contains_key(&admissible[idx].route.id().legacy_route_key())
+        profiles.contains_key(admissible[idx].route.id())
     });
     let degraded_by = if use_basket {
         None
@@ -2349,7 +2370,7 @@ fn admit_and_price_shortlist(
             let is_sub = covered(&a.route);
             let basis = cost_basis(
                 &a.route,
-                use_basket.then(|| &profiles[&a.route.id().legacy_route_key()]),
+                use_basket.then(|| &profiles[a.route.id()]),
                 &input.providers_without_cache_write_reports,
             );
             let cached_read_term = if let CostBasis::TaskProfile { profile, .. } = basis {
@@ -2690,15 +2711,10 @@ pub fn evaluate_model_route_with_concurrency(
     // Saturation only chooses among the ordered shortlist, so it can pass over a
     // full route but never admit one the quality gate left out.
     let (winner_position, slot_saturation) = slots.map_or((0, None), |slots| {
-        let keys: Vec<_> = scored
-            .iter()
-            .map(|s| {
-                let id = admissible[s.idx].route.id();
-                (id.legacy_route_key(), id.capacity().legacy_capacity_key())
-            })
-            .collect();
-        let ordered: Vec<_> = keys.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-        pick_unsaturated(&ordered, Some(slots))
+        pick_unsaturated(
+            scored.iter().map(|s| admissible[s.idx].route.id()),
+            Some(slots),
+        )
     });
     let winner = &scored[winner_position];
     let winner_admissible = &admissible[winner.idx];
@@ -2794,12 +2810,6 @@ pub fn evaluate_model_route_with_concurrency(
     Ok(SelectedModelRoute {
         model: selected_model(fact),
         route_id: winner_admissible.route.id().clone(),
-        route_key: winner_admissible.route.id().legacy_route_key(),
-        capacity_key: winner_admissible
-            .route
-            .id()
-            .capacity()
-            .legacy_capacity_key(),
         score: SelectedRouteScore {
             candidates: candidate_quality_scores(&input.facts, &admitted_keys(&admissible)),
             adequacy: winner_admissible.adequacy.adequacy,
@@ -3197,17 +3207,11 @@ pub(crate) fn rank_shortlist(
 ) -> Ranking {
     // `with_term` prices each route with its over-qualification term; without
     // it, the order is the one the term-free router produced (cost + quota).
-    let rendered: Vec<_> = candidates
-        .iter()
-        .map(|c| c.route.id().legacy_route_key())
-        .collect();
     let keys = |with_term: bool| {
         let facts: Vec<RouteOrderFacts<'_>> = candidates
             .iter()
-            .zip(&rendered)
-            .map(|(c, route_key)| RouteOrderFacts {
-                provider_id: c.route.id().capacity().provider(),
-                route_key: route_key,
+            .map(|c| RouteOrderFacts {
+                route_id: c.route.id().as_view(),
                 subscription_covered: c.objective.subscription_covered,
                 quota_priced: c.objective.subscription_pricing.is_some(),
                 profile_priced: c
@@ -3290,8 +3294,7 @@ pub(crate) fn rank_shortlist(
 #[derive(Debug, Clone)]
 pub(crate) struct RouteOrderFacts<'r> {
     pub price_unknown: bool,
-    pub provider_id: &'r str,
-    pub route_key: &'r str,
+    pub route_id: crate::RouteId<&'r str>,
     pub subscription_covered: bool,
     pub quota_priced: bool,
     pub profile_priced: bool,
@@ -3311,7 +3314,7 @@ pub(crate) struct RouteOrderFacts<'r> {
 #[derive(Debug, Clone)]
 pub(crate) struct RouteOrderKey<'r> {
     pub price_unknown: bool,
-    pub route_key: &'r str,
+    pub route_id: crate::RouteId<&'r str>,
     pub uncached: bool,
     /// The cost this route is compared on: 0 inside the effectively-free
     /// bucket; above it, the pool's cost for a subscription-covered route
@@ -3348,7 +3351,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
         r.subscription_covered && !r.quota_priced && !r.profile_priced && !r.price_unknown
     }) {
         pools
-            .entry(route.provider_id)
+            .entry(route.route_id.capacity().provider())
             .and_modify(|(min, members)| {
                 *min = min.min(route.selection_cost);
                 *members += 1;
@@ -3363,7 +3366,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
                 && !route.profile_priced
                 && !route.price_unknown
             {
-                let (min, members) = pools[route.provider_id];
+                let (min, members) = pools[route.route_id.capacity().provider()];
                 (min, members >= 2)
             } else {
                 (route.selection_cost, false)
@@ -3380,7 +3383,7 @@ pub(crate) fn route_order_keys<'r>(routes: &[RouteOrderFacts<'r>]) -> Vec<RouteO
                 .unwrap_or(1.0);
             RouteOrderKey {
                 price_unknown: route.price_unknown,
-                route_key: route.route_key,
+                route_id: route.route_id,
                 uncached: route.uncached,
                 // Prices in one fixed 10% band share a cost key, letting quality
                 // break the tie. Fixed bands keep rankings consistent across
@@ -3464,7 +3467,7 @@ fn compare_route_order_keys_with(
         .then(total_f64(a.metered_cost, b.metered_cost))
         .then(total_f64(b.adequacy, a.adequacy))
         .then(total_f64(b.raw_adequacy, a.raw_adequacy))
-        .then(a.route_key.cmp(b.route_key))
+        .then_with(|| crate::model_identity::compare_legacy_route_keys(&a.route_id, &b.route_id))
 }
 
 /// Ascending total order on f64 for sort keys. `-0.0` and `0.0` compare equal
@@ -3518,7 +3521,7 @@ mod task_profile_pricing_tests {
         facts
             .iter()
             .zip(profiles)
-            .map(|(fact, profile)| (fact.route_id().legacy_route_key(), profile))
+            .map(|(fact, profile)| (fact.route_id().to_owned_id(), profile))
             .collect()
     }
 
@@ -3644,7 +3647,7 @@ mod task_profile_pricing_tests {
         b.cost_per_m_tok_out = Some(90.0);
         b.scores.speed = 1000.0;
         let selected = select(input(vec![a, b], false), &HashMap::new());
-        assert_eq!(selected.route_key, "metered/thirty");
+        assert_eq!(selected.route_id.legacy_route_key(), "metered/thirty");
     }
 
     #[test]
@@ -3902,12 +3905,11 @@ mod task_profile_pricing_tests {
 
     #[test]
     fn profile_ordering_has_neither_legacy_pool_minimum_nor_free_bucket() {
-        let routes: Vec<_> = [("plan/expensive", 0.002, 1.0), ("plan/cheap", 0.001, 0.99)]
+        let routes: Vec<_> = [("expensive", 0.002, 1.0), ("cheap", 0.001, 0.99)]
             .into_iter()
-            .map(|(route_key, selection_cost, adequacy)| RouteOrderFacts {
+            .map(|(model, selection_cost, adequacy)| RouteOrderFacts {
                 price_unknown: false,
-                provider_id: "plan",
-                route_key,
+                route_id: crate::RouteId::from_parts("plan", model, None),
                 subscription_covered: true,
                 quota_priced: false,
                 profile_priced: true,
@@ -4162,7 +4164,7 @@ mod abundance_tests {
 
         for perm in permutations {
             let first = select(perm.clone(), &states);
-            assert_eq!(first.route_key, "p/r3");
+            assert_eq!(first.route_id.legacy_route_key(), "p/r3");
 
             let second = select_with(
                 perm.clone(),
@@ -4172,7 +4174,7 @@ mod abundance_tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(second.route_key, "p/r2");
+            assert_eq!(second.route_id.legacy_route_key(), "p/r2");
 
             let third = select_with(
                 perm,
@@ -4182,7 +4184,7 @@ mod abundance_tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(third.route_key, "p/r1");
+            assert_eq!(third.route_id.legacy_route_key(), "p/r1");
         }
     }
 
@@ -4200,7 +4202,8 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "scarce/fast",
+            decision.route_id.legacy_route_key(),
+            "scarce/fast",
             "equal abundance within quantum must fall through to the speed tie-break"
         );
     }
@@ -4223,7 +4226,8 @@ mod abundance_tests {
             },
         );
         assert_eq!(
-            decision.route_key, "p/adequate",
+            decision.route_id.legacy_route_key(),
+            "p/adequate",
             "unequal blended adequacy must order by adequacy regardless of abundance"
         );
     }
@@ -4243,7 +4247,7 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "p/free_scarce",
+            decision.route_id.legacy_route_key(), "p/free_scarce",
             "routes on opposite sides of effectively-free must order by cost and never reach abundance"
         );
     }
@@ -4261,7 +4265,7 @@ mod abundance_tests {
             ],
         );
         assert_eq!(
-            decision.route_key, "p/fast",
+            decision.route_id.legacy_route_key(), "p/fast",
             "non-free routes must order by speed tie-break and ignore abundance; removing a_free && b_free guard reddens this"
         );
     }
@@ -4283,7 +4287,7 @@ mod abundance_tests {
             },
         );
         assert_eq!(
-            decision.route_key, "metered/model",
+            decision.route_id.legacy_route_key(), "metered/model",
             "abundant metered route must outrank scarce subscription route in free bucket; restricting step to subscription routes reddens this"
         );
     }
@@ -4298,7 +4302,8 @@ mod abundance_tests {
             &[("abundant/slow", Some(1.0020), Some("w1"))],
         );
         assert_eq!(
-            abundant_over_neutral.route_key, "abundant/slow",
+            abundant_over_neutral.route_id.legacy_route_key(),
+            "abundant/slow",
             "route with at least one quantum more abundance must be preferred over neutral"
         );
 
@@ -4307,13 +4312,15 @@ mod abundance_tests {
             &[("scarce/fast", Some(0.9980), Some("w2"))],
         );
         assert_eq!(
-            neutral_over_scarce.route_key, "neutral/slow",
+            neutral_over_scarce.route_id.legacy_route_key(),
+            "neutral/slow",
             "neutral route must never be demoted below a route at least one quantum scarcer"
         );
 
         let all_neutral = select(vec![fact("p", "fast", 100.0), fact("p", "slow", 10.0)], &[]);
         assert_eq!(
-            all_neutral.route_key, "p/fast",
+            all_neutral.route_id.legacy_route_key(),
+            "p/fast",
             "bucket where every route is neutral orders by speed tie-break"
         );
     }
@@ -4341,7 +4348,7 @@ mod abundance_tests {
         );
 
         assert_eq!(
-            decision.route_key, "cached_provider/model",
+            decision.route_id.legacy_route_key(), "cached_provider/model",
             "prompt-cache preference must partition out uncached provider even if uncached has higher abundance"
         );
         assert_eq!(
@@ -4375,7 +4382,7 @@ mod route_order_tests {
 
     fn route<'r>(
         provider_id: &'r str,
-        route_key: &'r str,
+        model_id: &'r str,
         subscription_covered: bool,
         selection_cost: f64,
         adequacy: f64,
@@ -4384,8 +4391,7 @@ mod route_order_tests {
             price_unknown: false,
             quota_priced: false,
             profile_priced: false,
-            provider_id,
-            route_key,
+            route_id: crate::RouteId::from_parts(provider_id, model_id, None),
             subscription_covered,
             selection_cost,
             uncached: false,
@@ -4397,10 +4403,12 @@ mod route_order_tests {
         }
     }
 
-    fn sorted_keys<'r>(routes: &[RouteOrderFacts<'r>], best_effort: bool) -> Vec<&'r str> {
+    fn sorted_keys(routes: &[RouteOrderFacts<'_>], best_effort: bool) -> Vec<String> {
         let mut keys = route_order_keys(routes);
         keys.sort_by(|a, b| compare_route_order_keys(a, b, best_effort));
-        keys.into_iter().map(|k| k.route_key).collect()
+        keys.into_iter()
+            .map(|k| k.route_id.legacy_route_key())
+            .collect()
     }
 
     // A and B are subscription routes on one provider; C is metered elsewhere.
@@ -4414,9 +4422,9 @@ mod route_order_tests {
     // whatever order the routes arrive in.
     #[test]
     fn same_pool_cycle_sorts_to_one_order() {
-        let a = route("plan", "plan/a", true, 0.40, 1.00);
-        let b = route("plan", "plan/b", true, 0.10, 0.90);
-        let c = route("metered", "metered/c", false, 0.20, 0.95);
+        let a = route("plan", "a", true, 0.40, 1.00);
+        let b = route("plan", "b", true, 0.10, 0.90);
+        let c = route("metered", "c", false, 0.20, 0.95);
         let arrivals = [
             vec![a.clone(), b.clone(), c.clone()],
             vec![a.clone(), c.clone(), b.clone()],
@@ -4441,9 +4449,9 @@ mod route_order_tests {
     #[test]
     fn pool_members_carry_the_pool_minimum_cost() {
         let routes = vec![
-            route("plan", "plan/strong", true, 0.40, 1.00),
-            route("plan", "plan/cheap", true, 0.10, 0.90),
-            route("metered", "metered/mid", false, 0.20, 1.00),
+            route("plan", "strong", true, 0.40, 1.00),
+            route("plan", "cheap", true, 0.10, 0.90),
+            route("metered", "mid", false, 0.20, 1.00),
         ];
         assert_eq!(sorted_keys(&routes, false)[0], "plan/strong");
     }
@@ -4506,8 +4514,8 @@ mod route_order_tests {
                         forward,
                         std::cmp::Ordering::Greater,
                         "trial {trial}: {} sorted before {} but compares after it",
-                        keys[i].route_key,
-                        keys[j].route_key
+                        keys[i].route_id.legacy_route_key(),
+                        keys[j].route_id.legacy_route_key()
                     );
                     assert_eq!(
                         forward,

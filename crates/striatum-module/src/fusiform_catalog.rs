@@ -2348,7 +2348,11 @@ mod multiplier_fallback_tests {
         )
         .expect("a route is selected");
         let explanation = selection.explanation.join("\n");
-        assert_eq!(selection.route_key, "giraffe/stripes-1", "{explanation}");
+        assert_eq!(
+            selection.route_id.legacy_route_key(),
+            "giraffe/stripes-1",
+            "{explanation}"
+        );
         assert!(!explanation.contains("price_unknown"), "{explanation}");
         assert!(
             !selection.score.objective.price_unknown,

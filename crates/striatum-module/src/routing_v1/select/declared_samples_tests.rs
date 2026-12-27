@@ -123,13 +123,12 @@ fn seed_completed_history(harness: &Harness) {
         .iter()
         .find(|fact| fact.provider_id == "example-subscription" && fact.model_id == "model-c")
         .unwrap();
-    let profiles = snapshot.lookup(fixture::SUMMARY, 50.0, std::slice::from_ref(fact));
-    assert_eq!(profiles[SUBSCRIPTION].task_count, 20);
-    assert_eq!(profiles[SUBSCRIPTION].tokens.fresh_input, 1000.0);
-    assert_eq!(
-        profiles[SUBSCRIPTION].tokens.output_excluding_reasoning,
-        10_000.0
-    );
+    let route = fact.route_id();
+    let profiles = snapshot.lookup(fixture::SUMMARY, 50.0, &[route]);
+    let profile = &profiles[&route.to_owned_id()];
+    assert_eq!(profile.task_count, 20);
+    assert_eq!(profile.tokens.fresh_input, 1000.0);
+    assert_eq!(profile.tokens.output_excluding_reasoning, 10_000.0);
     // The frame handler reads the same published cache as the live refresh loop,
     // not a test-supplied profile callback.
     crate::task_profile_refresh::publish_snapshot_for_test(snapshot);

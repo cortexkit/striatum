@@ -165,7 +165,8 @@ async fn billing_wall_state(kind: &str) {
                 providers_without_cache_write_reports: Default::default(),
             })
             .unwrap()
-            .route_key
+            .route_id
+            .legacy_route_key()
         };
         assert_eq!(json!(select()), case["expected"]["before"]);
         for request in case["input"]["requests"].as_array().unwrap() {

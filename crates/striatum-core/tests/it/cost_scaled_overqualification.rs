@@ -39,7 +39,7 @@ fn cost_pair(far_cost: f64, iq: f64) -> striatum_core::SelectedModelRoute {
         .iter()
         .map(|fact| {
             (
-                make_route_key(&fact.provider_id, &fact.model_id, None),
+                fact.route_id().to_owned_id(),
                 task_profile(TokenVector {
                     output_excluding_reasoning: 1_000_000.0,
                     ..Default::default()
@@ -61,7 +61,7 @@ fn cost_pair(far_cost: f64, iq: f64) -> striatum_core::SelectedModelRoute {
 #[test]
 fn overqualification_cost_scaled_slightly_cheaper_flagship_loses_to_adequate_model() {
     let selected = cost_pair(100.0, 10.0);
-    assert_eq!(selected.route_key, "close/adequate");
+    assert_eq!(selected.route_id.legacy_route_key(), "close/adequate");
     assert!((selected.score.selection_cost - 110.0).abs() < 1e-10);
     assert_eq!(selected.score.objective.overqualification, 0.0);
 }
@@ -69,7 +69,7 @@ fn overqualification_cost_scaled_slightly_cheaper_flagship_loses_to_adequate_mod
 #[test]
 fn overqualification_cost_scaled_much_cheaper_flagship_still_wins_with_scaled_price() {
     let selected = cost_pair(5.0, 10.0);
-    assert_eq!(selected.route_key, "far/flagship");
+    assert_eq!(selected.route_id.legacy_route_key(), "far/flagship");
     // Surplus 90 hits the 20x cap, so cost 5 becomes 100 and still beats 110.
     assert!((selected.score.selection_cost - 100.0).abs() < 1e-10);
     assert!((selected.score.objective.overqualification - 95.0).abs() < 1e-10);
@@ -79,7 +79,7 @@ fn overqualification_cost_scaled_much_cheaper_flagship_still_wins_with_scaled_pr
 fn overqualification_cost_scaled_threshold_leaves_high_tier_work_unchanged() {
     for iq in [75.0, 80.0, 90.0, 100.0] {
         let selected = cost_pair(100.0, iq);
-        assert_eq!(selected.route_key, "far/flagship");
+        assert_eq!(selected.route_id.legacy_route_key(), "far/flagship");
         assert_eq!(selected.score.objective.overqualification, 0.0);
         assert!((selected.score.selection_cost - 100.0).abs() < 1e-10);
     }
@@ -125,7 +125,7 @@ fn replay(config: &RoutingConfig) -> Vec<serde_json::Value> {
                     .or_else(|| row["task_scale"][consumer].as_f64())
                     .unwrap();
                 profiles.insert(
-                    make_route_key(provider, model, None),
+                    fact.route_id().to_owned_id(),
                     task_profile(TokenVector {
                         fresh_input: tokens["freshInput"].as_f64().unwrap() * scale,
                         cached_read: tokens["cachedRead"].as_f64().unwrap() * scale,
@@ -195,7 +195,7 @@ fn replay(config: &RoutingConfig) -> Vec<serde_json::Value> {
         }
         records.push(json!({
             "consumer":consumer, "target_agent":consumer, "requirements_json":decision["requirements_json"],
-            "selected_route_key":selected.route_key, "score_json":selected.score,
+            "selected_route_key":selected.route_id.legacy_route_key(), "score_json":selected.score,
             "explanation_json":selected.explanation,
             "shortlist":shortlist.routes.iter().map(|route| json!({
                 "route":route.route_key, "cost":route.cost,

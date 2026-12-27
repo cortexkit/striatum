@@ -1164,6 +1164,7 @@ fn antigravity_task_objective(
         own_weight: 1.0,
         keeps_tokenizer: true,
     };
+    let route = fact.route_id().to_owned_id();
     striatum_core::model_router::select_model_route_with_profiles(
         SelectModelRouteInput {
             target_agent: "athena".into(),
@@ -1198,7 +1199,7 @@ fn antigravity_task_objective(
         None,
         &[],
         &Default::default(),
-        &[(key.into(), profile)].into(),
+        &[(route, profile)].into(),
     )
     .unwrap()
     .score

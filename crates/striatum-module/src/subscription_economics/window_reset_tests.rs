@@ -88,7 +88,8 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         providers_without_cache_write_reports: Default::default(),
     })
     .unwrap()
-    .route_key
+    .route_id
+    .legacy_route_key()
 }
 
 /// The dearer paid key only gets the job when the plan counts as held back.

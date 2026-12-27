@@ -326,7 +326,7 @@ fn admission_is_shared_not_reimplemented() {
         providers_without_cache_write_reports: HashSet::new(),
     })
     .unwrap();
-    assert_eq!(singular.route_key, "p/winner");
+    assert_eq!(singular.route_id.legacy_route_key(), "p/winner");
     let singular_rejections: HashMap<_, _> = singular
         .rejected
         .iter()
