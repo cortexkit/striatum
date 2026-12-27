@@ -112,6 +112,60 @@ async fn shared_copy_update_keeps_a_live_login_but_rebinds_the_next_idle_turn() 
 }
 
 #[tokio::test]
+async fn fixed_order_changes_the_login_not_the_account_on_the_next_turn() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = fixture();
+    let other = "oauth:anthropic:alice";
+    harness.edit_config(|config| {
+        config["accounts"] = json!({"strategy":"ordered", "order":[other, PARENT]});
+    });
+    let mut rows = listing(&credentials);
+    rows.credentials[0].shared_copy = Some(true);
+    rows.credentials.push(
+        credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == other)
+            .unwrap()
+            .clone(),
+    );
+    credentials.apply_listing(&rows, NOW);
+    harness.set_credentials(credentials);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    let first = runner
+        .call(
+            "route.account_for",
+            &with_only(turn("first", "chat"), PARENT),
+        )
+        .await;
+    assert_eq!(response(&first)["account"]["credential_id"], PARENT);
+    for (event, kind) in [("start", "admission_started"), ("end", "run_finished")] {
+        response(
+            &runner
+                .call(
+                    "route.account_observe",
+                    &json!({"admission_id":"first", "event_id":event, "kind":kind, "run_id":"first-run"}),
+                )
+                .await,
+        );
+    }
+
+    // Both accounts are available now. Only a new chat should use the first
+    // account in the list, even when the existing chat needs a new login.
+    let fresh = runner
+        .call("route.account_for", &turn("new", "new-chat"))
+        .await;
+    assert_eq!(response(&fresh)["account"]["account_id"], other);
+    let next = runner
+        .call("route.account_for", &turn("second", "chat"))
+        .await;
+    let answer = response(&next);
+    assert_eq!(answer["account"]["account_id"], PARENT);
+    assert_eq!(answer["account"]["credential_id"], LOCAL);
+    assert_eq!(answer["pin"]["generation"], 2);
+}
+
+#[tokio::test]
 async fn shared_copy_and_local_login_use_one_accounts_quota_and_concurrency() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, mut credentials) = fixture();
