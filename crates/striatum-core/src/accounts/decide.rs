@@ -368,13 +368,11 @@ impl<'a> Allocator<'a> {
                 // Check an explicit choice as for a new chat. It needs
                 // permission, a usable login, and a score close to the best.
                 let placed = self.clone().cold(Some(previous_pin(affinity)), None);
-                let note = placed
-                    .explanation
-                    .requested_account
-                    .clone()
-                    .unwrap_or(RequestedAccountNote::Ignored {
+                let note = placed.explanation.requested_account.clone().unwrap_or(
+                    RequestedAccountNote::Ignored {
                         reason: RequestedAccountIgnored::NotEligible,
-                    });
+                    },
+                );
                 if matches!(note, RequestedAccountNote::Ignored { .. }) {
                     self.explanation.requested_account = Some(note);
                 } else if self.policy.strategy == AccountStrategy::Ordered {
