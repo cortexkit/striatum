@@ -673,6 +673,11 @@ fn panel_shortfall(
         .unwrap_or(ShortfallCode::SizeReduced);
     let message = if unusable {
         providers::unusable().message
+    } else if seated == 0
+        && !rejected.is_empty()
+        && rejected.iter().all(|row| row.reason == providers::REASON)
+    {
+        "No candidate met the project's provider rules.".into()
     } else {
         match scored {
             Some(scored) => format!(
