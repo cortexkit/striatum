@@ -1261,9 +1261,15 @@ async fn settings_ladder_explicit_variant_walls_keep_the_earliest_reset() {
 
 fn admission_refused(reply: (FrameType, Value), code: &str, consumer: &str) {
     refused(reply.clone(), code, consumer);
-    assert_eq!(reply.1["detail"], json!({"consumer": consumer}));
+    let causes = match code {
+        "unknown_consumer" => json!([{"code":"task_missing","group":"not_found"}]),
+        "consumer_not_owned" => json!([{"code":"task_not_allowed","group":"permission"}]),
+        _ => panic!("unexpected admission refusal code: {code}"),
+    };
+    let legacy = crate::causes::common::tests::paired(code, reply.1, causes, false);
+    assert_eq!(legacy["detail"], json!({"consumer": consumer}));
     for member in ["reset_at_ms", "retry_after_ms", "retry_at_ms"] {
-        assert!(reply.1.get(member).is_none(), "{}", reply.1);
+        assert!(legacy.get(member).is_none(), "{legacy}");
     }
 }
 
