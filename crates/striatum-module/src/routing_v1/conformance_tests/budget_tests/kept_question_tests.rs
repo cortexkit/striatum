@@ -681,6 +681,103 @@ async fn reopening_without_strict_placement_asks_for_current_terms() {
 }
 
 #[tokio::test]
+async fn durable_reopen_checks_a_different_login_and_price_on_both_surfaces() {
+    use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
+
+    for (strict, caller_bearing) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (subject, _) = setup(true, false).await;
+        let harness = subject.harness();
+        let expected = ModelSpendState {
+            catalog: Some(ModelSpendCatalog::LimitsKnown),
+            owner_module_id: Some(BUDGET_MODULE.into()),
+            limits: ModelSpendLimits::Set,
+            multiple_owners: false,
+        };
+        harness.store().put_model_spend_state(&expected).unwrap();
+        price(&subject, 2.0);
+        let runner = opted_in(&subject, strict).await;
+        let mut current = allow();
+        current["hold_id"] = json!("fixture-current-terms");
+        let owner = tracker(
+            &subject,
+            vec![
+                UNANSWERED,
+                if strict {
+                    Reply::StrictRepeat {
+                        previous: Some(0),
+                        covered: allow(),
+                    }
+                } else {
+                    Reply::Now(current)
+                },
+            ],
+        )
+        .await;
+        reopen_spending(&subject, &owner);
+        let id = "fixture-durable-reopen-terms";
+        let mut params = request(id);
+        if caller_bearing {
+            params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+        }
+        assert_wait(runner.call("route.account_for", &params).await);
+        let prior = owner.calls.lock().unwrap()[0].clone();
+        let connection = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .connection_file_path
+            .clone();
+
+        let reopened = spend_kit_tests::reopen_checkpoint(&harness, "durable-reopen-terms");
+        let (subject, _) = setup_with_harness(reopened.clone(), true, false).await;
+        assert_eq!(reopened.store().model_spend_state().unwrap(), expected);
+        let budget = crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
+        {
+            let shared = reopened.credentials();
+            let mut credentials = shared.lock().unwrap();
+            credentials.spending_tracker = budget.clone();
+            credentials.connection_file_path = connection;
+        }
+        let runner = opted_in(&subject, strict).await;
+        withdraw_credential(&subject, prior["params"]["credential_id"].as_str().unwrap());
+        price(&subject, 3.0);
+        assert_wait(runner.call("route.account_for", &params).await);
+        no_admission(&subject, id);
+        assert_eq!(owner.calls.lock().unwrap().len(), 1);
+
+        budget.observe_catalog(&capable(), Some(true), &owner.consumer);
+        let (ty, answer) = runner.call("route.account_for", &params).await;
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}: {answer}");
+        let new = &calls[1]["params"];
+        assert_eq!(new["request_id"], prior["params"]["request_id"]);
+        assert_ne!(new["credential_id"], prior["params"]["credential_id"]);
+        assert!(new["est_cost_nanos"].as_u64() > prior["params"]["est_cost_nanos"].as_u64());
+        assert!(new.get("hold_id").is_none());
+        if strict {
+            assert_eq!(new["strict_placement"], true);
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            assert_eq!(
+                answer["detail"]["reason"], "spending_placement_changed",
+                "{answer}"
+            );
+            no_admission(&subject, id);
+        } else {
+            assert!(new.get("strict_placement").is_none());
+            assert_eq!(ty, FrameType::Response, "{answer}");
+            assert_eq!(
+                answer["result"]["budget_hold"]["hold_id"],
+                "fixture-current-terms"
+            );
+            assert_eq!(
+                answer["result"]["account"]["credential_id"],
+                new["credential_id"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_definite_owner_removal_ends_the_old_question() {
     let (subject, _) = setup(true, true).await;
     price(&subject, 2.0);

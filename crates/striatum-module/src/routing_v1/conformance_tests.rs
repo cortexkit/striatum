@@ -97,6 +97,7 @@ pub(super) struct Harness {
     subscription_pools: Mutex<Option<Box<dyn Send + Sync>>>,
     settings_connection: Mutex<Option<crate::managed_settings::test_daemon::Connection>>,
     kit_template: Option<Arc<cortexkit_test_support::ScratchDir>>,
+    kit_spend: budget_tests::spend_kit_tests::Fixture,
     // Keep the test directory until the SQLite connections above are dropped.
     _scratch: cortexkit_test_support::ScratchDir,
 }
@@ -199,6 +200,7 @@ impl Harness {
             subscription_pools: Default::default(),
             settings_connection: Default::default(),
             kit_template: None,
+            kit_spend: Default::default(),
             dir,
             _scratch: scratch,
         });
@@ -411,6 +413,16 @@ impl Harness {
         principal: Value,
         project_id: Option<&str>,
     ) -> Route {
+        self.bind_with_capabilities(principal, project_id, None)
+            .await
+    }
+
+    async fn bind_with_capabilities(
+        self: &Arc<Self>,
+        principal: Value,
+        project_id: Option<&str>,
+        capabilities: Option<&[&str]>,
+    ) -> Route {
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         let epoch = 1;
         self.list_running_module(&principal);
@@ -426,6 +438,9 @@ impl Harness {
             },
             "principal": principal,
         });
+        if let Some(capabilities) = capabilities {
+            bind["consumer_capabilities"] = json!(capabilities);
+        }
         if let Some(project_id) = project_id {
             bind["scope"] = json!({
                 "owner": { "kind": "reserved", "module_id": "prefrontal-core" },
@@ -1662,6 +1677,9 @@ impl RoutingSubject for KitSubject {
 
     async fn configure_catalog(&self, catalog: &Catalog) -> Result<(), String> {
         let harness = self.harness();
+        if harness.kit_template.is_some() {
+            harness.kit_spend.remember_catalog(catalog);
+        }
         let reset_blocks = std::mem::take(&mut *self.observe_blocks.lock().unwrap());
         if reset_blocks {
             // Replacing the fixture catalog resets its blocks, not its admissions:
@@ -1724,7 +1742,16 @@ impl RoutingSubject for KitSubject {
         credentials: &[cortexkit_role_routing_conformance::ContinueCredential],
     ) -> Result<(), String> {
         let harness = self.harness();
-        let mut catalog = fixture::continue_catalog();
+        let spend_catalog = harness.kit_spend.active_catalog().await;
+        let spend_connection = spend_catalog.as_ref().map(|_| {
+            let shared = harness.credentials();
+            let credentials = shared.lock().unwrap();
+            (
+                credentials.spending_tracker.clone(),
+                credentials.connection_file_path.clone(),
+            )
+        });
+        let mut catalog = spend_catalog.unwrap_or_else(fixture::continue_catalog);
         // The supplied roster can remove spares to test sign-in exclusion or
         // add accounts for chained continuations. Install it exactly rather
         // than limiting it to accounts from the static catalog fixture.
@@ -1733,6 +1760,14 @@ impl RoutingSubject for KitSubject {
             .map(|credential| credential.account.clone())
             .collect();
         install_verified_catalog(&harness, &catalog);
+        if let Some((budget, path)) = spend_connection {
+            // The refresh changes the roster, not the owner or the holds it
+            // already issued. The fixture's catalog installer replaces both.
+            let shared = harness.credentials();
+            let mut state = shared.lock().unwrap();
+            state.spending_tracker = budget;
+            state.connection_file_path = path;
+        }
         for credential in credentials {
             for model in catalog.models.iter().filter(|model| {
                 model.provider == credential.account.provider
@@ -2365,6 +2400,43 @@ impl RoutingSubject for KitSubject {
     }
 
     async fn route(&self, stamp: &RouteStamp) -> Result<KitRoute, String> {
+        self.open_route(stamp, None).await
+    }
+
+    async fn route_with_consumer_capabilities(
+        &self,
+        stamp: &RouteStamp,
+        capabilities: &[&str],
+    ) -> Result<Option<KitRoute>, String> {
+        let harness = self.harness();
+        if capabilities.contains(&cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER) {
+            harness.kit_spend.start_owner(&harness).await?;
+        }
+        self.open_route(stamp, Some(capabilities)).await.map(Some)
+    }
+
+    async fn configure_spend_check_outage(&self, away: bool) -> Result<bool, String> {
+        let harness = self.harness();
+        Ok(harness.kit_spend.set_away(&harness, away).await)
+    }
+
+    async fn spend_check_effects(
+        &self,
+    ) -> Result<Option<cortexkit_role_routing_conformance::SpendCheckEffects>, String> {
+        let harness = self.harness();
+        tokio::task::spawn_blocking(move || budget_tests::spend_kit_tests::effects(&harness))
+            .await
+            .map_err(|error| error.to_string())?
+            .map(Some)
+    }
+}
+
+impl KitSubject {
+    async fn open_route(
+        &self,
+        stamp: &RouteStamp,
+        capabilities: Option<&[&str]>,
+    ) -> Result<KitRoute, String> {
         // The kit identifies the caller but not who opened the connection.
         // Mark these direct bindings as opened by the module itself, not
         // by a helper or relay. The runner still needs catalog enrollment.
@@ -2376,8 +2448,14 @@ impl RoutingSubject for KitSubject {
         {
             let harness = self.harness();
             return Ok(KitRoute {
-                route: super::pool_block_tests::bound_as(&harness, &stamp.principal, "own", false)
-                    .await,
+                route: super::pool_block_tests::bound_as_with_capabilities(
+                    &harness,
+                    &stamp.principal,
+                    "own",
+                    false,
+                    capabilities,
+                )
+                .await,
                 profiles: harness.selection_profiles.clone(),
             });
         }
@@ -2396,13 +2474,16 @@ impl RoutingSubject for KitSubject {
         if let Some(scope) = &stamp.scope {
             let harness = self.harness();
             let channel = harness.reserve_channel();
-            let bind = json!({
+            let mut bind = json!({
                 "op": "route.bind", "route_channel": channel, "epoch": 1,
                 "target": { "kind": "management_surface", "module_id": DEFAULT_MODULE_ID },
                 "identity": { "project_root": cortexkit_test_support::scratch_root(), "harness": "routing-kit", "session": format!("session-{channel}") },
                 "principal": reserved(&stamp.principal),
                 "scope": { "owner": reserved(&scope.owner), "ref": scope.scope_ref, "scope_epoch": scope.scope_epoch, "kind": "ephemeral", "project_id": stamp.project_id, "owner_authorized": true },
             });
+            if let Some(capabilities) = capabilities {
+                bind["consumer_capabilities"] = json!(capabilities);
+            }
             return Ok(KitRoute {
                 route: harness.bind_frame(bind, channel, 1).await,
                 profiles: harness.selection_profiles.clone(),
@@ -2411,7 +2492,11 @@ impl RoutingSubject for KitSubject {
         Ok(KitRoute {
             route: self
                 .harness()
-                .bind(reserved(&stamp.principal), stamp.project_id.as_deref())
+                .bind_with_capabilities(
+                    reserved(&stamp.principal),
+                    stamp.project_id.as_deref(),
+                    capabilities,
+                )
                 .await,
             profiles: self.harness().selection_profiles.clone(),
         })
@@ -2652,6 +2737,9 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "fork_of_excludes_candidates",
         "fork_of_non_admit_refused",
         "fork_of_admission_conflict",
+        "spend_check_only_opted_in",
+        "spend_check_admission_not_recorded",
+        "spend_check_continuation_not_recorded",
     ] {
         assert_eq!(
             report.outcome(check),

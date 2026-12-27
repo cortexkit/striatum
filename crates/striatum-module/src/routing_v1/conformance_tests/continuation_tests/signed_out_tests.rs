@@ -476,6 +476,14 @@ async fn signed_out_fence_keeps_the_run_off_its_login_after_a_portable_restore()
         .unwrap();
     let store = subject.harness().store().clone();
     store
+        .put_model_spend_state(&striatum_store::ModelSpendState {
+            catalog: Some(striatum_store::ModelSpendCatalog::LimitsKnown),
+            owner_module_id: Some(super::super::budget_tests::spend_kit_tests::OWNER.into()),
+            limits: striatum_store::ModelSpendLimits::None,
+            multiple_owners: false,
+        })
+        .unwrap();
+    store
         .with_writer_for_test(|conn| {
             for (table, _) in striatum_store::backup::BACKUP_EXCLUDABLE_TABLES {
                 conn.execute(&format!("DELETE FROM {table}"), [])?;
@@ -510,6 +518,9 @@ async fn signed_out_fence_keeps_the_run_off_its_login_after_a_portable_restore()
         held["kind"], "hold",
         "the held fence must keep the run off its signed-out login: {held}"
     );
+    use super::super::budget_tests::spend_kit_tests::{reopen_checkpoint, restored_empty_waits};
+    let restored = reopen_checkpoint(&subject.harness(), "restored-spend-state");
+    restored_empty_waits(restored).await;
 }
 
 #[tokio::test]
