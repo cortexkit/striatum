@@ -4,6 +4,7 @@
 
 use super::new_customer_tests::{computer_with, customer, Customer, METERED, NOW, PLAN_BY_METHOD};
 use super::*;
+use crate::settings_page::test_support_tests::{view, MODULE};
 use striatum_core::{RouteStateUpdate, RouteWallClass};
 
 const LOOKUP: &str = "prefrontal.sidekick";
@@ -74,20 +75,20 @@ fn close(harness: &Harness, models: &str, class: RouteWallClass) {
     store.reload_account_state_for_test().unwrap();
 }
 
-/// The model that a lookup gets, or the refusal. The preview and the settings
-/// page's simulation must say the same.
-async fn look_up(harness: &Arc<Harness>, extra: Value) -> Result<(String, Value), Value> {
-    look_up_with_preview(harness, extra, true).await
+/// Deliver the harness's current settings to the settings page as the daemon does.
+fn deliver_settings(harness: &Harness) {
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    crate::settings_page::hold(&path, MODULE, &view(2, Some(&text), None));
 }
 
-async fn look_up_with_preview(
-    harness: &Arc<Harness>,
-    extra: Value,
-    simulate_settings: bool,
-) -> Result<(String, Value), Value> {
+/// Compare an ordinary lookup with the preview and settings simulation. Only
+/// the live call takes the extra fields used by these tests, such as a preferred
+/// route or caller slot counts.
+async fn look_up(harness: &Arc<Harness>, extra: Value) -> Result<(String, Value), Value> {
     let caller = harness.bind(reserved("prefrontal"), None).await;
     let mut request = json!({"consumer": LOOKUP, "requirements": {"iq": 30}, "detail": true});
-    let named = !extra.as_object().unwrap().is_empty();
+    let ordinary_lookup = extra.as_object().unwrap().is_empty();
     request
         .as_object_mut()
         .unwrap()
@@ -103,7 +104,7 @@ async fn look_up_with_preview(
     } else {
         Err(reply)
     };
-    if named {
+    if !ordinary_lookup {
         return answer;
     }
     let person = harness.bind(json!({"kind": "direct"}), None).await;
@@ -111,23 +112,19 @@ async fn look_up_with_preview(
     let (frame, preview) = person.call("route.what_if", &sweep).await;
     assert_eq!(frame, FrameType::Response, "{preview}");
     let row = &preview["result"]["results"][0];
-    let simulated = if simulate_settings {
-        let (_, page) = person.call("route.settings_page", &json!({})).await;
-        let simulate = json!({"base": page["result"]["base"], "edits": [], "task": LOOKUP,
-            "iq": 30, "eq": 0});
-        let (frame, simulated) = person.call("route.settings_simulate", &simulate).await;
-        assert_eq!(frame, FrameType::Response, "{simulated}");
-        Some(simulated["result"]["pick"].clone())
-    } else {
-        None
-    };
+    let (frame, page) = person.call("route.settings_page", &json!({})).await;
+    assert_eq!(frame, FrameType::Response, "settings page: {page}");
+    assert!(page["result"]["base"].is_object(), "settings page: {page}");
+    let simulate = json!({"base": page["result"]["base"], "edits": [], "task": LOOKUP,
+        "iq": 30, "eq": 0});
+    let (frame, simulated) = person.call("route.settings_simulate", &simulate).await;
+    assert_eq!(frame, FrameType::Response, "{simulated}");
+    let simulated = &simulated["result"];
     match &answer {
         Ok((model, detail)) => {
             let route = row["pick"]["route"].as_str().unwrap();
             assert!(route.starts_with(model.as_str()), "{model}: {row}");
-            if let Some(simulated) = simulated {
-                assert_eq!(simulated["model"], *model);
-            }
+            assert_eq!(simulated["pick"]["model"], *model);
             assert_eq!(
                 row["pick"]["workload_mark_lifted"],
                 detail["reasoning"]["workload_mark_lifted"]
@@ -135,11 +132,10 @@ async fn look_up_with_preview(
         }
         Err(refusal) => {
             assert!(row["pick"].is_null(), "{refusal} / {row}");
-            if let Some(simulated) = simulated {
-                assert!(simulated.is_null(), "{refusal} / {simulated}");
-            }
+            assert!(simulated["pick"].is_null(), "{refusal} / {simulated}");
             assert_eq!(row["refusal"]["code"], refusal["code"], "{row}");
             if refusal["detail"]["reason"] == "concurrency_full" {
+                assert_eq!(simulated["refused"]["code"], "out_of_quota", "{simulated}");
                 assert_eq!(
                     row["refusal"]["detail"]["reason"], "concurrency_full",
                     "{row}"
@@ -308,11 +304,10 @@ async fn a_full_plan_does_not_leave_the_job_to_the_paid_key() {
     harness.edit_config(|config| {
         config["concurrency"] = json!({"providers": {PLAN: {"limit": 1}}});
     });
+    deliver_settings(&harness);
     start_run(&harness, SMALL).await;
     for extra in [json!({}), json!({"prefer":[KEY]})] {
-        let refusal = look_up_with_preview(&harness, extra, false)
-            .await
-            .unwrap_err();
+        let refusal = look_up(&harness, extra).await.unwrap_err();
         assert_eq!(refusal["code"], "no_route", "{refusal}");
         assert_eq!(refusal["detail"]["reason"], "concurrency_full", "{refusal}");
         assert_eq!(refusal["detail"]["reset_at_ms"], NOW + 30_000, "{refusal}");
@@ -321,13 +316,7 @@ async fn a_full_plan_does_not_leave_the_job_to_the_paid_key() {
     assert_eq!(look_up(&harness, json!({"pin":KEY})).await.unwrap().0, KEY);
 
     close(&harness, PLAN, RouteWallClass::Quota);
-    assert_eq!(
-        look_up_with_preview(&harness, json!({}), false)
-            .await
-            .unwrap()
-            .0,
-        KEY
-    );
+    assert_eq!(model(&harness).await, KEY);
 }
 
 #[tokio::test]
@@ -406,10 +395,9 @@ async fn a_full_account_model_cap_does_not_hide_a_larger_plan_model_with_room() 
     harness.edit_config(|config| {
         config["concurrency"] = json!({"providers": {PLAN: {"limit": 1, "scope":"account_model"}}});
     });
+    deliver_settings(&harness);
     start_run(&harness, SMALL).await;
-    let (other, detail) = look_up_with_preview(&harness, json!({}), false)
-        .await
-        .unwrap();
+    let (other, detail) = look_up(&harness, json!({})).await.unwrap();
     assert!(
         other.starts_with(PLAN) && other != SMALL,
         "{other}: {detail}"
