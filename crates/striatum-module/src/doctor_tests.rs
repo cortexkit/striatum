@@ -824,7 +824,7 @@ fn a_history_file_that_the_next_start_replaces_needs_no_action() {
             assert!(findings.is_empty(), "{findings:?}");
         } else {
             let finding = single(&findings, "history.set_aside", Severity::Info);
-            assert!(finding.summary().contains("Nothing has to be done"));
+            assert_eq!(finding.summary(), COPY_FOUND);
         }
     }
 }
@@ -948,14 +948,18 @@ fn a_check_marker_is_not_a_promise_of_history_replacement() {
     fs::write(homes.database("history.db.check-at-start"), b"").unwrap();
     for mode in [Mode::Quick, Mode::Full] {
         let findings = homes.check(mode);
-        assert_causes(
-            single(&findings, "history.check_due", Severity::Info),
-            &[r#"{"code":"history_check_due","group":"disk"}"#],
+        let finding = single(&findings, "history.check_due", Severity::Info);
+        assert_eq!(
+            finding.summary(),
+            "AI Model Routing will check its history file the next time it starts."
         );
+        assert_causes(finding, &[r#"{"code":"history_check_due","group":"disk"}"#]);
     }
     drop(open_store(&homes).unwrap());
     assert!(homes.check(Mode::Full).is_empty());
 }
+
+const COPY_FOUND: &str = "AI Model Routing found a separate history file. Keep it. This check cannot confirm that a new history file is in use.";
 
 #[test]
 fn an_old_history_copy_does_not_prove_a_replacement_started() {
@@ -967,10 +971,35 @@ fn an_old_history_copy_does_not_prove_a_replacement_started() {
     .unwrap();
     for mode in [Mode::Quick, Mode::Full] {
         let findings = homes.check(mode);
+        let finding = single(&findings, "history.set_aside", Severity::Info);
+        assert_eq!(finding.summary(), COPY_FOUND);
         assert_causes(
-            single(&findings, "history.set_aside", Severity::Info),
+            finding,
             &[r#"{"code":"history_copy_found","group":"disk"}"#],
         );
+    }
+}
+
+#[test]
+fn an_interrupted_history_replacement_can_leave_just_the_old_file() {
+    let homes = Homes::with_migrated_store();
+    let history = homes.database("history.db");
+    let old = homes.database("history.db.set-aside-1");
+    let original = fs::read(&history).unwrap();
+    fs::rename(&history, &old).unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        let copy = findings
+            .iter()
+            .find(|f| f.id().as_str() == "history.set_aside")
+            .unwrap();
+        assert_eq!(copy.summary(), COPY_FOUND);
+        assert_eq!(
+            copy.evidence(),
+            [Evidence::new("path", path_value(PathCategory::Data, &old)).unwrap()]
+        );
+        assert!(!history.exists());
+        assert_eq!(fs::read(&old).unwrap(), original);
     }
 }
 

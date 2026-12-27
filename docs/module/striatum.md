@@ -153,7 +153,9 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 - `store.db`, the live state: routing decisions with their explanations, which account serves each conversation, usage records (token counts, timings and cost estimates), reports from runners, the latest quota readings, the login metadata described above, and model facts including any scores you set.
 - `history.db`, the history of account limits: refusals and limit evidence for each account, waits, and a log of quota readings kept for three days.
 
-Routing doesn't need `history.db` to work. If the file is missing, damaged, or doesn't belong to `store.db` (after a restore, for example), routing starts an empty one, writes one warning to its log, and keeps the old file next to it as `history.db.set-aside-<time>`. Only the newest such file is kept. You can delete it.
+Routing can start with an empty `history.db` if the file is missing, damaged, or doesn't belong to `store.db` (after a restore, for example). It sets an unusable file aside as `history.db.set-aside-<time>` and keeps only the newest copy. Keep that copy. If startup stopped after the rename, it may be the only history file left.
+
+If `ck doctor` says routing will check the history file at the next start, that does not mean the file is damaged.
 
 Retention settings decide how long most records stay (see `/retention`). When your computer's clock has moved by more than a day, routing deletes nothing until the clock has been steady for an hour, so a wrong date doesn't cost you the history. The files aren't encrypted; anyone who can read your user account's files can read them.
 
