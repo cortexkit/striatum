@@ -22,6 +22,8 @@ use striatum_store::{
 
 #[path = "builtin_grades_tests.rs"]
 mod builtin_grades_tests;
+#[path = "operator_route_clear_tests.rs"]
+mod operator_route_clear_tests;
 #[path = "snapshot_identity_tests.rs"]
 mod snapshot_identity_tests;
 
