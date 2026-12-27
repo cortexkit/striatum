@@ -3,15 +3,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    decode_verdict_reply_with_approval, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
-    UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply, VerdictRequest, WithdrawReply,
-    WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY,
-    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
+    decode_verdict_reply_with_approval, decode_verdict_reply_with_limits, decode_withdraw_reply,
+    ReleaseRequest, ReplyDecodeError, UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply,
+    VerdictRequest, WithdrawReply, WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY,
+    BUDGET_STRICT_PLACEMENT_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
+    BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, LIMITS_KNOWN_CONSUMER, MALFORMED,
+    OPEN_SPEND_LIMIT_CONSUMER,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::{timeout, timeout_at, Instant};
+
+use super::model_spend::{self, Learning, ModelSpend, Question};
 
 const DEADLINE: Duration = Duration::from_millis(300);
 /// The reason when the owner turns down the strict form of a placement.
@@ -39,6 +43,9 @@ struct State {
     consumer: Option<Arc<SubcConsumer>>,
     warming: bool,
     warm_pending: bool,
+    model_spend: ModelSpend,
+    #[cfg(test)]
+    before_final_send: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// The Spending Tracker as the service's module list describes it. An update
@@ -53,6 +60,7 @@ struct Owner {
     run_estimate: bool,
     /// It compares a repeated placement with the earlier one when asked to.
     strict_placement: bool,
+    limits_known: bool,
 }
 
 impl State {
@@ -78,6 +86,38 @@ impl State {
 pub(super) struct Endpoint {
     consumer: Arc<SubcConsumer>,
     owner: Owner,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetEndpoint").finish_non_exhaustive()
+    }
+}
+
+/// Kept separately from the request verdict: learning a limits value doesn't grant a hold.
+#[derive(Default)]
+pub(super) struct Observation {
+    pub(super) question: Option<SentQuestion>,
+    pub(super) learning: Learning,
+    pub(super) superseded_before_send: bool,
+    pub(super) unavailable: Option<Cow<'static, str>>,
+    expected_generation: Option<u64>,
+}
+
+/// A question may have reached the owner even when Routing has no readable answer.
+pub(super) struct SentQuestion {
+    pub(super) stamp: Question,
+    pub(super) ask: VerdictAsk,
+}
+
+impl Observation {
+    pub(super) async fn wait_for_final_save(&mut self, deadline: Instant) {
+        if self.learning.tightening {
+            if let Some(save) = self.learning.save.take() {
+                let _ = timeout_at(deadline, save.settled()).await;
+            }
+        }
+    }
 }
 
 /// Why there is no verdict.
@@ -144,6 +184,10 @@ impl Endpoint {
         self.owner.strict_placement
     }
 
+    pub(super) fn inconsistent_limits(&self) -> bool {
+        self.owner.limits_known && !self.accepts_strict_placement()
+    }
+
     /// Whether this Spending Tracker can read an earlier question exactly as it
     /// was sent. `unpriced` says that it went out without its estimate.
     pub(super) fn accepts_unchanged(&self, request: &VerdictRequest, unpriced: bool) -> bool {
@@ -154,13 +198,32 @@ impl Endpoint {
 
     async fn call(
         &self,
+        transport: &Transport,
         method: &str,
         params: impl serde::Serialize,
-        deadline: Duration,
+        timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
-        let body = json!({"method":method,"params":params})
-            .to_string()
-            .into_bytes();
+        let body = call_body(method, params);
+        self.send(body, timeout, transport.limits_known(self)).await
+    }
+
+    async fn send(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        declares_limits: bool,
+    ) -> Result<Vec<u8>, CallError> {
+        let mut options = CallOptions {
+            timeout,
+            ..Default::default()
+        }
+        .with_consumer_capability(OPEN_SPEND_LIMIT_CONSUMER)
+        .expect("the spending contract declares a valid capability");
+        if declares_limits {
+            options = options
+                .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
+                .expect("the spending contract declares a valid capability");
+        }
         self.consumer
             .call(
                 RouteTarget::ManagementSurface {
@@ -168,12 +231,7 @@ impl Endpoint {
                 },
                 BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
                 body,
-                CallOptions {
-                    timeout: deadline,
-                    ..Default::default()
-                }
-                .with_consumer_capability(cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER)
-                .expect("the spending contract declares a valid capability"),
+                options,
             )
             .await
     }
@@ -192,10 +250,12 @@ impl Endpoint {
     /// changed to say what was sent last.
     async fn verdict(
         &self,
+        transport: &Transport,
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
         unchanged: bool,
+        observation: &mut Observation,
     ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
@@ -204,47 +264,110 @@ impl Endpoint {
             // The card of an extension or a strict placement answers the exact
             // body that opened it, including whether the estimate was omitted.
             return self
-                .ask(request, *unpriced, deadline)
+                .ask(transport, request, *unpriced, deadline, observation)
                 .await
                 .map_err(|refused| refused.reason);
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
-        let mut answer = self.ask(request, *unpriced, deadline).await;
+        let mut answer = self
+            .ask(transport, request, *unpriced, deadline, observation)
+            .await;
         // A request id that was first asked without an estimate has to stay
         // so. Routing can't always know that it was: a run may be renewed after
         // a restart, when its model has a price again. The refusal says so.
         if accepted && answer.as_ref().is_err_and(|refused| refused.estimate) {
             *unpriced = !*unpriced;
-            answer = self.ask(request, *unpriced, deadline).await;
+            answer = self
+                .ask(transport, request, *unpriced, deadline, observation)
+                .await;
         }
         answer.map_err(|refused| refused.reason)
     }
 
     async fn ask(
         &self,
+        transport: &Transport,
         request: &VerdictRequest,
         unpriced: bool,
         deadline: Instant,
+        observation: &mut Observation,
     ) -> Result<VerdictReply, Refused> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let reply = if unpriced {
-            self.call("budget.verdict", without_estimate(request), left)
-                .await
+        // A fallback for a rejected estimate is a new send. An unsent fallback
+        // must not inherit evidence from the form the owner already rejected.
+        observation.question = None;
+        let (body, ask) = if unpriced {
+            let params = without_estimate(request);
+            (
+                call_body("budget.verdict", &params),
+                VerdictAsk::Unpriced(params),
+            )
         } else {
-            self.call("budget.verdict", request, left).await
+            (
+                call_body("budget.verdict", request),
+                VerdictAsk::Priced(request.clone()),
+            )
         };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Refused::new("timed_out"));
+        }
+        let Some(stamp) = transport.send_context(self, observation.expected_generation) else {
+            observation.superseded_before_send = true;
+            return Err(Refused::new("selected_owner_changed"));
+        };
+        observation.question = Some(SentQuestion { stamp, ask });
+        let reply = self.send(body, left, stamp.declares_limits).await;
+        if reply.as_ref().is_err_and(never_forwarded) {
+            observation.question = None;
+        }
         let reply = reply.map_err(|error| match error {
             CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
             error => Refused::new(call_failure_reason(&error)),
         })?;
-        decode_verdict_reply_with_approval(&reply).map_err(|error| match error {
+        let decoded = decode_verdict_reply_with_approval(&reply).map_err(|error| match error {
             ReplyDecodeError::Refused { code, detail, .. } => {
                 Refused::by_owner(code, detail.as_ref())
             }
             _ => Refused::new("unreadable_answer"),
-        })
+        })?;
+        let stamp = observation
+            .question
+            .as_ref()
+            .expect("a reply has a send stamp")
+            .stamp;
+        // A bad limits member is not a bad verdict. Only the approval decoder
+        // decides whether there is a readable verdict to use or learn from.
+        let limits = if stamp.declares_limits && matches!(decoded.verdict, Verdict::Allow { .. }) {
+            decode_verdict_reply_with_limits(&reply)
+                .ok()
+                .and_then(|(_, limits)| limits)
+        } else {
+            None
+        };
+        let state = transport.0.lock().unwrap();
+        observation.learning =
+            state
+                .model_spend
+                .learn(self.module(), stamp, &decoded.verdict, limits);
+        Ok(decoded)
     }
+}
+
+fn call_body(method: &str, params: impl serde::Serialize) -> Vec<u8> {
+    json!({"method":method,"params":params})
+        .to_string()
+        .into_bytes()
+}
+
+fn never_forwarded(error: &CallError) -> bool {
+    // NotSent describes the final SDK attempt, which may have followed an
+    // earlier attempt whose result was lost. Use the whole call's evidence.
+    error.never_forwarded() == Some(true)
+        || matches!(
+            error,
+            CallError::DaemonTooOld { .. } | CallError::StaleRouteHandle(_)
+        )
 }
 
 fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
@@ -285,20 +408,94 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
             unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
             run_estimate: provides(BUDGET_RUN_ESTIMATE_CAPABILITY),
             strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
+            limits_known: model_spend::provides_limits(module),
         })
     })
 }
 
 impl Transport {
+    #[cfg(test)]
+    pub(super) fn set_before_final_send(&self, action: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().before_final_send = Some(Box::new(action));
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_final_send(&self) {
+        let action = self.0.lock().unwrap().before_final_send.take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+
+    pub(super) fn with_model_spend(model_spend: ModelSpend) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            model_spend,
+            ..State::default()
+        })))
+    }
+
+    pub(super) fn model_spend(&self) -> ModelSpend {
+        self.0.lock().unwrap().model_spend.clone()
+    }
+
     pub(super) fn endpoint(&self) -> Result<Endpoint, &'static str> {
         self.0.lock().unwrap().endpoint()
     }
 
-    pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
-        let owner = catalog_owner(modules);
+    pub(super) fn verdict_endpoint(
+        &self,
+        spend_check_wait: bool,
+    ) -> (Result<Endpoint, &'static str>, Option<u64>) {
+        let state = self.0.lock().unwrap();
+        (
+            state.endpoint(),
+            spend_check_wait.then(|| state.model_spend.generation()),
+        )
+    }
+
+    fn limits_known(&self, endpoint: &Endpoint) -> bool {
+        let state = self.0.lock().unwrap();
+        if state.still_routes_to(endpoint) {
+            state.owner.as_ref().is_some_and(|owner| owner.limits_known)
+        } else {
+            endpoint.owner.limits_known
+        }
+    }
+
+    fn send_context(
+        &self,
+        endpoint: &Endpoint,
+        expected_generation: Option<u64>,
+    ) -> Option<Question> {
+        // A catalog refresh can land between a hold lookup and an extension.
+        // Check the selected route and generation when stamping the send.
+        // Reachability can move to another module while both remain installed.
+        let state = self.0.lock().unwrap();
+        let current = state.still_routes_to(endpoint);
+        if expected_generation.is_some() && !current {
+            return None;
+        }
+        let limits_known = current && state.owner.as_ref().is_some_and(|owner| owner.limits_known);
+        state
+            .model_spend
+            .question_for(expected_generation, limits_known)
+    }
+
+    pub(super) fn replace_catalog(
+        &self,
+        modules: &Value,
+        complete: Option<bool>,
+        consumer: &Arc<SubcConsumer>,
+    ) {
         let mut state = self.0.lock().unwrap();
-        let module = |owner: &Option<Owner>| owner.as_ref().map(|owner| owner.module.clone());
-        let changed = module(&state.owner) != module(&owner)
+        state.model_spend.observe_catalog(modules, complete);
+        let owner = catalog_owner(modules);
+        let binding = |owner: &Option<Owner>| {
+            owner
+                .as_ref()
+                .map(|owner| (owner.module.clone(), owner.limits_known))
+        };
+        let changed = binding(&state.owner) != binding(&owner)
             || state
                 .consumer
                 .as_ref()
@@ -344,7 +541,7 @@ impl Transport {
                 // Open the same cached route as the verdict without asking for a hold.
                 let _ = timeout(
                     WARM_DEADLINE,
-                    endpoint.call("spend.limits.status", json!({}), WARM_DEADLINE),
+                    endpoint.call(&transport, "spend.limits.status", json!({}), WARM_DEADLINE),
                 )
                 .await;
             }
@@ -362,6 +559,7 @@ impl Transport {
     /// without a Spending Tracker, it wasn't. `deadline` comes from
     /// [`verdict_deadline`], once for all questions that one request asks.
     /// `unchanged` repeats an earlier question exactly as it was sent.
+    /// `expected_generation` is the opted-in attempt's owner generation.
     pub(super) async fn verdict(
         &self,
         endpoint: Result<Endpoint, &'static str>,
@@ -369,14 +567,26 @@ impl Transport {
         unpriced: &mut bool,
         deadline: Instant,
         unchanged: bool,
-    ) -> (Option<Endpoint>, Option<VerdictReply>) {
+        expected_generation: Option<u64>,
+    ) -> (Option<Endpoint>, Option<VerdictReply>, Observation) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
+        let mut observation = Observation {
+            expected_generation,
+            ..Observation::default()
+        };
         let answered = match &endpoint {
             Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
             Ok(endpoint) => timeout_at(
                 deadline,
-                endpoint.verdict(request, unpriced, deadline, unchanged),
+                endpoint.verdict(
+                    self,
+                    request,
+                    unpriced,
+                    deadline,
+                    unchanged,
+                    &mut observation,
+                ),
             )
             .await
             .unwrap_or_else(|_| Err("timed_out".into())),
@@ -402,17 +612,18 @@ impl Transport {
         let mut state = self.0.lock().unwrap();
         match answered {
             Ok(verdict) => {
-                if std::mem::take(&mut state.outage) {
+                if !(expected_generation.is_some()
+                    && observation.learning.superseded
+                    && matches!(verdict.verdict, Verdict::Allow { .. }))
+                    && std::mem::take(&mut state.outage)
+                {
                     crate::info_operator(
                         "[striatum] INFO: budget/v1 owner is answering again".into(),
                     );
                 }
-                (endpoint.ok(), Some(verdict))
+                (endpoint.ok(), Some(verdict), observation)
             }
             Err(reason) => {
-                if !std::mem::replace(&mut state.outage, true) {
-                    crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; first questions go on without a spending verdict, refused runs keep waiting (reason={reason:?})"));
-                }
                 if endpoint
                     .as_ref()
                     .is_ok_and(|endpoint| state.still_routes_to(endpoint))
@@ -425,18 +636,31 @@ impl Transport {
                     }
                     self.queue_warm_up(&mut state);
                 }
+                observation.unavailable = Some(reason);
                 (
                     endpoint.ok().filter(|_| unexpected_card.is_some()),
                     unexpected_card,
+                    observation,
                 )
             }
+        }
+    }
+
+    pub(super) fn proceeded_unchecked(&self, reason: &str) {
+        if !std::mem::replace(&mut self.0.lock().unwrap().outage, true) {
+            crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; routing proceeded without a spending verdict (reason={reason:?})"));
         }
     }
 
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
         let Ok(Ok(reply)) = timeout(
             DEADLINE,
-            endpoint.call("budget.release", ReleaseRequest::new(hold_id), DEADLINE),
+            endpoint.call(
+                self,
+                "budget.release",
+                ReleaseRequest::new(hold_id),
+                DEADLINE,
+            ),
         )
         .await
         else {
@@ -445,14 +669,14 @@ impl Transport {
         cortexkit_role_budget::decode_release_reply(&reply).is_ok_and(|reply| reply.released)
     }
 
-    /// The Spending Tracker, unless `module` names another one.
-    pub(super) fn endpoint_for(&self, module: Option<&str>) -> Option<Endpoint> {
+    /// Cleanup can only use the module that issued the hold or card.
+    pub(super) fn endpoint_for(&self, module: &str) -> Option<Endpoint> {
         self.0
             .lock()
             .unwrap()
             .endpoint()
             .ok()
-            .filter(|endpoint| module.is_none_or(|module| endpoint.module() == module))
+            .filter(|endpoint| endpoint.module() == module)
     }
 
     pub(super) async fn withdraw(
@@ -467,12 +691,12 @@ impl Transport {
             if expires_at_ms.is_some_and(|at| at <= crate::now_ms()) {
                 return None;
             }
-            let Some(endpoint) = self.endpoint_for(Some(owner)) else {
+            let Some(endpoint) = self.endpoint_for(owner) else {
                 continue;
             };
             match timeout(
                 DEADLINE,
-                endpoint.call("budget.withdraw", &request, DEADLINE),
+                endpoint.call(self, "budget.withdraw", &request, DEADLINE),
             )
             .await
             {
@@ -492,6 +716,10 @@ impl Transport {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod send_tests;
 
 #[cfg(test)]
 mod tests {

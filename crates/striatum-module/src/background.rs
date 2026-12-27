@@ -180,8 +180,12 @@ pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError
         let accounts = account_quota::restore_account_state(store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(store.as_ref(), &mut credentials);
-        credentials.restore_catalog_cursor(store.as_ref())?;
-        Ok::<_, striatum_core::RouteStateStoreError>(Restored {
+        credentials
+            .restore_catalog_cursor(store.as_ref())
+            .map_err(|error| StoreFailure::from(error).within("restore Fusiform catalog cursor"))?;
+        credentials.spending_tracker = routing_v1::budget::Budget::restore(&store)
+            .map_err(|error| StoreFailure::from(error).within("restore model spend checkpoint"))?;
+        Ok::<_, StoreFailure>(Restored {
             accounts,
             credentials,
             clock,
@@ -189,7 +193,6 @@ pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError
     })
     .await
     .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
-    .map_err(|error| StoreFailure::from(error).within("restore Fusiform catalog cursor"))
     .map_err(ModuleError::Store)
 }
 

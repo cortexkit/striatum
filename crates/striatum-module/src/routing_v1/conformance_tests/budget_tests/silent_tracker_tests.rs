@@ -2,6 +2,7 @@
 //! doesn't answer. Its last answer holds until there is a new one, the run ends
 //! or the limit's period is over.
 
+use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
 use super::*;
 
 const SILENT: Reply = Reply::Refuse("internal");
@@ -208,4 +209,307 @@ async fn the_end_of_a_run_forgets_its_refusal() {
     assert_eq!(ty, FrameType::Response, "{released}");
     let (ty, first_again) = runner.call("route.account_for", &request(id)).await;
     assert_eq!(ty, FrameType::Response, "{first_again}");
+}
+
+#[tokio::test]
+async fn prior_spending_answers_stand_through_silence_disable_and_removal() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    for continuation in [false, true] {
+        for (carded, final_reader) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (subject, _) = setup(true, !continuation).await;
+            // Both initial requests and continuations must retain the refusal.
+            // Keep FINAL_ON_RESUME support constant across the two bindings:
+            // a reader without it cannot reopen a strict approval.
+            let mut capabilities = vec!["causes/v1"];
+            if final_reader {
+                capabilities.push(FINAL_ON_RESUME);
+            }
+            let readers = [
+                opted_in(&subject, final_reader).await,
+                bind_reader(&subject.harness(), fixture::RUNNER_ONE, &capabilities).await,
+            ];
+            let modules = capable();
+            let verdict = if carded { card() } else { refusal() };
+            let mut replies = Vec::new();
+            if continuation {
+                replies.push(Reply::Now(allow()));
+            }
+            replies.extend([Reply::Now(verdict), SILENT, SILENT]);
+            let owner =
+                Provider::script_tracking_bindings(&subject.harness(), modules.clone(), replies)
+                    .await;
+            let budget = tracked(&subject);
+            let id = "fixture-prior-spending-answer";
+            let mut params = if continuation {
+                start_continuation(&readers[0], id).await.1
+            } else {
+                request(id)
+            };
+            let (ty, answer) = readers[0].call("route.account_for", &params).await;
+            let detail = if continuation {
+                assert_eq!(ty, FrameType::Response, "{answer}");
+                assert_eq!(answer["result"]["kind"], "hold", "{answer}");
+                assert_eq!(answer["result"]["routing_code"], "spend_limit_reached");
+                &answer["result"]["detail"]
+            } else {
+                assert_eq!(ty, FrameType::Error, "{answer}");
+                assert_eq!(answer["code"], "spend_limit_reached");
+                &answer["detail"]
+            };
+            assert_eq!(detail["limit"], limit());
+            assert_eq!(
+                detail.get("card_id"),
+                carded.then(|| json!("fixture-card")).as_ref()
+            );
+
+            let mut disabled = modules.clone();
+            disabled[0]["configured_enabled"] = json!(false);
+            disabled[0]["state"] = json!("stopped");
+            for (outage, modules, go_on) in [
+                ("silent", modules, false),
+                ("disabled", disabled, true),
+                ("removed", json!([]), true),
+            ] {
+                budget.observe_catalog(&modules, Some(true), &owner.consumer);
+                assert_eq!(budget.may_go_on_without_verdict(), go_on, "{outage}");
+                for (i, reader) in readers.iter().enumerate() {
+                    if continuation {
+                        // A new selection cannot be answered by the first selection's ledger row.
+                        params["selection_id"] = json!(format!("fixture-{outage}-{i}"));
+                    }
+                    assert_eq!(
+                        reader.call("route.account_for", &params).await,
+                        (ty, answer.clone()),
+                        "{outage}, continuation={continuation}, carded={carded}, final_reader={final_reader}, binding={i}"
+                    );
+                }
+            }
+            assert_eq!(
+                owner.calls.lock().unwrap().len(),
+                if continuation { 4 } else { 3 }
+            );
+            if !continuation {
+                no_admission(&subject, id);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reader_without_final_answers_cannot_reopen_an_earlier_strict_card() {
+    let (subject, _) = setup(true, true).await;
+    let paired = opted_in(&subject, true).await;
+    let older = bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await;
+    let wait_only = opted_in(&subject, false).await;
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        capable(),
+        vec![Reply::Now(card()), SILENT],
+    )
+    .await;
+    let id = "fixture-older-reader-strict-card";
+    let params = request(id);
+    let first = paired.call("route.account_for", &params).await;
+    assert_eq!(first.1["detail"]["card_id"], "fixture-card");
+    for reader in [&older, &wait_only] {
+        let (ty, answer) = reader.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["detail"]["cause"], "runner_update_needed");
+        assert_eq!(owner.calls.lock().unwrap().len(), 1);
+    }
+    assert_eq!(paired.call("route.account_for", &params).await, first);
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+    no_admission(&subject, id);
+}
+
+#[tokio::test]
+async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
+    let clock = crate::InjectedClock::set(EXPIRES - 1);
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject, true).await;
+    let (owner_replies, pending) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        capable(),
+        vec![Reply::Now(refusal()), Reply::Wait(pending)],
+    )
+    .await;
+    let id = "fixture-period-crossed";
+    let params = request(id);
+    let (ty, stopped) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{stopped}");
+    assert_eq!(stopped["code"], "spend_limit_reached");
+    owner.received.notified().await;
+    let harness = subject.harness();
+    let frame = runner.request_frame("route.account_for", &params);
+    let (answer, later) = tokio::join!(harness.finish_dispatched(frame), async {
+        owner.received.notified().await;
+        let later = crate::InjectedClock::set(EXPIRES);
+        owner_replies.send(json!({"invalid":"verdict"})).unwrap();
+        later
+    });
+    assert_wait(answer);
+    no_admission(&subject, id);
+
+    tracked(&subject).observe_catalog(&json!([]), Some(true), &owner.consumer);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    drop(later);
+    drop(clock);
+}
+
+#[tokio::test]
+async fn an_expired_card_does_not_make_an_inconsistent_owner_safe() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 1);
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject, true).await;
+    let modules = capable();
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        modules,
+        vec![Reply::Now(card()), SILENT],
+    )
+    .await;
+    let params = request("fixture-prior-strict-card");
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["detail"]["card_id"], "fixture-card");
+    let older = unpriced_tests::owner_with(&[cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY]);
+    tracked(&subject).observe_catalog(&older, Some(true), &owner.consumer);
+
+    let _later = crate::InjectedClock::set(EXPIRES);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["detail"]["cause"], "spending_tracker_update_needed");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+    // An older owner declares neither limits-known nor strict placement.
+    // Its ordinary placement is still allowed after the card's period ends.
+    tracked(&subject).observe_catalog(&running_owner(), Some(true), &owner.consumer);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["params"]["strict_placement"], true);
+    assert!(calls[1]["params"].get("strict_placement").is_none());
+}
+
+#[tokio::test]
+async fn a_recorded_spending_hold_replays_after_expiry_and_reopening_but_an_outage_does_not() {
+    let reset = EXPIRES - 3_000;
+    let _clock = crate::InjectedClock::set(reset - 1);
+    let (subject, _) = setup(true, false).await;
+    let harness = subject.harness();
+    harness.credentials().lock().unwrap().spending_tracker =
+        crate::routing_v1::budget::Budget::restore(harness.store()).unwrap();
+    let runner = opted_in(&subject, true).await;
+    let mut before = card();
+    before["limit"]["resets_at_ms"] = json!(reset);
+    let owner = Provider::script_tracking_bindings(
+        &harness,
+        capable(),
+        vec![
+            Reply::Now(allow()),
+            Reply::Now(before.clone()),
+            Reply::Now(before),
+        ],
+    )
+    .await;
+    let (_, params) = start_continuation(&runner, "fixture-reopen-hold").await;
+    let held = runner.call("route.account_for", &params).await;
+    assert_eq!(held.0, FrameType::Response, "{}", held.1);
+    assert_eq!(held.1["result"]["routing_code"], "spend_limit_reached");
+    assert_eq!(held.1["result"]["detail"]["card_id"], "fixture-card");
+
+    let admission = request("fixture-unrecorded-prior");
+    assert_eq!(
+        runner.call("route.account_for", &admission).await.1["code"],
+        "spend_limit_reached"
+    );
+    tracked(&subject).clear_consumer();
+    assert_eq!(
+        runner.call("route.account_for", &admission).await.1["code"],
+        "spend_limit_reached"
+    );
+
+    let mut fresh = params.clone();
+    fresh["selection_id"] = json!("fixture-fresh-after-period");
+    {
+        let _expired = crate::InjectedClock::set(reset);
+        assert_eq!(runner.call("route.account_for", &params).await, held);
+        assert_wait(runner.call("route.account_for", &fresh).await);
+    }
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    let selection = fresh["selection_id"].as_str().unwrap();
+    assert!(harness
+        .store()
+        .account_read(|tx| tx.continuation(&principal, selection))
+        .unwrap()
+        .is_none());
+
+    let copy = cortexkit_test_support::ScratchDir::new("spending-continuation-reopen");
+    let state = harness.store_path();
+    for (source, name) in [
+        (state.clone(), "store.db"),
+        (state.with_file_name("history.db"), "history.db"),
+    ] {
+        rusqlite::Connection::open(source)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.join(name).to_str().unwrap()])
+            .unwrap();
+    }
+    // The catalog fixture uses invented family names; startup validates stored
+    // names against the real catalog. Republish the fixture after opening the copy.
+    rusqlite::Connection::open(copy.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE model_facts SET family=NULL WHERE provider_id LIKE 'example-%'",
+            [],
+        )
+        .unwrap();
+    let reopened = Harness::from_template("spending-continuation-reopen", &copy.join("store.db"));
+    let (subject, _) = setup_with_harness(reopened.clone(), true, false).await;
+    let path = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .connection_file_path
+        .clone();
+    {
+        // The module still expects a service connection, but the reopened
+        // spending transport has not seen a catalog reply yet.
+        let shared = reopened.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.connection_file_path = path;
+        credentials.spending_tracker =
+            crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
+    }
+    let runner = opted_in(&subject, true).await;
+    assert_wait(runner.call("route.account_for", &admission).await);
+    let _expired = crate::InjectedClock::set(reset);
+    assert_eq!(runner.call("route.account_for", &params).await, held);
+    assert_wait(runner.call("route.account_for", &fresh).await);
+    assert!(reopened
+        .store()
+        .account_read(|tx| tx.continuation(&principal, selection))
+        .unwrap()
+        .is_none());
+
+    let returned = Provider::script_tracking_bindings(
+        &reopened,
+        capable(),
+        vec![Reply::Now(allow()), Reply::Now(allow())],
+    )
+    .await;
+    let (ty, offered) = runner.call("route.account_for", &fresh).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    assert_eq!(offered["result"]["kind"], "offer", "{offered}");
+    assert_eq!(
+        runner.call("route.account_for", &fresh).await,
+        (ty, offered)
+    );
+    assert_eq!(owner.calls.lock().unwrap().len(), 3);
+    let calls = returned.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0]["params"].get("hold_id").is_none());
+    assert_eq!(calls[1]["params"]["hold_id"], HOLD);
 }

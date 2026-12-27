@@ -21,9 +21,15 @@ pub(super) struct PendingCards {
 }
 
 impl PendingCards {
-    pub(super) fn deadline(&self, admission: &Key, request: &str, card_id: &str) -> Option<u64> {
+    pub(super) fn deadline(
+        &self,
+        admission: &Key,
+        request: &str,
+        owner: &str,
+        card_id: &str,
+    ) -> Option<u64> {
         let prior = self.by_admission.get(admission)?.get(request)?;
-        (prior.card_id == card_id)
+        (prior.owner == owner && prior.card_id == card_id)
             .then_some(prior.expires_at_ms)
             .flatten()
     }
@@ -91,12 +97,31 @@ impl PendingCards {
             .collect()
     }
 
-    /// The principal and the spending request id of every card.
-    pub(super) fn placements(&self) -> impl Iterator<Item = Key> + '_ {
+    pub(super) fn has_other_owner(
+        &self,
+        admission: &Key,
+        mut differs: impl FnMut(&str) -> bool,
+    ) -> bool {
+        let own = self
+            .by_admission
+            .get(admission)
+            .into_iter()
+            .flat_map(|cards| cards.values());
+        let shared = self
+            .by_run
+            .get(admission)
+            .into_iter()
+            .flatten()
+            .filter_map(|(admission, request)| self.by_admission.get(admission)?.get(request));
+        own.chain(shared).any(|card| differs(&card.owner))
+    }
+
+    /// The principal, spending request id and issuer of every card.
+    pub(super) fn placements(&self) -> impl Iterator<Item = (Key, String)> + '_ {
         self.by_admission.iter().flat_map(|(admission, cards)| {
             cards
-                .keys()
-                .map(|request| (admission.0.clone(), request.clone()))
+                .iter()
+                .map(|(request, card)| ((admission.0.clone(), request.clone()), card.owner.clone()))
         })
     }
 

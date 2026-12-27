@@ -632,11 +632,7 @@ pub(super) async fn handle_legacy_request(
                     channel,
                     epoch,
                     corr,
-                    ErrorBody {
-                        code: refusal.code.as_str().to_owned(),
-                        message: refusal.message,
-                        detail: Some(serde_json::Value::Object(refusal.detail)),
-                    },
+                    routing_v1::refusal_body(refusal),
                 )
                 .await;
             }
@@ -775,7 +771,8 @@ async fn answer_account_request(
                     surface: Surface::CallerBearing,
                     original: (principal.to_owned(), (*id).to_owned()),
                     selection: None,
-                    reassign: params["mode"] == "reassign",
+                    on_pin: matches!(params["mode"].as_str(), Some("renew" | "reassign")),
+                    continuation_question: None,
                     caller,
                     card: routing_v1::accounts::requested_card(params),
                     settings: &settings,

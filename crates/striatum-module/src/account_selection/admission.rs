@@ -1065,15 +1065,26 @@ pub(crate) fn account_for_parsed(
         Err(error) => return store_error(error),
     }
     let mut finish = finish;
-    match prepare_and_admit(
-        parsed,
-        principal,
-        ctx,
-        provider,
-        request_fingerprint.clone(),
-        &mut finish,
-        limits,
-    ) {
+    let obsolete_release = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.obsolete_release_preflight())
+        .cloned();
+    let attempt = if obsolete_release.is_some() {
+        use crate::routing_v1::budget::{spend_check_unavailable, AllocationReply};
+        Err(OpReply::refused(spend_check_unavailable()))
+    } else {
+        prepare_and_admit(
+            parsed,
+            principal,
+            ctx,
+            provider,
+            request_fingerprint.clone(),
+            &mut finish,
+            limits,
+        )
+    };
+    match attempt {
         Ok(reply) => reply,
         Err(refusal) => {
             match crate::account_state::closed_admission(ctx.store, principal, &admission_id) {
@@ -1086,7 +1097,14 @@ pub(crate) fn account_for_parsed(
                     finish,
                     decision_id,
                 ),
-                Ok(None) => refusal,
+                Ok(None) => {
+                    // Both open and closed admissions have replayed. Only an
+                    // id with no recorded grant can give back the old hold.
+                    if let Some(unstarted) = obsolete_release {
+                        unstarted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    refusal
+                }
                 Err(error) => store_error(error),
             }
         }
@@ -1138,11 +1156,9 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
                 json!({"reason": STALE_VAULT_ACCOUNT, "retry_after_s": 1}))
         }
         crate::routing_v1::accounts::AdmissionError::Store(error) => store_error(error),
-        crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => OpReply::typed(
-            refusal.code.as_str(),
-            refusal.message,
-            json!(refusal.detail),
-        ),
+        crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => {
+            <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal)
+        }
         crate::routing_v1::accounts::AdmissionError::Budget => OpReply::typed(
             "account_selection_unavailable",
             "The paid login must be checked before it can be admitted.",
@@ -3074,14 +3090,9 @@ pub(super) fn serve_with_details(
                                     && pin.account_id == admission.account_id,
                             })
                     });
-                    if let Some(run) = served
-                        .as_ref()
-                        .filter(|run| !run.stays && params.mode == RequestMode::Reassign)
-                    {
-                        budget.note_inherited_hold(
-                            tx,
-                            principal,
-                            &run.key,
+                    if let Some(run) = &served {
+                        budget.note_saved_hold(
+                            || tx.saved_budget_hold(principal, &run.key),
                             Some(&run.admission_id),
                         );
                     }

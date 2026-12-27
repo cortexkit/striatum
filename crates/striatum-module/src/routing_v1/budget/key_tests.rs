@@ -105,9 +105,11 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             paid_credits: Arc::default(),
             run: Arc::default(),
             inheritance: None,
+            changed_owner: None,
             plans_only: false,
             probe: false,
             needs_live_terms: false,
+            obsolete_release_preflight: None,
         },
     };
     let result = json!({
@@ -154,9 +156,11 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             paid_credits: Arc::default(),
             run: Arc::default(),
             inheritance: None,
+            changed_owner: None,
             plans_only: false,
             probe: false,
             needs_live_terms: false,
+            obsolete_release_preflight: None,
         },
     };
     let mut result = json!({

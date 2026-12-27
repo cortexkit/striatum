@@ -419,6 +419,37 @@ async fn an_open_strict_card_waits_out_a_downgrade_and_keeps_its_question() {
 }
 
 #[tokio::test]
+async fn restart_finds_the_open_card_until_the_move_is_answered() {
+    let (subject, old_runner) = setup(true, false).await;
+    let (runner, owner) = strict_pair(
+        &subject,
+        [no_hold(), no_hold(), card(), allow()]
+            .map(Reply::Now)
+            .into(),
+    )
+    .await;
+    let (_, params) = start(&runner, Continue).await;
+    let harness = subject.harness();
+    let pending = || harness.store().pending_continuation_cards().unwrap();
+    assert!(pending().is_empty());
+    let detail = refused(&runner, Continue, &params).await;
+    assert_eq!(detail["card_id"], "fixture-card");
+    let rows = pending();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, (principal(), RUN.to_owned()));
+    let recorded: Value = serde_json::from_str(&rows[0].1.answer_json).unwrap();
+    assert_eq!(recorded["detail"]["card_id"], detail["card_id"]);
+    let wait = old_runner
+        .call("route.account_for", &again(Continue, &params, 2))
+        .await;
+    waits_for(OLD_RUNNER, Continue, &wait);
+    assert_eq!(pending().len(), 1, "a program update is not a card answer");
+    granted(&runner, Continue, &again(Continue, &params, 3)).await;
+    assert_eq!(calls(&owner).len(), 4);
+    assert!(pending().is_empty(), "the move now has an offer");
+}
+
+#[tokio::test]
 async fn an_open_strict_card_of_a_move_waits_out_a_downgrade() {
     for form in FORMS {
         let (subject, old_runner) = setup(true, false).await;
@@ -526,6 +557,88 @@ async fn a_mismatch_ends_an_admission_and_leaves_the_earlier_placement_alone() {
             assert_eq!(asked.len(), 5, "{asked:?}");
             assert!(asked.iter().all(is_strict));
         }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_word_alone_behaves_like_an_older_binding_on_an_open_dispute() {
+    use super::super::wait_answer_tests::{capable, opted_in, tracked};
+
+    for (form, wait_only) in FORMS
+        .into_iter()
+        .flat_map(|form| [(form, false), (form, true)])
+    {
+        let (subject, _) = setup(true, false).await;
+        let strict = opted_in(&subject, true).await;
+        let legacy = if wait_only {
+            opted_in(&subject, false).await
+        } else {
+            bind_reader(&subject.harness(), fixture::RUNNER_ONE, &["causes/v1"]).await
+        };
+        let modules = capable();
+        let mut replies = Vec::new();
+        if form == Continue {
+            replies.extend([Reply::Now(no_hold()), Reply::Now(no_hold())]);
+        }
+        replies.extend([Reply::Now(mismatch()), SILENT]);
+        if form == Continue {
+            replies.extend([SILENT, Reply::Now(no_hold())]);
+        }
+        let owner =
+            Provider::script_tracking_bindings(&subject.harness(), modules.clone(), replies).await;
+        let id = "fixture-outage-dispute";
+        let params = if form == Continue {
+            start_continuation(&strict, id).await.1
+        } else {
+            admission(id, form)
+        };
+        let recorded = strict.call("route.account_for", &params).await;
+        stops_for_good(form, &recorded);
+        let asked = calls(&owner).len();
+
+        stops_for_good(
+            form,
+            &strict
+                .call("route.account_for", &again(form, &params, 2))
+                .await,
+        );
+        let answer = legacy
+            .call("route.account_for", &again(form, &params, 3))
+            .await;
+        let expected_calls = if form == Continue {
+            // Legacy continuations first look for the hold. A silent lookup
+            // repeats the mismatch, but an answered lookup can require an update.
+            stops_for_good(form, &answer);
+            let no_hold = legacy
+                .call("route.account_for", &again(form, &params, 4))
+                .await;
+            waits_for(OLD_RUNNER, form, &no_hold);
+            asked + 3
+        } else {
+            waits_for(OLD_RUNNER, form, &answer);
+            asked + 1
+        };
+        assert_eq!(calls(&owner).len(), expected_calls);
+
+        let mut disabled = modules;
+        disabled[0]["state"] = json!("stopped");
+        disabled[0]["configured_enabled"] = json!(false);
+        for (i, catalog) in [disabled, json!([])].into_iter().enumerate() {
+            let budget = tracked(&subject);
+            budget.observe_catalog(&catalog, Some(true), &owner.consumer);
+            assert!(budget.may_go_on_without_verdict());
+            let retry = again(form, &params, 5 + i * 2);
+            stops_for_good(form, &legacy.call("route.account_for", &retry).await);
+            let retry = again(form, &params, 6 + i * 2);
+            stops_for_good(form, &strict.call("route.account_for", &retry).await);
+        }
+        if form == Continue {
+            assert_eq!(strict.call("route.account_for", &params).await, recorded);
+        } else {
+            no_admission(&subject, id);
+        }
+        assert_eq!(calls(&owner).len(), expected_calls);
+        took_nothing_back(&owner);
     }
 }
 

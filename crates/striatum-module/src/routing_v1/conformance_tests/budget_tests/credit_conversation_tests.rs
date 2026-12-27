@@ -18,6 +18,10 @@ pub(super) fn readings(other: f64) {
 
 /// The same from an earlier time, or marked as a value from before a failure.
 fn readings_from(other: f64, age_ms: i64, stale: bool) {
+    readings_with_plan(other, age_ms, stale, None);
+}
+
+fn readings_with_plan(other: f64, age_ms: i64, stale: bool, plan_with_room: Option<&str>) {
     let now = crate::account_selection::now_ms();
     let stamp = |ms: i64| crate::account_selection::rfc3339(now + ms);
     let reading = |account: &str, used: f64| {
@@ -30,11 +34,18 @@ fn readings_from(other: f64, age_ms: i64, stale: bool) {
         }
         reading
     };
-    let mut paid = reading(CREDIT_ACCOUNT, 100.0);
+    let used = |account, default| {
+        if plan_with_room == Some(account) {
+            10.0
+        } else {
+            default
+        }
+    };
+    let mut paid = reading(CREDIT_ACCOUNT, used(CREDIT_ACCOUNT, 100.0));
     paid["spend"] = json!([{"id":"credits","spendable":true,
         "remaining":{"minor":5_000,"exponent":2,"unit":"USD"}}]);
     let mut rows = vec![paid, reading(FREE_ACCOUNT, other)];
-    rows.extend(USED_UP.map(|account| reading(account, 100.0)));
+    rows.extend(USED_UP.map(|account| reading(account, used(account, 100.0))));
     account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
         QUOTA_SOURCE,
@@ -184,4 +195,117 @@ async fn a_refused_credit_moves_the_run_to_a_plan_before_it_stops() {
     assert_eq!(ty, FrameType::Error, "{stopped}");
     assert_eq!(stopped["code"], "spend_limit_reached", "{stopped}");
     no_admission(&subject, "over-the-limit");
+}
+
+#[tokio::test]
+async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
+    use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
+
+    #[derive(Clone, Copy)]
+    enum Outage {
+        Disconnected,
+        Stopped,
+        Timeout,
+    }
+    use Outage::*;
+    for (outage, plan_room) in [Disconnected, Stopped, Timeout]
+        .into_iter()
+        .flat_map(|outage| [false, true].map(|room| (outage, room)))
+    {
+        let (subject, _) = setup(false, false).await;
+        let runner = opted_in(&subject, true).await;
+        let owner = Provider::script_with_binding_trace(
+            &subject.harness(),
+            capable(),
+            vec![Reply::Now(allow()), Reply::Never],
+            Some(BindingTrace::default()),
+        )
+        .await;
+        readings(100.0);
+        let first = placed(&runner, "first-run").await;
+        assert_eq!(first["account"]["account_id"], CREDIT_ACCOUNT, "{first}");
+        observe(&runner, "admission_started", "first-run").await;
+        readings(if plan_room { 10.0 } else { 100.0 });
+
+        let params = step("after-credit-wait");
+        let answer = if matches!(outage, Timeout) {
+            // Consume the notification for the first, already answered call.
+            owner.received.notified().await;
+            let (answer, ()) = tokio::join!(
+                runner.call("route.account_for", &params),
+                owner.expire_verdict()
+            );
+            answer
+        } else {
+            if matches!(outage, Stopped) {
+                let mut stopped = capable();
+                stopped[0]["state"] = json!("stopped");
+                tracked(&subject).observe_catalog(&stopped, Some(true), &owner.consumer);
+            } else {
+                tracked(&subject).clear_consumer();
+            }
+            runner.call("route.account_for", &params).await
+        };
+        if plan_room {
+            assert_eq!(answer.0, FrameType::Response, "{}", answer.1);
+            assert_eq!(
+                answer.1["result"]["account"]["account_id"], FREE_ACCOUNT,
+                "{}",
+                answer.1
+            );
+            assert!(
+                answer.1["result"].get("budget_hold").is_none(),
+                "{}",
+                answer.1
+            );
+        } else {
+            assert_wait(answer);
+            no_admission(&subject, "after-credit-wait");
+        }
+        assert_eq!(
+            owner.calls.lock().unwrap().len(),
+            if matches!(outage, Timeout) { 2 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn credit_outage_does_not_try_plans_during_a_continuation() {
+    use super::wait_answer_tests::{assert_wait, capable, opted_in};
+
+    let (subject, _) = setup(false, false).await;
+    let runner = opted_in(&subject, true).await;
+    let (owner_replies, pending) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        capable(),
+        vec![Reply::Wait(pending)],
+    )
+    .await;
+    readings(10.0);
+    let (first, params) = start_continuation(&runner, "fixture-credit-continuation").await;
+    assert_eq!(first["account"]["account_id"], FREE_ACCOUNT, "{first}");
+    assert!(first.get("budget_hold").is_none());
+
+    // The only alternative uses credit until another plan becomes available
+    // during the spending check.
+    readings(100.0);
+    let plan_account = CREDIT_ACCOUNT;
+    let checking = runner.call("route.account_for", &params);
+    tokio::pin!(checking);
+    tokio::select! {
+        answer = &mut checking => panic!("continuation did not ask about credit: {answer:?}"),
+        () = owner.received.notified() => {}
+    }
+    readings_with_plan(100.0, 0, false, Some(plan_account));
+    owner_replies.send(json!({"invalid":"verdict"})).unwrap();
+    assert_wait(checking.await);
+
+    // The runner can ask again with the same selection; no second owner call
+    // is needed now that the ordinary allocation finds a plan.
+    let (ty, offered) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    assert_eq!(offered["result"]["kind"], "offer", "{offered}");
+    assert_eq!(offered["result"]["account"], plan_account, "{offered}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
 }

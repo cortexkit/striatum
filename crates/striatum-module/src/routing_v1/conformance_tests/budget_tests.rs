@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use subc_client_rs::SubcConsumer;
 use subc_transport::{authenticate_server, write_frame};
@@ -14,8 +14,10 @@ mod catalog_trust_tests;
 mod cause_tests;
 mod charge_basis_tests;
 mod credit_conversation_tests;
+mod kept_question_tests;
 mod owner_reply_fixtures_tests;
 mod paid_move_tests;
+mod paired_wait_tests;
 mod prepaid_key_tests;
 mod pricing_tests;
 mod project_payment_admission_tests;
@@ -25,15 +27,19 @@ mod second_admission_tests;
 mod service_level_tests;
 mod settings_change_tests;
 mod silent_tracker_tests;
+pub(super) mod spend_kit_tests;
 mod time_window_tests;
 mod transport_tests;
 mod unpriced_tests;
 mod unused_grant_tests;
+mod wait_answer_tests;
 mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
+
+type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
 
 pub(super) struct Provider {
     pub(super) calls: Arc<Mutex<Vec<Value>>>,
@@ -89,8 +95,30 @@ impl Provider {
     }
 
     async fn script(harness: &Harness, modules: Value, answers: Vec<Reply>) -> Self {
+        Self::script_with_binding_trace(harness, modules, answers, None).await
+    }
+
+    async fn script_tracking_bindings(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Reply>,
+    ) -> Self {
+        Self::script_with_binding_trace(harness, modules, answers, Some(BindingTrace::default()))
+            .await
+    }
+
+    async fn script_with_binding_trace(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Reply>,
+        binding_trace: Option<BindingTrace>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let path = harness.dir.join("budget-connection.json");
+        let module = modules[0]["module_id"]
+            .as_str()
+            .unwrap_or(BUDGET_MODULE)
+            .to_owned();
+        let path = harness.dir.join(format!("{module}-connection.json"));
         let key = [7_u8; 32];
         let daemon = [0_u8; 16];
         std::fs::write(&path, serde_json::to_vec(&json!({
@@ -125,10 +153,13 @@ impl Provider {
                         let notify = notify.clone();
                         let warm_captured = warm_captured.clone();
                         let warm_notify = warm_notify.clone();
+                        let binding_trace = binding_trace.clone();
+                        let module = module.clone();
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
                             let mut route_epoch = 2;
+                            let mut bindings = BTreeMap::new();
                             while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
                                 match frame.header.ty {
                                     FrameType::Goodbye if frame.header.channel == 0 => break,
@@ -144,19 +175,38 @@ impl Provider {
                                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                                 match body["op"].as_str() {
                                     Some("route.open") => {
-                                        assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
+                                        assert_eq!(body["target"]["module_id"], module, "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
-                                        assert_eq!(body["consumer_capabilities"], json!(["open-spend-limit/v1"]), "{body}");
+                                        if binding_trace.is_none() {
+                                            assert_eq!(body["consumer_capabilities"], json!(["open-spend-limit/v1"]), "{body}");
+                                        }
                                         route_epoch += 1;
+                                        // Distinct live bindings cannot share a channel, even with different epochs.
+                                        let channel = if binding_trace.is_some() {
+                                            let channel = u16::try_from(route_epoch).unwrap() + 4;
+                                            bindings.insert((channel, route_epoch), body["consumer_capabilities"].clone());
+                                            channel
+                                        } else {
+                                            7
+                                        };
                                         respond(&mut stream, &frame, json!({
-                                            "op":"route.open","route_channel":7,"route_epoch":route_epoch
+                                            "op":"route.open","route_channel":channel,"route_epoch":route_epoch
                                         })).await;
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
-                                        assert_eq!(frame.header.channel, 7);
-                                        assert_eq!(frame.header.epoch, route_epoch);
+                                        if let Some(trace) = &binding_trace {
+                                            let key = (frame.header.channel, frame.header.epoch);
+                                            trace.lock().unwrap().push((
+                                                body["method"].as_str().unwrap().to_owned(),
+                                                key,
+                                                bindings[&key].clone(),
+                                            ));
+                                        } else {
+                                            assert_eq!(frame.header.channel, 7);
+                                            assert_eq!(frame.header.epoch, route_epoch);
+                                        }
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
                                             respond(&mut stream, &frame, json!({"result":{}})).await;
@@ -168,6 +218,11 @@ impl Provider {
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
                                         let answer = match answer {
                                             Reply::Now(value) => Some(value),
+                                            Reply::Extend { hold, answer } => {
+                                                let calls = captured.lock().unwrap();
+                                                assert_eq!(calls.last().unwrap()["params"]["hold_id"], hold);
+                                                Some(answer)
+                                            }
                                             Reply::Lookup { previous, hit, miss } => {
                                                 let calls = captured.lock().unwrap();
                                                 let id = |call: &Value| call["params"]["request_id"].clone();
@@ -175,6 +230,17 @@ impl Provider {
                                                     hit
                                                 } else {
                                                     miss
+                                                })
+                                            }
+                                            Reply::StrictRepeat { previous, covered } => {
+                                                let calls = captured.lock().unwrap();
+                                                let read = |call: &Value| cortexkit_role_budget::decode_verdict_ask(&call["params"]).unwrap();
+                                                let current = read(calls.last().unwrap());
+                                                let previous = previous.map(|index| read(&calls[index]));
+                                                Some(if previous.as_ref().is_none_or(|previous| current.strict_placement_is_covered_by(Some(previous))) {
+                                                    covered
+                                                } else {
+                                                    json!({"decision":"placement_mismatch"})
                                                 })
                                             }
                                             Reply::Wait(reply) => reply.await.ok(),
@@ -232,6 +298,17 @@ impl Provider {
 
     async fn expire_verdict(&self) {
         self.received.notified().await;
+        Self::advance_past_deadline().await;
+    }
+
+    async fn expire_call(&self, count: usize) {
+        while self.calls.lock().unwrap().len() < count {
+            self.received.notified().await;
+        }
+        Self::advance_past_deadline().await;
+    }
+
+    async fn advance_past_deadline() {
         // A pending blocking task prevents Tokio from advancing past the verdict deadline
         // while the fake daemon and client are waiting on real socket I/O.
         let (resume, paused) = tokio::sync::oneshot::channel::<()>();
@@ -248,10 +325,18 @@ impl Provider {
 
 enum Reply {
     Now(Value),
+    Extend {
+        hold: &'static str,
+        answer: Value,
+    },
     Lookup {
         previous: usize,
         hit: Value,
         miss: Value,
+    },
+    StrictRepeat {
+        previous: Option<usize>,
+        covered: Value,
     },
     Wait(tokio::sync::oneshot::Receiver<Value>),
     Never,
@@ -300,10 +385,14 @@ async fn strict_runner(subject: &KitSubject) -> Route {
 }
 
 async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
+    setup_with_harness(Harness::new("spend-limit"), paid, one).await
+}
+
+async fn setup_with_harness(harness: Arc<Harness>, paid: bool, one: bool) -> (KitSubject, Route) {
     let subject = KitSubject {
         observe_blocks: Mutex::new(false),
         media: Mutex::new(Default::default()),
-        harness: Mutex::new(Harness::new("spend-limit")),
+        harness: Mutex::new(harness),
     };
     subject
         .configure_consumers(&fixture::consumers())
@@ -368,7 +457,7 @@ async fn a_paid_side_question_gets_its_own_hold_and_replays_it() {
     );
     assert_eq!(
         answer["result"]["budget_hold"],
-        json!({"hold_id":"example-child","expires_at_ms":EXPIRES})
+        json!({"hold_id":"example-child","expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     assert_eq!(runner.call("route.account_for", &child).await.1, answer);
     let calls = owner.calls.lock().unwrap();
@@ -401,7 +490,7 @@ async fn paid_admission_returns_budget_hold_and_replays() {
     assert_eq!(answer["result"]["account"]["method"], "apikey", "{answer}");
     assert_eq!(
         answer["result"]["budget_hold"],
-        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let (_, replay) = runner.call("route.account_for", &request).await;
     assert_eq!(replay, answer);

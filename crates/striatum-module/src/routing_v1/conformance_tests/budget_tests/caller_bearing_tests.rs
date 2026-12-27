@@ -69,6 +69,72 @@ async fn a_runner_declares_final_refusal_support_on_each_binding_separately() {
 }
 
 #[tokio::test]
+async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
+    use crate::routing_v1::Caller;
+
+    let (subject, _) = setup(true, false).await;
+    let harness = subject.harness();
+    let route_capabilities = [
+        "spend-check-wait/v1",
+        "causes/v1",
+        FINAL_ON_RESUME,
+        "spending-unsettled/v1",
+    ];
+    let mut routes = Vec::new();
+    for mask in 0..16 {
+        let declared: Vec<_> = route_capabilities
+            .into_iter()
+            .enumerate()
+            .filter_map(|(bit, cap)| (mask & (1 << bit) != 0).then_some(cap))
+            .collect();
+        let route = bind_reader(&harness, fixture::RUNNER_ONE, &declared).await;
+        routes.push(route);
+    }
+    // Keep every binding live so a module-wide flag cannot pass this check.
+    for (mask, route) in routes.iter().enumerate() {
+        let caller = Caller::for_route(harness.routes(), route.channel, route.epoch).unwrap();
+        assert_eq!(caller.attested_module(), Some(fixture::RUNNER_ONE));
+        assert_eq!(caller.spend_check_wait, mask & 5 == 5, "binding {mask}");
+        assert_eq!(caller.spending_unsettled, mask & 13 == 13, "binding {mask}");
+        assert_eq!(caller.reads_causes, mask & 2 != 0, "binding {mask}");
+        assert_eq!(
+            caller.account_final_on_resume,
+            mask & 4 != 0,
+            "binding {mask}"
+        );
+    }
+
+    let bound = &routes[13];
+    let original = Caller::for_route(harness.routes(), bound.channel, bound.epoch).unwrap();
+    let epoch = bound.epoch + 1;
+    harness
+        .bind_frame(
+            json!({
+                "op":"route.bind", "route_channel":bound.channel, "epoch":epoch,
+                "target":{"kind":"management_surface","module_id":DEFAULT_MODULE_ID},
+                "identity":{"harness":"fixture-runner","session":"fixture-rebind"},
+                "principal":reserved(fixture::RUNNER_ONE),
+                "consumer_capabilities":["spend-check-wait/v10", "spending-unsettled/v1"],
+            }),
+            bound.channel,
+            epoch,
+        )
+        .await;
+    assert!(original.spend_check_wait);
+    assert!(original.spending_unsettled);
+    assert!(!original.binding_is_current());
+    assert!(Caller::for_route(harness.routes(), bound.channel, bound.epoch).is_none());
+    for caller in [
+        Caller::for_route(harness.routes(), bound.channel, epoch).unwrap(),
+        Caller::for_event(fixture::RUNNER_ONE),
+        Caller::unverified(&format!("reserved:{}", fixture::RUNNER_ONE)),
+    ] {
+        assert!(!caller.spend_check_wait);
+        assert!(!caller.spending_unsettled);
+    }
+}
+
+#[tokio::test]
 async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent() {
     let (subject, _) = setup(true, true).await;
     let runner = bind_head(&subject.harness()).await;
@@ -81,7 +147,7 @@ async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent(
     assert_eq!(result["account"]["method"], "apikey");
     assert_eq!(
         result["budget_hold"],
-        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let _: AccountForAnswer = serde_json::from_value(result.clone()).unwrap();
     assert!(

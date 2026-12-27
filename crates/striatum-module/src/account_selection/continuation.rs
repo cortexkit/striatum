@@ -86,6 +86,7 @@ fn record_answer(
     body_json: &str,
     answer: &ContinueAnswer,
     quota: Option<QuotaReplay>,
+    issuer: Option<&str>,
 ) -> serde_json::Result<V1Recorded> {
     let held = match answer {
         ContinueAnswer::Hold(hold) if hold.routing_code == "spend_limit_reached" => {
@@ -93,17 +94,24 @@ fn record_answer(
         }
         _ => None,
     };
-    if let Some(routing_held_nanos) = held {
+    let card_owner = issuer.filter(|_| {
+        matches!(answer,
+        ContinueAnswer::Hold(hold) if hold.detail["card_id"].is_string())
+    });
+    if held.is_some() || card_owner.is_some() {
         #[derive(serde::Serialize)]
         struct StoredQuestion<'a> {
             #[serde(flatten)]
             request: &'a ContinueRequest,
-            #[serde(flatten)]
-            replay: SpendingReplay,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            routing_held_nanos: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            routing_card_owner: Option<&'a str>,
         }
         let body_json = serde_json::to_string(&StoredQuestion {
             request,
-            replay: SpendingReplay { routing_held_nanos },
+            routing_held_nanos: held,
+            routing_card_owner: card_owner,
         })?;
         let mut stored = serde_json::to_value(answer)?;
         if let Some(limit) = stored["detail"]["limit"].as_object_mut() {
@@ -653,6 +661,15 @@ pub(crate) fn continue_account_with_call(
             if tx.continuation_has_used_successor(principal,&request.admission_id,&request.run_id,&request.previous_decision_id)? {
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));
             }
+            if let Some(budget) = &budget {
+                let saved = |row: &striatum_store::AccountAdmissionRow| {
+                    crate::routing_v1::budget::saved_hold(&row.request_mode, &row.reply_json)
+                };
+                budget.note_saved_hold(|| saved(&admitted).or_else(|| saved(&current)), None);
+                if let Some(refusal) = budget.owner_refusal() {
+                    return Err(crate::routing_v1::accounts::AdmissionError::Refusal(refusal));
+                }
+            }
             let provider = &previous.provider;
             if tx.model_is_retired(provider, &previous.model)? {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("account_unservable",
@@ -766,9 +783,6 @@ pub(crate) fn continue_account_with_call(
                 }
                 _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
             };
-            if let Some(budget) = budget.as_ref().filter(|_| !project_nonpayable && matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
-                budget.note_inherited_hold(tx, principal, &request.admission_id, None);
-            }
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();
@@ -992,7 +1006,8 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
-        let recorded = record_answer(request, &body_json, &answer, quota_replay)
+        let issuer = budget.as_ref().and_then(|pass| pass.card_issuer());
+        let recorded = record_answer(request, &body_json, &answer, quota_replay, issuer)
             .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
         tx.record_continuation(principal,&request.selection_id,&recorded,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;

@@ -143,7 +143,8 @@ mod tests {
         "route_winner_baseline",
         "fusiform_catalog_cursor",
         "routing_operator_quality_state",
-        "routing_operator_quality"
+        "routing_operator_quality",
+        "model_spend_state"
       ]
     },
     {

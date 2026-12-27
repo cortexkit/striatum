@@ -342,6 +342,101 @@ async fn check_covered_base(with_paid_sibling: bool) {
 }
 
 #[tokio::test]
+async fn project_payment_outage_waits_only_for_work_that_can_pay() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = two_providers(false);
+    let daemon = harness.project_daemon().await;
+    daemon.set(ID, json!({"delegated_providers":[PLAN]}));
+    let caller = harness.bind(reserved(classes::OWNER), Some(ID)).await;
+    let ordinary = harness.bind(reserved(classes::OWNER), None).await;
+    let runner = bind_reader(
+        &harness,
+        classes::RUNNER,
+        &[
+            FINAL_ON_RESUME,
+            cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER,
+        ],
+    )
+    .await;
+    let mut paid = demand();
+    paid["prefer"] = json!([KEY_PIN]);
+    let key = result(ordinary.call("route.select", &paid).await);
+    assert_eq!(key["route"]["provider"], KEY);
+    let plan = result(caller.call("route.select", &demand()).await);
+    assert_eq!(plan["route"]["provider"], PLAN);
+    assert!(limit_bit(&harness, &plan));
+    let modules = wait_answer_tests::capable();
+    let tracker =
+        Provider::script_tracking_bindings(&harness, modules.clone(), vec![Reply::Now(allow())])
+            .await;
+    let budget = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .clone();
+    let mut stopped = modules.clone();
+    stopped[0]["state"] = json!("stopped");
+    budget.observe_catalog(&stopped, Some(true), &tracker.consumer);
+    let admission = |id: &str, choice: &Value| {
+        json!({
+            "provider":choice["route"]["provider"], "model":"model", "decision_id":choice["decision_id"],
+            "admission_id":id, "conversation_key":id,
+        })
+    };
+    let check = admission("paid-control", &key);
+    wait_answer_tests::assert_wait(runner.call("route.account_for", &check).await);
+    let covered = result(
+        runner
+            .call("route.account_for", &admission("plan", &plan))
+            .await,
+    );
+    assert_eq!(covered["account"]["credential_id"], "oauth:test");
+    assert!(covered.get("budget_hold").is_none());
+
+    // Let the same key serve both providers after the plan login disappears.
+    // The job selected on the plan must not request a paid key when that
+    // plan disappears, even after the Spending Tracker comes back.
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let mut api = credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == "apikey:test")
+            .unwrap()
+            .clone();
+        api.provider_ids.push(PLAN.into());
+        api.serves.push(PLAN.into());
+        credentials.apply_listing(
+            &cortexkit_claustrum_client::ScopedCredentialListing {
+                view: "only-metered".into(),
+                credentials: vec![api],
+                ..Default::default()
+            },
+            classes::NOW,
+        );
+    }
+    let denied = admission("no-paid-fallback", &plan);
+    for offline in [true, false] {
+        if !offline {
+            budget.observe_catalog(&modules, Some(true), &tracker.consumer);
+        }
+        let (kind, answer) = runner.call("route.account_for", &denied).await;
+        assert_eq!(kind, FrameType::Error, "{answer}");
+        assert_eq!(answer["code"], "account_unservable", "{answer}");
+        assert_eq!(
+            answer["detail"]["reason"], "no_eligible_account",
+            "{answer}"
+        );
+        assert!(tracker.calls.lock().unwrap().is_empty());
+    }
+    let granted = result(runner.call("route.account_for", &check).await);
+    assert_eq!(granted["budget_hold"]["hold_id"], HOLD);
+    assert_eq!(tracker.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn project_payment_binding_survives_mixed_keys_and_a_plan_exhausting_after_select() {
     let _clock = crate::InjectedClock::set(classes::NOW);
     let (harness, credentials) = classes::setup(PLAN, false);

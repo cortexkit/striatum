@@ -676,14 +676,18 @@ fn encoded(reply: Result<Value, Refusal>) -> Result<(FrameType, Vec<u8>), Module
         ),
         Err(refusal) => (
             FrameType::Error,
-            serde_json::to_vec(&ErrorBody {
-                code: refusal.code.as_str().to_owned(),
-                message: refusal.message,
-                detail: Some(Value::Object(refusal.detail)),
-            })
-            .map_err(ModuleError::Json)?,
+            serde_json::to_vec(&refusal_body(refusal)).map_err(ModuleError::Json)?,
         ),
     })
+}
+
+pub(crate) fn refusal_body(refusal: Refusal) -> ErrorBody {
+    ErrorBody {
+        code: refusal.code.as_str().to_owned(),
+        message: refusal.message,
+        detail: (refusal.code != RefusalCode::SpendCheckUnavailable)
+            .then_some(Value::Object(refusal.detail)),
+    }
 }
 
 fn reply_frame(

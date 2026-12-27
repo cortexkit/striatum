@@ -3,6 +3,7 @@ mod account_selection;
 mod backup_exclusion;
 mod canonical_scores;
 mod key_pool;
+mod model_spend_state_tests;
 mod named_only;
 mod observation_event_query_plan;
 mod observed_speed_query_plan;
