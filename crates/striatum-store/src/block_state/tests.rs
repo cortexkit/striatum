@@ -430,9 +430,9 @@ impl Rig {
 const NOW: i64 = 1_800_000_000_000;
 
 #[test]
-fn block_tables_are_rowid_tables_keyed_by_their_primary_key() {
+fn block_tables_are_rowid_tables_with_one_tracked_unique_key() {
     // The update hook reports no change to a WITHOUT ROWID table, and the
-    // REPLACE handling finds a replaced row only through the primary key.
+    // REPLACE handling can evict a row only by the key held in memory.
     let rig = rig("block-state-schema");
     rig.store
         .with_reader_for_test(|conn| {
@@ -451,10 +451,22 @@ fn block_tables_are_rowid_tables_keyed_by_their_primary_key() {
                     [table],
                     |r| r.get(0),
                 )?;
-                assert_eq!(
-                    unique, 1,
-                    "{table} has exactly one unique key, its primary key"
-                );
+                assert_eq!(unique, 1, "{table} has exactly one unique key");
+                if table == "model_route_state" {
+                    // SQLite does not allow generated columns in a primary key.
+                    let key: String = conn.query_row(
+                        "SELECT group_concat(c.name, ',') FROM pragma_index_list(?1) i
+                         JOIN pragma_index_info(i.name) c WHERE i.origin='u' AND i.partial=0",
+                        [table], |r| r.get(0),
+                    )?;
+                    assert_eq!(key, "identity_key");
+                    let required: bool = conn.query_row(
+                        "SELECT \"notnull\" AND hidden=3 FROM pragma_table_xinfo(?1) WHERE name='identity_key'",
+                        [table], |r| r.get(0),
+                    )?;
+                    assert!(required, "route identity must be stored and non-null");
+                    continue;
+                }
                 let primary: i64 = conn.query_row(
                     "SELECT count(*) FROM pragma_index_list(?1) WHERE origin='pk'",
                     [table],
@@ -618,6 +630,26 @@ fn a_replace_that_moves_a_key_to_a_new_rowid_leaves_no_stale_row() {
     assert_eq!(record.iter().count(), 1);
     assert!(!record.unwrap().is_origin());
     rig.check_native("route fence replaced by a transient row");
+    // A replacement must evict only one of two rows with the same spelling.
+    let rows = || {
+        rig.store.with_reader_for_test(|conn| {
+        conn.prepare("SELECT rowid,identity_key FROM model_route_state WHERE route_key='p/m/high' ORDER BY capacity_key")?
+            .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    }).unwrap()
+    };
+    rig.sql(format!("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,variant,updated_at) VALUES
+        ('p/m/high','p/m','p','m','high',{NOW}),('p/m/high','p/m/high','p','m/high',NULL,{NOW});"));
+    let before = rows();
+    assert_eq!(before.len(), 2);
+    rig.sql(format!("INSERT OR REPLACE INTO model_route_state(route_key,capacity_key,provider_id,model_id,variant,updated_at) VALUES
+        ('p/m/high','p/m','p','m','high',{NOW}+1);"));
+    let after = rows();
+    assert_eq!(after.len(), 2);
+    assert_ne!(before[0].0, after[0].0);
+    assert_eq!(before[0].1, after[0].1);
+    assert_eq!(before[1], after[1]);
+    rig.check_native("replacement keeps the other route with the same spelling");
 }
 
 /// Live pool-key metadata is held even without a wall. Replacing it moves
