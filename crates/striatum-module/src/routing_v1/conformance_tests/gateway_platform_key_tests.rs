@@ -130,6 +130,43 @@ async fn a_covered_gateway_is_automatic_but_does_not_cover_its_siblings() {
 }
 
 #[tokio::test]
+async fn project_payment_binds_a_covered_gateway_alias_under_its_serving_name() {
+    use crate::managed_settings::test_daemon::ID;
+
+    let harness = gateway_fixture(&[(INCLUDED, ChargeBasis::SubscriptionIncluded)]);
+    let daemon = harness.project_daemon().await;
+    daemon.set(ID, json!({"delegated_providers":[PLATFORM]}));
+    let tracker = Provider::register(&harness, running_owner(), vec![]).await;
+    let mason = harness.bind(reserved("prefrontal"), Some(ID)).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    let (frame, selected) = mason.call("route.select", &auto_request()).await;
+    assert_eq!(frame, FrameType::Response, "{selected}");
+    assert_eq!(selected["result"]["route"]["provider"], PLATFORM);
+    let id = selected["result"]["decision_id"].as_str().unwrap();
+    assert!(
+        harness
+            .store()
+            .bound_decision(id)
+            .unwrap()
+            .unwrap()
+            .facts
+            .project_nonpayable
+    );
+    let (frame, admitted) = broca
+        .call("route.account_for", &account_request(&selected))
+        .await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["account"]["credential_id"], INCLUDED);
+
+    daemon.set(ID, json!({"delegated_providers":["openai"]}));
+    daemon.changed(ID).await;
+    let (frame, refused) = mason.call("route.select", &auto_request()).await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"]["reason"], "project_settings", "{refused}");
+    assert!(tracker.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_covered_gateway_skips_the_spending_tracker_when_pinned() {
     let harness = gateway_fixture(&[(INCLUDED, ChargeBasis::SubscriptionIncluded)]);
     let tracker = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;

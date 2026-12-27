@@ -22,7 +22,10 @@ pub(super) async fn select_with_tier_fallback(
         project_settings,
         ..Default::default()
     };
-    let Some(requested) = inputs.twin_pin_tier.or(request.service_tier) else {
+    let twin_pin_tier = inputs
+        .twin_pin_tier
+        .filter(|_| run.pins != run::Pins::Automatic);
+    let Some(requested) = twin_pin_tier.or(request.service_tier) else {
         return select_at_tier(
             params,
             caller,

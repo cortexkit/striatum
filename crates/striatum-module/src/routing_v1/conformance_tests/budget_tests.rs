@@ -19,6 +19,7 @@ mod paid_move_tests;
 mod prepaid_key_tests;
 mod pricing_tests;
 mod project_payment_admission_tests;
+mod project_payment_select_tests;
 mod purchased_credit_tests;
 mod second_admission_tests;
 mod service_level_tests;

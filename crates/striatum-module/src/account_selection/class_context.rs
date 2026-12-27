@@ -10,6 +10,7 @@ use striatum_core::{
 };
 
 mod bought_credit;
+mod selection_payment;
 pub(crate) use bought_credit::BoughtCredit;
 mod credit_expiry;
 
@@ -89,6 +90,8 @@ pub(crate) struct ClassContext {
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
     pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
     pub(super) continuation_credential: Option<String>,
+    pub(super) selection_nonpayable: bool,
+    pub(super) nonpayable_routes: Option<std::sync::Arc<std::collections::HashSet<CapacityId>>>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
         std::sync::Weak<std::sync::Mutex<crate::broca_credentials::BrocaCredentials>>,
@@ -1654,6 +1657,8 @@ impl ClassContext {
             engine_fact: None,
             tier_accounts: None,
             continuation_credential: None,
+            selection_nonpayable: false,
+            nonpayable_routes: None,
             media_route: false,
             probe_scope,
             probe_owner: None,
@@ -1774,7 +1779,9 @@ impl ClassContext {
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
             for fact in self.facts() {
-                if consider(fact) && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
+                if consider(fact)
+                    && self.may_reserve_selection_probe(fact, &row.id)
+                    && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
                 {
                     probes.push((fact.provider_id.clone(), row.id.clone()));
                 }
@@ -2030,6 +2037,9 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         priced_per_token: bool,
     ) -> RouteClass<'_> {
+        if self.selection_limits_payment(&fact.provider_id, &fact.model_id) {
+            return self.nonpayable_class(fact, priced_per_token);
+        }
         let rows = self.credentials.listed_credentials();
         let entry = self.serving_index.fact(
             &self.config,
@@ -2179,6 +2189,10 @@ impl ClassContext {
         if !project_nonpayable {
             return self.class(fact, priced);
         }
+        self.nonpayable_class(fact, priced)
+    }
+
+    fn nonpayable_class(&self, fact: &striatum_core::ModelFact, priced: bool) -> RouteClass<'_> {
         let rows = self.credentials.listed_credentials();
         let serving = self.serving_index.fact(
             &self.config,
@@ -3032,8 +3046,13 @@ impl ClassContext {
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.shared_roster(provider, model, priced_per_token, || {
-            let (mut roster, mut fenced) =
-                self.build_route_roster(provider, model, priced_per_token, false, false);
+            let (mut roster, mut fenced) = self.build_route_roster(
+                provider,
+                model,
+                priced_per_token,
+                false,
+                self.selection_limits_payment(provider, model),
+            );
             roster.skip_route_fenced(&fenced);
             fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
             (roster, fenced)
@@ -3505,7 +3524,7 @@ impl ClassContext {
         }
         let mut inputs = self.allocation_context(provider, model);
         inputs.hold_ok = Some(hold_ok);
-        inputs.project_nonpayable =
+        inputs.project_nonpayable |=
             admission.is_some_and(|(params, _)| params.decision.project_nonpayable());
         // A continuation spends its existing prompt cache. Reuse affinity's
         // fence checks, retaining a healthy account even when quota readings are
@@ -4042,6 +4061,7 @@ impl ClassContext {
         let mut context = self.shared_allocation(provider, model, || {
             self.find_allocation_context(provider, model)
         });
+        context.project_nonpayable = self.selection_limits_payment(provider, model);
         if !self.opened.is_empty() {
             context.last_percent.clone_from(&self.opened.last_percent);
             context.at_limit.clone_from(&self.opened.at_limit);

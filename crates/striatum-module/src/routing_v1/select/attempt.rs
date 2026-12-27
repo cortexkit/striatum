@@ -246,13 +246,16 @@ pub(super) fn prepare(
                 .priced
                 .classes
                 .as_ref()
-                .map(account_selection::ClassContext::clone_with_indexes)
+                .map(account_selection::ClassContext::for_project_comparison)
         } else if service_tier.is_none() {
             inputs.priced.classes.take()
         } else {
             inputs.priced.classes.clone()
         },
     };
+    if let Some(classes) = priced.classes.as_mut().filter(|_| run.limits_payment()) {
+        run.constrain(classes);
+    }
     let classifier = crate::routing_v1::classifier::matches_consumer(consumer);
     let tier_consumer = tier_consumer(params, request);
     if !inputs.opened.is_empty() {
@@ -306,7 +309,10 @@ pub(super) fn prepare(
         service_tier,
         &configured_tiers,
     );
-    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| at_tier.runs(runner, route);
+    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| {
+        at_tier.runs(runner, route)
+            && run.can_run(registry, runner, route, live_config.account_flags().enabled)
+    };
     let eligible_catalog_empty = request.eligible_routes.is_some()
         && !facts
             .iter()
@@ -478,7 +484,7 @@ pub(super) fn prepare(
         .filter(|route| !other_harness_routes.contains(route as &dyn RouteLookup))
         .map(|route| route.to_owned_id())
         .collect();
-    let available: RouteSet = capable
+    let mut available: RouteSet = capable
         .iter()
         .filter_map(|fact| {
             let route = fact.route_id();
@@ -488,10 +494,40 @@ pub(super) fn prepare(
                 .then_some(route)
         })
         .collect();
+    let mut scale_only = RouteSet::default();
+    if run.limits_payment() {
+        scale_only = capable
+            .iter()
+            .map(|fact| fact.route_id())
+            .filter(|&route| {
+                run.blocks_payment(route)
+                    && !available.contains_exact(route)
+                    && runners.iter().any(|runner| at_tier.runs(runner, route))
+            })
+            .collect();
+        for fact in &capable {
+            let route = fact.route_id();
+            if run.blocks_payment(route)
+                && available.contains_exact(route)
+                && !keyless_routes.contains(&route as &dyn RouteLookup)
+                && priced
+                    .classes
+                    .as_ref()
+                    .is_none_or(|classes| !classes.select_has_covered_login(fact, priced_per_token))
+            {
+                available.remove_row(route);
+                scale_only.insert_row(route);
+            }
+        }
+        statically_available.retain(|route| {
+            !run.blocks_payment(route.as_view()) || available.contains_exact(route.as_view())
+        });
+    }
     if available.is_empty()
         && runner_rejections.is_empty()
         && !eligible_catalog_empty
         && other_harness_routes.is_empty()
+        && scale_only.is_empty()
     {
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
@@ -549,7 +585,10 @@ pub(super) fn prepare(
             purchased_credit: purchased_credit::Rule {
                 config: operator_config,
                 credentials: deps.broca_credentials,
-                listed: inputs.purchased_credit_provider.as_deref(),
+                listed: inputs
+                    .purchased_credit_provider
+                    .as_deref()
+                    .filter(|_| run.pins != run::Pins::Automatic && !run.nonpayable),
                 view: Default::default(),
             },
             reported: Default::default(),
@@ -557,7 +596,10 @@ pub(super) fn prepare(
         };
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
-            if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup) {
+            if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)
+                || (run.blocks_payment(fact.route_id())
+                    && scale_only.contains_exact(fact.route_id()))
+            {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
@@ -631,15 +673,16 @@ pub(super) fn prepare(
     });
     // Keep the original routes as quality anchors only. The scorer sees
     // neither their account recovery times nor their runner eligibility.
-    let mut scale_only = RouteSet::default();
     if !run.providers.unrestricted() {
         let permits = |route: RouteId<&str>| run.providers.permits(route.capacity().provider());
-        scale_only = usable
+        for route in usable
             .exact()
             .chain(runtime_unavailable.exact())
             .map(RouteId::as_view)
             .filter(|&route| !permits(route))
-            .collect();
+        {
+            scale_only.insert_row(route);
+        }
         available.retain(permits);
         usable.retain(permits);
         runtime_unavailable.retain(permits);
