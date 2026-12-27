@@ -21,17 +21,33 @@ mod provider;
 mod real;
 #[path = "retention/tests.rs"]
 mod retention;
+
+/// Run the registered migrations on a version 93 fixture and open its active
+/// rows at the newest schema. Current writers and row checks need the route
+/// identity columns that version 96 lacks.
+fn upgraded_active_rig(
+    rig: crate::block_state::tests::Rig,
+    name: &str,
+) -> crate::block_state::tests::Rig {
+    let rig = crate::block_state::tests::upgrade_sync_rig(rig, name);
+    upgraded_active_copy(&rig, name)
+}
+
+/// Copy a version 96 fixture without its archived rows and upgrade the copy to
+/// the newest schema. The source stays at version 96.
+fn upgraded_active_copy(
+    source: &crate::block_state::tests::Rig,
+    name: &str,
+) -> crate::block_state::tests::Rig {
+    let rig = crate::block_state::tests::active_fixture_copy(source, name, |_| Ok(()));
+    rig.reload();
+    rig
+}
+
 #[test]
 fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
-    let scratch = cortexkit_test_support::ScratchDir::new("consolidated-state-parity");
-    let store = crate::SqliteRouteStateStore::open_at_version_for_test(
-        &crate::dev_descriptor(
-            "consolidated-state-parity",
-            scratch.path().join("state.db").to_string_lossy(),
-        ),
-        93,
-    )
-    .unwrap();
+    let rig = crate::block_state::tests::rig_before_block_migration("consolidated-state-parity");
+    let store = &rig.store;
     let now = crate::now_ms();
     store.seed_block_parity_fixture_for_test(now);
     store.assert_block_parity_fixture_coverage_for_test(now);
@@ -43,15 +59,21 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
         Ok(())
     }).unwrap();
     let times = store.block_parity_times(now).unwrap();
-    store
+    let legacy = store
         .with_writer_for_test(|conn| {
             let orphaned_cleared: i64 = conn.query_row("SELECT count(*) FROM fence_recheck r WHERE r.kind!='observation' AND r.cleared_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fence_origin o WHERE o.kind=r.kind AND o.origin_key=r.origin_key)",[],|row| row.get(0))?;
             assert_eq!(orphaned_cleared,1,"the fixture exercises a cleared orphan before normalization");
             fence_rechecks::sync_at(conn,now)?;
             conn.execute("INSERT INTO fence_probe_authorization SELECT claim_owner,kind,origin_key,evidence,evidence_at,COALESCE(last_claimed_at,evidence_at),claim_generation FROM fence_recheck WHERE claim_owner IS NOT NULL",[])?;
-            let legacy = crate::block_state::legacy::BlockState::load(conn)?;
-            block_storage::install_migration_function(conn)?;
-            conn.execute_batch(block_storage::MIGRATION)?;
+            crate::block_state::legacy::BlockState::load(conn)
+        })
+        .unwrap();
+    // Version 96 keeps the legacy route spellings, so its readers are compared
+    // with the legacy state there.
+    let rig = crate::block_state::tests::upgrade_sync_rig(rig, "consolidated-state-parity");
+    let origins = rig
+        .store
+        .with_writer_for_test(|conn| {
             let state = BlockState::load(conn)?;
             assert!(state.enabled());
             assert!(state.shares_storage_with(&state.clone()));
@@ -68,8 +90,11 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
             );
             assert_eq!(state.authorization_owners(), legacy.authorization_owners());
             assert_eq!(state.clock_rechecks(), legacy.clock_rechecks());
-            assert_eq!(state.live_clocks(),legacy.live_clocks());
-            assert!(!state.needs_sync(), "migration leaves no orphaned clocks to reconcile");
+            assert_eq!(state.live_clocks(), legacy.live_clocks());
+            assert!(
+                !state.needs_sync(),
+                "migration leaves no orphaned clocks to reconcile"
+            );
             for class in ["quota", "transient", "billing", "unknown"] {
                 assert_eq!(
                     state.route_fences(class),
@@ -77,13 +102,20 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
                     "{class}"
                 );
             }
-            let quarantined: std::collections::HashSet<_> = legacy.quarantined().into_iter().collect();
-            let kept = |origin: &ViewOrigin| !quarantined.contains(&(origin.kind.clone(),origin.origin_key.clone()));
+            let quarantined: std::collections::HashSet<_> =
+                legacy.quarantined().into_iter().collect();
+            let kept = |origin: &ViewOrigin| {
+                !quarantined.contains(&(origin.kind.clone(), origin.origin_key.clone()))
+            };
             let origins: Vec<_> = legacy.view_origins().into_iter().filter(kept).collect();
             assert_eq!(state.view_origins(), origins);
             assert_eq!(
                 state.view_origins_in_scan_order(),
-                legacy.view_origins_in_scan_order().into_iter().filter(kept).collect::<Vec<_>>()
+                legacy
+                    .view_origins_in_scan_order()
+                    .into_iter()
+                    .filter(kept)
+                    .collect::<Vec<_>>()
             );
             for at in times {
                 let before = legacy.blocks(at).unwrap();
@@ -100,19 +132,29 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
                 );
                 let before = legacy.route_state_snapshot(at as f64, at).unwrap();
                 let after = state.route_state_snapshot(at as f64, at).unwrap();
-                assert_eq!(after.now,before.now);
-                fn compare<K: Ord + std::hash::Hash + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
-                    before: &std::collections::HashMap<K, V>, after: &std::collections::HashMap<K, V>, at: impl std::fmt::Display,
+                assert_eq!(after.now, before.now);
+                fn compare<
+                    K: Ord + std::hash::Hash + std::fmt::Debug,
+                    V: PartialEq + std::fmt::Debug,
+                >(
+                    before: &std::collections::HashMap<K, V>,
+                    after: &std::collections::HashMap<K, V>,
+                    at: impl std::fmt::Display,
                 ) {
-                    assert_eq!(after.keys().collect::<std::collections::BTreeSet<_>>(),before.keys().collect::<std::collections::BTreeSet<_>>());
-                    for (key,row) in before { assert_eq!(after.get(key),Some(row),"route/capacity {key:?} at {at}"); }
+                    assert_eq!(
+                        after.keys().collect::<std::collections::BTreeSet<_>>(),
+                        before.keys().collect::<std::collections::BTreeSet<_>>()
+                    );
+                    for (key, row) in before {
+                        assert_eq!(after.get(key), Some(row), "route/capacity {key:?} at {at}");
+                    }
                 }
                 compare(&before.by_route, &after.by_route, at);
                 compare(&before.by_capacity, &after.by_capacity, at);
                 compare(&before.legacy_routes, &after.legacy_routes, at);
                 compare(&before.legacy_capacities, &after.legacy_capacities, at);
             }
-            for origin in origins {
+            for origin in &origins {
                 let provider = origin.provider.as_str();
                 let credential = origin.credential_id.as_deref().unwrap_or("missing");
                 let model = origin.model.as_deref().unwrap_or("missing");
@@ -185,13 +227,13 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
                     after.sort();
                     assert_eq!(after, before);
                 }
-                state.check_source(conn, &origin.kind, &origin.origin_key, provider)?;
-                state.check_clock(conn, &origin.kind, &origin.origin_key)?;
-                state.check_provider_rows(conn, provider)?;
-                state.check_exclusions(conn, principal, admission)?;
-                let mut before = legacy.routes_stamped_by_provider(provider,origin.evidence_at,now+1);
-                let mut after = state.routes_stamped_by_provider(provider,origin.evidence_at,now+1);
-                before.sort_by(|a,b| a.0.cmp(&b.0)); after.sort_by(|a,b| a.0.cmp(&b.0)); assert_eq!(after,before);
+                let mut before =
+                    legacy.routes_stamped_by_provider(provider, origin.evidence_at, now + 1);
+                let mut after =
+                    state.routes_stamped_by_provider(provider, origin.evidence_at, now + 1);
+                before.sort_by(|a, b| a.0.cmp(&b.0));
+                after.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(after, before);
             }
             for fence in legacy.active_fences("cpu-provider-0") {
                 assert_eq!(
@@ -204,9 +246,13 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
             for owner in legacy.authorization_owners() {
                 let mut before = legacy.clocks_claimed_by(&owner);
                 let mut after = state.clocks_claimed_by(&owner);
-                before.sort_by(|a,b| (&a.0.kind,&a.0.origin_key).cmp(&(&b.0.kind,&b.0.origin_key)));
-                after.sort_by(|a,b| (&a.0.kind,&a.0.origin_key).cmp(&(&b.0.kind,&b.0.origin_key)));
-                assert_eq!(after,before);
+                before.sort_by(|a, b| {
+                    (&a.0.kind, &a.0.origin_key).cmp(&(&b.0.kind, &b.0.origin_key))
+                });
+                after.sort_by(|a, b| {
+                    (&a.0.kind, &a.0.origin_key).cmp(&(&b.0.kind, &b.0.origin_key))
+                });
+                assert_eq!(after, before);
                 assert_eq!(state.probe_release(&owner), legacy.probe_release(&owner));
                 let mut before = legacy.clone();
                 let mut after = state.clone();
@@ -228,6 +274,35 @@ fn migrated_state_readers_match_legacy_state_without_virtual_source_rows() {
                 0
             );
             assert_eq!(state.block_rows().count(), state.tables[0].rows.len);
+            Ok(origins)
+        })
+        .unwrap();
+    let rig = upgraded_active_copy(&rig, "consolidated-state-parity");
+    rig.store
+        .with_reader_for_test(|conn| {
+            let state = BlockState::load(conn)?;
+            let current = state.view_origins();
+            // Route keys changed format. Every other field, and the spelling
+            // that each new key renders to, must match version 96.
+            let mut rendered = current.clone();
+            for origin in &mut rendered {
+                if matches!(origin.kind.as_str(), "route" | "failure") {
+                    origin.origin_key =
+                        crate::route_identity::RouteIdentity::decode(&origin.origin_key)?
+                            .boundary_key();
+                }
+            }
+            rendered.sort_by(|a, b| (&a.kind, &a.origin_key).cmp(&(&b.kind, &b.origin_key)));
+            assert_eq!(rendered, origins);
+            for origin in &current {
+                let provider = origin.provider.as_str();
+                let principal = origin.principal.as_deref().unwrap_or("missing");
+                let admission = origin.admission_id.as_deref().unwrap_or("missing");
+                state.check_source(conn, &origin.kind, &origin.origin_key, provider)?;
+                state.check_clock(conn, &origin.kind, &origin.origin_key)?;
+                state.check_provider_rows(conn, provider)?;
+                state.check_exclusions(conn, principal, admission)?;
+            }
             Ok(())
         })
         .unwrap();

@@ -3,28 +3,30 @@ use super::*;
 #[test]
 fn decision_checks_match_legacy_for_clock_source_clear_success_and_scope_changes() {
     let scratch = cortexkit_test_support::ScratchDir::new("consolidated-decision-checks");
-    let store = crate::SqliteRouteStateStore::open_at_version_for_test(
-        &crate::dev_descriptor(
-            "consolidated-decision-checks",
-            scratch.path().join("state.db").to_string_lossy(),
-        ),
-        93,
-    )
-    .unwrap();
+    let rig = crate::block_state::tests::rig_before_block_migration("consolidated-decision-checks");
     let now = crate::now_ms();
-    store.seed_block_parity_fixture_for_test(now);
-    store.with_writer_for_test(|conn| {
+    rig.store.seed_block_parity_fixture_for_test(now);
+    let legacy_path = scratch.path().join("legacy.db");
+    rig.store.with_writer_for_test(|conn| {
         fence_rechecks::sync_at(conn,now)?;
         conn.execute("INSERT INTO provider_cooldown_state(provider_key,updated_at) VALUES ('unrelated',?1)",[now])?;
+        conn.execute("VACUUM INTO ?1",[legacy_path.to_string_lossy().as_ref()])
+    }).unwrap();
+    // The legacy checks keep the old schema. The current checks read route
+    // identity columns, so they run on a migrated copy of the same rows.
+    let rig = upgraded_active_rig(rig, "consolidated-decision-checks");
+    let migrated_path = rig
+        .store
+        .with_reader_for_test(|conn| Ok(conn.path().unwrap().to_owned()))
+        .unwrap();
+    Connection::open(&legacy_path).and_then(|conn| {
+        let conn = &conn;
         let legacy = crate::block_state::legacy::BlockState::load(conn)?;
         let credential = legacy.view_origins().into_iter().find(|origin| origin.kind == "credential").unwrap();
         let principal = legacy.view_origins().into_iter().find(|origin| origin.kind == "principal").unwrap();
         let principal_id = principal.principal.as_deref().unwrap();
         let admission = principal.admission_id.as_deref().unwrap();
-        conn.execute("VACUUM INTO ?1",[scratch.path().join("migrated.db").to_string_lossy().as_ref()])?;
-        let migrated = Connection::open(scratch.path().join("migrated.db"))?;
-        block_storage::install_migration_function(&migrated)?;
-        migrated.execute_batch(block_storage::MIGRATION)?;
+        let migrated = Connection::open(&migrated_path)?;
         let state = BlockState::load(&migrated)?;
         state.check_block(&migrated,&credential.kind,&credential.origin_key)?;
         let cases = [

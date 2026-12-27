@@ -15,6 +15,46 @@ fn fixture(
     (scratch, store, now)
 }
 
+/// The parity fixture after every registered migration. The provider check
+/// reads route identity columns that the version 96 fixture lacks.
+fn latest_fixture(label: &str) -> (crate::block_state::tests::Rig, i64) {
+    let now = crate::now_ms();
+    let rig = crate::block_state::tests::rig_before_block_migration(label);
+    rig.store.seed_block_parity_fixture_for_test(now);
+    rig.store.assert_block_parity_fixture_coverage_for_test(now);
+    let effective = |rig: &crate::block_state::tests::Rig| {
+        let mut rows = rig.store.effective_blocks_oracle_for_test(now).unwrap();
+        for row in &mut rows {
+            row.cleared_models.sort();
+        }
+        rows.sort_by(|a, b| (&a.kind, &a.origin_key).cmp(&(&b.kind, &b.origin_key)));
+        rows
+    };
+    let expected = effective(&rig);
+    let rig = crate::block_state::tests::upgrade_sync_rig(rig, label);
+    assert_eq!(
+        effective(&rig),
+        expected,
+        "version 96 keeps the legacy effective rows"
+    );
+    let kinds = rig
+        .store
+        .with_reader_for_test(|conn| {
+            conn.prepare("SELECT DISTINCT kind FROM block")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+        })
+        .unwrap();
+    assert_eq!(
+        kinds,
+        striatum_core::blocks::SOURCE_KINDS
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+    (upgraded_active_copy(&rig, label), now)
+}
+
 fn columns(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     conn.prepare("PRAGMA table_xinfo(block)")?
         .query_map([], |row| {
@@ -469,12 +509,13 @@ fn provider_check_vm_steps(conn: &mut Connection, provider: &str) -> rusqlite::R
 
 #[test]
 fn full_provider_check_does_not_materialize_permanent_history_with_zero_or_one_success_proof() {
-    let (scratch, store, now) = fixture("whole-provider-history-check");
-    let mut reader = Connection::open_with_flags(
-        scratch.join("state.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let (rig, now) = latest_fixture("whole-provider-history-check");
+    let store = &rig.store;
+    let path = store
+        .with_reader_for_test(|conn| Ok(conn.path().unwrap().to_owned()))
+        .unwrap();
+    let mut reader =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let proof = store
         .with_writer_for_test(|conn| {
             let proof = conn.query_row(
