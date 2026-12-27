@@ -125,7 +125,6 @@ pub(super) async fn select_with_tier_fallback(
                         | RefusalCode::AuthRequired
                 ) =>
             {
-                trace.record_failure(tier, &error);
                 if let Some(error) = trace.remember_plan_wait(tier, error) {
                     last = Some(error);
                 }
@@ -139,6 +138,8 @@ pub(super) async fn select_with_tier_fallback(
             PlanCapacity::CallerSlots => {
                 // Caller slots queue an ordinary selection. Commit it only
                 // after looking for a plan that can run now at another tier.
+                // The queue probe for the tier we commit isn't a failed fallback.
+                trace.attempts.remove(wait.attempt);
                 trace.search_for_plan_room = false;
                 select_at_tier(
                     params,
@@ -208,6 +209,7 @@ pub(super) enum PlanCapacity {
 
 struct TierPlanWait {
     tier: cortexkit_role_routing::service_tier::ServiceTier,
+    attempt: usize,
     capacity: PlanCapacity,
     refusal: Refusal,
 }
@@ -220,11 +222,14 @@ impl TierTrace {
         tier: cortexkit_role_routing::service_tier::ServiceTier,
         refusal: Refusal,
     ) -> Option<Refusal> {
+        let attempt = self.attempts.len();
+        self.record_failure(tier, &refusal);
         let Some(capacity) = self.plan_capacity.take() else {
             return Some(refusal);
         };
         self.plan_wait.get_or_insert(TierPlanWait {
             tier,
+            attempt,
             capacity,
             refusal,
         });

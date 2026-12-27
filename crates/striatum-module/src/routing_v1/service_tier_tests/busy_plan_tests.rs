@@ -132,3 +132,69 @@ async fn tier_fallback_does_not_change_payer_for_a_busy_plan() {
         assert_eq!(paid["result"]["service_tier_chosen"], "standard", "{paid}");
     }
 }
+
+#[tokio::test]
+async fn tier_fallback_queues_caller_slots_without_committing_a_probe() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let plan = format!("openai/{MODEL}");
+    let key = format!("{KEY_PROVIDER}/{KEY_MODEL}");
+    for (plan_tier, chosen) in [("pro_200", "fast"), ("unknown-plan", "standard")] {
+        let harness = with_standard_key(&[plan_tier], false);
+        let owner = harness.bind(reserved("tier-owner"), None).await;
+        let connection = rusqlite::Connection::open(harness.store_path()).unwrap();
+        let count = |selected_only| -> u32 {
+            connection.query_row(
+                "SELECT count(*) FROM model_route_decisions WHERE NOT ?1 OR selected_route_key IS NOT NULL",
+                [selected_only], |row| row.get(0),
+            ).unwrap()
+        };
+
+        // The key really is selectable at Standard without naming it.
+        let mut without_plan = select("standard");
+        without_plan["exclude"] = json!([plan]);
+        let (frame, paid) = owner.call("route.select", &without_plan).await;
+        assert_eq!(frame, FrameType::Response, "{paid}");
+        assert_eq!(paid["result"]["route"]["provider"], KEY_PROVIDER, "{paid}");
+        assert_eq!(paid["result"]["price"]["basis"], "metered", "{paid}");
+
+        for prefer in [false, true] {
+            let before = count(false);
+            let selections_before = count(true);
+            let mut request = select("fast");
+            request["detail"] = json!(true);
+            request["concurrency_slots"] = json!([{"key":plan,"running":1,"limit":1,"queued":2}]);
+            if prefer {
+                request["prefer"] = json!([key]);
+            }
+            let (frame, queued) = owner.call("route.select", &request).await;
+            assert_eq!(frame, FrameType::Response, "{queued}");
+            let reply = &queued["result"];
+            assert_eq!(reply["route"]["provider"], "openai", "{queued}");
+            assert_eq!(reply["route"]["model"], MODEL, "{queued}");
+            assert_eq!(reply["service_tier_chosen"], chosen, "{queued}");
+            assert_eq!(
+                reply["detail"]["score"]["objective"]["subscriptionCovered"], true,
+                "{queued}"
+            );
+            assert!(
+                reply["detail"]["explanation"]
+                    .to_string()
+                    .contains(&format!("queued on {plan} (1/1)")),
+                "{queued}"
+            );
+            assert_eq!(count(true), selections_before + 1, "{queued}");
+
+            let fallback = stored_tier_fallback(&harness, &queued);
+            if chosen == "fast" {
+                assert_eq!(count(false), before + 1, "{queued}");
+                assert!(fallback.is_null(), "{fallback}");
+            } else {
+                assert_eq!(fallback["requested"], "fast", "{fallback}");
+                assert_eq!(fallback["chosen"], "standard", "{fallback}");
+                let attempts = fallback["attempts"].as_array().unwrap();
+                assert_eq!(attempts.len(), 1, "{fallback}");
+                assert_eq!(attempts[0]["tier"], "fast", "{fallback}");
+            }
+        }
+    }
+}
