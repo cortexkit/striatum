@@ -61,6 +61,80 @@ impl QuotaSuccessScope {
 }
 
 impl FenceRecheck {
+    /// A capacity alone does not prove which route is being tested. An
+    /// admission without a route can transfer its decision's existing probe
+    /// claim on the same origin and generation, but cannot create a new claim.
+    pub fn applies_to_probe_route(&self, route: Option<striatum_core::RouteId<&str>>) -> bool {
+        use crate::route_identity::RouteIdentity;
+        if !matches!(self.kind.as_str(), "route" | "failure") {
+            return true;
+        }
+        let Some(route) = route else {
+            return false;
+        };
+        match RouteIdentity::decode(&self.origin_key) {
+            Ok(RouteIdentity::Typed(source)) => {
+                source.as_view() == route
+                    || (self.kind == "route"
+                        && self.route_quota_deadline().is_some()
+                        && source.capacity().as_view() == *route.capacity())
+            }
+            Ok(RouteIdentity::Spelling(spelling)) => spelling == route.legacy_route_key(),
+            Err(_) => false,
+        }
+    }
+
+    fn route_quota_deadline(&self) -> Option<f64> {
+        // A route's consolidated evidence records [cooldown, quota, stamp].
+        // The lifetime class is deliberately non-quota without an account,
+        // even when this route reported a capacity-wide quota deadline.
+        if self.kind != "route" {
+            return None;
+        }
+        let (_, exhausted, _): (Option<f64>, Option<f64>, Option<i64>) =
+            serde_json::from_str(&self.evidence).ok()?;
+        exhausted
+    }
+
+    /// Capacity-wide quota can delay an admission without identifying the
+    /// admitted reasoning variant or authorizing its claim to a probe.
+    pub fn holds_capacity_quota(
+        &self,
+        capacity: striatum_core::CapacityId<&str>,
+        now: i64,
+    ) -> bool {
+        if !self.route_quota_deadline().is_some_and(|deadline| {
+            let due = self.due_at() as f64;
+            let horizon = if self
+                .last_claimed_at
+                .is_some_and(|at| at >= self.evidence_at)
+            {
+                due
+            } else {
+                deadline.min(due)
+            };
+            horizon > now as f64
+        }) {
+            return false;
+        }
+        crate::route_identity::RouteIdentity::decode(&self.origin_key).is_ok_and(|identity| {
+            identity
+                .typed()
+                .is_some_and(|route| *route.capacity() == capacity)
+        })
+    }
+
+    /// External effects retain the historical spelling, not the internal join key.
+    pub fn boundary_origin_key(&self) -> RouteStateResult<std::borrow::Cow<'_, str>> {
+        if matches!(self.kind.as_str(), "route" | "failure") {
+            let identity =
+                crate::route_identity::RouteIdentity::decode(&self.origin_key).map_err(err)?;
+            Ok(std::borrow::Cow::Owned(identity.boundary_key()))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.origin_key))
+        }
+    }
+
     pub fn origin(&self) -> Origin<'_> {
         Origin {
             kind: &self.kind,
@@ -799,7 +873,7 @@ pub(crate) fn derive_block(
 /// claim generation with no other owner, or, for an admission's own
 /// authorization (`admission_owned`), is claimed by that admission. The
 /// SQL form is [`current_test_join`].
-fn test_is_current(
+pub(crate) fn test_is_current(
     blocks: &crate::BlockState,
     row: &crate::block_state::ProbeAuthorization,
     admission_owned: bool,
@@ -3767,7 +3841,7 @@ mod tests {
             .unwrap();
         store.store.with_conn(|conn| {
             let inherited: (i64, bool) = conn.query_row(
-                "SELECT m.wall_observed_at,b.wall_unscoped FROM model_route_state m JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.source_present=1 WHERE m.route_key='p/telemetry'",
+                "SELECT m.wall_observed_at,b.wall_unscoped FROM model_route_state m JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key AND b.source_present=1 WHERE m.route_key='p/telemetry'",
                 [], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             assert_eq!(inherited, (now - 100, false), "telemetry-only discovery still inherits provider provenance");

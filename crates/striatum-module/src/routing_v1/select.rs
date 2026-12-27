@@ -2133,10 +2133,9 @@ async fn select_at_tier_attempt(
     decision.decision_id = Some(decision_id.clone());
     let probe_identity = if let Some(classes) = priced.classes.as_ref().filter(|_| !keyless) {
         match classes
-            .bind_selected_probe(
+            .bind_selected_route_probe(
                 deps.store,
-                &selected.model.provider_id,
-                &selected.model.model_id,
+                selected.route_id.as_view(),
                 priced_per_token,
                 &decision_id,
             )
@@ -2273,6 +2272,7 @@ async fn select_at_tier_attempt(
                 route.variant.as_deref(),
                 &session,
                 Some(&allowed_credentials),
+                Some(selected.route_id.as_view()),
             )
             .map_err(|refusal| {
                 let pin = match basis {

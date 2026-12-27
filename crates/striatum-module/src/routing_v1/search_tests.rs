@@ -494,11 +494,12 @@ async fn search_report_outcomes_are_route_scoped_bounded_and_idempotent() {
             );
         }
         if status == "throttled" && wait.is_some() {
+            assert!(!snapshot.unresolved_routes.contains_key(key));
             let wall_class: Option<String> = rusqlite::Connection::open(h.store_path())
                 .unwrap()
                 .query_row(
-                    "SELECT wall_class FROM block WHERE kind='route' AND origin_key=json_array(?1)",
-                    [key],
+                    "SELECT wall_class FROM block WHERE kind='route' AND origin_key=json_array('search-fixture','allowance',NULL)",
+                    [],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -537,14 +538,16 @@ async fn unmarked_attempt_cooldowns_do_not_inherit_an_explicit_rate_limit_marker
         }
         let (ty, reply) = route.call("route.report", &report).await;
         assert_eq!(ty, FrameType::Response, "{index}: {reply}");
-        let wall_class: Option<String> = rusqlite::Connection::open(h.store_path())
+        let (wall_class, has_spelling): (Option<String>,bool) = rusqlite::Connection::open(h.store_path())
             .unwrap()
             .query_row(
-                "SELECT wall_class FROM block WHERE kind='route' AND origin_key=json_array('search-fixture/allowance')",
+                "SELECT wall_class, EXISTS(SELECT 1 FROM model_route_state WHERE identity_key=json_array('search-fixture/allowance'))
+                 FROM block WHERE kind='route' AND origin_key=json_array('search-fixture','allowance',NULL)",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?,row.get(1)?)),
             )
             .unwrap();
+        assert!(!has_spelling);
         assert_eq!(
             wall_class.as_deref(),
             (index == "explicit").then_some("transient"),

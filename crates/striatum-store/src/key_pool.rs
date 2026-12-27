@@ -349,6 +349,7 @@ impl SqliteRouteStateStore {
                 &model,
                 &recovered,
                 &accounts,
+                None,
             )
         })
     }
@@ -818,7 +819,14 @@ impl crate::AccountTx<'_> {
     pub fn pool_acquire(&self, request: &PoolAcquire<'_>) -> RouteStateResult<PoolAcquireOutcome> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter("account_tx::key_pool::pool_acquire");
-        self.pool_acquire_for_route(request, &[request.provider], "", &[], &BTreeMap::new())
+        self.pool_acquire_for_route(
+            request,
+            &[request.provider],
+            "",
+            &[],
+            &BTreeMap::new(),
+            None,
+        )
     }
 
     pub fn pool_acquire_for_route(
@@ -828,6 +836,7 @@ impl crate::AccountTx<'_> {
         model: &str,
         recovered: &[RecoveredOrigin],
         accounts: &BTreeMap<String, String>,
+        route: Option<striatum_core::RouteId<&str>>,
     ) -> RouteStateResult<PoolAcquireOutcome> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
@@ -854,6 +863,7 @@ impl crate::AccountTx<'_> {
                 let named=origin.credential_id.as_deref().filter(|id|(origin.quota || matches!(origin.kind.as_str(),"account_route"|"non_quota_route"|"transient_route"))
                     && accounts.get(*id).is_some_and(|id|id==account)).unwrap_or(credential);
                 providers.contains(&origin.provider.as_str())
+                && origin.applies_to_probe_route(route)
                 && origin.applies(&origin.provider,account,named,model) && origin.principal.is_none() && origin.size_class.is_none()
                 && !recovered.iter().any(|(kind,key,evidence)|*kind==origin.kind && *key==origin.origin_key && *evidence==origin.evidence)
             };

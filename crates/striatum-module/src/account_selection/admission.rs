@@ -2193,9 +2193,34 @@ pub(super) fn serve_with_details(
     let blocks = load_blocks(tx, provider)?;
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
-    let fork_retry = fork_parent
-        .as_mut()
-        .and_then(|parent| fork::apply_blocking_origins(parent, &origins, provider, params, now));
+    let owns_route_probe = |origin: &striatum_store::FenceRecheck| {
+        params
+            .model_decision_id
+            .as_ref()
+            .is_some_and(|id| origin.claim_owner.as_ref() == Some(id))
+    };
+    let passive_capacity_quota = |origin: &striatum_store::FenceRecheck| {
+        !owns_route_probe(origin)
+            && origin.holds_capacity_quota(
+                striatum_core::CapacityId::from_parts(provider, params.model.as_str()),
+                now,
+            )
+    };
+    origins.retain(|origin| {
+        origin.applies_to_probe_route(None)
+            || owns_route_probe(origin)
+            || passive_capacity_quota(origin)
+    });
+    let fork_retry = fork_parent.as_mut().and_then(|parent| {
+        // The decision's own exact claim permits the fork to test its source.
+        // Keep the passive capacity wall for a different or unnamed decision.
+        let blocking: Vec<_> = origins
+            .iter()
+            .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
+            .cloned()
+            .collect();
+        fork::apply_blocking_origins(parent, &blocking, provider, params, now)
+    });
     inputs.fork_parent = fork_parent;
     origins.retain(|origin| {
         origin.kind != "account"
@@ -2580,6 +2605,9 @@ pub(super) fn serve_with_details(
         }
         let claim = || {
             let ready = applicable.iter().all(|origin| {
+                if passive_capacity_quota(origin) {
+                    return false;
+                }
                 if origin.quota {
                     let fresh = binding_reading(origin, &admission.account_id);
                     return !fresh

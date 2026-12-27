@@ -780,7 +780,7 @@ fn apply_bound_observation(
                         now,
                     )? {
                         effects.push(json!({"effect":"block_cleared", "kind":origin.kind,
-                            "origin_key":origin.origin_key}));
+                            "origin_key":origin.boundary_origin_key()?}));
                     }
                 }
             }

@@ -85,6 +85,7 @@ impl ProviderTelemetry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteTelemetry {
+    identity: Option<crate::route_identity::RouteIdentity>,
     route_key: String,
     capacity_key: String,
     model_id: String,
@@ -98,6 +99,7 @@ struct RouteTelemetry {
 impl RouteTelemetry {
     fn snapshot_row(&self, provider: &str) -> crate::route_snapshot::RouteStateRow {
         crate::route_snapshot::RouteStateRow {
+            identity: self.identity.clone(),
             route_key: self.route_key.clone(),
             capacity_key: self.capacity_key.clone(),
             provider_id: provider.to_owned(),
@@ -114,6 +116,25 @@ impl RouteTelemetry {
             wall_class: None,
             wall_unscoped: false,
         }
+    }
+}
+
+fn overlay_route_blocks(
+    row: &mut crate::route_snapshot::RouteStateRow,
+    wall: Option<&StoredBlock>,
+    failure: Option<&StoredBlock>,
+) {
+    if let Some(block) = wall {
+        row.cooldown_until = block.cooldown_until.map(SqlReal::as_f64);
+        row.quota_exhausted_until = block.quota_exhausted_until.map(SqlReal::as_f64);
+    }
+    if let Some(block) = wall.or(failure) {
+        row.wall_class = block.wall_class.clone();
+        row.wall_unscoped = block.wall_unscoped;
+    }
+    if let Some(block) = failure {
+        row.failure_backoff_until = block.deadline.map(block_storage::Deadline::as_f64);
+        row.failure_backoff_reason = block.reason.clone();
     }
 }
 
@@ -163,7 +184,20 @@ impl Record {
                 }
                 scopes
             }
-            Self::Block(row) => vec![provider_scope(&row.block.scope.provider)],
+            Self::Block(row) => {
+                let mut scopes = vec![provider_scope(&row.block.scope.provider)];
+                if row.source_present
+                    && row.cleared_at.is_none()
+                    && matches!(row.block.kind.as_str(), "route" | "failure")
+                    && matches!(
+                        crate::route_identity::RouteIdentity::decode(&row.block.origin_key),
+                        Ok(crate::route_identity::RouteIdentity::Spelling(_))
+                    )
+                {
+                    scopes.push(SPELLING_ORIGINS_SCOPE.to_owned());
+                }
+                scopes
+            }
             Self::Success(row) => vec![serde_json::json!(["fence", row.fence_id]).to_string()],
             Self::Pool(row) => vec![provider_scope(&row.provider)],
             Self::Provider(row) => vec![provider_scope(row.provider_key())],
@@ -175,6 +209,8 @@ impl Record {
         }
     }
 }
+
+const SPELLING_ORIGINS_SCOPE: &str = "spelling-origins";
 
 fn provider_scope(provider: &str) -> String {
     serde_json::json!(["provider", provider]).to_string()
@@ -247,6 +283,7 @@ impl Table {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct BlockState {
     enabled: bool,
+    structured_routes: bool,
     tables: Vec<Table>,
 }
 
@@ -280,6 +317,7 @@ impl BlockState {
         }
         let mut state = Self {
             enabled: true,
+            structured_routes: true,
             tables: vec![Table::default(); TABLES.len()],
         };
         for table in 0..TABLES.len() {
@@ -291,7 +329,15 @@ impl BlockState {
             {
                 continue;
             }
-            let mut statement = conn.prepare(&format!("{marker} {}", load_select(table)))?;
+            let prepared = conn.prepare(&format!("{marker} {}", load_select(table)));
+            #[cfg(any(test, feature = "test-support"))]
+            let prepared = {
+                if table == 6 && prepared.is_err() {
+                    state.structured_routes = false;
+                }
+                legacy_route_select_on_missing_identity(conn, prepared, table, marker, "")
+            };
+            let mut statement = prepared?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let (rowid, key, record) = decode(table, row)?;
@@ -489,6 +535,9 @@ impl BlockState {
             count_recheck_row_visit();
             let origin = self.view_origin(row)?;
             if row.block.kind == "route"
+                && (!self.structured_routes
+                    || crate::route_identity::RouteIdentity::decode(&row.block.origin_key)
+                        .is_ok_and(|id| id.typed().is_some()))
                 && self
                     .block(
                         "provider",
@@ -794,54 +843,67 @@ impl BlockState {
 
     pub(crate) fn route_cooldowns_for_clear(
         &self,
-        requested: &str,
+        target: Option<striatum_core::RouteId<&str>>,
         base: bool,
-        capacity: &str,
-    ) -> Vec<(String, crate::CooldownState)> {
+        spelling: Option<&str>,
+    ) -> Vec<(crate::route_identity::RouteIdentity, crate::CooldownState)> {
+        use crate::route_identity::RouteIdentity;
+        let cooldown = |block: Option<&StoredBlock>| crate::CooldownState {
+            cooldown_until: block
+                .and_then(|row| row.cooldown_until)
+                .map(SqlReal::as_f64),
+            quota_exhausted_until: block
+                .and_then(|row| row.quota_exhausted_until)
+                .map(SqlReal::as_f64),
+        };
         let mut rows = self
             .rows(6)
             .filter_map(|(_, record)| {
                 let Record::Route { row, .. } = record else {
                     return None;
                 };
-                if row.route_key != requested && !(base && row.capacity_key == capacity) {
+                let identity = row.identity.as_ref()?;
+                let route = identity.typed()?;
+                let target = target?;
+                if route != target && !(base && route.capacity() == target.capacity()) {
                     return None;
                 }
                 let block = self
-                    .block("route", &serde_json::json!([row.route_key]).to_string())
+                    .block("route", &identity.key())
                     .filter(|row| row.source_present)
                     .or_else(|| {
-                        let provider =
-                            crate::route_snapshot::provider_lookup_key(&row.route_key).ok()?;
+                        let provider = route.capacity().provider();
                         let inherited = self
                             .block("provider", &serde_json::json!([provider]).to_string())
                             .filter(|source| source.source_present)?;
-                        let model = row
-                            .capacity_key
-                            .strip_prefix(provider)
-                            .and_then(|key| key.strip_prefix('/'))
-                            .unwrap_or("");
+                        let model = route.capacity().model();
                         (!inherited
                             .cleared_models
                             .iter()
                             .any(|cleared| cleared == model))
                         .then_some(inherited)
                     });
-                Some((
-                    row.route_key.clone(),
-                    crate::CooldownState {
-                        cooldown_until: block
-                            .and_then(|row| row.cooldown_until)
-                            .map(SqlReal::as_f64),
-                        quota_exhausted_until: block
-                            .and_then(|row| row.quota_exhausted_until)
-                            .map(SqlReal::as_f64),
-                    },
-                ))
+                Some((identity.clone(), cooldown(block)))
             })
             .collect::<Vec<_>>();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(spelling) = spelling {
+            let identity = RouteIdentity::Spelling(spelling.to_owned());
+            let key = identity.key();
+            rows.push((
+                identity,
+                cooldown(self.block("route", &key).filter(|row| row.source_present)),
+            ));
+        }
+        rows.sort_by_cached_key(|(id, _)| id.route_key());
         rows
+    }
+
+    pub(crate) fn has_spelling_route(&self, spelling: &str) -> bool {
+        let key = crate::route_identity::RouteIdentity::Spelling(spelling).key();
+        self.tables[6].keys.get(&key).is_some()
+            || ["route", "failure"]
+                .into_iter()
+                .any(|kind| self.block(kind, &key).is_some_and(|row| row.source_present))
     }
 
     pub(crate) fn route_fences_for_clear(
@@ -1315,6 +1377,7 @@ impl BlockState {
         now: f64,
         recheck_now: i64,
     ) -> striatum_core::RouteStateResult<striatum_core::model_router::ModelRouteStateSnapshot> {
+        use crate::route_identity::RouteIdentity;
         let mut rows = Vec::new();
         for (rowid, record) in self.rows(6) {
             let Record::Route {
@@ -1324,20 +1387,37 @@ impl BlockState {
             else {
                 continue;
             };
-            let key = serde_json::json!([telemetry.route_key]).to_string();
-            let wall = self.block("route", &key).filter(|row| row.source_present);
+            let key = telemetry.identity.as_ref().map_or_else(
+                || RouteIdentity::Spelling(&telemetry.route_key).key(),
+                RouteIdentity::key,
+            );
+            let spelling_only = matches!(telemetry.identity, Some(RouteIdentity::Spelling(_)));
+            let source = |kind| {
+                self.block(kind, &key).filter(|row| {
+                    row.source_present && (!spelling_only || row.cleared_at.is_none())
+                })
+            };
+            let wall = source("route");
             // Provider pressure still applies when this route predates it or
             // an older model refusal has healed. Keep independent route
             // evidence when present; an explicit provider-model clear prevents
             // inheritance from the provider block.
             let wall = wall.or_else(|| {
-                let provider =
-                    striatum_core::model_facts::derive_provider_key(&telemetry.route_key)?;
-                let model = telemetry
-                    .capacity_key
-                    .strip_prefix(provider)
-                    .and_then(|key| key.strip_prefix('/'))
-                    .unwrap_or("");
+                let typed = telemetry.identity.as_ref().and_then(RouteIdentity::typed);
+                let (provider, model) = if let Some(route) = &typed {
+                    (route.capacity().provider(), route.capacity().model())
+                } else if spelling_only {
+                    return None;
+                } else {
+                    let provider =
+                        striatum_core::model_facts::derive_provider_key(&telemetry.route_key)?;
+                    let model = telemetry
+                        .capacity_key
+                        .strip_prefix(provider)
+                        .and_then(|key| key.strip_prefix('/'))
+                        .unwrap_or("");
+                    (provider, model)
+                };
                 self.block("provider", &serde_json::json!([provider]).to_string())
                     .filter(|row| {
                         row.source_present
@@ -1347,25 +1427,59 @@ impl BlockState {
                                 .any(|cleared| cleared.as_str() == model)
                     })
             });
-            let failure = self.block("failure", &key).filter(|row| row.source_present);
+            let failure = source("failure");
             let mut row = telemetry.snapshot_row(provider);
-            if let Some(block) = wall {
-                row.cooldown_until = block.cooldown_until.map(SqlReal::as_f64);
-                row.quota_exhausted_until = block.quota_exhausted_until.map(SqlReal::as_f64);
-                row.wall_class = block.wall_class.clone();
-                row.wall_unscoped = block.wall_unscoped;
-            } else if let Some(block) = failure {
-                row.wall_class = block.wall_class.clone();
-                row.wall_unscoped = block.wall_unscoped;
-            }
-            if let Some(block) = failure {
-                row.failure_backoff_until = block.deadline.map(block_storage::Deadline::as_f64);
-                row.failure_backoff_reason = block.reason.clone();
-            }
+            overlay_route_blocks(&mut row, wall, failure);
             rows.push((rowid, row));
         }
         rows.sort_by_key(|(rowid, _)| *rowid);
-        let rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+        let mut rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+        // A quarantined legacy block can own its spelling without owning the
+        // telemetry row with that name. Do not copy that row's counters.
+        let mut orphan_keys = std::collections::BTreeSet::new();
+        if self.structured_routes {
+            for (_, record) in self.tables[0].scoped(SPELLING_ORIGINS_SCOPE) {
+                if let Record::Block(block) = record {
+                    if self.tables[6].keys.get(&block.block.origin_key).is_none() {
+                        orphan_keys.insert(&block.block.origin_key);
+                    }
+                }
+            }
+        }
+        for key in orphan_keys {
+            let identity = RouteIdentity::decode(key).map_err(crate::err)?;
+            let RouteIdentity::Spelling(spelling) = &identity else {
+                continue;
+            };
+            let source = |kind| {
+                self.block(kind, key)
+                    .filter(|row| row.source_present && row.cleared_at.is_none())
+            };
+            let wall = source("route");
+            let failure = source("failure");
+            let Some(scope) = wall.or(failure) else {
+                continue;
+            };
+            let telemetry = RouteTelemetry {
+                route_key: spelling.clone(),
+                capacity_key: String::new(),
+                model_id: wall
+                    .and_then(|row| row.block.scope.model.clone())
+                    .or_else(|| failure.and_then(|row| row.block.scope.model.clone()))
+                    .unwrap_or_default(),
+                identity: Some(identity),
+                variant: None,
+                quota_pressure: None,
+                latency_ema_ms: None,
+                success_ema: None,
+                last_error: wall
+                    .and_then(|row| row.scope_error.clone())
+                    .or_else(|| failure.and_then(|row| row.scope_error.clone())),
+            };
+            let mut row = telemetry.snapshot_row(&scope.block.scope.provider);
+            overlay_route_blocks(&mut row, wall, failure);
+            rows.push(row);
+        }
         crate::route_snapshot::overlay(&rows, &self.fence_rechecks(recheck_now)?, self.enabled, now)
     }
 
@@ -1388,7 +1502,8 @@ impl BlockState {
             .filter(|row| {
                 row.source_present
                     && row.block.kind == "route"
-                    && row.block.scope.provider == provider
+                    && crate::route_identity::RouteIdentity::decode(&row.block.origin_key)
+                        .is_ok_and(|id| id.provider() == Some(provider))
                     && row.scope_error == covering.scope_error
                     && row.observed_at == Some(observed_at)
                     && observed_at < admitted_at
@@ -1403,16 +1518,21 @@ impl BlockState {
                             .map(SqlReal::as_f64)
                             .unwrap_or(0.0)
             })
-            .filter_map(|row| {
-                let key: Vec<String> = serde_json::from_str(&row.block.origin_key).ok()?;
-                Some((
-                    key.first()?.clone(),
+            .map(|row| {
+                (
+                    if self.structured_routes {
+                        row.block.origin_key.clone()
+                    } else {
+                        crate::route_identity::RouteIdentity::decode(&row.block.origin_key)
+                            .expect("source key validated")
+                            .route_key()
+                    },
                     row.block.evidence.clone(),
                     row.scope_error
                         .clone()
                         .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text),
                     rusqlite::types::Value::Integer(observed_at),
-                ))
+                )
             })
             .collect()
     }
@@ -1520,8 +1640,24 @@ impl BlockState {
         origin_key: &str,
         provider: &str,
     ) -> rusqlite::Result<()> {
+        if matches!(kind, "route" | "failure") {
+            let identity =
+                crate::route_identity::RouteIdentity::decode(origin_key).map_err(|_| {
+                    super::diverged(format_args!("{kind} origin key {origin_key} is invalid"))
+                })?;
+            self.check_source_record(conn, kind, origin_key)?;
+            if kind == "route" {
+                let provider = identity.provider().unwrap_or(provider);
+                self.check_source_record(
+                    conn,
+                    "provider",
+                    &serde_json::json!([provider]).to_string(),
+                )?;
+            }
+            return Ok(());
+        }
         let parts = match kind {
-            "account" | "provider" | "route" | "failure" => 1,
+            "account" | "provider" => 1,
             "credential" | "pool_billing" | "pool_rate" | "observation" => 2,
             "account_route" | "non_quota_route" | "transient_route" | "principal" => 3,
             "size" | "non_quota_size" => 4,
@@ -1535,9 +1671,6 @@ impl BlockState {
             )));
         }
         self.check_source_record(conn, kind, origin_key)?;
-        if kind == "route" {
-            self.check_source_record(conn, "provider", &serde_json::json!([provider]).to_string())?;
-        }
         if kind == "credential" {
             let prefix = format!("credential-quota:{origin_key}:");
             let upper = format!("credential-quota:{origin_key};");
@@ -1850,11 +1983,28 @@ fn select(table: usize) -> String {
         3 => "SELECT rowid,json_array(kind,origin_key,evidence) FROM retirement_tombstone".into(),
         4 => "SELECT rowid,json_array(provider,credential_id),provider,credential_id,last_used_at FROM pool_key_state".into(),
         5 => "SELECT rowid,json_array(provider_key),provider_key,NULL,NULL,quota_pressure,NULL,last_error FROM provider_cooldown_state".into(),
-        6 => "SELECT rowid,json_array(route_key),provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0,model_id,variant FROM model_route_state".into(),
+        6 => "SELECT rowid,identity_key,provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0,model_id,variant,1 FROM model_route_state".into(),
         7 => "SELECT rowid,json_array(provider,credential_id,model),provider,credential_id,model,listing_fingerprint,code,observed_at FROM account_eligibility".into(),
         MODEL_RETIRED_TABLE => "SELECT rowid,json_array(provider,model),provider,model,observed_at_ms,provider_code,status,replacement FROM model_retired_block".into(),
         MODEL_RETIRED_EVENT_TABLE => "SELECT rowid,json_array(principal,event_id),observation_id,bound FROM model_retired_event".into(),
         _ => unreachable!("unknown captured block table"),
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn legacy_route_select_on_missing_identity<'a>(
+    conn: &'a Connection,
+    prepared: rusqlite::Result<rusqlite::Statement<'a>>,
+    table: usize,
+    marker: &str,
+    predicate: &str,
+) -> rusqlite::Result<rusqlite::Statement<'a>> {
+    match prepared {
+        Err(error) if table == 6 && error.to_string().contains("no such column: identity_key") => {
+            // Differential tests open old schemas without upgrading the fixture.
+            conn.prepare(&format!("{marker} SELECT rowid,json_array(route_key),provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0,model_id,variant,0 FROM model_route_state {predicate}"))
+        }
+        other => other,
     }
 }
 
@@ -1869,7 +2019,7 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
             block.held().then(|| Arc::new(Record::Block(block))),
         ));
     }
-    let key = row.get(1)?;
+    let key: String = row.get(1)?;
     let record = match table {
         1 => Record::Authorization(ProbeAuthorization {
             owner: row.get(2)?,
@@ -1900,6 +2050,11 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
         6 => Record::Route {
             provider: row.get(2)?,
             row: RouteTelemetry {
+                identity: if row.get::<_, bool>(17)? {
+                    Some(crate::route_identity::RouteIdentity::decode(&key)?)
+                } else {
+                    None
+                },
                 route_key: row.get(3)?,
                 capacity_key: row.get(4)?,
                 model_id: row.get(15)?,
@@ -1947,16 +2102,22 @@ pub(crate) fn read_back(conn: &Connection, captured: &[(u8, i64)]) -> rusqlite::
             continue;
         }
         super::READ_BACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let found = conn
-            .query_row(
-                &format!(
-                    "{} {} WHERE rowid=?1",
-                    super::MAINTENANCE_READ,
-                    select(table)
-                ),
-                [rowid],
-                |row| decode(table, row),
-            )
+        let statement = format!(
+            "{} {} WHERE rowid=?1",
+            super::MAINTENANCE_READ,
+            select(table)
+        );
+        let prepared = conn.prepare(&statement);
+        #[cfg(any(test, feature = "test-support"))]
+        let prepared = legacy_route_select_on_missing_identity(
+            conn,
+            prepared,
+            table,
+            super::MAINTENANCE_READ,
+            "WHERE rowid=?1",
+        );
+        let found = prepared?
+            .query_row([rowid], |row| decode(table, row))
             .optional()?;
         match found {
             Some((rowid, key, record)) => rows.push((table, rowid, key, record)),

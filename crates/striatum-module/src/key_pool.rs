@@ -129,7 +129,7 @@ pub fn acquire(
     variant: Option<&str>,
     session: &str,
 ) -> Result<PoolGrant, PoolRefusal> {
-    acquire_with_class(ctx, provider, model, variant, session, None)
+    acquire_with_class(ctx, provider, model, variant, session, None, None)
 }
 
 /// Lease only among the keys in the class that priced this selection, if it
@@ -141,6 +141,7 @@ pub(crate) fn acquire_with_class(
     variant: Option<&str>,
     session: &str,
     allowed_credentials: Option<&std::collections::HashSet<String>>,
+    route: Option<striatum_core::RouteId<&str>>,
 ) -> Result<PoolGrant, PoolRefusal> {
     let keys = ctx
         .credentials
@@ -218,8 +219,13 @@ pub(crate) fn acquire_with_class(
             let account = accounts
                 .get(&key.credential_id)
                 .map_or(key.workspace.as_str(), String::as_str);
-            if !classes.pool_fences_allow(&[provider, &target], model, account, &key.credential_id)
-            {
+            if !classes.pool_fences_allow(
+                &[provider, &target],
+                model,
+                account,
+                &key.credential_id,
+                route,
+            ) {
                 return true;
             }
             recovered.extend(classes.recovered_pool_origins(
@@ -227,12 +233,14 @@ pub(crate) fn acquire_with_class(
                 model,
                 account,
                 &key.credential_id,
+                route,
             ));
             recovered.extend(classes.recovered_pool_origins(
                 &target,
                 model,
                 account,
                 &key.credential_id,
+                route,
             ));
             return false;
         }
@@ -310,6 +318,7 @@ pub(crate) fn acquire_with_class(
         model,
         &recovered,
         &accounts,
+        route,
     )
     .map_err(|error| store_refusal(StoreFailure::from(error).within("key pool")))?;
     let lease = match outcome {

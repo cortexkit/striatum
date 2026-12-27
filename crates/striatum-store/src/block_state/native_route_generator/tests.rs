@@ -24,6 +24,14 @@ fn number(value: &str) -> Option<f64> {
     value.parse().ok()
 }
 impl Input {
+    fn identity(&self) -> crate::route_identity::RouteIdentity<&str> {
+        crate::route_identity::RouteIdentity::with_capacity(
+            &self.route,
+            striatum_core::CapacityId::from_parts(self.provider.as_str(), self.model.as_str()),
+        )
+        .expect("generated typed route")
+    }
+
     fn quarantined(&self) -> bool {
         fence_rechecks::quarantined_row(self.unscoped, literal(&self.error), literal(&self.class))
     }
@@ -61,21 +69,30 @@ fn replace_wall(conn: &Connection, input: &Input, kind: &str, key: &str) -> rusq
             },
         )? {
             let (table, column) = if kind == "route" {
-                ("model_route_state", "route_key")
+                ("model_route_state", "identity_key")
             } else {
                 ("provider_cooldown_state", "provider_key")
             };
             row.source_order = conn.query_row(
                 &format!("SELECT rowid FROM {table} WHERE {column}=?1"),
-                [key],
+                [if kind == "route" {
+                    row.block.origin_key.as_str()
+                } else {
+                    key
+                }],
                 |stored| stored.get(0),
             )?;
             return block_storage::write_source(conn, &row).map(|_| ());
         }
     }
+    let origin_key = if kind == "route" {
+        input.identity().key()
+    } else {
+        serde_json::json!([key]).to_string()
+    };
     conn.execute(
-        "DELETE FROM block WHERE kind=?1 AND origin_key=json_array(?2)",
-        rusqlite::params![kind, key],
+        "DELETE FROM block WHERE kind=?1 AND origin_key=?2",
+        rusqlite::params![kind, origin_key],
     )
     .map(|_| ())
 }
@@ -83,22 +100,26 @@ fn replace_wall(conn: &Connection, input: &Input, kind: &str, key: &str) -> rusq
 pub(super) fn route(rig: &Rig, input: Input) -> bool {
     let row = input.clone();
     rig.run(move |conn| {
-        conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,quota_pressure,
+        let capacity = format!("{}/{}",row.provider,row.model);
+        let id = row.identity();
+        let typed = id.typed().unwrap();
+        let variant = typed.variant();
+        conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,quota_pressure,variant,
             wall_observed_at,last_error,last_error_at,updated_at,failure_observed_at)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?6,?6,?6)
-            ON CONFLICT(route_key) DO UPDATE SET quota_pressure=excluded.quota_pressure,
+            VALUES (?1,?2,?3,?4,?5,?8,?6,?7,?6,?6,?6)
+            ON CONFLICT(identity_key) DO UPDATE SET quota_pressure=excluded.quota_pressure,
             wall_observed_at=excluded.wall_observed_at,last_error=excluded.last_error,failure_observed_at=excluded.failure_observed_at",
-            rusqlite::params![row.route,format!("{}/{}",row.provider,row.model),row.provider,row.model,number(&row.pressure),row.at,literal(&row.error)])?;
+            rusqlite::params![row.route,capacity,row.provider,row.model,number(&row.pressure),row.at,literal(&row.error),variant])?;
         replace_wall(conn, &row, "route", &row.route)?;
         if let Some(mut source) = block_storage::failure_source(conn, FailureSource {
-            key: &row.route, provider: &row.provider, model: &row.model,
+            key: &row.route, provider: &row.provider, model: Some(&row.model),
             deadline: number(&row.failure), reason: Some("error"), observed_at: row.at,
             error: literal(&row.error), class: literal(&row.class), unscoped: row.unscoped,
         })? {
-            source.source_order = conn.query_row("SELECT rowid FROM model_route_state WHERE route_key=?1", [&row.route], |stored| stored.get(0))?;
+            source.source_order = conn.query_row("SELECT rowid FROM model_route_state WHERE identity_key=?1", [id.key()], |stored| stored.get(0))?;
             block_storage::write_source(conn, &source)?;
         } else {
-            conn.execute("DELETE FROM block WHERE kind='failure' AND origin_key=json_array(?1)", [&row.route])?;
+            conn.execute("DELETE FROM block WHERE kind='failure' AND origin_key=?1", [id.key()])?;
         }
         Ok(())
     });
@@ -135,7 +156,7 @@ fn quarantine_write(rig: &Rig, input: &Input, kind: &str) -> bool {
             )
             .unwrap();
         (
-            input.route.as_str(),
+            input.identity().key(),
             "account_tx::route_state::update_route_state",
         )
     } else {
@@ -148,7 +169,7 @@ fn quarantine_write(rig: &Rig, input: &Input, kind: &str) -> bool {
             )
             .unwrap();
         (
-            input.provider.as_str(),
+            serde_json::json!([input.provider]).to_string(),
             "account_tx::route_state::record_provider_cooldown",
         )
     };
@@ -162,7 +183,7 @@ fn quarantine_write(rig: &Rig, input: &Input, kind: &str) -> bool {
         "quarantine coverage requires the actual returned producer entry: {expected}"
     );
     let absent: bool = rig.store.with_reader_for_test(|conn| conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM block WHERE kind=?1 AND origin_key=json_array(?2) AND source_present=1)",
+        "SELECT NOT EXISTS(SELECT 1 FROM block WHERE kind=?1 AND origin_key=?2 AND source_present=1)",
         rusqlite::params![kind,key], |row| row.get(0),
     )).unwrap();
     // Never remove a source after the producer: a faulty import must remain
@@ -178,11 +199,11 @@ fn quarantine_write(rig: &Rig, input: &Input, kind: &str) -> bool {
 
 pub(super) fn delete_route(rig: &Rig, route: String) {
     rig.run(move |conn| {
-        conn.execute("DELETE FROM model_route_state WHERE route_key=?1", [&route])?;
         conn.execute(
-            "DELETE FROM block WHERE kind IN ('route','failure') AND origin_key=json_array(?1)",
+            "DELETE FROM block WHERE kind IN ('route','failure') AND origin_key IN (SELECT identity_key FROM model_route_state WHERE route_key=?1)",
             [&route],
         )?;
+        conn.execute("DELETE FROM model_route_state WHERE route_key=?1", [&route])?;
         Ok(())
     });
 }

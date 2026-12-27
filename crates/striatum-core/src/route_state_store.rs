@@ -232,6 +232,7 @@ pub fn route_cooled(
             .route_state(route)
             .into_iter()
             .chain(snapshot.capacity_state(*route.capacity()))
+            .chain(snapshot.unresolved_route_state(route))
             .any(|state| {
                 after(state.cooldown_until)
                     || after(state.quota_exhausted_until)

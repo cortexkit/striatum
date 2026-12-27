@@ -489,6 +489,7 @@ fn seed_captured_native_parity_fixture(destination: &Rig, now: i64) -> Vec<i64> 
         .assert_block_parity_fixture_coverage_for_test(now);
     let times = source.store.block_parity_times(now).unwrap();
     let source = upgrade_sync_rig(source, "captured-parity-source");
+    let source = active_fixture_copy(&source, "captured-parity-source", |_| Ok(()));
     let tables = source
         .store
         .with_reader_for_test(|conn| {
@@ -498,8 +499,7 @@ fn seed_captured_native_parity_fixture(destination: &Rig, now: i64) -> Vec<i64> 
                     .prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden=0 ORDER BY cid")?
                     .query_map([table], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                // The parity source is pinned to schema 96 and has no rows
-                // to copy from tables added by later migrations.
+                // Copy the migrated physical rows, not their generated keys.
                 if columns.is_empty() {
                     continue;
                 }
@@ -2680,7 +2680,7 @@ fn the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes()
                         |r| r.get::<_, i64>(0),
                     )? > 0;
                     let stored: Vec<(String, String, Option<f64>)> = conn
-                        .prepare("SELECT m.route_key,m.capacity_key,b.cooldown_until FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key) AND b.source_present=1")?
+                        .prepare("SELECT m.route_key,m.capacity_key,b.cooldown_until FROM model_route_state m LEFT JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key AND b.source_present=1")?
                         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
                     clock_scheduled |= stored.iter().any(|(route, capacity, raw)| {
@@ -3170,7 +3170,10 @@ fn prepare_covered_route_tick(rig: &Rig, now: i64) {
     let state = rig.published();
     assert!(
         state
-            .clock("route", &serde_json::json!([route]).to_string())
+            .clock(
+                "route",
+                &serde_json::json!(["writer-tick", "model", null]).to_string()
+            )
             .is_some(),
         "the real route write left a held clock"
     );
@@ -3187,7 +3190,7 @@ fn prepare_covered_route_tick(rig: &Rig, now: i64) {
 }
 
 fn assert_covered_route_tick(state: &BlockState) {
-    let key = serde_json::json!(["writer-tick/model"]).to_string();
+    let key = serde_json::json!(["writer-tick", "model", null]).to_string();
     assert!(
         state.clock("route", &key).is_none(),
         "Tick dropped the covered route clock"
@@ -3675,7 +3678,7 @@ fn retirement_preflight_rejects_each_stale_input_before_any_tombstone() {
     }
 }
 
-fn upgrade_sync_rig(rig: Rig, name: &str) -> Rig {
+pub(crate) fn upgrade_sync_rig(rig: Rig, name: &str) -> Rig {
     let Rig {
         store,
         owner,
@@ -3684,6 +3687,68 @@ fn upgrade_sync_rig(rig: Rig, name: &str) -> Rig {
     drop(store);
     let descriptor = crate::dev_descriptor(name, scratch.path().join("state.db").to_string_lossy());
     let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 96).unwrap();
+    store.install_account_state_bridge(owner.clone()).unwrap();
+    Rig {
+        store,
+        owner,
+        _scratch: scratch,
+    }
+}
+
+/// Keep the archived fixture intact while exercising current writers in a
+/// separate store. A real upgrade moves the retired tables to history.db before
+/// opening the state database with the new schema.
+pub(crate) fn active_fixture_copy(
+    source: &Rig,
+    name: &str,
+    prepare: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> Rig {
+    let scratch = cortexkit_test_support::ScratchDir::new(&format!("{name}-active"));
+    let path = scratch.path().join("state.db");
+    source
+        .store
+        .with_writer_for_test(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                assert_eq!(row.get::<_, i64>(0)?, 0);
+                Ok(())
+            })
+        })
+        .unwrap();
+    let original = source._scratch.path().join("state.db");
+    std::fs::copy(&original, &path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    while let Some(table) = crate::history::pair::moved_table_with_rows(&conn).unwrap() {
+        conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+    }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS original",
+        [original.to_string_lossy()],
+    )
+    .unwrap();
+    for table in BLOCK_TABLES {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if exists {
+            for (left, right) in [("main", "original"), ("original", "main")] {
+                let same: bool = conn.query_row(&format!("SELECT NOT EXISTS(SELECT rowid,* FROM {left}.{table} EXCEPT SELECT rowid,* FROM {right}.{table})"),[],|row| row.get(0)).unwrap();
+                assert!(
+                    same,
+                    "active fixture rows changed in {table} before upgrade"
+                );
+            }
+        }
+    }
+    conn.execute_batch("DETACH DATABASE original").unwrap();
+    prepare(&conn).unwrap();
+    drop(conn);
+    let descriptor = crate::dev_descriptor(name, path.to_string_lossy());
+    let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let owner = Arc::new(TestOwner::default());
     store.install_account_state_bridge(owner.clone()).unwrap();
     Rig {
         store,
@@ -5043,7 +5108,7 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
             },
         )
         .unwrap();
-    expect("update_route_state", 3, &["p1/m1", "p1"]);
+    expect("update_route_state", 3, &[r#"["p1","m1",null]"#, "p1"]);
     rig.store
         .record_decision(&DecisionInput {
             decision_id: Some("route-writer-decision".into()),
@@ -5071,7 +5136,7 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
             },
         )
         .unwrap();
-    expect("set_decision_outcome", 1, &["p1/m1"]);
+    expect("set_decision_outcome", 1, &[r#"["p1","m1",null]"#]);
     assert_eq!(seen_writers.len(), 3);
     // Every marked statement ran.
     let marked: std::collections::BTreeSet<String> = reviewed_exempt_reads()
@@ -5335,7 +5400,7 @@ fn route_source_order_keeps_existing_metadata_order_through_reverse_reports_and_
         rig.store
             .update_route_state(
                 &key,
-                "source-order-provider/shared",
+                &key,
                 &RouteStateUpdate {
                     cooldown_until: Some((now + 60_000) as f64),
                     observed_at_ms: Some(now),
@@ -5352,7 +5417,7 @@ fn route_source_order_keeps_existing_metadata_order_through_reverse_reports_and_
             .with_reader_for_test(|conn| {
                 conn.prepare(
                     "SELECT m.route_key,m.rowid,b.source_order FROM model_route_state m
-                JOIN block b ON b.kind='route' AND b.origin_key=json_array(m.route_key)
+                 JOIN block b ON b.kind='route' AND b.origin_key=m.identity_key
                 WHERE m.provider_id='source-order-provider' ORDER BY m.rowid",
                 )?
                 .query_map([], |row| {
@@ -5403,7 +5468,7 @@ fn route_source_order_bookkeeping_uses_a_unique_keyed_lookup() {
                 Vec::new()
             } else {
                 vec![Value::Text(
-                    serde_json::json!(["plan-provider/model"]).to_string(),
+                    serde_json::json!(["plan-provider", "model", null]).to_string(),
                 )]
             };
             let plan = statement
@@ -5427,9 +5492,9 @@ fn route_source_order_bookkeeping_uses_a_unique_keyed_lookup() {
     assert!(
         plan.iter()
             .any(|detail| detail.contains("SEARCH model_route_state")
-                && detail.contains("(route_key=?)")
+                && detail.contains("(identity_key=?)")
                 && unique_indexes.iter().any(|name| detail.contains(name))),
-        "route order requires the unique route_key lookup: {plan:?}"
+        "route order requires the unique identity_key lookup: {plan:?}"
     );
 }
 
@@ -5442,7 +5507,7 @@ fn route_source_order_bookkeeping_does_not_exempt_unkeyed_or_request_reads() {
         .with_reader_for_test(|conn| {
             conn.query_row(
                 sql,
-                [serde_json::json!(["trace-provider/model"]).to_string()],
+                [serde_json::json!(["trace-provider", "model", null]).to_string()],
                 |row| row.get::<_, i64>(0),
             )
             .optional()

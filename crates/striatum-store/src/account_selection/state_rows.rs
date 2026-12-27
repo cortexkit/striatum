@@ -844,7 +844,13 @@ impl AccountTx<'_> {
         &self,
         decision: &str,
         run: Option<&str>,
-    ) -> RouteStateResult<Vec<(AccountAdmissionRow, Option<u32>)>> {
+    ) -> RouteStateResult<
+        Vec<(
+            AccountAdmissionRow,
+            Option<u32>,
+            Option<striatum_core::RouteId>,
+        )>,
+    > {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::admissions_for_run",
@@ -853,15 +859,29 @@ impl AccountTx<'_> {
         collect(
             self.conn,
             &format!(
-                "SELECT {ADMISSION_COLUMNS}, input_size_class FROM account_admission \
-                 {KEYED_EXCEPTION} WHERE model_decision_id = ?1 AND run_id = ?2 LIMIT 2"
+                "SELECT {ADMISSION_COLUMNS}, input_size_class,selected_route_key,selected_provider_id,selected_model_id
+                 FROM account_admission {KEYED_EXCEPTION}
+                 LEFT JOIN model_route_decisions d ON d.id=account_admission.model_decision_id
+                 WHERE model_decision_id = ?1 AND run_id = ?2 LIMIT 2"
             ),
             params![decision, run],
             |row| {
+                let admission = admission_from_row(row)?;
+                let route = if admission.request_mode == "reassign" {
+                    // A reassignment only confirms a capacity, not the original variant.
+                    None
+                } else {
+                    crate::route_identity::RouteIdentity::selected_for_capacity(
+                        row.get(ADMISSION_COLUMN_COUNT+1)?, row.get(ADMISSION_COLUMN_COUNT+2)?,
+                        row.get(ADMISSION_COLUMN_COUNT+3)?,
+                        striatum_core::CapacityId::from_parts(admission.provider.as_str(),admission.model.as_str()),
+                    )
+                };
                 Ok((
-                    admission_from_row(row)?,
+                    admission,
                     row.get::<_, Option<i64>>(ADMISSION_COLUMN_COUNT)?
                         .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
+                    route,
                 ))
             },
         )

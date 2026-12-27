@@ -35,9 +35,30 @@ pub(super) fn after_restart(
 
 pub(super) fn check_restarted(
     path: &Path,
+    check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
+) {
+    check_restarted_store(path, open_store(path), check);
+}
+
+fn after_legacy_restart(
+    seed: impl FnOnce(&SqliteRouteStateStore),
+    check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
+) {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let scratch = ScratchDir::new("legacy-decode-v116");
+    let path = scratch.path().join("store.db");
+    let descriptor = dev_descriptor(crate::DEFAULT_MODULE_ID, path.to_string_lossy());
+    let open = || SqliteRouteStateStore::open_at_version_for_test(&descriptor, 116).unwrap();
+    seed(&open());
+    check_restarted_store(&path, open(), check);
+}
+
+fn check_restarted_store(
+    path: &Path,
+    store: SqliteRouteStateStore,
     mut check: impl FnMut(&crate::SharedStore, ModelRouteStateSnapshot),
 ) {
-    let store = Arc::new(open_store(path));
+    let store = Arc::new(store);
     // A separate read-only connection detects writes by either reader, even if
     // the reader later restores the original values in a second transaction.
     let observer =
@@ -91,12 +112,22 @@ pub(super) fn store_legacy_wall(store: &SqliteRouteStateStore, model_column: &'s
     let rows = store
         .with_writer_for_test(|conn| {
             conn.execute(
-                "UPDATE model_route_state SET model_id=?1, variant='spurious' WHERE route_key=?2",
+                "UPDATE model_route_state SET model_id=?1, variant='spurious' WHERE route_key=?2 AND spelling_only=1",
                 rusqlite::params![model_column, KEY],
             )
         })
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+fn store_legacy_wall_v116(store: &SqliteRouteStateStore, model: &str) {
+    store.with_writer_for_test(|conn| {
+        conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,variant,quota_pressure,updated_at)
+            VALUES (?1,'p','p',?2,'spurious',0.75,?3)", rusqlite::params![KEY,model,NOW])?;
+        conn.execute("INSERT INTO block(kind,origin_key,provider,model,evidence,evidence_at,quota,deadline,next_recheck_at,cooldown_until,quota_exhausted_until)
+            VALUES ('route',json_array(?1),'p',?2,'fixture',?3,0,?5,?5,?4,?5)", rusqlite::params![KEY,model,NOW,COOLDOWN,QUOTA])?;
+        Ok(())
+    }).unwrap();
 }
 
 pub(super) fn price(
@@ -275,8 +306,8 @@ fn cooldown_of_selected_effort_survives_without_any_render_matching_fact() {
 fn legacy_corroborated_columns_win_before_pin_narrowing() {
     let effort = RouteId::from_parts("p", "team", Some("small"));
     let nested = RouteId::from_parts("p", "team/small", None);
-    after_restart(
-        |store| store_legacy_wall(store, "team/small"),
+    after_legacy_restart(
+        |store| store_legacy_wall_v116(store, "team/small"),
         |store, mut snapshot| {
             let mut facts = vec![
                 in_memory_fact("p", "team", Some("small")),
@@ -296,8 +327,8 @@ fn legacy_corroborated_columns_win_before_pin_narrowing() {
 fn legacy_speed_twin_is_bound_before_pricing_drops_it() {
     use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
 
-    after_restart(
-        |store| store_legacy_wall(store, "team/small"),
+    after_legacy_restart(
+        |store| store_legacy_wall_v116(store, "team/small"),
         |store, mut snapshot| {
             let effort = in_memory_fact("p", "team", Some("small"));
             let mut twin = in_memory_fact("p", "team/small", None);
@@ -324,8 +355,8 @@ fn legacy_speed_twin_is_bound_before_pricing_drops_it() {
 
 #[test]
 fn legacy_unique_borrowed_row_is_bound_to_the_serving_provider() {
-    after_restart(
-        |store| store_legacy_wall(store, "different"),
+    after_legacy_restart(
+        |store| store_legacy_wall_v116(store, "different"),
         |store, mut snapshot| {
             let catalog = in_memory_fact("fixture-catalog", "team/small", None);
             let mut facts = vec![catalog.clone()];
@@ -368,32 +399,14 @@ fn legacy_single_matching_fact_does_not_override_contradictory_columns() {
 fn legacy_provider_only_capacity_keeps_raw_quota_signal_bytes_after_restart() {
     use striatum_core::quota::{ProviderUsage, PurchasedCredit};
 
-    after_restart(
+    after_legacy_restart(
         |store| {
-            store
-                .record_provider_cooldown(
-                    "p",
-                    "p/m",
-                    "p/m",
-                    &RouteStateUpdate {
-                        quota_pressure: Some(0.25),
-                        observed_at_ms: Some(NOW),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            store
-                .update_route_state(
-                    "p/m",
-                    "p/m",
-                    &RouteStateUpdate {
-                        quota_pressure: Some(0.6),
-                        observed_at_ms: Some(NOW),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            store_legacy_wall(store, "team/small");
+            store.with_writer_for_test(|conn| {
+                conn.execute("INSERT INTO provider_cooldown_state(provider_key,quota_pressure,updated_at) VALUES ('p',0.25,?1)", [NOW])?;
+                conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,quota_pressure,updated_at) VALUES ('p/m','p/m','p','m',0.6,?1)", [NOW])?;
+                Ok(())
+            }).unwrap();
+            store_legacy_wall_v116(store, "team/small");
         },
         |store, mut snapshot| {
             let provider = store.get_provider_cooldown("p").unwrap().unwrap();

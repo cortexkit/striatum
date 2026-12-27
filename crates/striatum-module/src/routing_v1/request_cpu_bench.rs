@@ -844,6 +844,7 @@ async fn measure(fixture: RequestFixture, batches: usize) -> RequestFixture {
                 "model-0",
                 &[],
                 &std::collections::BTreeMap::new(),
+                None,
             );
             before.finish(harness.store(), &mut pool_samples);
             if !matches!(leased, Ok(striatum_store::PoolAcquireOutcome::Leased(_))) {

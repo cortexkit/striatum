@@ -40,25 +40,27 @@ fn unresolved_route_key(route: RouteId<&str>, has_unresolved: bool) -> Option<St
 
 impl ModelRouteStateSnapshot {
     pub fn route_state(&self, route: RouteId<&str>) -> Option<&RouteRuntimeState> {
-        self.by_route.get(&route as &dyn RouteLookup).or_else(|| {
-            let key = unresolved_route_key(route, !self.unresolved_routes.is_empty())?;
-            self.unresolved_routes.get(&key).map(|row| &row.state)
-        })
+        self.by_route
+            .get(&route as &dyn RouteLookup)
+            .or_else(|| self.unresolved_route_state(route))
     }
 
+    /// An exact-spelling restriction is independent of the typed route's state.
+    pub fn unresolved_route_state(&self, route: RouteId<&str>) -> Option<&RouteRuntimeState> {
+        let key = unresolved_route_key(route, !self.unresolved_routes.is_empty())?;
+        self.unresolved_routes.get(&key).map(|row| &row.state)
+    }
+
+    /// Fresh state belongs to this typed route, not to the spelling it shares.
     pub fn route_state_mut(&mut self, route: RouteId<&str>) -> Option<&mut RouteRuntimeState> {
-        route_state_mut(&mut self.by_route, &mut self.unresolved_routes, route)
+        self.by_route.get_mut(&route as &dyn RouteLookup)
     }
 
+    /// Add fresh state without copying or changing the restriction for the shared spelling.
     pub fn route_state_or_default(&mut self, route: RouteId<&str>) -> &mut RouteRuntimeState {
         let lookup = &route as &dyn RouteLookup;
         if self.by_route.contains_key(lookup) {
             return self.by_route.get_mut(lookup).unwrap();
-        }
-        if let Some(key) = unresolved_route_key(route, !self.unresolved_routes.is_empty()) {
-            if let Some(row) = self.unresolved_routes.get_mut(&key) {
-                return &mut row.state;
-            }
         }
         self.by_route.entry(route.to_owned_id()).or_default()
     }

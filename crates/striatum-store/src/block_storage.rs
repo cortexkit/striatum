@@ -241,7 +241,7 @@ pub(crate) const NEXT_SOURCE_ORDER: &str = "/* writer bookkeeping: next source o
 /// Use the `model_route_state` rowid as `source_order` so recording a route
 /// refusal does not change the order in which routes are scanned.
 pub(crate) const ROUTE_SOURCE_ORDER: &str =
-    "SELECT rowid FROM model_route_state WHERE route_key=json_extract(?1,'$[0]')";
+    "SELECT rowid FROM model_route_state WHERE identity_key=?1";
 
 pub(crate) const OBSERVATION_RETIREMENT_GUARD_MARKER: &str =
     "/* writer guard: observation-effect retirement */";
@@ -305,9 +305,20 @@ pub(crate) fn write_source(conn: &Connection, row: &StoredBlock) -> rusqlite::Re
     let scope = &block.scope;
     let source_order = if row.source_order == 0 {
         if block.kind == "route" {
-            conn.query_row(ROUTE_SOURCE_ORDER, [&block.origin_key], |row| {
+            let order = conn.query_row(ROUTE_SOURCE_ORDER, [&block.origin_key], |row| {
                 row.get::<_, i64>(0)
-            })?
+            });
+            #[cfg(test)]
+            let order = match order {
+                Err(error) if error.to_string().contains("no such column: identity_key") => conn
+                    .query_row(
+                    "SELECT rowid FROM model_route_state WHERE route_key=json_extract(?1,'$[0]')",
+                    [&block.origin_key],
+                    |row| row.get::<_, i64>(0),
+                ),
+                other => other,
+            };
+            order?
         } else {
             conn.query_row(NEXT_SOURCE_ORDER, [&block.kind], |row| row.get::<_, i64>(0))?
         }
@@ -745,7 +756,12 @@ pub(crate) fn wall_source(
     conn: &Connection,
     wall: WallSource<'_>,
 ) -> rusqlite::Result<Option<StoredBlock>> {
-    wall_source_with_retry(conn, wall, false, false)
+    if wall.kind == "route" {
+        let key = test_route_source_key(conn, wall.key, wall.provider, wall.model);
+        wall_source_with_retry(conn, WallSource { key: &key, ..wall }, false, false)
+    } else {
+        wall_source_with_retry(conn, wall, false, false)
+    }
 }
 
 pub(crate) fn wall_source_with_retry(
@@ -770,7 +786,11 @@ pub(crate) fn wall_source_with_retry(
     )?;
     let mut row = StoredBlock::from_origin(crate::fence_rechecks::ViewOrigin {
         kind: wall.kind.into(),
-        origin_key: serde_json::json!([wall.key]).to_string(),
+        origin_key: if wall.kind == "route" {
+            wall.key.into()
+        } else {
+            serde_json::json!([wall.key]).to_string()
+        },
         provider: wall.provider.into(),
         model: wall.model.map(str::to_owned),
         evidence,
@@ -820,7 +840,7 @@ pub(crate) fn credential_source(
 pub(crate) struct FailureSource<'a> {
     pub key: &'a str,
     pub provider: &'a str,
-    pub model: &'a str,
+    pub model: Option<&'a str>,
     pub deadline: Option<f64>,
     pub reason: Option<&'a str>,
     pub observed_at: i64,
@@ -829,7 +849,7 @@ pub(crate) struct FailureSource<'a> {
     pub unscoped: bool,
 }
 
-pub(crate) fn failure_source(
+pub(crate) fn failure_source_for_key(
     conn: &Connection,
     source: FailureSource<'_>,
 ) -> rusqlite::Result<Option<StoredBlock>> {
@@ -839,9 +859,9 @@ pub(crate) fn failure_source(
     let evidence:String=conn.query_row("SELECT json_array(CASE WHEN ?1=CAST(?1 AS INTEGER) THEN CAST(?1 AS INTEGER) ELSE ?1 END,?2,?3)",rusqlite::params![deadline,source.reason,source.observed_at],|row|row.get(0))?;
     let mut row = StoredBlock::from_origin(crate::fence_rechecks::ViewOrigin {
         kind: "failure".into(),
-        origin_key: serde_json::json!([source.key]).to_string(),
+        origin_key: source.key.into(),
         provider: source.provider.into(),
-        model: Some(source.model.into()),
+        model: source.model.map(str::to_owned),
         evidence,
         evidence_at: source.observed_at,
         quota: Some(false),
@@ -854,4 +874,44 @@ pub(crate) fn failure_source(
     row.wall_class = source.class.map(str::to_owned);
     row.wall_unscoped = source.unscoped;
     Ok(Some(row))
+}
+
+#[cfg(test)]
+pub(crate) fn failure_source(
+    conn: &Connection,
+    source: FailureSource<'_>,
+) -> rusqlite::Result<Option<StoredBlock>> {
+    let key = test_route_source_key(conn, source.key, source.provider, source.model);
+    failure_source_for_key(
+        conn,
+        FailureSource {
+            key: &key,
+            ..source
+        },
+    )
+}
+
+#[cfg(test)]
+fn test_route_source_key(
+    conn: &Connection,
+    route: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> String {
+    use crate::route_identity::RouteIdentity;
+    if conn
+        .prepare("SELECT identity_key FROM model_route_state")
+        .is_err()
+    {
+        return RouteIdentity::Spelling(route).key();
+    }
+    model
+        .and_then(|model| {
+            RouteIdentity::with_capacity(
+                route,
+                striatum_core::CapacityId::from_parts(provider, model),
+            )
+        })
+        .unwrap_or(RouteIdentity::Spelling(route))
+        .key()
 }

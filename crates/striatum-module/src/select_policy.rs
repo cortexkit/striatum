@@ -1162,10 +1162,11 @@ mod candidate_tests {
     }
 
     #[test]
-    fn snapshot_candidate_preparation_edits_unresolved_state_without_shadowing_it() {
+    fn snapshot_candidate_preparation_keeps_eligibility_route_local() {
         use striatum_core::model_router::{
-            resolve_legacy_route_states, LegacyRouteState, RouteRuntimeState,
+            admit_routes, resolve_legacy_route_states, LegacyRouteState, RouteRuntimeState,
         };
+        use striatum_core::provider_model_spec::ExclusionPolicy;
         let mut effort = crate::tests::fact("p", "team");
         effort.variant = Some("small".into());
         let model = crate::tests::fact("p", "team/small");
@@ -1214,42 +1215,63 @@ mod candidate_tests {
             &BTreeMap::new(),
             None,
         );
-        assert!(snapshot.by_route.is_empty());
+        assert_eq!(snapshot.by_route.len(), 1);
         let state = snapshot.route_state(model.route_id()).unwrap();
         assert_eq!(
+            *state,
+            RouteRuntimeState {
+                statically_routable: Some(false),
+                ..Default::default()
+            }
+        );
+        assert_eq!(snapshot.unresolved_routes, original.unresolved_routes);
+        let historical = snapshot.unresolved_route_state(model.route_id()).unwrap();
+        assert_eq!(snapshot.route_state(effort.route_id()), Some(historical));
+        assert_eq!(
             (
-                state.statically_routable,
-                state.cooldown_until,
-                state.quota_exhausted_until,
-                state.failure_backoff_until
+                historical.statically_routable,
+                historical.cooldown_until,
+                historical.quota_exhausted_until,
+                historical.failure_backoff_until
             ),
-            (Some(false), Some(5_000.0), Some(6_000.0), Some(7_000.0))
+            (None, Some(5_000.0), Some(6_000.0), Some(7_000.0))
         );
-        assert_eq!(snapshot.route_state(effort.route_id()), Some(state));
-        assert_eq!(
-            original
-                .route_state(model.route_id())
-                .unwrap()
-                .statically_routable,
-            None
-        );
+
+        // Clear the credential refusal to see each historical deadline in scoring.
         snapshot
-            .by_route
-            .insert(model.route_id().to_owned_id(), RouteRuntimeState::default());
-        assert_eq!(
-            snapshot
-                .route_state(model.route_id())
-                .unwrap()
-                .cooldown_until,
-            None
-        );
-        assert_eq!(
-            snapshot
-                .route_state(effort.route_id())
-                .unwrap()
-                .cooldown_until,
-            Some(5_000.0)
-        );
+            .capacity_state_mut(*model.route_id().capacity())
+            .unwrap()
+            .credential_refusal = None;
+        let unrelated = crate::tests::fact("p", "unrelated");
+        let facts = [model, effort, unrelated];
+        let available = facts.iter().map(ModelFact::route_id).collect();
+        for (now, reason) in [
+            (1_000.0, "cooldown_active"),
+            (5_000.0, "quota_exhausted"),
+            (6_000.0, "backoff_active"),
+        ] {
+            snapshot.now = now;
+            let admission = admit_routes(
+                &facts,
+                Some(&snapshot),
+                ExclusionPolicy::none(),
+                None,
+                &available,
+                &striatum_core::ModelRequirements { iq: 0.0, eq: 0.0 },
+                &Default::default(),
+            );
+            assert_eq!(admission.admitted.len(), 1);
+            assert_eq!(
+                admission.admitted[0].route.id().as_view(),
+                facts[2].route_id()
+            );
+            assert_eq!(admission.rejected.len(), 2);
+            for fact in &facts[..2] {
+                assert!(admission.rejected.iter().any(|row| {
+                    row.route_id.as_view() == fact.route_id() && row.reason == reason
+                }));
+            }
+        }
     }
 
     #[test]
