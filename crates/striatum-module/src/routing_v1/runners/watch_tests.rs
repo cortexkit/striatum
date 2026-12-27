@@ -38,6 +38,7 @@ struct DaemonState {
     classifier: AtomicBool,
     classifier_describes: AtomicUsize,
     catalog_fails: AtomicBool,
+    catalog_complete: Mutex<Option<bool>>,
     lists: AtomicUsize,
     watches: AtomicUsize,
     describes: AtomicUsize,
@@ -52,6 +53,71 @@ struct Rig {
     commands: broadcast::Sender<Command>,
     daemon: tokio::task::JoinHandle<()>,
     poller: tokio::task::JoinHandle<()>,
+}
+
+#[tokio::test]
+async fn spend_catalog_refresh_reads_rows_and_completeness_together() {
+    let mut rig = Rig::new("spend-catalog-snapshot").await;
+    rig.poller.abort();
+    assert!((&mut rig.poller).await.unwrap_err().is_cancelled());
+    let credentials = rig.harness.credentials();
+    let budget = crate::routing_v1::budget::Budget::default();
+    credentials.lock().unwrap().spending_tracker = budget.clone();
+    let config = rig.harness.config_path_for_test();
+    let connection = config.parent().unwrap().join("connection.json");
+    let consumer = Arc::new(
+        subc_client_rs::SubcConsumer::connect(&connection, Default::default())
+            .await
+            .unwrap(),
+    );
+    let mut discovery = super::Discovery {
+        consumer: &consumer,
+        connection_file: &connection,
+        credentials: &credentials,
+        config_path: &config,
+        quota_cache: &Default::default(),
+        attestations: &mut Default::default(),
+        cache: &mut Default::default(),
+        classifiers: &mut Default::default(),
+        targets: Default::default(),
+        retries: Default::default(),
+    };
+    let stopped = json!({"module_id":STOPPED_CATALOG_OWNER,"state":"stopped","roles":[],"control_ops":[],
+        "capabilities":{"provides":["budget/v1","budget-limits-known/v1"]}});
+    let mut disabled = stopped.clone();
+    disabled["configured_enabled"] = json!(false);
+    let restarting =
+        json!({"module_id":STOPPED_CATALOG_OWNER,"state":"restarting","roles":[],"control_ops":[]});
+    let legacy_owner = json!({"module_id":STOPPED_CATALOG_OWNER,"state":"running","roles":[],"control_ops":[],
+        "capabilities":{"provides":["budget/v1"]}});
+    rig.state.catalog_fails.store(true, Ordering::SeqCst);
+    assert!(!discovery.read_catalog().await);
+    assert!(!budget.may_go_on_without_verdict());
+    rig.state.catalog_fails.store(false, Ordering::SeqCst);
+    for (rows, complete, may_go_on) in [
+        (json!([]), Some(false), false),
+        (json!([stopped]), Some(false), false),
+        (json!([restarting]), Some(true), false),
+        (json!([disabled]), Some(true), true),
+        (json!([]), Some(false), true),
+        (json!([legacy_owner]), None, true),
+        (json!([]), Some(true), true),
+    ] {
+        *rig.state.modules_override.lock().unwrap() = Some(rows);
+        *rig.state.catalog_complete.lock().unwrap() = complete;
+        let before = rig.state.lists.load(Ordering::SeqCst);
+        assert!(discovery.read_catalog().await);
+        assert_eq!(rig.state.lists.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            budget.may_go_on_without_verdict(),
+            may_go_on,
+            "{complete:?}"
+        );
+    }
+    rig.state.catalog_fails.store(true, Ordering::SeqCst);
+    assert!(!discovery.read_catalog().await);
+    budget.clear_consumer();
+    assert!(budget.may_go_on_without_verdict());
 }
 
 impl Drop for Rig {
@@ -154,9 +220,12 @@ async fn serve(
                             reply(&mut stream, &request, FrameType::Error,
                                 json!({"code":"unavailable","message":"catalog read failed"})).await;
                         } else {
-                            reply(&mut stream, &request, FrameType::Response,
-                                json!({"op":"catalog.list","generation":state.generation.load(Ordering::SeqCst),
-                                    "modules":modules,"subc_ops":[]})).await;
+                            let mut body = json!({"op":"catalog.list","generation":state.generation.load(Ordering::SeqCst),
+                                "modules":modules,"subc_ops":[]});
+                            if let Some(complete) = *state.catalog_complete.lock().unwrap() {
+                                body["catalog_complete"] = json!(complete);
+                            }
+                            reply(&mut stream, &request, FrameType::Response, body).await;
                         }
                         state.lists.fetch_add(1, Ordering::SeqCst);
                     }

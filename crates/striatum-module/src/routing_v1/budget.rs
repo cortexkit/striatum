@@ -6,6 +6,7 @@ mod disputes;
 mod estimate;
 #[cfg(test)]
 mod key_tests;
+mod model_spend;
 mod moves;
 mod pending_cards;
 mod transport;
@@ -985,18 +986,48 @@ impl Pass {
 }
 
 impl Budget {
+    pub(crate) fn restore(
+        store: &Arc<striatum_store::SqliteRouteStateStore>,
+    ) -> Result<Self, striatum_core::RouteStateStoreError> {
+        let spend =
+            model_spend::ModelSpend::restored(store.model_spend_state()?, Arc::clone(store));
+        Ok(Self(
+            Default::default(),
+            transport::Transport::with_model_spend(spend),
+        ))
+    }
+
     pub(crate) fn for_connection(credentials: &crate::SharedBrocaCredentials) -> Option<Self> {
         let credentials = credentials.lock().ok()?;
         credentials.connection_file_path.as_ref()?;
         Some(credentials.spending_tracker.clone())
     }
 
+    pub(super) fn observe_catalog(
+        &self,
+        modules: &Value,
+        complete: Option<bool>,
+        consumer: &Arc<subc_client_rs::SubcConsumer>,
+    ) {
+        self.1.replace_catalog(modules, complete, consumer);
+    }
+
+    pub(super) fn catalog_unavailable(&self) {
+        self.1.model_spend().retry_save();
+    }
+
+    #[cfg(test)]
     pub(crate) fn replace_catalog(
         &self,
         modules: &Value,
         consumer: &Arc<subc_client_rs::SubcConsumer>,
     ) {
-        self.1.replace_catalog(modules, consumer);
+        self.observe_catalog(modules, None, consumer);
+    }
+
+    #[cfg(test)]
+    pub(super) fn may_go_on_without_verdict(&self) -> bool {
+        self.1.model_spend().may_go_on()
     }
 
     pub(super) fn clear_consumer(&self) {
@@ -1692,7 +1723,7 @@ impl Budget {
                 Some(prior) => (prior.request.clone(), prior.unpriced),
                 None => (recovery_question(&run.1, &request), false),
             };
-            let (owner, reply) = self
+            let (owner, reply, observation) = self
                 .1
                 .verdict(
                     endpoint.clone(),
@@ -1710,7 +1741,7 @@ impl Budget {
                     .as_ref()
                     .zip(*hold_expires_at_ms)
                     .map(|(id, expires)| BudgetHold::new(id, expires))),
-                _ => Err((owner, reply)),
+                _ => Err((owner, reply, observation)),
             };
             match found {
                 Ok(hold) => {
@@ -1789,7 +1820,7 @@ impl Budget {
         }
         let quoted_estimate = estimate;
         let asked_unpriced = unpriced;
-        let (endpoint, reply) = match (allowed, recovered) {
+        let (endpoint, reply, _observation) = match (allowed, recovered) {
             (Some(mut allowed), _) => {
                 let refusal = allowed.mismatch(&proposal, &request, unpriced);
                 if let Some(refusal) = refusal {
@@ -1805,7 +1836,11 @@ impl Budget {
                     hold_id: Some(allowed.hold.hold_id),
                     hold_expires_at_ms: Some(allowed.hold.expires_at_ms),
                 };
-                (Some(allowed.endpoint), Some(VerdictReply::new(hold)))
+                (
+                    Some(allowed.endpoint),
+                    Some(VerdictReply::new(hold)),
+                    transport::Observation::default(),
+                )
             }
             (None, Some(answer)) => answer,
             (None, None) => {

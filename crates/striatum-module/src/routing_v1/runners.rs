@@ -1559,16 +1559,17 @@ impl Discovery<'_> {
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let catalog = self
                 .consumer
-                .catalog_list()
+                .catalog_snapshot(None)
                 .await
                 .map_err(|error| error.to_string())?;
             let modules =
                 serde_json::to_value(catalog.modules).map_err(|error| error.to_string())?;
-            Ok::<_, String>(modules)
+            Ok::<_, String>((modules, catalog.catalog_complete))
         })
         .await;
-        let Ok(Ok(mut modules)) = result else {
+        let Ok(Ok((mut modules, complete))) = result else {
             if let Ok(mut credentials) = self.credentials.lock() {
+                credentials.spending_tracker.catalog_unavailable();
                 self.cache
                     .missed_all(&mut credentials, crate::now_ms() as i64);
                 self.classifiers
@@ -1576,6 +1577,13 @@ impl Discovery<'_> {
             }
             return false;
         };
+        // The spend check needs installed owners, including stopped ones, and
+        // a declaration must come from this snapshot, not an earlier attestation.
+        if let Ok(credentials) = self.credentials.lock() {
+            credentials
+                .spending_tracker
+                .observe_catalog(&modules, complete, self.consumer);
+        }
         self.attestations.apply(&mut modules);
         observe_quota_module(&modules, self.quota_cache);
         super::consumers::replace_catalog(&modules);
@@ -1585,9 +1593,6 @@ impl Discovery<'_> {
             .lock()
             .map(|mut credentials| {
                 let now = crate::now_ms() as i64;
-                credentials
-                    .spending_tracker
-                    .replace_catalog(&modules, self.consumer);
                 let tiers = self
                     .cache
                     .catalog(&modules, &policies, &mut credentials, now);

@@ -101,6 +101,122 @@ async fn same_owner_gaining_limits_known_warms_and_uses_a_new_binding() {
 }
 
 #[tokio::test]
+async fn reply_learns_only_from_the_declaration_on_its_own_send() {
+    let (subject, runner) = setup(true, true).await;
+    let trace = BindingTrace::default();
+    let capable = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
+    let (release, outstanding) = tokio::sync::oneshot::channel();
+    let none = json!({"decision":"allow","limits":"none"});
+    let owner = Provider::script_with_binding_trace(
+        &subject.harness(),
+        capable.clone(),
+        vec![Reply::Wait(outstanding), Reply::Now(none.clone())],
+        Some(trace.clone()),
+    )
+    .await;
+    let credentials = subject.harness().credentials();
+    let budget = credentials.lock().unwrap().spending_tracker.clone();
+    wait_for_warm_ups(&owner, 1).await;
+    budget.replace_catalog(&running_owner(), &owner.consumer);
+    wait_for_warm_ups(&owner, 2).await;
+
+    let params = request("fixture-limits-in-flight");
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        // Without catalog_complete, the missing capability doesn't end the
+        // installation. A generation change must not mask a stale declaration.
+        budget.replace_catalog(&capable, &owner.consumer);
+        release.send(none).unwrap();
+    });
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(
+        !budget.may_go_on_without_verdict(),
+        "a reply on the old binding cannot teach none"
+    );
+    wait_for_warm_ups(&owner, 3).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-limits-current"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(budget.may_go_on_without_verdict());
+    let trace = trace.lock().unwrap();
+    let checks: Vec<_> = trace
+        .iter()
+        .filter(|(method, _, _)| method == "budget.verdict")
+        .collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].2, json!(["open-spend-limit/v1"]));
+    assert_eq!(
+        checks[1].2,
+        json!(["limits-known/v1", "open-spend-limit/v1"])
+    );
+}
+
+#[tokio::test]
+async fn approval_readability_and_limits_decoding_are_independent() {
+    let (subject, runner) = setup(true, true).await;
+    let capable = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
+    let none = json!({"decision":"allow","limits":"none"});
+    let mut invalid_approval = none.clone();
+    invalid_approval["approval"] = json!({"elicitation_id":"fixture-card"});
+    let mut malformed_word = allow();
+    malformed_word["limits"] = json!({"not":"a limits word"});
+    let refusal = json!({"decision":"refuse", "limit":limit(), "limits":[]});
+    let _owner = Provider::script_with_binding_trace(
+        &subject.harness(),
+        capable,
+        vec![
+            Reply::Now(invalid_approval),
+            Reply::Now(none.clone()),
+            Reply::Now(malformed_word),
+            Reply::Now(none),
+            Reply::Now(refusal),
+        ],
+        Some(BindingTrace::default()),
+    )
+    .await;
+    let budget = subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .clone();
+
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-invalid-approval"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(answer["result"].get("budget_hold").is_none());
+    assert!(!budget.may_go_on_without_verdict());
+
+    runner
+        .call("route.account_for", &request("fixture-known-none"))
+        .await;
+    assert!(budget.may_go_on_without_verdict());
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-malformed-word"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+    assert!(!budget.may_go_on_without_verdict());
+
+    runner
+        .call("route.account_for", &request("fixture-reset-to-none"))
+        .await;
+    assert!(budget.may_go_on_without_verdict());
+    let (ty, answer) = runner
+        .call(
+            "route.account_for",
+            &request("fixture-malformed-word-refusal"),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached");
+    assert!(!budget.may_go_on_without_verdict());
+}
+
+#[tokio::test]
 async fn timed_out_verdict_warns_with_reason_and_warms_again() {
     let (subject, runner) = setup(true, true).await;
     let owner = Provider::register(
