@@ -76,6 +76,63 @@ fn operator_exclusion_reads_the_billing_of_its_own_fact() {
 }
 
 #[test]
+fn operator_prefix_setting_uses_the_last_actual_denial_in_fact_order() {
+    use crate::config_policy::EntityPolicy;
+
+    let operator = LiveConfig::default()
+        .with_rules_at(
+            "p/team",
+            EntityPolicy {
+                pin_only_for: Some(vec![CONSUMER.into()]),
+                ..Default::default()
+            },
+        )
+        .with_rules_at(
+            SHARED_NAME,
+            EntityPolicy {
+                pin_only_for: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+    let shorter = in_memory_fact("p", "team", None);
+    let [longer, allowed] = siblings();
+    let child = in_memory_fact("p", "team/small/deep", None);
+    let same_name = in_memory_fact("p", "team/small", Some("deep"));
+    assert_eq!(child.route_id().legacy_route_key(), "p/team/small/deep");
+    assert_eq!(same_name.route_id().legacy_route_key(), "p/team/small/deep");
+    assert_ne!(child.route_id(), same_name.route_id());
+
+    let free = [longer.route_id(), same_name.route_id()]
+        .map(|route| route.to_owned_id())
+        .into();
+    for (first, second, setting) in [
+        (&shorter, &longer, "built_in"),
+        (&longer, &shorter, "/models/p~1team/pin_only_for"),
+    ] {
+        // The permitted sibling follows its denied sibling under the longer
+        // prefix. The free route that spells exactly like the child is not
+        // an ancestor, even though it comes last and would be denied.
+        let facts = [first, second, &allowed, &child, &same_name].map(ModelFact::clone);
+        let mut evidence = SweepEvidence::default();
+        evidence.scoring.excluded = vec![rejected(&child, REASON_EXCLUDED_BY_OPERATOR)];
+        evidence.annotate(
+            &operator,
+            CONSUMER,
+            &facts,
+            &HashSet::new(),
+            &free,
+            &RouteSet::default(),
+        );
+        assert_eq!(
+            evidence.exclusion_rows(&operator, CONSUMER, false),
+            [
+                json!({"route": "p/team/small/deep", "reason": REASON_EXCLUDED_BY_OPERATOR, "setting": setting})
+            ]
+        );
+    }
+}
+
+#[test]
 fn after_plans_setting_does_not_label_the_same_named_siblings_backoff() {
     let facts = siblings();
     let operator = LiveConfig::default();

@@ -134,41 +134,42 @@ impl SweepEvidence {
             let (cost, covered) = *by_route.get(&route)?;
             operator.exclusion_setting(consumer, &route.legacy_route_key(), cost, covered)
         };
+        let mut operator_prefixes = None;
         for rejected in &self.scoring.excluded {
             if rejected.reason != REASON_EXCLUDED_BY_OPERATOR || rejected.is_named_only() {
                 continue;
             }
             let route = &rejected.route_id;
             let resolved = source(route.as_view()).or_else(|| {
-                // The scorer also covers descendants of a denied fact by its
-                // proper slash prefix. Keep the last denial in fact order;
-                // an equal spelling from another fact is not a prefix match.
+                // The scorer covers descendants of denied facts by their
+                // proper slash prefixes. Keep every identity under the same
+                // text so an allowed sibling cannot hide an actual denial.
+                let prefixes = operator_prefixes.get_or_insert_with(|| {
+                    let mut prefixes: HashMap<_, Vec<_>> = HashMap::new();
+                    for (index, fact) in facts.iter().enumerate() {
+                        let route = fact.route_id();
+                        prefixes
+                            .entry(route.legacy_route_key())
+                            .or_default()
+                            .push((index, route));
+                    }
+                    prefixes
+                });
                 let key = route.legacy_route_key();
-                facts
-                    .iter()
-                    .rev()
-                    .map(ModelFact::route_id)
-                    .filter(|ancestor| is_proper_operator_prefix(*ancestor, &key))
-                    .find_map(source)
+                key.match_indices('/')
+                    .filter_map(|(end, _)| prefixes.get(&key[..end]))
+                    .filter_map(|bucket| {
+                        bucket.iter().rev().find_map(|&(index, ancestor)| {
+                            source(ancestor).map(|setting| (index, setting))
+                        })
+                    })
+                    .max_by_key(|(index, _)| *index)
+                    .map(|(_, setting)| setting)
             });
             self.settings
                 .insert(route.clone(), resolved.unwrap_or_else(|| "unknown".into()));
         }
     }
-}
-
-fn is_proper_operator_prefix(route: RouteId<&str>, key: &str) -> bool {
-    let capacity = route.capacity();
-    key.strip_prefix(capacity.provider())
-        .and_then(|tail| tail.strip_prefix('/'))
-        .and_then(|model| model.strip_prefix(capacity.model()))
-        .and_then(|tail| tail.strip_prefix('/'))
-        .is_some_and(|tail| {
-            route.variant().is_none_or(|variant| {
-                tail.strip_prefix(variant)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-        })
 }
 
 pub(super) fn pick_billing(
