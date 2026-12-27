@@ -15,6 +15,8 @@ use super::dispatch_tests::configured;
 
 #[path = "replay_tests/builtin_grades_delta_tests.rs"]
 mod builtin_grades_delta;
+#[path = "replay_tests/delayed_route_identity_tests.rs"]
+mod delayed_route_identity;
 #[path = "replay_tests/effort_delta_tests.rs"]
 mod effort_delta;
 #[path = "replay_tests/fusiform_media_wave_tests.rs"]
