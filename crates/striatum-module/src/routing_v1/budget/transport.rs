@@ -6,7 +6,8 @@ use cortexkit_role_budget::{
     decode_verdict_reply_with_approval, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
     UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply, VerdictRequest, WithdrawReply,
     WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY,
-    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT,
+    LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER, MALFORMED, OPEN_SPEND_LIMIT_CONSUMER,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -53,6 +54,7 @@ struct Owner {
     run_estimate: bool,
     /// It compares a repeated placement with the earlier one when asked to.
     strict_placement: bool,
+    limits_known: bool,
 }
 
 impl State {
@@ -154,6 +156,7 @@ impl Endpoint {
 
     async fn call(
         &self,
+        transport: &Transport,
         method: &str,
         params: impl serde::Serialize,
         deadline: Duration,
@@ -161,6 +164,17 @@ impl Endpoint {
         let body = json!({"method":method,"params":params})
             .to_string()
             .into_bytes();
+        let mut options = CallOptions {
+            timeout: deadline,
+            ..Default::default()
+        }
+        .with_consumer_capability(OPEN_SPEND_LIMIT_CONSUMER)
+        .expect("the spending contract declares a valid capability");
+        if transport.limits_known(self) {
+            options = options
+                .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
+                .expect("the spending contract declares a valid capability");
+        }
         self.consumer
             .call(
                 RouteTarget::ManagementSurface {
@@ -168,12 +182,7 @@ impl Endpoint {
                 },
                 BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
                 body,
-                CallOptions {
-                    timeout: deadline,
-                    ..Default::default()
-                }
-                .with_consumer_capability(cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER)
-                .expect("the spending contract declares a valid capability"),
+                options,
             )
             .await
     }
@@ -192,6 +201,7 @@ impl Endpoint {
     /// changed to say what was sent last.
     async fn verdict(
         &self,
+        transport: &Transport,
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
@@ -204,35 +214,36 @@ impl Endpoint {
             // The card of an extension or a strict placement answers the exact
             // body that opened it, including whether the estimate was omitted.
             return self
-                .ask(request, *unpriced, deadline)
+                .ask(transport, request, *unpriced, deadline)
                 .await
                 .map_err(|refused| refused.reason);
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
-        let mut answer = self.ask(request, *unpriced, deadline).await;
+        let mut answer = self.ask(transport, request, *unpriced, deadline).await;
         // A request id that was first asked without an estimate has to stay
         // so. Routing can't always know that it was: a run may be renewed after
         // a restart, when its model has a price again. The refusal says so.
         if accepted && answer.as_ref().is_err_and(|refused| refused.estimate) {
             *unpriced = !*unpriced;
-            answer = self.ask(request, *unpriced, deadline).await;
+            answer = self.ask(transport, request, *unpriced, deadline).await;
         }
         answer.map_err(|refused| refused.reason)
     }
 
     async fn ask(
         &self,
+        transport: &Transport,
         request: &VerdictRequest,
         unpriced: bool,
         deadline: Instant,
     ) -> Result<VerdictReply, Refused> {
         let left = deadline.saturating_duration_since(Instant::now());
         let reply = if unpriced {
-            self.call("budget.verdict", without_estimate(request), left)
+            self.call(transport, "budget.verdict", without_estimate(request), left)
                 .await
         } else {
-            self.call("budget.verdict", request, left).await
+            self.call(transport, "budget.verdict", request, left).await
         };
         let reply = reply.map_err(|error| match error {
             CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
@@ -285,6 +296,7 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
             unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
             run_estimate: provides(BUDGET_RUN_ESTIMATE_CAPABILITY),
             strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
+            limits_known: provides(LIMITS_KNOWN_CAPABILITY),
         })
     })
 }
@@ -294,11 +306,27 @@ impl Transport {
         self.0.lock().unwrap().endpoint()
     }
 
+    fn limits_known(&self, endpoint: &Endpoint) -> bool {
+        // A catalog refresh can land between a hold lookup and an extension.
+        // Renegotiate the binding for the next call without changing its terms
+        // or borrowing a capability from a different owner or connection.
+        let state = self.0.lock().unwrap();
+        if state.still_routes_to(endpoint) {
+            state.owner.as_ref().is_some_and(|owner| owner.limits_known)
+        } else {
+            endpoint.owner.limits_known
+        }
+    }
+
     pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
         let owner = catalog_owner(modules);
         let mut state = self.0.lock().unwrap();
-        let module = |owner: &Option<Owner>| owner.as_ref().map(|owner| owner.module.clone());
-        let changed = module(&state.owner) != module(&owner)
+        let binding = |owner: &Option<Owner>| {
+            owner
+                .as_ref()
+                .map(|owner| (owner.module.clone(), owner.limits_known))
+        };
+        let changed = binding(&state.owner) != binding(&owner)
             || state
                 .consumer
                 .as_ref()
@@ -344,7 +372,7 @@ impl Transport {
                 // Open the same cached route as the verdict without asking for a hold.
                 let _ = timeout(
                     WARM_DEADLINE,
-                    endpoint.call("spend.limits.status", json!({}), WARM_DEADLINE),
+                    endpoint.call(&transport, "spend.limits.status", json!({}), WARM_DEADLINE),
                 )
                 .await;
             }
@@ -376,7 +404,7 @@ impl Transport {
             Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
             Ok(endpoint) => timeout_at(
                 deadline,
-                endpoint.verdict(request, unpriced, deadline, unchanged),
+                endpoint.verdict(self, request, unpriced, deadline, unchanged),
             )
             .await
             .unwrap_or_else(|_| Err("timed_out".into())),
@@ -436,7 +464,12 @@ impl Transport {
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
         let Ok(Ok(reply)) = timeout(
             DEADLINE,
-            endpoint.call("budget.release", ReleaseRequest::new(hold_id), DEADLINE),
+            endpoint.call(
+                self,
+                "budget.release",
+                ReleaseRequest::new(hold_id),
+                DEADLINE,
+            ),
         )
         .await
         else {
@@ -472,7 +505,7 @@ impl Transport {
             };
             match timeout(
                 DEADLINE,
-                endpoint.call("budget.withdraw", &request, DEADLINE),
+                endpoint.call(self, "budget.withdraw", &request, DEADLINE),
             )
             .await
             {

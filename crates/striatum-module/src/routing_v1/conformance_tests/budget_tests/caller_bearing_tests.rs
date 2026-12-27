@@ -69,6 +69,64 @@ async fn a_runner_declares_final_refusal_support_on_each_binding_separately() {
 }
 
 #[tokio::test]
+async fn spend_check_wait_is_local_to_the_bound_channel_and_epoch() {
+    use crate::routing_v1::Caller;
+
+    let (subject, _) = setup(true, false).await;
+    let harness = subject.harness();
+    let route_capabilities = ["spend-check-wait/v1", "causes/v1", FINAL_ON_RESUME];
+    let mut routes = Vec::new();
+    for mask in 0..8 {
+        let declared: Vec<_> = route_capabilities
+            .into_iter()
+            .enumerate()
+            .filter_map(|(bit, cap)| (mask & (1 << bit) != 0).then_some(cap))
+            .collect();
+        let route = bind_reader(&harness, fixture::RUNNER_ONE, &declared).await;
+        routes.push(route);
+    }
+    // All eight bindings of the same module are still live when read.
+    for (mask, route) in routes.iter().enumerate() {
+        let caller = Caller::for_route(harness.routes(), route.channel, route.epoch).unwrap();
+        assert_eq!(caller.attested_module(), Some(fixture::RUNNER_ONE));
+        assert_eq!(caller.spend_check_wait, mask & 1 != 0, "binding {mask}");
+        assert_eq!(caller.reads_causes, mask & 2 != 0, "binding {mask}");
+        assert_eq!(
+            caller.account_final_on_resume,
+            mask & 4 != 0,
+            "binding {mask}"
+        );
+    }
+
+    let bound = &routes[1];
+    let original = Caller::for_route(harness.routes(), bound.channel, bound.epoch).unwrap();
+    let epoch = bound.epoch + 1;
+    harness
+        .bind_frame(
+            json!({
+                "op":"route.bind", "route_channel":bound.channel, "epoch":epoch,
+                "target":{"kind":"management_surface","module_id":DEFAULT_MODULE_ID},
+                "identity":{"harness":"fixture-runner","session":"fixture-rebind"},
+                "principal":reserved(fixture::RUNNER_ONE),
+                "consumer_capabilities":["spend-check-wait/v10"],
+            }),
+            bound.channel,
+            epoch,
+        )
+        .await;
+    assert!(original.spend_check_wait);
+    assert!(!original.binding_is_current());
+    assert!(Caller::for_route(harness.routes(), bound.channel, bound.epoch).is_none());
+    assert!(
+        !Caller::for_route(harness.routes(), bound.channel, epoch)
+            .unwrap()
+            .spend_check_wait
+    );
+    assert!(!Caller::for_event(fixture::RUNNER_ONE).spend_check_wait);
+    assert!(!Caller::unverified(&format!("reserved:{}", fixture::RUNNER_ONE)).spend_check_wait);
+}
+
+#[tokio::test]
 async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent() {
     let (subject, _) = setup(true, true).await;
     let runner = bind_head(&subject.harness()).await;

@@ -50,6 +50,57 @@ async fn new_owner_gets_one_status_call_before_any_verdict() {
 }
 
 #[tokio::test]
+async fn same_owner_gaining_limits_known_warms_and_uses_a_new_binding() {
+    let (subject, runner) = setup(true, true).await;
+    let trace = BindingTrace::default();
+    let allow = || Reply::Now(json!({"decision":"allow"}));
+    let owner = Provider::script_with_binding_trace(
+        &subject.harness(),
+        running_owner(),
+        vec![allow(), allow()],
+        Some(trace.clone()),
+    )
+    .await;
+    wait_for_warm_ups(&owner, 1).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-before-limits-known"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+
+    let upgraded = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
+    subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&upgraded, &owner.consumer);
+    wait_for_warm_ups(&owner, 2).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-after-limits-known"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+
+    let trace = trace.lock().unwrap();
+    let [warm_old, check_old, warm_new, check_new] = trace.as_slice() else {
+        panic!("expected one warm-up and verdict on each binding: {trace:?}");
+    };
+    assert_eq!(warm_old.0, "spend.limits.status");
+    assert_eq!(warm_new.0, "spend.limits.status");
+    assert_eq!(check_old.0, "budget.verdict");
+    assert_eq!(check_new.0, "budget.verdict");
+    assert_eq!(warm_old.1, check_old.1);
+    assert_eq!(warm_new.1, check_new.1);
+    let legacy = json!(["open-spend-limit/v1"]);
+    let capable = json!(["limits-known/v1", "open-spend-limit/v1"]);
+    assert_eq!(warm_old.2, legacy);
+    assert_eq!(check_old.2, legacy);
+    assert_eq!(warm_new.2, capable);
+    assert_eq!(check_new.2, capable);
+    assert_ne!(warm_old.1, warm_new.1);
+}
+
+#[tokio::test]
 async fn timed_out_verdict_warns_with_reason_and_warms_again() {
     let (subject, runner) = setup(true, true).await;
     let owner = Provider::register(

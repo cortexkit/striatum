@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use subc_client_rs::SubcConsumer;
 use subc_transport::{authenticate_server, write_frame};
@@ -32,6 +32,8 @@ mod withdrawal_tests;
 const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
+
+type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
 
 pub(super) struct Provider {
     pub(super) calls: Arc<Mutex<Vec<Value>>>,
@@ -87,6 +89,15 @@ impl Provider {
     }
 
     async fn script(harness: &Harness, modules: Value, answers: Vec<Reply>) -> Self {
+        Self::script_with_binding_trace(harness, modules, answers, None).await
+    }
+
+    async fn script_with_binding_trace(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Reply>,
+        binding_trace: Option<BindingTrace>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let path = harness.dir.join("budget-connection.json");
         let key = [7_u8; 32];
@@ -123,10 +134,12 @@ impl Provider {
                         let notify = notify.clone();
                         let warm_captured = warm_captured.clone();
                         let warm_notify = warm_notify.clone();
+                        let binding_trace = binding_trace.clone();
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
                             let mut route_epoch = 2;
+                            let mut bindings = BTreeMap::new();
                             while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
                                 match frame.header.ty {
                                     FrameType::Goodbye if frame.header.channel == 0 => break,
@@ -145,16 +158,35 @@ impl Provider {
                                         assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
-                                        assert_eq!(body["consumer_capabilities"], json!(["open-spend-limit/v1"]), "{body}");
+                                        if binding_trace.is_none() {
+                                            assert_eq!(body["consumer_capabilities"], json!(["open-spend-limit/v1"]), "{body}");
+                                        }
                                         route_epoch += 1;
+                                        // Distinct live bindings cannot share a channel, even with different epochs.
+                                        let channel = if binding_trace.is_some() {
+                                            let channel = u16::try_from(route_epoch).unwrap() + 4;
+                                            bindings.insert((channel, route_epoch), body["consumer_capabilities"].clone());
+                                            channel
+                                        } else {
+                                            7
+                                        };
                                         respond(&mut stream, &frame, json!({
-                                            "op":"route.open","route_channel":7,"route_epoch":route_epoch
+                                            "op":"route.open","route_channel":channel,"route_epoch":route_epoch
                                         })).await;
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
-                                        assert_eq!(frame.header.channel, 7);
-                                        assert_eq!(frame.header.epoch, route_epoch);
+                                        if let Some(trace) = &binding_trace {
+                                            let key = (frame.header.channel, frame.header.epoch);
+                                            trace.lock().unwrap().push((
+                                                body["method"].as_str().unwrap().to_owned(),
+                                                key,
+                                                bindings[&key].clone(),
+                                            ));
+                                        } else {
+                                            assert_eq!(frame.header.channel, 7);
+                                            assert_eq!(frame.header.epoch, route_epoch);
+                                        }
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
                                             respond(&mut stream, &frame, json!({"result":{}})).await;
