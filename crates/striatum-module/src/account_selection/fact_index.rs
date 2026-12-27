@@ -148,14 +148,15 @@ impl ClassContext {
     /// Whether two names stand for different models of the catalog. Names that
     /// it doesn't know can't be told apart, so they aren't taken as different.
     pub(crate) fn are_distinct_models(&self, provider: &str, left: &str, right: &str) -> bool {
-        let (left, right) = (
-            self.catalog_spelling(provider, left),
-            self.catalog_spelling(provider, right),
-        );
+        let spelled = |model| {
+            striatum_core::CapacityId::from_parts(provider, self.catalog_spelling(provider, model))
+        };
+        let (left, right) = (spelled(left), spelled(right));
         left != right
-            && [left, right]
-                .into_iter()
-                .any(|model| self.fact_for(provider, model).is_some())
+            && [left, right].into_iter().any(|capacity| {
+                self.fact_for(capacity.provider(), capacity.model())
+                    .is_some()
+            })
     }
 }
 

@@ -2172,6 +2172,148 @@ fn admission_fingerprint_ignores_advisory_inputs_but_covers_identity() {
 }
 
 #[test]
+fn admission_replay_distinguishes_case_siblings_even_after_reopen() {
+    let mut rig = fixture("admission-case-siblings");
+    let credentials = admission_identity_catalog(&rig);
+    let original = identity_admit_params("case-original", "identity-catalog", "Team-Model");
+    let sibling = identity_admit_params("case-sibling", "identity-catalog", "team-model");
+    let mut conflict = original.clone();
+    conflict["model"] = sibling["model"].clone();
+    let fingerprint_of = |params| fingerprint(&parse_account_for(params).unwrap());
+    let expected_fingerprint = fingerprint_of(&original);
+    assert_eq!(fingerprint_of(&conflict), expected_fingerprint);
+
+    let admitted = result(admit_with_identity_catalog(&rig, &credentials, &original));
+    result(admit_with_identity_catalog(&rig, &credentials, &sibling));
+    assert_eq!(identity_admission(&rig, "case-sibling").model, "team-model");
+    for reopened in [false, true] {
+        if reopened {
+            rig.reopen();
+        }
+        let row = identity_admission(&rig, "case-original");
+        assert_eq!(row.model, "Team-Model");
+        assert_eq!(row.request_fingerprint, expected_fingerprint);
+        assert_eq!(
+            admit_with_identity_catalog(&rig, &credentials, &conflict).code(),
+            Some("admission_conflict"),
+            "reopened={reopened}"
+        );
+        assert_eq!(
+            result(admit_with_identity_catalog(&rig, &credentials, &original)),
+            admitted,
+            "reopened={reopened}"
+        );
+    }
+}
+
+#[test]
+fn admission_recovers_a_unique_catalog_spelling() {
+    let rig = fixture("admission-unique-spelling");
+    let credentials = admission_identity_catalog(&rig);
+    let request = identity_admit_params("unique", "identity-catalog", "unique-model");
+    result(admit_with_identity_catalog(&rig, &credentials, &request));
+    assert_eq!(identity_admission(&rig, "unique").model, "Unique-Model");
+}
+
+#[test]
+fn admission_replays_a_serving_alias_after_reopen() {
+    let mut rig = fixture("admission-serving-alias");
+    let credentials = admission_identity_catalog(&rig);
+    let request = identity_admit_params("alias", "identity-serving", "Unique-Model");
+    let admitted = result(admit_with_identity_catalog(&rig, &credentials, &request));
+    assert_eq!(admitted["account"]["provider"], "identity-serving");
+    assert_eq!(
+        admitted["account"]["credential_id"],
+        "apikey:identity-serving"
+    );
+
+    rig.reopen();
+    let row = identity_admission(&rig, "alias");
+    assert_eq!(row.provider, "identity-serving");
+    assert_eq!(row.model, "Unique-Model");
+    assert_eq!(
+        row.request_fingerprint,
+        fingerprint(&parse_account_for(&request).unwrap())
+    );
+    assert_eq!(
+        result(admit_with_identity_catalog(&rig, &credentials, &request)),
+        admitted
+    );
+}
+
+fn admission_identity_catalog(rig: &Fixture) -> crate::SharedBrocaCredentials {
+    use striatum_core::{FactSource, RouteStateStore};
+
+    let mut fact = striatum_core::model_facts_seed()[0].clone();
+    fact.provider_id = "identity-catalog".into();
+    fact.auth_methods = Some(vec!["apikey".into()]);
+    fact.variant = None;
+    fact.mode_of = None;
+    for model in ["Team-Model", "team-model", "Unique-Model"] {
+        fact.model_id = model.into();
+        rig.store()
+            .upsert_fact(&fact, FactSource::Override)
+            .unwrap();
+    }
+    let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "identity-admission".into(),
+            credentials: ["identity-catalog", "identity-serving"]
+                .into_iter()
+                .map(|provider| ListedCredential {
+                    id: format!("apikey:{provider}"),
+                    provider_ids: vec![provider.into()],
+                    serves: vec!["identity-catalog".into()],
+                    categories: vec!["llm-provider".into()],
+                    state: "active".into(),
+                    credential_type: "apikey".into(),
+                    auth_method: Some("apikey".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        NOW as u64,
+    );
+    Arc::new(Mutex::new(credentials))
+}
+
+fn identity_admit_params(admission_id: &str, provider: &str, model: &str) -> Value {
+    let mut params = admit_params(admission_id, admission_id, "broca");
+    params["provider"] = json!(provider);
+    params["model"] = json!(model);
+    params["affinity_model"] = json!(model);
+    params
+}
+
+fn admit_with_identity_catalog(
+    rig: &Fixture,
+    credentials: &crate::SharedBrocaCredentials,
+    request: &Value,
+) -> OpReply {
+    let mut ctx = rig.ctx(true, NOW);
+    ctx.classes = Some(
+        ClassContext::load(
+            rig.store(),
+            credentials,
+            Default::default(),
+            ctx.accounts,
+            NOW,
+        )
+        .unwrap(),
+    );
+    rig.call(&ctx, ACCOUNT_FOR_OP, BROCA, request.clone())
+}
+
+fn identity_admission(rig: &Fixture, admission_id: &str) -> AccountAdmissionRow {
+    rig.store()
+        .account_read(|tx| tx.admission(BROCA, admission_id))
+        .unwrap()
+        .expect("committed admission")
+}
+
+#[test]
 fn a_served_pin_survives_a_reopen_and_renewal_compare_and_sets_on_it() {
     let mut fixture = fixture("serve");
     let ctx = fixture.ctx(true, NOW);

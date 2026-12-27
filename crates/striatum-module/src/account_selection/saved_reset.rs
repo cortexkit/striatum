@@ -171,14 +171,10 @@ pub(crate) fn route_for_selection<'a>(
     fact: &striatum_core::ModelFact,
     priced: bool,
 ) -> Route<'a> {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let route_id = fact.route_id();
     let policy = classes.config.allocator_policy_ref(&fact.provider_id);
     route(classes, fact, policy, priced, None, None, |row| {
-        classes.tier_accounts.as_ref().is_none_or(|accounts| {
-            accounts
-                .get(&key)
-                .is_some_and(|logins| logins.contains(&row.id))
-        })
+        classes.service_tier_allows(route_id.capacity(), &row.id)
     })
 }
 

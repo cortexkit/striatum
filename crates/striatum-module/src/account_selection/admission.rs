@@ -2,6 +2,7 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
+use striatum_core::make_capacity_key;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
 /// Each accepted request field is classified here:
@@ -122,10 +123,9 @@ pub(super) fn admission_probe_owner(principal: &str, admission: &str) -> String 
 /// Use the caller's explicit quota pool, or the known pool for this model route if mapped.
 pub(super) fn request_pool(named: Option<&str>, provider: &str, model: &str) -> Option<String> {
     named.map(str::to_string).or_else(|| {
-        striatum_core::quota_extract::antigravity_pool_for_capacity(&format!(
-            "{}/{}",
-            normalize(provider),
-            model
+        striatum_core::quota_extract::antigravity_pool_for_capacity(&make_capacity_key(
+            &normalize(provider),
+            model,
         ))
         .map(str::to_string)
     })
@@ -1156,7 +1156,10 @@ pub(crate) fn needs_rekey_retry(reply: &OpReply) -> bool {
 fn retired_model_refusal(provider: &str, model: &str) -> OpReply {
     OpReply::typed(
         "account_unservable",
-        format!("{provider}/{model} is deprecated upstream"),
+        format!(
+            "{} is deprecated upstream",
+            make_capacity_key(provider, model)
+        ),
         json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}),
     )
 }
@@ -1771,7 +1774,10 @@ pub(crate) fn preflight_model_for_class_with_reset(
         if ctx.classes.is_some() {
             return Err(PreflightRefusal {
                 code: "no_eligible_account".into(),
-                message: format!("{provider}/{model}: no eligible account"),
+                message: format!(
+                    "{}: no eligible account",
+                    make_capacity_key(provider, model)
+                ),
                 reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
                     classes
                         .blocked_reset(provider, model, priced_per_token)
@@ -1867,7 +1873,8 @@ pub(crate) fn preflight_model_for_class_with_reset(
         Outcome::Hold(hold) => Err(PreflightRefusal {
             code: "quota_exhausted".into(),
             message: format!(
-                "{provider}/{model}: quota_exhausted until {}",
+                "{}: quota_exhausted until {}",
+                make_capacity_key(provider, model),
                 rfc3339(hold.reset_at_ms)
             ),
             reset_at_ms: Some(hold.reset_at_ms),
@@ -1933,7 +1940,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
                 String::new()
             };
             Err(PreflightRefusal {
-                message: format!("{provider}/{model}: {code}{clearing}"),
+                message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
                 reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
                     classes

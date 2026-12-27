@@ -376,7 +376,10 @@ fn a_tasks_payment_and_tier_keep_answers_apart() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
     let fixture = &Fixture::new();
     fixture.case("tier_accounts", true, none, |context| {
-        let accounts = BTreeMap::from([(format!("{PROVIDER}/{MODEL}"), Vec::new())]);
+        let accounts = std::collections::HashMap::from([(
+            striatum_core::CapacityId::from_parts(PROVIDER.to_owned(), MODEL.to_owned()),
+            Vec::new(),
+        )]);
         context.tier_accounts = Some(accounts);
     });
     // Only sign-ins serve this model, and a task priced per token can't use one.
