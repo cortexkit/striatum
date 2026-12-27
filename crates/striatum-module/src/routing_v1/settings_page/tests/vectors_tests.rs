@@ -60,13 +60,19 @@ async fn sample(
         "{name} outgrew the sample fixture"
     );
     if method == OP && error.is_none() {
-        // Apps use the absence of this flag to explain the old rule.
-        // Check the new page first, then compare every previously published field.
-        if name == "as-saved" {
-            if let Some(path) = std::env::var_os("CAPTURE_ORDERED_PAGE") {
-                std::fs::write(path, serde_json::to_vec_pretty(&reply).unwrap()).unwrap();
+        // Without this flag, apps explain that Fixed order picks an account
+        // again on every turn. No saved preference changed between recordings.
+        let check_order = |file: &str, body: &Value| {
+            if name == "as-saved" {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-vectors/route-ordered-account-v1")
+                    .join(file);
+                let expected: Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(body, &expected, "{file}");
             }
-        }
+        };
+        check_order("ordered-after.json", &reply);
         assert_eq!(
             reply["result"]
                 .as_object_mut()
@@ -75,6 +81,7 @@ async fn sample(
             Some(json!(true)),
             "{name}"
         );
+        check_order("ordered-before.json", &reply);
     }
     cases.insert(
         name.to_owned(),
