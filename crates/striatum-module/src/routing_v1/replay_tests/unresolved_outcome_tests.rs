@@ -234,24 +234,34 @@ fn terminal_failures(store: &impl RouteStateStore, model: &str) {
 }
 
 #[test]
-fn prepare_candidates_annotates_the_unresolved_state_without_replacing_its_walls() {
+fn prepare_candidates_overlays_only_the_typed_route_and_preserves_exact_walls() {
     after_restart(
         |store| {
             terminal_failures(store, "other");
             store_legacy_wall(store, "team");
         },
         |store, mut snapshot| {
-            let mut facts = vec![in_memory_fact("p", "team/small", None)];
+            let mut facts = vec![
+                in_memory_fact("p", "team/small", None),
+                in_memory_fact("p", "team", Some("small")),
+                in_memory_fact("p", "team/small", Some("large")),
+                in_memory_fact("p", "team", Some("large")),
+                in_memory_fact("p", "unrelated", None),
+            ];
             price(store, &mut snapshot, &mut facts, Default::default());
             assert_unresolved_only(&snapshot);
             let fact = &facts[0];
-            let original = snapshot.unresolved_routes[KEY].state.clone();
-            assert_eq!(original.failure_backoff_until, Some(BACKOFF));
-            assert!(original.failure_backoff_reason.is_some());
-            assert_eq!(original.statically_routable, None);
+            let sibling = &facts[1];
+            assert_ne!(fact.route_id(), sibling.route_id());
+            assert_eq!(fact.route_id().legacy_route_key(), KEY);
+            assert_eq!(sibling.route_id().legacy_route_key(), KEY);
+            let original = snapshot.unresolved_routes[KEY].clone();
+            assert_eq!(original.state.failure_backoff_until, Some(BACKOFF));
+            assert!(original.state.failure_backoff_reason.is_some());
+            assert_eq!(original.state.statically_routable, None);
 
             prepare_candidates(
-                &facts,
+                std::slice::from_ref(fact),
                 &mut snapshot,
                 Default::default(),
                 Default::default(),
@@ -271,13 +281,6 @@ fn prepare_candidates_annotates_the_unresolved_state_without_replacing_its_walls
                 &Default::default(),
                 None,
             );
-            assert!(snapshot.by_route.is_empty());
-            let expected = RouteRuntimeState {
-                statically_routable: Some(false),
-                ..original
-            };
-            assert_eq!(snapshot.unresolved_routes[KEY].state, expected);
-
             // Remove the separate credential refusal so admission checks the
             // cooldown and backoff. After expiry it exposes the merged state.
             snapshot
@@ -287,10 +290,33 @@ fn prepare_candidates_annotates_the_unresolved_state_without_replacing_its_walls
                 .take()
                 .expect("empty vault must refuse the credential");
             assert_cooled("p/team/small", &facts, &snapshot);
+            assert_cooled("p/team:small", &facts, &snapshot);
+            for (name, other) in [
+                ("p/team/small:large", &facts[2]),
+                ("p/team:large", &facts[3]),
+                ("p/unrelated", &facts[4]),
+            ] {
+                assert_open(name, other.route_id(), &facts, &snapshot);
+                assert!(snapshot.route_state(other.route_id()).is_none());
+            }
+            let input = selection_input(std::slice::from_ref(fact), &snapshot);
+            let (reset, recovered) = earliest_admissible_recovery(
+                &input,
+                &Default::default(),
+                &[],
+                &Default::default(),
+                &Default::default(),
+                false,
+            );
+            assert_eq!(reset, Some(BACKOFF));
+            assert_eq!(recovered, Some(fact.route_id().to_owned_id()));
+            assert_eq!(input.runtime_snapshot.as_ref().unwrap(), &snapshot);
+            assert_cooled("p/team/small", &facts, &snapshot);
             snapshot.now = QUOTA;
             assert_pin_refusal("p/team/small", &facts, &snapshot, "backoff_active");
+            assert_pin_refusal("p/team:small", &facts, &snapshot, "backoff_active");
             snapshot.now = BACKOFF;
-            let admission = admit(&facts, &snapshot);
+            let admission = admit(std::slice::from_ref(fact), &snapshot);
             assert_eq!(admission.admitted.len(), 1, "{:?}", admission.rejected);
             let merged = &admission.admitted[0].runtime;
             assert_eq!(merged.statically_routable, Some(false));
@@ -299,8 +325,78 @@ fn prepare_candidates_annotates_the_unresolved_state_without_replacing_its_walls
             assert_eq!(merged.failure_backoff_until, Some(BACKOFF));
             assert_eq!(
                 merged.failure_backoff_reason,
-                expected.failure_backoff_reason
+                original.state.failure_backoff_reason
             );
+
+            let sibling_admission = admit(std::slice::from_ref(sibling), &snapshot);
+            assert_eq!(sibling_admission.admitted.len(), 1);
+            assert_eq!(
+                sibling_admission.admitted[0].runtime.statically_routable,
+                None
+            );
+            assert_eq!(snapshot.unresolved_routes[KEY], original);
+            assert_eq!(
+                snapshot.route_state(sibling.route_id()),
+                Some(&original.state)
+            );
+            assert_eq!(snapshot.by_route.len(), 1);
+            assert_eq!(
+                snapshot.route_state(fact.route_id()),
+                Some(&RouteRuntimeState {
+                    statically_routable: Some(false),
+                    ..Default::default()
+                })
+            );
+        },
+    );
+}
+
+#[test]
+fn keyless_account_overlay_keeps_the_shared_spelling_quota() {
+    after_restart(
+        |store| store_legacy_wall(store, "other"),
+        |store, mut snapshot| {
+            let mut facts = vec![
+                in_memory_fact("p", "team", Some("small")),
+                in_memory_fact("p", "team/small", None),
+            ];
+            price(store, &mut snapshot, &mut facts, Default::default());
+            assert_unresolved_only(&snapshot);
+            let original = snapshot.unresolved_routes[KEY].clone();
+            let typed_until = COOLDOWN + 250.0;
+            let capacity_until = COOLDOWN + 500.0;
+            snapshot.by_route.insert(
+                facts[1].route_id().to_owned_id(),
+                RouteRuntimeState {
+                    cooldown_until: Some(typed_until),
+                    ..Default::default()
+                },
+            );
+            snapshot.by_capacity.insert(
+                facts[0].route_id().capacity().to_owned_id(),
+                RouteRuntimeState {
+                    cooldown_until: Some(capacity_until),
+                    ..Default::default()
+                },
+            );
+            let keyless = [facts[0].route_id().to_owned_id()].into_iter().collect();
+            super::super::select::keyless::clear_account_state(&keyless, &mut facts, &mut snapshot);
+
+            // After the spelling-only cooldown, each route still observes its
+            // own cooldown, then the quota deadline they share by spelling.
+            snapshot.now = COOLDOWN;
+            assert_cooled("p/team:small", &facts, &snapshot);
+            assert_cooled("p/team/small", &facts, &snapshot);
+            snapshot.now = typed_until;
+            assert_cooled("p/team:small", &facts, &snapshot);
+            assert_pin_refusal("p/team/small", &facts, &snapshot, "quota_exhausted");
+            snapshot.now = capacity_until;
+            assert_pin_refusal("p/team:small", &facts, &snapshot, "quota_exhausted");
+            assert_eq!(snapshot.unresolved_routes[KEY], original);
+
+            snapshot.now = QUOTA;
+            assert_open("p/team:small", facts[0].route_id(), &facts, &snapshot);
+            assert_open("p/team/small", facts[1].route_id(), &facts, &snapshot);
         },
     );
 }

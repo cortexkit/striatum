@@ -12,6 +12,10 @@ use account_selection::saved_reset::{next_for, route_for_selection, Asker, Next,
 use super::preview::Scoring;
 use super::*;
 
+#[cfg(test)]
+#[path = "saved_reset_tests.rs"]
+mod tests;
+
 pub(super) enum Instead {
     Open(Opened),
     Wait { retry_at_ms: i64 },
@@ -33,8 +37,9 @@ impl Instead {
     }
 }
 
-/// Let the scorer admit these models although their quota is used up. A
-/// keep-free share that a person set stays where `keep_share` says so.
+/// Temporarily bypass quota for the named routes' accounts. A saved reset
+/// cannot clear a historical restriction that names only a route spelling.
+/// A keep-free share that a person set stays where `keep_share` says so.
 pub(super) fn lift_quota_walls<'a>(
     snapshot: &mut ModelRouteStateSnapshot,
     keep_share: bool,
@@ -59,12 +64,11 @@ pub(super) fn lift_quota_walls<'a>(
         }
     };
     for fact in facts {
-        let route = fact_route_keys(fact);
-        for state in snapshot
-            .route_and_capacity_states_mut(route.id)
-            .into_iter()
-            .flatten()
-        {
+        let route = fact.route_id();
+        if let Some(state) = snapshot.route_state_mut(route) {
+            lift(state);
+        }
+        if let Some(state) = snapshot.capacity_state_mut(*route.capacity()) {
             lift(state);
         }
     }
