@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use striatum_core::model_identity::{CapacityLookup, RouteLookup};
 use striatum_core::panel::PanelSubject;
+use striatum_core::provider_model_spec::RequestEntry;
 use striatum_core::{panel as scoring, CapacityId, RouteId};
 
 use super::select::readiness::{not_ready, not_ready_instead};
@@ -50,7 +51,7 @@ pub(super) async fn select_panel(
     if params.get("replace").is_some() {
         super::shapes::closed(params, "replace", &["panel_id", "slot"])?;
         let request = parse_panel_replacement_request(params)?;
-        return replace(request, caller, deps).await;
+        return replace(request, caller, deps, || panel_inputs(deps, None)).await;
     }
     super::shapes::settings(params)?;
     super::shapes::closed(
@@ -568,7 +569,7 @@ impl<S> SeatAdmission<S> {
     }
 }
 
-/// The pinned select request that checks one scored member, and its pin.
+/// Keep the request's pin text for reporting and the member's parts for admission.
 fn seat_select(
     request: &SelectPanelRequest,
     member: &scoring::PanelMember,
@@ -639,7 +640,15 @@ async fn admit_seat(
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
 ) -> Result<SeatAdmission, Refusal> {
-    let answer = match super::select::panel_seat(&select, caller, deps, shared).await {
+    let answer = match super::select::panel_seat(
+        &select,
+        crate::work_model_pin::pin_parts(&route),
+        caller,
+        deps,
+        shared,
+    )
+    .await
+    {
         Ok(answer) => serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -690,7 +699,7 @@ async fn evaluate_seat(
         &view,
         dry.profile_lookup,
         shared,
-        true,
+        Some(crate::work_model_pin::pin_parts(&route)),
     )
     .await;
     dry.accounts
@@ -720,6 +729,7 @@ async fn replace(
     request: PanelReplacementRequest,
     caller: &Caller,
     deps: &Deps<'_>,
+    read_inputs: impl FnOnce() -> Result<super::select::RequestInputs, Refusal>,
 ) -> Result<Value, Refusal> {
     let id = &request.replace.panel_id;
     let lock = replacement_lock(id)?;
@@ -751,22 +761,12 @@ async fn replace(
                 .map(|seat| seat.answer.route.pin()),
         );
     }
-    let mut legacy_history = state.history.clone();
-    for pin in &state.served_history {
-        // The historical base key preserves colons in the model id. Only strip
-        // an effort suffix if the complete pin is not already a base key.
-        let base = if state.history.contains(pin) {
-            pin.as_str()
-        } else {
-            pin.rsplit_once(':').map_or(pin.as_str(), |(base, _)| base)
-        };
-        legacy_history.remove(base);
-    }
-    let exclude = legacy_history
+    let exclude = legacy_base_history(&state.history, &state.served_history)
         .into_iter()
-        .chain(request.exclude.clone().unwrap_or_default())
+        .chain(request.exclude.iter().flatten().map(String::as_str))
+        .map(RequestEntry::from)
         .collect::<Vec<_>>();
-    let mut shared = panel_inputs(deps, None)?;
+    let mut shared = read_inputs()?;
     shared.refuse_variants("exclude", request.exclude.as_deref())?;
     let answer = loop {
         let standing: Vec<_> = state
@@ -846,6 +846,35 @@ async fn replace(
         break answer;
     };
     serde_json::to_value(answer).map_err(store_refusal)
+}
+
+fn legacy_base_history<'a>(
+    history: &'a BTreeSet<String>,
+    served_history: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    let mut bases: BTreeSet<_> = history.iter().map(String::as_str).collect();
+    for pin in served_history {
+        // A stored base key preserves colons in the model. Only drop an
+        // effort suffix if the complete pin is not already a base key.
+        let base = if history.contains(pin) {
+            pin.as_str()
+        } else {
+            pin.rsplit_once(':').map_or(pin.as_str(), |(base, _)| base)
+        };
+        bases.remove(base);
+    }
+    bases
+}
+
+fn legacy_served_history_matches(
+    served_history: &BTreeSet<String>,
+    capacity: &CapacityId<&str>,
+    served_effort: Option<&str>,
+) -> bool {
+    // Historical pins have no parts, so all candidates with the same pin
+    // spelling are excluded, even when they name different models.
+    !served_history.is_empty()
+        && served_history.contains(&RouteId::with_capacity(*capacity, served_effort).legacy_pin())
 }
 
 fn panel_inputs(
@@ -1146,7 +1175,7 @@ fn field(
 
 async fn candidates(
     request: &SelectPanelRequest,
-    extra_exclude: &[String],
+    extra_exclude: &[RequestEntry],
     served_history: &BTreeSet<String>,
     standing: &[&PanelSeat],
     caller: &Caller,
@@ -1209,7 +1238,7 @@ async fn candidates(
 #[allow(clippy::too_many_arguments)]
 fn candidates_with_inputs(
     request: &SelectPanelRequest,
-    extra_exclude: &[String],
+    extra_exclude: &[RequestEntry],
     served_history: &BTreeSet<String>,
     standing: &[&PanelSeat],
     deps: &Deps<'_>,
@@ -1364,19 +1393,16 @@ fn candidates_with_inputs(
             let route = fact.route_id();
             match preview.resolve(fact, aliases, workload, false, None) {
                 Ok(choice) => {
-                    if !served_history.is_empty() {
-                        let served = cortexkit_role_routing::select::RouteRef {
-                            provider: fact.provider_id.clone(),
-                            model: fact.model_id.clone(),
-                            variant: choice.variant.clone(),
-                        };
-                        if served_history.contains(&served.pin()) {
-                            rejected.push(PanelRejectedCandidate::new(
-                                route.legacy_route_key(),
-                                "excluded",
-                            ));
-                            return false;
-                        }
+                    if legacy_served_history_matches(
+                        served_history,
+                        route.capacity(),
+                        choice.variant.as_deref(),
+                    ) {
+                        rejected.push(PanelRejectedCandidate::new(
+                            route.legacy_route_key(),
+                            "excluded",
+                        ));
+                        return false;
                     }
                     if choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
@@ -1469,8 +1495,8 @@ fn candidates_with_inputs(
                 .exclude
                 .iter()
                 .flatten()
-                .chain(extra_exclude)
                 .map(|entry| entry.as_str().into())
+                .chain(extra_exclude.iter().cloned())
                 .collect(),
             operator_exclude_keys: Vec::new(),
             computed_operator_exclusions: operator_exclude,
@@ -1735,6 +1761,389 @@ mod in_memory_tests {
         )
         .unwrap();
         (panel, rejected, catalog)
+    }
+
+    #[tokio::test]
+    async fn panel_seat_keeps_ranked_model_when_its_pin_text_names_another_model() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let [mut effort, path] = colliding_facts();
+        effort.context_window = Some(240_000.0);
+        effort.scores.elo += 200.0;
+        let colon = panels_tests::in_memory_fact("p", "team:small", None);
+        let facts = [path, colon, effort];
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let request = request();
+        let (panel, _, _) = rank(&request, &BTreeSet::new(), &deps, &dry, &facts, || {
+            Ok(HashMap::new())
+        });
+        let member = &panel.members[0];
+        assert_eq!(member.context_window, Some(240_000));
+        let pinned = seat_select(&request, member).unwrap();
+        assert_eq!(pinned.0["pin"], "p/team:small");
+        let caller = fixture
+            .harness
+            .bind(
+                super::super::conformance_tests::reserved("prefrontal"),
+                None,
+            )
+            .await;
+        let caller = caller.caller_for_test();
+        let SeatAdmission::Seated(live) = admit_seat(
+            pinned.clone(),
+            &request,
+            member,
+            0,
+            2,
+            &caller,
+            &deps,
+            &shared,
+        )
+        .await
+        .unwrap() else {
+            panic!("the live ranked seat must be admitted");
+        };
+        let SeatAdmission::Seated(evaluated) = evaluate_seat(
+            pinned, member, 0, 2, None, &caller, &deps, &dry, &shared, None,
+        )
+        .await
+        .unwrap() else {
+            panic!("the evaluated ranked seat must be admitted");
+        };
+        let routes = [live.answer.route, evaluated.answer.route];
+        assert_eq!(
+            routes.map(|route| (route.provider, route.model, route.variant)),
+            [
+                ("p".into(), "team".into(), Some("small".into())),
+                ("p".into(), "team".into(), Some("small".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn served_history_uses_the_effort_resolved_for_this_panel() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let facts = [
+            panels_tests::in_memory_fact("p", "team", None),
+            panels_tests::in_memory_fact("p", "team:small", None),
+        ];
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let history = BTreeSet::from(["p/team:small".to_owned()]);
+        for effort in ["small", "large"] {
+            let mut shared = inputs(&deps, &facts);
+            Arc::make_mut(&mut shared.efforts.models).insert(
+                "p/team".into(),
+                efforts::test_graded(effort, &["small", "large"]),
+            );
+            let dry = DryRun {
+                accounts: &accounts,
+                inputs: &shared,
+                profile_lookup: &select::live_profile_lookup,
+            };
+            let (panel, rejected, _) = rank(&request(), &history, &deps, &dry, &facts, || {
+                Ok(HashMap::new())
+            });
+            let routes: Vec<_> = panel
+                .members
+                .iter()
+                .map(|member| member.route_id.as_view())
+                .collect();
+            let excluded: BTreeSet<_> = rejected
+                .iter()
+                .filter(|candidate| candidate.cause.reason == "excluded")
+                .map(|candidate| candidate.cause.model.as_str())
+                .collect();
+            if effort == "small" {
+                assert!(routes.is_empty());
+                assert_eq!(excluded, BTreeSet::from(["p/team", "p/team:small"]));
+            } else {
+                assert_eq!(routes, [RouteId::from_parts("p", "team", None)]);
+                assert_eq!(panel.members[0].prompt_params["variant"], "large");
+                assert_eq!(excluded, BTreeSet::from(["p/team:small"]));
+            }
+        }
+    }
+
+    #[test]
+    fn served_history_excludes_both_catalog_rows_that_spell_the_same_pin() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let facts = [
+            panels_tests::in_memory_fact("p", "team", Some("small")),
+            panels_tests::in_memory_fact("p", "team:small", None),
+        ];
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let history = BTreeSet::from(["p/team:small".to_owned()]);
+        let (panel, rejected, _) = rank(&request(), &history, &deps, &dry, &facts, || {
+            Ok(HashMap::new())
+        });
+        assert!(panel.members.is_empty());
+        assert_eq!(
+            rejected
+                .iter()
+                .filter(|candidate| candidate.cause.reason == "excluded")
+                .map(|candidate| candidate.cause.model.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["p/team/small", "p/team:small"])
+        );
+    }
+
+    #[tokio::test]
+    async fn panel_creation_and_refill_keep_colliding_routes_separate() {
+        for variant in [None, Some("small")] {
+            check_creation_and_refill(variant).await;
+        }
+    }
+
+    async fn check_creation_and_refill(variant: Option<&str>) {
+        use super::super::conformance_tests::reserved;
+
+        let harness = panels_tests::mixed_login_panel_harness();
+        let fixture = Fixture {
+            credentials: harness.credentials(),
+            harness,
+        };
+        let deps = fixture.deps();
+        let route = fixture.harness.bind(reserved("prefrontal"), None).await;
+        let caller = route.caller_for_test();
+        let mut effort = panels_tests::in_memory_fact("p", "team", variant);
+        let mut path = panels_tests::in_memory_fact("p", "team/small", None);
+        effort.context_window = Some(240_000.0);
+        effort.scores.elo = 1800.0;
+        path.scores.elo = 1600.0;
+        let colon = panels_tests::in_memory_fact("p", "team:small", None);
+        let facts = [effort, path, colon];
+        let request = request();
+        let policy = request_policy(&request, &operator_config(&deps)).unwrap();
+        let block = |capacity_key| {
+            crate::account_writer::update_route_state(
+                deps.store,
+                "p/team/small",
+                capacity_key,
+                &striatum_core::RouteStateUpdate {
+                    cooldown_until: Some(super::super::now_ms() as f64 + 60_000.0),
+                    unscoped_wall: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        let assert_seat =
+            |seat: &PanelSeat, expected, elo, runner: &str, credential: Option<&str>| {
+                let route = &seat.answer.route;
+                assert_eq!(
+                    (
+                        route.provider.as_str(),
+                        route.model.as_str(),
+                        route.variant.as_deref(),
+                        route.route_key().as_str(),
+                    ),
+                    expected
+                );
+                let decision = deps
+                    .store
+                    .bound_decision(&seat.answer.decision_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(decision.binding.runner_module, runner);
+                assert_eq!(decision.facts.login_not_required, credential.is_none());
+                let ledger = deps
+                    .store
+                    .get_decision_by_id(&seat.answer.decision_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ledger.selected_route_key.as_deref(), Some("p/team/small"));
+                let demand: Value = serde_json::from_str(&ledger.requirements_json).unwrap();
+                assert_eq!(demand["grade"]["elo"], json!(elo));
+                let recorded = deps
+                    .store
+                    .decision_provider_identity(&seat.answer.decision_id)
+                    .unwrap();
+                assert_eq!(
+                    recorded
+                        .and_then(|identity| identity.credential_id)
+                        .as_deref(),
+                    credential
+                );
+            };
+        block("p/team");
+        let shared = inputs(&deps, &facts);
+        let mut restricted = request.clone();
+        restricted.available_routes = Some(vec!["p/team".into()]);
+        let unavailable = seat_panel_once(&restricted, policy, &caller, &deps, None, &shared)
+            .await
+            .unwrap();
+        assert!(unavailable.seats.is_empty());
+        let pass = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
+            .await
+            .unwrap();
+        let [Seat::Live(seat)] = &pass.seats[..] else {
+            panic!("the path model should have the only live seat");
+        };
+        assert_eq!(pass.panel.members[0].context_window, Some(200_000));
+        assert_seat(
+            seat,
+            ("p", "team/small", None, "p/team/small"),
+            1600.0,
+            "panel-keyless",
+            None,
+        );
+
+        let id = striatum_store::new_decision_id();
+        let state = StoredPanel {
+            request: request.clone(),
+            answer: SelectPanelAnswer::new(
+                &id,
+                answer_policy(&request, policy),
+                vec![seat.clone()],
+            ),
+            history: BTreeSet::from(["p/team/small".into()]),
+            served_history: BTreeSet::from(["p/team/small".into()]),
+        };
+        deps.store
+            .v1_create_panel(
+                &id,
+                &caller.principal,
+                &serde_json::to_string(&state).unwrap(),
+                super::super::now_ms() as i64,
+            )
+            .unwrap();
+
+        // SQLite retains one row for p/team/small. Storing that as both the
+        // route and the capacity now blocks the path model instead of the effort.
+        block("p/team/small");
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let live = seat_panel_once(&request, policy, &caller, &deps, None, &shared)
+            .await
+            .unwrap();
+        let [Seat::Live(seat)] = &live.seats[..] else {
+            panic!("the effort model should have the only live seat");
+        };
+        assert_eq!(live.panel.members[0].context_window, Some(240_000));
+        assert_seat(
+            seat,
+            ("p", "team", Some("small"), "p/team"),
+            1800.0,
+            "panel-keyed",
+            Some("panel-key"),
+        );
+        let evaluated = seat_panel_once(&request, policy, &caller, &deps, Some(&dry), &shared)
+            .await
+            .unwrap();
+        let [Seat::Evaluated(seat)] = &evaluated.seats[..] else {
+            panic!("the effort model should have the only evaluated seat");
+        };
+        let served = &seat.answer.route;
+        assert_eq!(
+            (
+                served.provider.as_str(),
+                served.model.as_str(),
+                served.variant.as_deref(),
+                served.route_key().as_str()
+            ),
+            ("p", "team", Some("small"), "p/team"),
+        );
+        let response = replace(PanelReplacementRequest::new(&id, 0), &caller, &deps, || {
+            Ok(inputs(&deps, &facts))
+        })
+        .await
+        .unwrap();
+        let replacement: PanelReplacement = serde_json::from_value(response).unwrap();
+        let seat = replacement
+            .seat
+            .as_ref()
+            .unwrap_or_else(|| panic!("{replacement:?}"));
+        assert_seat(
+            seat,
+            ("p", "team", Some("small"), "p/team"),
+            1800.0,
+            "panel-keyed",
+            Some("panel-key"),
+        );
+        let retained = deps
+            .store
+            .v1_panel(&id, &caller.principal)
+            .unwrap()
+            .unwrap();
+        assert!(retained.ends_with(r#""history":["p/team","p/team/small"],"served_history":["p/team/small","p/team:small"]}"#));
+    }
+
+    #[tokio::test]
+    async fn replacement_from_base_only_history_excludes_only_that_model() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let [mut effort, path] = colliding_facts();
+        effort.scores.elo += 200.0;
+        let mut other_effort = effort.clone();
+        other_effort.variant = Some("large".into());
+        let facts = [effort, other_effort, path];
+        let request = request();
+        let policy = request_policy(&request, &operator_config(&deps)).unwrap();
+        let caller = fixture
+            .harness
+            .bind(
+                super::super::conformance_tests::reserved("prefrontal"),
+                None,
+            )
+            .await
+            .caller_for_test();
+        let id = striatum_store::new_decision_id();
+        let old_panel = json!({
+            "request": request,
+            "answer": SelectPanelAnswer::new(&id, answer_policy(&request, policy), vec![]),
+            "history": ["p/team"],
+        });
+        deps.store
+            .v1_create_panel(
+                &id,
+                &caller.principal,
+                &old_panel.to_string(),
+                super::super::now_ms() as i64,
+            )
+            .unwrap();
+        let reply = replace(PanelReplacementRequest::new(&id, 0), &caller, &deps, || {
+            let mut shared = inputs(&deps, &facts);
+            Arc::make_mut(&mut shared.efforts.models).insert(
+                "p/team".into(),
+                efforts::test_graded("small", &["small", "large"]),
+            );
+            Ok(shared)
+        })
+        .await
+        .unwrap();
+        let replacement: PanelReplacement = serde_json::from_value(reply).unwrap();
+        let seat = replacement
+            .seat
+            .as_ref()
+            .unwrap_or_else(|| panic!("{replacement:?}"));
+        assert_eq!(
+            (
+                seat.answer.route.provider.as_str(),
+                seat.answer.route.model.as_str(),
+                seat.answer.route.variant.as_deref(),
+                seat.answer.route.route_key().as_str(),
+            ),
+            ("p", "team/small", None, "p/team/small"),
+        );
     }
 
     #[test]
