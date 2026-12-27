@@ -7,14 +7,15 @@
 //! [`BrocaCredentials::catalog_resolution`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 #[cfg(test)]
 use striatum_core::make_route_key;
-use striatum_core::{make_capacity_key, ModelFact};
+use striatum_core::model_identity::CapacityLookup;
+use striatum_core::{make_capacity_key, CapacityId, ModelFact};
 
 use crate::health_report::{Area, Concern, Health};
 use crate::shared::Shared;
@@ -462,7 +463,7 @@ pub struct CredentialData {
     pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Endpoint presence from served `wire.api`; `wire_apis` stores `wire.family`.
     pub(crate) wire_api_models: Shared<BTreeSet<String>>,
-    serving: BTreeMap<String, ServingMethod>,
+    serving: HashMap<CapacityId, ServingMethod>,
     pub(crate) billing_catalog: crate::fusiform_catalog::PlaneCatalog,
     subscription_plan_providers: Option<HashSet<String>>,
     billing_loaded: Arc<tokio::sync::Notify>,
@@ -1101,9 +1102,9 @@ impl CredentialData {
     /// refresh resolved, or before any refresh the single method of the
     /// credentials listed for it (the same fallback pricing uses).
     fn serving_method(&self, fact: &ModelFact, catalog: &AuthCatalog) -> ServingMethod {
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let route = fact.route_id();
         self.serving
-            .get(&key)
+            .get(route.capacity() as &dyn CapacityLookup)
             .filter(|serving| {
                 match serving.auth_method.as_deref() {
                     Some(method) => catalog.allows(fact, Some(method)),
@@ -1218,7 +1219,7 @@ impl CredentialData {
             .iter()
             .map(|fact| {
                 (
-                    format!("{}/{}", fact.provider_id, fact.model_id),
+                    fact.route_id().capacity().to_owned_id(),
                     ServingMethod {
                         auth_method: Some(
                             fact.billing_plane
@@ -1695,7 +1696,7 @@ impl CredentialData {
                     .filter_map(|row| row.auth_method.clone())
                     .collect();
                 (
-                    format!("{}/{}", fact.provider_id, fact.model_id),
+                    fact.route_id().capacity().to_owned_id(),
                     choose_method(methods, listed),
                 )
             })
@@ -1730,11 +1731,10 @@ impl CredentialData {
         let mut keys: BTreeSet<_> = self
             .serving
             .iter()
-            .filter_map(|(key, method)| {
+            .filter_map(|(capacity, method)| {
                 // A resolved provider is priced on its catalog provider's plane,
                 // the only one Fusiform knows, under its own credential method.
-                let provider = key.split_once('/')?.0;
-                Some((target(provider), method.auth_method.clone()?))
+                Some((target(capacity.provider()), method.auth_method.clone()?))
             })
             .collect();
         // Selecting a subscription account can resolve a method that is
@@ -1755,7 +1755,7 @@ impl CredentialData {
                         && self
                             .serving
                             .keys()
-                            .any(|key| key.split_once('/').is_some_and(|(id, _)| id == provider))
+                            .any(|capacity| capacity.provider() == provider)
                     {
                         continue;
                     }
@@ -2059,7 +2059,7 @@ mod tests {
         let mut fact = crate::tests::fact("vendor", "listed");
         credentials.catalog_providers = [&fact].into_iter().collect();
         credentials.serving.insert(
-            "vendor/listed".into(),
+            fact.route_id().capacity().to_owned_id(),
             super::ServingMethod {
                 auth_method: Some("custom-signin".into()),
                 reason: "roster".into(),
@@ -2083,6 +2083,36 @@ mod tests {
             "roster",
             "a different provider's coverage must not affect this model's pricing"
         );
+    }
+
+    #[test]
+    fn last_fact_for_a_capacity_wins_when_refreshing_serving_methods() {
+        let mut credentials = BrocaCredentials::default();
+        let mut row = credential("vendor-key", &["vendor"]);
+        row.credential_type = "apikey".into();
+        row.auth_method = Some("apikey".into());
+        credentials.apply_listing(&listing(vec![row]), 1);
+
+        let model = "Team/Model:Preview";
+        let mut allowed = crate::tests::fact("vendor", model);
+        allowed.auth_methods = Some(vec!["apikey".into()]);
+        let mut denied = allowed.clone();
+        denied.variant = Some("large".into());
+        denied.auth_methods = Some(Vec::new());
+
+        let capacity = CapacityId::from_parts("vendor", model);
+        for (facts, expected) in [
+            ([allowed.clone(), denied.clone()], None),
+            ([denied, allowed], Some("apikey")),
+        ] {
+            credentials.refresh_serving_methods(&Default::default(), &facts, 1, &[]);
+            assert_eq!(
+                credentials.serving[&capacity as &dyn CapacityLookup]
+                    .auth_method
+                    .as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2459,14 +2489,14 @@ mod tests {
             .collect();
         credentials.serving = [
             (
-                "google/gemini-4-carbon".into(),
+                CapacityId::from_parts("google".into(), "gemini-4-carbon".into()),
                 ServingMethod {
                     auth_method: Some("apikey".into()),
                     reason: "roster".into(),
                 },
             ),
             (
-                "google/antigravity-gemini-4-carbon".into(),
+                CapacityId::from_parts("google".into(), "antigravity-gemini-4-carbon".into()),
                 choose_method(
                     BTreeSet::new(),
                     BTreeSet::from(["apikey".into(), "antigravity".into()]),
@@ -2498,7 +2528,8 @@ mod tests {
             BTreeMap::from([("anthropic-gw-acme".into(), "anthropic".into())])
         );
         assert_eq!(
-            cache.serving["anthropic-gw-acme/claude"]
+            cache.serving
+                [&CapacityId::from_parts("anthropic-gw-acme", "claude") as &dyn CapacityLookup]
                 .auth_method
                 .as_deref(),
             Some("gateway")
@@ -2593,7 +2624,10 @@ mod tests {
             &[],
         );
         assert_eq!(
-            credentials.serving["openai/example"].auth_method.as_deref(),
+            credentials.serving
+                [&CapacityId::from_parts("openai", "example") as &dyn CapacityLookup]
+                .auth_method
+                .as_deref(),
             Some("apikey")
         );
     }
@@ -2853,7 +2887,7 @@ mod tests {
         assert_eq!(ids(&cache, &sol), logins);
         // The roster resolves the method to chatgpt, as it did live.
         cache.serving.insert(
-            "openai/gpt-6.1-sol".into(),
+            sol.route_id().capacity().to_owned_id(),
             ServingMethod {
                 auth_method: Some("chatgpt".into()),
                 reason: "roster".into(),
