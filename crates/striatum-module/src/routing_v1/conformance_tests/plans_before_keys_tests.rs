@@ -414,7 +414,8 @@ async fn a_full_account_model_cap_does_not_hide_a_larger_plan_model_with_room() 
     );
 }
 
-/// Start a run on this model by naming it, which no workload mark prevents.
+/// Start a run on this model by naming it. The catalog keeps some models from
+/// lookups, but not when a request names one.
 async fn occupy(harness: &Arc<Harness>, model: &str) {
     let (provider, name) = model.split_once('/').unwrap();
     let caller = harness.bind(reserved("prefrontal"), None).await;

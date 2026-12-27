@@ -20,8 +20,9 @@ struct Choice {
     pin_outcome: Option<PinOutcome>,
     ladder_variant: Option<String>,
     preferred: bool,
-    /// The pay-per-use route that `prefer` named replaced another one, or a
-    /// free one. Marked models of plans were not considered for either.
+    /// `prefer` chose a pay-per-use route where the automatic order had chosen
+    /// another pay-per-use route, or a free one. The automatic order hadn't
+    /// tried the plans' models that the catalog keeps from this kind of work.
     preferred_over_metered: bool,
     preferred_over_free: bool,
     /// The automatic answer, whatever `prefer` made of it, passed over plans
