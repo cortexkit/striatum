@@ -45,6 +45,14 @@ async fn bound_model_retired_report_stops_placing_the_route() {
     );
     assert_eq!(refused.1["code"], "pin_unavailable");
     assert_eq!(refused.1["detail"]["reason"], "deprecated_upstream");
+    crate::causes::common::tests::paired(
+        "model_retired",
+        refused.1,
+        json!([
+            {"code":"model_retired","group":"provider","values":{"provider":{"id":"synthetic"}}}
+        ]),
+        false,
+    );
     assert_eq!(response(&observed)["observation"]["bound"], true);
     assert_no_account_reads(reads);
 }

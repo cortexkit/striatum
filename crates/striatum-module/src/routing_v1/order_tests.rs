@@ -456,6 +456,12 @@ async fn below_bar_policy_is_shared_by_select_and_what_if_and_bypassed_by_pins()
     let refused = route.call("route.select", &v1).await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["detail"]["reason"], "all_inadequate");
+    crate::causes::common::tests::paired(
+        "selection_quality",
+        refused.1,
+        json!([{"code":"quality_unavailable","group":"other"}]),
+        false,
+    );
 
     harness.edit_config(|config| {
         config["consumers"]["prefrontal.mason"]["below_bar"] = json!("best_effort")

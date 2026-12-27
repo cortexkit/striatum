@@ -519,6 +519,18 @@ impl Samples {
         let request = frame.body.clone();
         let reply = harness.handle(frame).await;
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
+        let stripped;
+        let (value, reply_body) = if method == "route.select" && name == "missing-capability" {
+            let expected = json!([{"code":"required_feature_missing","group":"input"}]);
+            let value = crate::causes::common::tests::paired(name, value, expected.clone(), false);
+            let raw = std::str::from_utf8(&reply.body).unwrap();
+            let added = format!("\"causes\":{expected},");
+            assert_eq!(raw.matches(&added).count(), 1, "{raw}");
+            stripped = raw.replacen(&added, "", 1).into_bytes();
+            (value, stripped.as_slice())
+        } else {
+            (value, reply.body.as_slice())
+        };
         if let Some((code, detail)) = error {
             assert_eq!(reply.header.ty, FrameType::Error, "{name}: {value}");
             assert_eq!(value["code"], code, "{name}: {value}");
@@ -529,7 +541,7 @@ impl Samples {
         } else {
             assert_eq!(reply.header.ty, FrameType::Response, "{name}: {value}");
         }
-        self.insert(name, &request, &reply.body);
+        self.insert(name, &request, reply_body);
         value
     }
 

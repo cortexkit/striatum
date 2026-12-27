@@ -8,8 +8,11 @@ use crate::settings_page::{waits_for_answer, Billing};
 impl Selection<'_> {
     /// Name the plans whose key could take this job if the person allowed it,
     /// in the detail and in one more sentence of the message.
-    pub(super) fn with_paid_choice(&self, mut refusal: Refusal) -> Refusal {
-        let mut plans = self.undecided_paid_plans();
+    pub(super) fn with_paid_choice(
+        &self,
+        mut refusal: Refusal,
+    ) -> (Refusal, Option<cortexkit_causes::Cause>) {
+        let (mut plans, otherwise_usable) = self.undecided_paid_plans();
         // A yes wouldn't help a key whose last credit is withheld.
         let withheld: Vec<_> = plans
             .iter()
@@ -18,13 +21,14 @@ impl Selection<'_> {
             .collect();
         plans.retain(|plan| !withheld.contains(plan));
         if plans.is_empty() {
-            return match withheld.first() {
+            let refusal = match withheld.first() {
                 Some(plan) if refusal.wait_until_ms().is_none() => {
                     let unread = self.any_model_of(plan, purchased_credit::is_unread);
                     purchased_credit::name_setting(refusal, plan, unread)
                 }
                 _ => refusal,
             };
+            return (refusal, None);
         }
         let named: Vec<String> = plans.iter().map(|plan| format!("\"{plan}\"")).collect();
         let sentence = if named.len() == 1 {
@@ -47,10 +51,18 @@ impl Selection<'_> {
             "{}{stop} {sentence}; this can be allowed in the AI Model Routing settings.",
             refusal.message
         );
+        let mut causes_for = plans.intersection(&otherwise_usable);
+        let cause = causes_for.next().and_then(|provider| {
+            let provider = causes_for.next().is_none().then_some(*provider);
+            crate::causes::selection::for_provider(
+                &crate::causes::selection::PAID_NOT_ALLOWED,
+                provider,
+            )
+        });
         refusal
             .detail
             .insert("paid_choice".into(), json!({ "plans": plans }));
-        refusal
+        (refusal, cause)
     }
 
     fn any_model_of(
@@ -68,19 +80,19 @@ impl Selection<'_> {
     /// this request. Empty for a request that names its model, and when the
     /// rules allow a subscription that can do such work: that one does it, and
     /// it is only empty or paused now.
-    fn undecided_paid_plans(&self) -> BTreeSet<&str> {
+    fn undecided_paid_plans(&self) -> (BTreeSet<&str>, BTreeSet<&str>) {
         let named = self.request.pin.is_some()
             || self.request.pin_slot.is_some()
             || self.project_pin.is_some();
         let Some(classes) = self.classes.filter(|_| !named) else {
-            return BTreeSet::new();
+            return Default::default();
         };
         let config = self.sources.operator_config;
         // Most refusals have no key that waits for an answer, so look for one
         // before the accounts of every route are read, which costs more.
-        let waiting = self.waiting_for_answer();
+        let (waiting, otherwise_usable) = self.waiting_for_answer();
         if waiting.is_empty() {
-            return BTreeSet::new();
+            return Default::default();
         }
         let subscription = |fact: &ModelFact| {
             !self.keyless_routes.contains(&fact_route_key(fact))
@@ -109,12 +121,12 @@ impl Selection<'_> {
                 && subscription(fact)
         });
         if subscription_allowed {
-            return BTreeSet::new();
+            return Default::default();
         }
         // The settings page gives a plan one billing class for all its models.
         // It asks only about pay-per-use plans, so a plan that a subscription
         // covers in part, or that costs nothing, has no question to link to.
-        waiting
+        let plans = waiting
             .into_iter()
             .filter(|plan| {
                 let of_plan = || self.facts.iter().filter(|fact| fact.provider_id == *plan);
@@ -126,12 +138,13 @@ impl Selection<'_> {
                             && !classes.class(fact, false).rows.is_empty()
                     })
             })
-            .collect()
+            .collect();
+        (plans, otherwise_usable)
     }
 
     /// The plans with a route that a runner and a key can serve, that meets the
     /// request, and that only the missing answer keeps back.
-    fn waiting_for_answer(&self) -> BTreeSet<&str> {
+    fn waiting_for_answer(&self) -> (BTreeSet<&str>, BTreeSet<&str>) {
         // A task that follows an order gets nothing beside it, except for
         // decision models: those that the order leaves out come after it. An
         // order from the settings names its models, so no answer is needed for
@@ -180,7 +193,7 @@ impl Selection<'_> {
             })
             .collect();
         if waiting.is_empty() {
-            return BTreeSet::new();
+            return Default::default();
         }
         // What else could keep a route from this request, such as a missing
         // capability or an exclusion the caller sent. The rule that a paid model
@@ -212,10 +225,33 @@ impl Selection<'_> {
             .map(|entry| entry.route.route_key.as_str())
             .filter(|key| waiting.contains(*key))
             .collect();
-        self.facts
+        let adequate: HashSet<_> = admission
+            .admitted
+            .iter()
+            .filter(|entry| entry.adequacy.clears_adequacy_floor())
+            .map(|entry| entry.route.route_key.as_str())
+            .collect();
+        let mut plans = BTreeSet::new();
+        let mut otherwise_usable = BTreeSet::new();
+        for fact in self
+            .facts
             .iter()
             .filter(|fact| admitted.contains(fact_route_key(fact).as_str()))
-            .map(|fact| fact.provider_id.as_str())
-            .collect()
+        {
+            plans.insert(fact.provider_id.as_str());
+            let key = fact_route_key(fact);
+            // The legacy prompt about paying ignores account blocks. Consent
+            // is not the only remedy if this candidate has a known block.
+            if self.causes_enabled()
+                && adequate.contains(key.as_str())
+                && self.usable.contains(&key)
+                && !self.account_blocks.contains_key(&key)
+                && !self.rejections.contains_key(&key)
+                && !self.concurrency.full_routes.contains_key(&key)
+            {
+                otherwise_usable.insert(fact.provider_id.as_str());
+            }
+        }
+        (plans, otherwise_usable)
     }
 }

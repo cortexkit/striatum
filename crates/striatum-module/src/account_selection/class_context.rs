@@ -32,6 +32,10 @@ pub(crate) struct LoginConditions {
 }
 
 impl LoginConditions {
+    pub(crate) fn requires_provider_verification(&self) -> bool {
+        self.reasons.len() == 1 && self.reasons.contains("provider_verification_required")
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.reasons.extend(other.reasons);
         self.credential_ids.extend(other.credential_ids);

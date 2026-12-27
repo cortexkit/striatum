@@ -96,6 +96,16 @@ async fn a_task_of_a_module_with_engines_never_gets_another_modules_engine() {
         let refused = app.call(operation, &params).await;
         assert_eq!(refused.0, FrameType::Error, "{operation}: {}", refused.1);
         assert_eq!(refused.1["code"], none_left, "{operation}: {}", refused.1);
+        if operation == "route.select_engine" {
+            crate::causes::common::tests::paired(
+                "no_engine",
+                refused.1,
+                json!([
+                    {"code":"engine_unavailable","group":"other"}
+                ]),
+                false,
+            );
+        }
 
         params["consumer"] = json!("meeting-notes");
         let picked = notes.call(operation, &params).await;

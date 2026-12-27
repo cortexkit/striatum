@@ -72,6 +72,9 @@ pub(super) mod readiness;
 mod refusals;
 pub(super) mod route_keys;
 mod saved_reset;
+#[cfg(test)]
+#[path = "../causes/selection_tests.rs"]
+mod selection_tests;
 mod speed_twin_pin;
 mod tier_catalog;
 #[cfg(test)]
@@ -338,7 +341,8 @@ pub(super) async fn evaluate_with_inputs(
         Some(&shared.project_views),
     )
     .await?;
-    let mut inputs = prepare_selection(params, caller, deps, shared, &layers, Some(view)).await?;
+    let mut inputs =
+        prepare_selection(params, caller, deps, shared, &layers, Some(view), false).await?;
     if panel_seat {
         let request = inputs.request.clone();
         return select_with_tier_fallback(
@@ -442,8 +446,16 @@ async fn select_with_profile_lookup_kind(
                 &owned
             }
         };
-        let mut inputs =
-            prepare_selection(params, caller, deps, shared, &project_layers, None).await?;
+        let mut inputs = prepare_selection(
+            params,
+            caller,
+            deps,
+            shared,
+            &project_layers,
+            None,
+            !panel_seat,
+        )
+        .await?;
         effective_request = inputs.request.clone();
         select_with_tier_fallback(
             params,
@@ -705,6 +717,9 @@ fn record_pinned_refusal(
     caller: &Caller,
     deps: &Deps<'_>,
 ) {
+    let mut recorded_refusal = refusal.clone();
+    // Recorded decisions may be replayed by a version that never sent causes.
+    recorded_refusal.detail.remove("causes");
     let decision = striatum_core::route_state_store::DecisionInput {
         decision_kind: "single".into(),
         consumer: Some(request.consumer.clone()),
@@ -722,7 +737,7 @@ fn record_pinned_refusal(
         rejected_json: refusal.detail.get("rejected").cloned().unwrap_or_else(|| json!([])).to_string(),
         explanation_json: Some(json!({
             "failureReason": refusal.detail.get("reason").and_then(Value::as_str).unwrap_or(refusal.code.as_str()),
-            "refusal": refusal,
+            "refusal": recorded_refusal,
             "pin": request.pin,
             "correlation_id": request.correlation_id,
         }).to_string()),
@@ -1076,12 +1091,19 @@ fn admitted_demand(
     shared: &RequestInputs,
     consumers: &super::consumers::Registry,
     evaluation: bool,
+    live_reply: bool,
 ) -> Result<AdmittedDemand, Refusal> {
     validate_request_members(params)?;
     let operator_config = &shared.operator_config;
     let consumer = parse_admitted_request(params, caller, consumers, evaluation)?.consumer;
     if !evaluation {
-        consumers.admit(&consumer, caller)?;
+        consumers.admit(&consumer, caller).map_err(|refusal| {
+            if live_reply {
+                crate::causes::selection::task_admission(refusal)
+            } else {
+                refusal
+            }
+        })?;
     }
     let declared = super::describe::capabilities()
         .contains(&"consumer_declarations")
@@ -1126,6 +1148,7 @@ async fn prepare_selection(
     shared: &RequestInputs,
     project_layers: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
+    live_reply: bool,
 ) -> Result<SelectionInputs, Refusal> {
     let operator_config = &shared.operator_config;
     let consumers = shared.consumers();
@@ -1134,7 +1157,14 @@ async fn prepare_selection(
         workload,
         ladder,
         placement: declared_placement,
-    } = admitted_demand(params, caller, shared, &consumers, evaluation.is_some())?;
+    } = admitted_demand(
+        params,
+        caller,
+        shared,
+        &consumers,
+        evaluation.is_some(),
+        live_reply,
+    )?;
     let consumer = request.consumer.clone();
     use crate::broca_credentials::BillingReadiness;
     let billing =
@@ -1356,11 +1386,16 @@ async fn prepare_selection(
         })
         .unwrap_or_default();
     let unavailable = |runners: &[RunnerPolicy], filter| {
-        runner_diagnostics.attach(
+        let refusal = runner_diagnostics.attach(
             registry.task_harness_unavailable(&request, runners),
             &request,
             &registry,
             filter,
+        );
+        choose::with_live_cause(
+            live_reply,
+            refusal,
+            &crate::causes::selection::RUNNER_UNAVAILABLE,
         )
     };
     let runners: Vec<RunnerPolicy> = registry
@@ -1453,7 +1488,12 @@ async fn prepare_selection(
         })
         .collect();
     if runners.is_empty() {
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
+        let refusal = Refusal::no_route(NoRouteReason::MissingCapability, None);
+        return Err(choose::with_live_cause(
+            live_reply,
+            refusal,
+            &crate::causes::selection::REQUIRED_FEATURE,
+        ));
     }
     if let Some(classes) = start
         .priced
@@ -1886,6 +1926,7 @@ async fn select_at_tier_attempt(
             .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
             .map(|view| view.accounts.state()),
         preview: None,
+        live_reply: !panel_seat && evaluation.is_none(),
         efforts: &shared.efforts,
         workload: inputs.workload,
         effort_diagnostics: evaluation
@@ -2560,6 +2601,7 @@ struct Selection<'a> {
     private_accounts: Option<std::sync::Arc<crate::account_state::AccountState>>,
     /// Scoring shared by the demands of a task query.
     preview: Option<&'a preview::Prepared>,
+    live_reply: bool,
     efforts: &'a efforts::Efforts,
     workload: Option<efforts::Workload>,
     effort_diagnostics: &'a std::sync::Mutex<efforts::Diagnostics>,
@@ -2827,7 +2869,16 @@ impl<'a> Selection<'a> {
             self.sources.catalog_targets,
         )
         .map(|_| ())
-        .map_err(|_| Refusal::pin_unavailable(&pin, PinUnavailableReason::InvalidVariant, None))
+        .map_err(|_| {
+            let refusal =
+                Refusal::pin_unavailable(&pin, PinUnavailableReason::InvalidVariant, None);
+            self.with_cause(refusal, || {
+                crate::causes::selection::for_provider(
+                    &crate::causes::selection::EFFORT_UNAVAILABLE,
+                    Some(&selected.model.provider_id),
+                )
+            })
+        })
     }
 
     fn scoring_snapshot(&self, pinned: bool) -> ModelRouteStateSnapshot {
@@ -3452,9 +3503,19 @@ impl<'a> Selection<'a> {
         pin: &str,
         available: &HashSet<String>,
         keep_free_exempt: bool,
+        answer: bool,
     ) -> Result<SelectedModelRoute, Refusal> {
-        let parsed = work_model_pin::parse_pin(pin, self.facts)
-            .ok_or_else(|| Refusal::pin_unavailable(pin, PinUnavailableReason::Invalid, None))?;
+        use crate::causes::{local_cause, selection as facts};
+
+        let parsed = work_model_pin::parse_pin(pin, self.facts).ok_or_else(|| {
+            let refusal = Refusal::pin_unavailable(pin, PinUnavailableReason::Invalid, None);
+            self.with_pin_cause(answer, refusal, || {
+                local_cause(
+                    &facts::MODEL_CHOICE_INVALID,
+                    [("field", cortexkit_causes::Value::choice("pin"))],
+                )
+            })
+        })?;
         if self.facts.iter().any(|fact| {
             fact.decommissioned
                 && fact.provider_id == parsed.provider
@@ -3489,7 +3550,7 @@ impl<'a> Selection<'a> {
         let mut snapshot = self.snapshot.clone();
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, &pin_capacity);
-        let refused = |code: &str, cause: Option<String>, message: String| {
+        let refused = |code: &str, cause: Option<String>, message, provider| {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
                     classes.login_condition_detail(
@@ -3498,11 +3559,14 @@ impl<'a> Selection<'a> {
                         self.priced_per_token,
                     )
                 }) {
-                    return Refusal::with(
+                    let refusal = Refusal::with(
                         RefusalCode::AuthRequired,
                         "The vault lists a provider condition that requires action on the pinned route's logins.",
                         &detail.detail(),
                     );
+                    return self.with_pin_cause(answer, refusal, || {
+                        choose::verification_cause(&detail, provider)
+                    });
                 }
             }
             let reserve_limited =
@@ -3516,6 +3580,7 @@ impl<'a> Selection<'a> {
             });
             let unknown = reason == PinUnavailableReason::NotAvailable;
             let mut quota_time = true;
+            let mut account_recovery = None;
             if !self.keyless_routes.contains(&pin_key)
                 && ((unknown
                     && matches!(
@@ -3542,10 +3607,12 @@ impl<'a> Selection<'a> {
                     reset = block
                         .reset_at_ms
                         .and_then(|reset| u64::try_from(reset).ok());
+                    account_recovery = Some(block);
                 } else if reserve_limited {
                     reason = PinUnavailableReason::QuotaExhausted;
                 }
             }
+            let pause_until = reset;
             if reason == PinUnavailableReason::QuotaExhausted && quota_time {
                 reset = super::quota_retry_hint(reset, self.now as u64);
             }
@@ -3558,13 +3625,24 @@ impl<'a> Selection<'a> {
                     purchased_credit::is_unread(&snapshot, &pin_capacity),
                 );
             }
-            let mut refusal = Refusal::pin_unavailable(pin, reason, reset);
+            let mut refusal = Refusal::pin_unavailable(pin, reason.clone(), reset);
             if unknown {
                 // Availability's specific cause lives in the private refusal's
                 // message, not its generic code. Keep it even without a retry time.
                 refusal.message = message;
             }
-            account_selection::limit_window::attach(refusal, window)
+            let refusal = account_selection::limit_window::attach(refusal, window);
+            self.with_pin_cause(answer, refusal, || {
+                self.pin_cause(
+                    reason,
+                    provider,
+                    &pin_key,
+                    account_recovery.as_ref(),
+                    reserve_limited.then_some((&snapshot, pin_capacity.as_str())),
+                    code == "quota_exhausted",
+                    pause_until,
+                )
+            })
         };
         let catalog = self.reasoning_catalog();
         let mut selected = work_model_pin::select_with_availability(
@@ -3578,7 +3656,10 @@ impl<'a> Selection<'a> {
             self.classifier_order.is_some(),
             self.request.requirements.tools == Some(ToolsRequirement::Required),
         )
-        .map_err(|refusal| refused(&refusal.code, refusal.cause, refusal.message))?;
+        .map_err(|refusal| {
+            let provider = choose::checked_pin_provider(&parsed.provider, &refusal.code);
+            refused(&refusal.code, refusal.cause, refusal.message, provider)
+        })?;
         self.check_eligible_pin(pin, &selected, variant)?;
         // Hard pin admission remains shared with legacy selection. Reprice only
         // the admitted route, retaining its real demand's profile bucket.
@@ -3619,7 +3700,11 @@ impl<'a> Selection<'a> {
             .min_context = Some(0.0);
         let mut priced = self.score_input(input, &[], variant).map_err(|error| {
             if error.reason == RouteFailureReason::ConcurrencyFull {
-                no_route_refusal(&error, self.now)
+                let refusal = no_route_refusal(&error, self.now);
+                let deadline = refusal.wait_until_ms();
+                self.with_pin_cause(answer, refusal, || {
+                    facts::timed(&facts::CONCURRENT_LIMIT, None, deadline, self.now as u64)
+                })
             } else {
                 refused(
                     error.reason.as_str(),
@@ -3628,6 +3713,7 @@ impl<'a> Selection<'a> {
                         .first()
                         .map(|rejected| rejected.reason.clone()),
                     error.refusal_message(),
+                    Some(selected.model.provider_id.as_str()),
                 )
             }
         })?;
@@ -3646,20 +3732,12 @@ impl<'a> Selection<'a> {
                         self.priced_per_token,
                     )
                 });
-                let mut pin_refusal = Refusal::pin_unavailable(
+                return Err(self.pin_account_refusal(
                     pin,
-                    block
-                        .as_ref()
-                        .map(account_block_pin_reason)
-                        .unwrap_or(PinUnavailableReason::NotAvailable),
-                    refusal.wait_until_ms(),
-                );
-                pin_refusal.message = "No account can serve the pinned route right now. \
-                    The detail gives the reason and, when known, the time to retry."
-                    .into();
-                return Err(account_selection::limit_window::attach(
-                    pin_refusal,
-                    refusal.limit_window(),
+                    refusal,
+                    block.as_ref(),
+                    &selected.model.provider_id,
+                    answer,
                 ));
             }
         }

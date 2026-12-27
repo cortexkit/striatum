@@ -11,11 +11,16 @@ use serde_json::Value as JsonValue;
 use crate::DEFAULT_MODULE_ID;
 
 pub(crate) mod common;
+pub(crate) mod selection;
 pub(crate) mod spending;
 #[cfg(test)]
 mod tests;
 
-const DOMAINS: &[&[StaticCauseDefinition]] = &[common::DEFINITIONS, spending::DEFINITIONS];
+const DOMAINS: &[&[StaticCauseDefinition]] = &[
+    common::DEFINITIONS,
+    selection::DEFINITIONS,
+    spending::DEFINITIONS,
+];
 pub(crate) const MAX_ENCODED_CAUSE_BYTES: usize = 4_096;
 
 pub(crate) fn registered_list() -> &'static CauseList {

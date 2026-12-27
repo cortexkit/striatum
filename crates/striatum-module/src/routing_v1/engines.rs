@@ -239,6 +239,7 @@ fn select_request(
     search: Option<&SelectSearchRequest>,
     mut evaluation: Option<&mut MediaEvaluation>,
 ) -> Result<Value, Refusal> {
+    use crate::causes::{local_cause, selection as facts};
     let config = evaluation
         .as_ref()
         .map_or_else(|| super::operator_config(deps), |view| view.config.clone());
@@ -796,6 +797,8 @@ fn select_request(
                     .collect::<Vec<_>>());
             }
             if let Some(pin) = &pin {
+                // The failed feature is proved for the filtered engine set,
+                // not necessarily for the named pin.
                 return Err(Refusal::pin_unavailable(
                     pin,
                     PinUnavailableReason::NotAvailable,
@@ -804,7 +807,11 @@ fn select_request(
             }
             let mut refusal = Refusal::no_route(NoRouteReason::MissingCapability, None);
             refusal.message = format!("catalog fact {fact} does not satisfy the request");
-            return Err(refusal);
+            return Err(if evaluation.is_none() {
+                facts::attach(refusal, local_cause(&facts::REQUIRED_FEATURE, []))
+            } else {
+                refusal
+            });
         }
         candidates.retain(|candidate| {
             let key = format!("{}/{}", candidate.engine.provider, candidate.engine.model);
@@ -975,7 +982,15 @@ fn select_request(
             ranked.pick(policy)?
         }
     } else {
-        wire::select_engine(&request, &candidates)?
+        wire::select_engine(&request, &candidates).map_err(|refusal| {
+            // The request is already parsed; the shared selector's stable code
+            // distinguishes an empty engine selection from bad input.
+            if refusal.code.as_str() == "no_engine" {
+                facts::attach(refusal, local_cause(&facts::ENGINE_UNAVAILABLE, []))
+            } else {
+                refusal
+            }
+        })?
     };
     if evaluation.is_some() {
         let empty = Default::default();
