@@ -257,7 +257,7 @@ impl Selection<'_> {
                 && self.usable.contains_exact(key)
                 && !self.account_blocks.contains_key(&key as &dyn RouteLookup)
                 && self.rejections.exact_reason(key).is_none()
-                && !self.concurrency.is_full(key.capacity())
+                && !self.capacity_for(false).is_full(key.capacity())
             {
                 otherwise_usable.insert(fact.provider_id.as_str());
             }

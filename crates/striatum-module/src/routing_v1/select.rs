@@ -1717,7 +1717,7 @@ async fn select_at_tier_attempt(
                 .map(|ranked| ranked.capacity().clone())
                 .or_else(|| crate::select_concurrency::pin_capacity(pin, facts))
         });
-    let concurrency = crate::select_concurrency::capture_with_snapshot(
+    let concurrency = crate::select_concurrency::capture_views_with_snapshot(
         deps.store,
         priced.classes.as_ref(),
         facts,
@@ -1739,7 +1739,7 @@ async fn select_at_tier_attempt(
         },
     )
     .map_err(store_refusal)?;
-    let use_concurrency = std::cell::Cell::new(!concurrency.full_routes.is_empty());
+    let use_concurrency = std::cell::Cell::new(concurrency.has_limits_in_effect());
     let live_effort_diagnostics = std::sync::Mutex::new(efforts::Diagnostics::default());
     let project_pin = inputs.project_pin.as_deref();
     let previous = match &request.affinity {
@@ -2482,7 +2482,7 @@ struct Selection<'a> {
     /// service levels are still to be tried.
     opened: Option<&'a account_selection::saved_reset::Opened>,
     policy_memo: &'a config_overrides::SelectionPolicyMemo,
-    concurrency: &'a striatum_core::concurrency_availability::ConcurrencyAvailability,
+    concurrency: &'a crate::select_concurrency::CapacityViews,
     use_concurrency: &'a std::cell::Cell<bool>,
     eligible_routes: Option<&'a [RouteRef]>,
     classifier_order: Option<super::classifier::RankedRoutes>,
@@ -2803,7 +2803,11 @@ impl<'a> Selection<'a> {
                 input,
                 self.consumer_exclude,
                 explicit_variant,
-                pinned,
+                if pinned {
+                    ScoreAttempt::ExemptPin
+                } else {
+                    ScoreAttempt::Automatic
+                },
                 recovery_key,
                 evaluation,
             )
@@ -3103,13 +3107,20 @@ impl<'a> Selection<'a> {
         }
     }
 
-    fn score_input(
+    // Account admission must leave the same share for chats as each scoring
+    // attempt. An automatic fallback cannot inherit a user pin's exemption.
+    fn respects_keep_free(&self, exempt: bool) -> bool {
+        !(exempt
+            || self.priced_per_token
+            || self.sources.operator_config.is_head_agent(self.consumer))
+    }
+
+    fn capacity_for(
         &self,
-        input: striatum_core::SelectModelRouteInput<'_>,
-        consumer_exclude: &[String],
-        explicit_variant: Option<&str>,
-    ) -> Result<SelectedModelRoute, NoRouteError> {
-        self.score_input_evaluated(input, consumer_exclude, explicit_variant, true, None, None)
+        exempt: bool,
+    ) -> &striatum_core::concurrency_availability::ConcurrencyAvailability {
+        self.concurrency
+            .for_attempt(self.respects_keep_free(exempt))
     }
 
     fn score_input_evaluated(
@@ -3117,10 +3128,11 @@ impl<'a> Selection<'a> {
         mut input: striatum_core::SelectModelRouteInput<'_>,
         consumer_exclude: &[String],
         explicit_variant: Option<&str>,
-        pinned: bool,
+        attempt: ScoreAttempt,
         pinned_route: Option<&select_policy::RouteTarget>,
         evaluation: Option<&mut striatum_core::model_router::RouteEvaluation>,
     ) -> Result<SelectedModelRoute, NoRouteError> {
+        let pinned = !matches!(attempt, ScoreAttempt::Automatic);
         let catalog_variants = self.catalog_scoring(
             &mut input,
             pinned,
@@ -3140,7 +3152,9 @@ impl<'a> Selection<'a> {
             &rejections,
             &profiles,
             evaluation,
-            self.use_concurrency.get().then_some(self.concurrency),
+            self.use_concurrency
+                .get()
+                .then(|| self.capacity_for(matches!(attempt, ScoreAttempt::ExemptPin))),
             self.classifier_order.is_some(),
         )
     }
@@ -3434,6 +3448,11 @@ impl<'a> Selection<'a> {
             return Err(refused.refusal());
         }
         let mut snapshot = self.snapshot.clone();
+        let attempt = if keep_free_exempt {
+            ScoreAttempt::ExemptPin
+        } else {
+            ScoreAttempt::Pin
+        };
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
@@ -3562,25 +3581,27 @@ impl<'a> Selection<'a> {
             .required_capabilities
             .get_or_insert_with(Default::default)
             .min_context = Some(0.0);
-        let mut priced = self.score_input(input, &[], variant).map_err(|error| {
-            if error.reason == RouteFailureReason::ConcurrencyFull {
-                let refusal = no_route_refusal(&error, self.now);
-                let deadline = refusal.wait_until_ms();
-                self.with_pin_cause(answer, refusal, || {
-                    facts::timed(&facts::CONCURRENT_LIMIT, None, deadline, self.now as u64)
-                })
-            } else {
-                refused(
-                    error.reason.as_str(),
-                    error
-                        .rejected
-                        .first()
-                        .map(|rejected| rejected.reason.clone()),
-                    error.refusal_message(),
-                    Some(selected.model.provider_id.as_str()),
-                )
-            }
-        })?;
+        let mut priced = self
+            .score_input_evaluated(input, &[], variant, attempt, None, None)
+            .map_err(|error| {
+                if error.reason == RouteFailureReason::ConcurrencyFull {
+                    let refusal = no_route_refusal(&error, self.now);
+                    let deadline = refusal.wait_until_ms();
+                    self.with_pin_cause(answer, refusal, || {
+                        facts::timed(&facts::CONCURRENT_LIMIT, None, deadline, self.now as u64)
+                    })
+                } else {
+                    refused(
+                        error.reason.as_str(),
+                        error
+                            .rejected
+                            .first()
+                            .map(|rejected| rejected.reason.clone()),
+                        error.refusal_message(),
+                        Some(selected.model.provider_id.as_str()),
+                    )
+                }
+            })?;
         priced.score.adequacy = selected.score.adequacy;
         priced.score.raw_adequacy = selected.score.raw_adequacy;
         priced.score.metrics = selected.score.metrics;
@@ -3983,6 +4004,13 @@ fn request_pin_is_keep_free_exempt(
         .iter()
         .flatten()
         .any(|entry| entry.pin.as_ref().map(work_model_pin::pin_parts) == Some(requested))
+}
+
+/// A runner's pin names a model but does not by itself grant access to chat quota.
+enum ScoreAttempt {
+    Automatic,
+    Pin,
+    ExemptPin,
 }
 
 fn exempt_pinned_keep_free(

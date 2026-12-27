@@ -108,7 +108,7 @@ impl Prepared {
         let enforced = selection
             .use_concurrency
             .get()
-            .then_some(selection.concurrency);
+            .then(|| selection.capacity_for(pinned));
         match scoring
             .routes
             .pick(selection.demand, scoring.profiles(selection), enforced)
@@ -209,7 +209,7 @@ impl Prepared {
                             )
                     })
                     .map(RouteId::as_view),
-                selection.concurrency,
+                selection.capacity_for(false),
             )
         });
         scoring
@@ -253,7 +253,7 @@ impl Scoring {
             selection.consumer_exclude,
             &rejections,
             selection.classifier_order.is_some(),
-            selection.concurrency,
+            selection.capacity_for(pinned),
         );
         Self {
             login_rows: routes
@@ -624,7 +624,7 @@ impl<'a> Selection<'a> {
                         .then_some(route)
                     })
                     .collect();
-                routes.alone(paused.into_iter(), self.concurrency)
+                routes.alone(paused.into_iter(), self.capacity_for(false))
             });
             routes.any_alone_serves(paused, &self.demand, false)
         }
@@ -1107,7 +1107,8 @@ impl<'a> Selection<'a> {
             }
             Some(block) => Readiness::Unavailable(block.reason),
             None if self.usable.contains_exact(route.id) => {
-                if self.use_concurrency_at_start() && self.concurrency.is_full(route.id.capacity())
+                if self.use_concurrency_at_start()
+                    && self.capacity_for(false).is_full(route.id.capacity())
                 {
                     Readiness::Unavailable("concurrency_full".into())
                 } else {

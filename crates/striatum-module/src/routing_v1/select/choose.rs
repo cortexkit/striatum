@@ -485,11 +485,10 @@ impl Selection<'_> {
             Ok((_, select_policy::OrderBasis::Mode)) => {
                 !classifier && consumer_policy.operator_ladder()
             }
+            Err(select_policy::OrderFailure::Pin(_)) => request_pin.is_none() || request_pin_exempt,
             Ok((_, select_policy::OrderBasis::Continuing)) | Err(_) => false,
         };
-        let respects_keep_free = !(keep_free_exempt
-            || self.priced_per_token
-            || self.sources.operator_config.is_head_agent(self.consumer));
+        let respects_keep_free = self.respects_keep_free(keep_free_exempt);
         Ok(Choice {
             ordered,
             request_pin,
@@ -507,7 +506,7 @@ impl Selection<'_> {
     fn choose_with_room(&self, provenance: Option<&DecisionProvenance>) -> Result<Choice, Refusal> {
         let operator_config = self.sources.operator_config;
         self.use_concurrency
-            .set(!self.concurrency.full_routes.is_empty());
+            .set(self.concurrency.has_limits_in_effect());
         let mut choice = self.choose(false)?;
         let concurrency_failure = match &choice.ordered {
             Err(select_policy::OrderFailure::Score(error)) => {
@@ -556,7 +555,10 @@ impl Selection<'_> {
                         "routing/v1",
                         self.consumer,
                         operator_config,
-                        &self.concurrency.refusal(&routes),
+                        &self
+                            .concurrency
+                            .for_attempt(choice.respects_keep_free)
+                            .refusal(&routes),
                     );
                 }
             }
@@ -671,7 +673,10 @@ impl Selection<'_> {
                                 .and_then(|pin| self.pin_parts(pin)),
                             self.facts,
                         );
-                        let error = self.concurrency.refusal(&routes);
+                        let error = self
+                            .concurrency
+                            .for_attempt(respects_keep_free)
+                            .refusal(&routes);
                         let request = self.request;
                         if (request.pin.is_none() && request.pin_slot.is_none())
                             || request.pin_fallback == Some(PinFallback::Route)

@@ -12,6 +12,10 @@ pub(crate) struct CapacityViews {
 }
 
 impl CapacityViews {
+    pub(crate) fn has_limits_in_effect(&self) -> bool {
+        !self.exempt.full_routes.is_empty() || !self.for_attempt(true).full_routes.is_empty()
+    }
+
     pub(crate) fn for_attempt(&self, respects_keep_free: bool) -> &ConcurrencyAvailability {
         if respects_keep_free {
             self.respecting.as_ref().unwrap_or(&self.exempt)
@@ -46,18 +50,6 @@ pub(crate) fn considered(
         return pin.is_some_and(|pin| pin.as_view() == *route.capacity());
     }
     available.contains(route)
-}
-
-pub(crate) fn capture_with_snapshot(
-    store: &striatum_store::SqliteRouteStateStore,
-    classes: Option<&crate::account_selection::ClassContext>,
-    facts: &[striatum_core::ModelFact],
-    priced: bool,
-    now: i64,
-    snapshot: Option<&crate::account_state::AccountState>,
-    consider: impl Fn(&striatum_core::ModelFact) -> bool,
-) -> striatum_core::RouteStateResult<ConcurrencyAvailability> {
-    Ok(capture_views_with_snapshot(store, classes, facts, priced, now, snapshot, consider)?.exempt)
 }
 
 /// An operator preview supplies its captured account-state snapshot. Live
