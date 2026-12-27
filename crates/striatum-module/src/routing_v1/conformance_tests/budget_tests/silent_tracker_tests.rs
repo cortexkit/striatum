@@ -72,6 +72,62 @@ async fn no_answer_keeps_a_refusal_until_the_owner_allows_the_run() {
 }
 
 #[tokio::test]
+async fn no_answer_projects_the_remembered_refusal_for_the_current_binding() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    for first_reads in [false, true] {
+        let (subject, old) = setup(true, true).await;
+        let reader = bind_reader(
+            &subject.harness(),
+            fixture::RUNNER_ONE,
+            &["causes/v1", "open-spend-limit/v1"],
+        )
+        .await;
+        let mut total = limit();
+        total["held_nanos"] = json!(600_000);
+        let owner = owner(
+            &subject,
+            vec![
+                Reply::Now(json!({"decision":"refuse", "limit":total})),
+                Reply::Never,
+            ],
+        )
+        .await;
+        let id = "fixture-binding-silent-owner";
+        let params = request(id);
+        let expected = |reads| {
+            let detail = if reads {
+                json!({"limit":total,"causes":[{"code":"spending_limit","group":"limit",
+                    "values":{"until":EXPIRES}}]})
+            } else {
+                json!({"limit":limit()})
+            };
+            (
+                FrameType::Error,
+                json!({"code":"spend_limit_reached",
+                "message":"The configured spending limit was reached.", "detail":detail}),
+            )
+        };
+        let (first, second) = if first_reads {
+            (&reader, &old)
+        } else {
+            (&old, &reader)
+        };
+        assert_eq!(
+            first.call("route.account_for", &params).await,
+            expected(first_reads)
+        );
+        owner.received.notified().await;
+        let (remembered, ()) = tokio::join!(
+            second.call("route.account_for", &params),
+            owner.expire_verdict(),
+        );
+        assert_eq!(remembered, expected(!first_reads));
+        assert_eq!(owner.calls.lock().unwrap().len(), 2);
+        no_admission(&subject, id);
+    }
+}
+
+#[tokio::test]
 async fn no_answer_keeps_a_run_in_progress_waiting_for_its_paid_account() {
     for before in [card(), refusal()] {
         let (subject, runner) = setup(true, false).await;
