@@ -128,7 +128,7 @@ fn a_lower_score_at_100_lowers_every_iq_bar_and_leaves_eq_alone() {
             .1
             .adequate
             .into_iter()
-            .map(|route| (route.route, route.adequacy))
+            .map(|route| (route.route_id.legacy_route_key(), route.adequacy))
             .collect::<Vec<_>>()
     };
     assert_eq!(routes(None), [("p/strongest".to_owned(), 1.0)]);

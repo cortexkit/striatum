@@ -1,6 +1,6 @@
 //! Resolve reasoning effort and its matching grade from the catalog snapshot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -316,10 +316,10 @@ impl Diagnostics {
         self.rejected.values().any(Rejection::can_be_lifted)
     }
 
-    pub fn unverified_models(&self, blocked: &BTreeSet<&str>) -> usize {
+    pub fn unverified_models(&self, blocked: &HashSet<&RouteId>) -> usize {
         self.minimum_unverified
             .iter()
-            .filter(|route| !blocked.contains(route.legacy_route_key().as_str()))
+            .filter(|route| !blocked.contains(*route))
             .map(RouteId::capacity)
             .collect::<HashSet<_>>()
             .len()
