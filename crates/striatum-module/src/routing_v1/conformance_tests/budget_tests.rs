@@ -289,6 +289,17 @@ impl Provider {
 
     async fn expire_verdict(&self) {
         self.received.notified().await;
+        Self::advance_past_deadline().await;
+    }
+
+    async fn expire_call(&self, count: usize) {
+        while self.calls.lock().unwrap().len() < count {
+            self.received.notified().await;
+        }
+        Self::advance_past_deadline().await;
+    }
+
+    async fn advance_past_deadline() {
         // A pending blocking task prevents Tokio from advancing past the verdict deadline
         // while the fake daemon and client are waiting on real socket I/O.
         let (resume, paused) = tokio::sync::oneshot::channel::<()>();

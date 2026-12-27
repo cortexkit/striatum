@@ -234,30 +234,42 @@ async fn a_lost_placement_releases_the_old_hold_before_asking_with_a_new_login_o
     }
 }
 
-async fn obsolete_hold_does_not_authorize_changed_terms(changed_login: bool, released: bool) {
+#[derive(Clone, Copy)]
+enum FirstRelease {
+    Confirmed,
+    Unconfirmed,
+    Timeout,
+}
+
+async fn obsolete_hold_does_not_authorize_changed_terms(
+    changed_login: bool,
+    first_release: FirstRelease,
+) {
     let (subject, _) = setup(true, !changed_login).await;
     let runner = opted_in(&subject, false).await;
     price(&subject, 2.0);
     let mut fresh_hold = allow();
     fresh_hold["hold_id"] = json!("fixture-fresh-after-release");
-    let (answer_fifth, fifth) = tokio::sync::oneshot::channel();
-    let owner = tracker(
-        &subject,
-        vec![
-            Reply::Never,
-            Reply::Now(allow()),
-            Reply::Now(json!({"released":released})),
-            Reply::Now(allow()),
-            Reply::Wait(fifth),
-            Reply::Now(fresh_hold.clone()),
-        ],
-    )
-    .await;
+    let confirmed = matches!(first_release, FirstRelease::Confirmed);
+    let mut replies = vec![Reply::Never, Reply::Now(allow())];
+    replies.push(match first_release {
+        FirstRelease::Confirmed => Reply::Now(json!({"released":true})),
+        FirstRelease::Unconfirmed => Reply::Now(json!({"released":false})),
+        FirstRelease::Timeout => Reply::Never,
+    });
+    if !confirmed {
+        replies.extend([
+            Reply::Now(json!({"released":false})),
+            Reply::Now(json!({"released":true})),
+        ]);
+    }
+    replies.extend([Reply::Now(allow()), Reply::Now(fresh_hold.clone())]);
+    let owner = tracker(&subject, replies).await;
     let id = "fixture-obsolete-placement";
     let params = request(id);
     let (first, ()) = tokio::join!(
         runner.call("route.account_for", &params),
-        owner.expire_verdict()
+        owner.expire_call(1)
     );
     assert_wait(first);
     let original = owner.calls.lock().unwrap()[0].clone();
@@ -271,14 +283,41 @@ async fn obsolete_hold_does_not_authorize_changed_terms(changed_login: bool, rel
         price(&subject, 3.0);
     }
     let release = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
-    let (ty, moved) = runner.call("route.account_for", &params).await;
-    assert_eq!(ty, FrameType::Error, "{moved}");
-    assert_eq!(moved["code"], "account_selection_unavailable", "{moved}");
+    let moved = if matches!(first_release, FirstRelease::Timeout) {
+        let (moved, ()) = tokio::join!(
+            runner.call("route.account_for", &params),
+            owner.expire_call(3)
+        );
+        moved
+    } else {
+        runner.call("route.account_for", &params).await
+    };
+    if confirmed {
+        assert_eq!(moved.0, FrameType::Error, "{}", moved.1);
+        assert_eq!(
+            moved.1["code"], "account_selection_unavailable",
+            "{}",
+            moved.1
+        );
+    } else {
+        assert_wait(moved);
+    }
     assert_eq!(
         *owner.calls.lock().unwrap(),
         [original.clone(), original.clone(), release.clone()]
     );
     no_admission(&subject, id);
+    if !confirmed {
+        assert_wait(runner.call("route.account_for", &params).await);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            4,
+            "no verdict while release is unconfirmed: {calls:?}"
+        );
+        assert_eq!(calls[3], release);
+    }
+    let confirmed_again = if confirmed { 3 } else { 5 };
 
     let changed_terms = |question: &Value| {
         assert_eq!(question["method"], "budget.verdict");
@@ -296,80 +335,187 @@ async fn obsolete_hold_does_not_authorize_changed_terms(changed_login: bool, rel
         }
     };
 
-    tokio::join!(
-        async {
-            let (ty, stale) = runner.call("route.account_for", &params).await;
-            let repeated = owner.calls.lock().unwrap()[3].clone();
-            assert_eq!(
-            ty, FrameType::Error,
-            "obsolete hold was attached after released={released}, changed_login={changed_login}: {stale}; original question: {original}; retry: {repeated}"
-        );
-            no_admission(&subject, id);
-            if released {
-                changed_terms(&repeated);
-            } else {
-                assert_eq!(
-                    repeated, original,
-                    "fresh terms sent before release was confirmed"
-                );
-                assert_eq!(owner.calls.lock().unwrap()[4], release);
-            }
-
-            let (ty, answer) = runner.call("route.account_for", &params).await;
-            assert_eq!(ty, FrameType::Response, "{answer}");
-            assert_eq!(
-                answer["result"]["budget_hold"]["hold_id"],
-                fresh_hold["hold_id"]
-            );
-            let last = owner.calls.lock().unwrap().last().unwrap().clone();
-            changed_terms(&last);
-            if changed_login {
-                assert_eq!(
-                    answer["result"]["account"]["credential_id"],
-                    last["params"]["credential_id"]
-                );
-            }
-        },
-        async {
-            // A second release is required after an unconfirmed one. After the
-            // owner claimed success it may instead be asked directly for a new hold.
-            let next = loop {
-                if let Some(call) = owner.calls.lock().unwrap().get(4).cloned() {
-                    break call;
-                }
-                owner.received.notified().await;
-            };
-            let reply = if next["method"] == "budget.release" {
-                assert_eq!(next, release);
-                json!({"released":true})
-            } else if released {
-                fresh_hold.clone()
-            } else {
-                allow()
-            };
-            answer_fifth.send(reply).unwrap();
+    assert_wait(runner.call("route.account_for", &params).await);
+    no_admission(&subject, id);
+    {
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), confirmed_again + 1, "{calls:?}");
+        if !confirmed {
+            assert_eq!(calls[4], release);
         }
+        changed_terms(&calls[confirmed_again]);
+    }
+
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        answer["result"]["budget_hold"]["hold_id"],
+        fresh_hold["hold_id"]
     );
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), confirmed_again + 2, "{calls:?}");
+    let last = calls.last().unwrap();
+    changed_terms(last);
+    if changed_login {
+        assert_eq!(
+            answer["result"]["account"]["credential_id"],
+            last["params"]["credential_id"]
+        );
+    }
 }
 
 #[tokio::test]
 async fn unconfirmed_release_does_not_let_another_login_take_the_obsolete_hold() {
-    obsolete_hold_does_not_authorize_changed_terms(true, false).await;
+    obsolete_hold_does_not_authorize_changed_terms(true, FirstRelease::Unconfirmed).await;
 }
 
 #[tokio::test]
 async fn unconfirmed_release_does_not_let_a_higher_price_take_the_obsolete_hold() {
-    obsolete_hold_does_not_authorize_changed_terms(false, false).await;
+    obsolete_hold_does_not_authorize_changed_terms(false, FirstRelease::Unconfirmed).await;
+}
+
+#[tokio::test]
+async fn timed_out_release_is_retried_without_asking_a_new_verdict() {
+    obsolete_hold_does_not_authorize_changed_terms(false, FirstRelease::Timeout).await;
 }
 
 #[tokio::test]
 async fn release_claiming_success_does_not_let_another_login_take_the_obsolete_hold() {
-    obsolete_hold_does_not_authorize_changed_terms(true, true).await;
+    obsolete_hold_does_not_authorize_changed_terms(true, FirstRelease::Confirmed).await;
 }
 
 #[tokio::test]
 async fn release_claiming_success_does_not_let_a_higher_price_take_the_obsolete_hold() {
-    obsolete_hold_does_not_authorize_changed_terms(false, true).await;
+    obsolete_hold_does_not_authorize_changed_terms(false, FirstRelease::Confirmed).await;
+}
+
+#[tokio::test]
+async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
+    for caller_bearing in [false, true] {
+        let (subject, legacy) = setup(true, true).await;
+        let opted = opted_in(&subject, false).await;
+        price(&subject, 2.0);
+        let owner = tracker(
+            &subject,
+            vec![
+                UNANSWERED,
+                Reply::Now(allow()),
+                Reply::Now(json!({"released":false})),
+                Reply::Now(allow()),
+            ],
+        )
+        .await;
+        let mut params = request("fixture-prior-legacy-grant");
+        if caller_bearing {
+            params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+        }
+        assert_wait(opted.call("route.account_for", &params).await);
+        price(&subject, 3.0);
+        assert_wait(opted.call("route.account_for", &params).await);
+
+        let (ty, committed) = legacy.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{committed}");
+        assert_eq!(committed["result"]["budget_hold"]["hold_id"], HOLD);
+        let (ty, replay) = opted.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{replay}");
+        assert_eq!(
+            replay["result"]["budget_hold"],
+            committed["result"]["budget_hold"]
+        );
+        assert_eq!(
+            replay["result"]["reason"]["decision_id"],
+            committed["result"]["reason"]["decision_id"]
+        );
+        let mut changed_body = params;
+        changed_body["conversation_key"] = json!("fixture-different-question");
+        let (ty, changed) = opted.call("route.account_for", &changed_body).await;
+        assert_eq!(ty, FrameType::Error, "{changed}");
+        assert_eq!(changed["code"], "admission_conflict", "{changed}");
+        assert_eq!(
+            owner.calls.lock().unwrap().len(),
+            4,
+            "committed replay must not contact the owner"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_owner_is_not_given_an_unresolved_hold_with_the_same_id() {
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject, false).await;
+    price(&subject, 2.0);
+    let issuer = tracker(
+        &subject,
+        vec![
+            UNANSWERED,
+            Reply::Now(allow()),
+            Reply::Now(json!({"released":false})),
+            Reply::Now(json!({"released":false})),
+            Reply::Now(json!({"released":true})),
+        ],
+    )
+    .await;
+    let params = request("fixture-obsolete-other-issuer");
+    assert_wait(runner.call("route.account_for", &params).await);
+    price(&subject, 3.0);
+    assert_wait(runner.call("route.account_for", &params).await);
+
+    let mut modules = capable();
+    modules[0]["module_id"] = json!("fixture-other-spending-owner");
+    let replacement = Provider::script_tracking_bindings(
+        &subject.harness(),
+        modules.clone(),
+        vec![Reply::Now(allow())],
+    )
+    .await;
+    tracked(&subject).observe_catalog(&modules, Some(true), &replacement.consumer);
+    assert_wait(runner.call("route.account_for", &params).await);
+    assert!(replacement.calls.lock().unwrap().is_empty());
+
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+    let calls = issuer.calls.lock().unwrap();
+    let release = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
+    assert_eq!(&calls[2..], [release.clone(), release.clone(), release]);
+    let calls = replacement.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert!(calls[0]["params"].get("hold_id").is_none());
+}
+
+#[tokio::test]
+async fn expiry_lets_routing_ask_again_but_does_not_make_an_obsolete_id_usable() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject, false).await;
+    price(&subject, 2.0);
+    let mut fresh = allow();
+    fresh["hold_id"] = json!("fixture-fresh-after-expiry");
+    fresh["hold_expires_at_ms"] = json!(EXPIRES + 60_000);
+    let owner = tracker(
+        &subject,
+        vec![
+            UNANSWERED,
+            Reply::Now(allow()),
+            Reply::Now(json!({"released":false})),
+            Reply::Now(allow()),
+            Reply::Now(fresh.clone()),
+        ],
+    )
+    .await;
+    let id = "fixture-obsolete-expired";
+    let params = request(id);
+    assert_wait(runner.call("route.account_for", &params).await);
+    price(&subject, 3.0);
+    assert_wait(runner.call("route.account_for", &params).await);
+    let _later = crate::InjectedClock::set(EXPIRES + 1);
+    assert_wait(runner.call("route.account_for", &params).await);
+    no_admission(&subject, id);
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], fresh["hold_id"]);
+    assert_eq!(owner.calls.lock().unwrap()[3]["method"], "budget.verdict");
 }
 
 #[tokio::test]

@@ -1060,15 +1060,26 @@ pub(crate) fn account_for_parsed(
         Err(error) => return store_error(error),
     }
     let mut finish = finish;
-    match prepare_and_admit(
-        parsed,
-        principal,
-        ctx,
-        provider,
-        request_fingerprint.clone(),
-        &mut finish,
-        limits,
-    ) {
+    let obsolete_release = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.obsolete_release_preflight())
+        .cloned();
+    let attempt = if obsolete_release.is_some() {
+        use crate::routing_v1::budget::{spend_check_unavailable, AllocationReply};
+        Err(OpReply::refused(spend_check_unavailable()))
+    } else {
+        prepare_and_admit(
+            parsed,
+            principal,
+            ctx,
+            provider,
+            request_fingerprint.clone(),
+            &mut finish,
+            limits,
+        )
+    };
+    match attempt {
         Ok(reply) => reply,
         Err(refusal) => {
             match crate::account_state::closed_admission(ctx.store, principal, &admission_id) {
@@ -1081,7 +1092,14 @@ pub(crate) fn account_for_parsed(
                     finish,
                     decision_id,
                 ),
-                Ok(None) => refusal,
+                Ok(None) => {
+                    // Both open and closed admissions have replayed. Only an
+                    // id with no recorded grant can give back the old hold.
+                    if let Some(unstarted) = obsolete_release {
+                        unstarted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    refusal
+                }
                 Err(error) => store_error(error),
             }
         }

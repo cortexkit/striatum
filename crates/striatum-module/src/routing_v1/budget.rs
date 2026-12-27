@@ -9,6 +9,7 @@ mod kept_questions;
 mod key_tests;
 mod model_spend;
 mod moves;
+mod obsolete_placements;
 mod pending_cards;
 mod superseded;
 mod transport;
@@ -36,6 +37,7 @@ use self::moves::{
     extension_id, normalized_tier, only_looks_for_hold, recovery_question, EndWatch, EndWatches,
     Move, RunEnded,
 };
+use self::obsolete_placements::ObsoletePlacements;
 use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
@@ -58,6 +60,7 @@ pub(crate) enum Surface {
 pub(crate) trait AllocationReply {
     fn refused(refusal: Refusal) -> Self;
     fn is_error(&self) -> bool;
+    fn is_spend_check_unavailable(&self) -> bool;
     fn placed(&self, continuation: bool) -> bool;
 }
 
@@ -68,6 +71,11 @@ impl AllocationReply for Result<Value, Refusal> {
 
     fn is_error(&self) -> bool {
         self.is_err()
+    }
+
+    fn is_spend_check_unavailable(&self) -> bool {
+        self.as_ref()
+            .is_err_and(|refusal| refusal.code == RefusalCode::SpendCheckUnavailable)
     }
 
     fn placed(&self, continuation: bool) -> bool {
@@ -96,6 +104,10 @@ impl AllocationReply for OpReply {
         matches!(self, Self::Error { .. })
     }
 
+    fn is_spend_check_unavailable(&self) -> bool {
+        matches!(self, Self::Error { code, .. } if code == RefusalCode::SpendCheckUnavailable.as_str())
+    }
+
     fn placed(&self, _: bool) -> bool {
         matches!(self, Self::Result(_))
     }
@@ -119,6 +131,7 @@ struct State {
     moving: EndWatches,
     continuation_pending: HashMap<Key, Standing>,
     kept_questions: KeptQuestions,
+    obsolete_placements: ObsoletePlacements,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: PendingCards,
     disputes: Disputes,
@@ -229,6 +242,9 @@ enum Phase {
         /// The card of `standing` holds only for the terms it was opened for,
         /// so the allocator has to say what they are now.
         needs_live_terms: bool,
+        /// A known hold can be released only after the allocator rules out a
+        /// committed admission. This flag acknowledges that preflight check.
+        obsolete_release_preflight: Option<Arc<AtomicBool>>,
     },
     Commit {
         proposal: Proposal,
@@ -530,6 +546,13 @@ fn price_moved() -> Refusal {
     )
 }
 
+pub(crate) fn spend_check_unavailable() -> Refusal {
+    Refusal::new(
+        RefusalCode::SpendCheckUnavailable,
+        "Routing could not check the spending limit. Retry the same account request.",
+    )
+}
+
 fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
     let agent = caller.attributed_agent().map(|agent| match agent {
         AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.as_str(),
@@ -643,6 +666,7 @@ fn try_plans<R: AllocationReply>(allocate: impl Fn(Pass) -> R) -> Option<R> {
             plans_only: true,
             probe: false,
             needs_live_terms: false,
+            obsolete_release_preflight: None,
         },
     });
     (!reply.is_error()).then_some(reply)
@@ -733,6 +757,34 @@ fn hold_in(mut reply: Value) -> Option<BudgetHold> {
 }
 
 impl Pass {
+    fn before_obsolete_release(unstarted: Arc<AtomicBool>) -> Self {
+        Self {
+            decision_id: crate::account_selection::new_id("acd"),
+            phase: Phase::Propose {
+                output: Arc::default(),
+                admission_body: Arc::default(),
+                standing: None,
+                paid_credits: Arc::default(),
+                run: Arc::default(),
+                inheritance: None,
+                plans_only: false,
+                probe: true,
+                needs_live_terms: false,
+                obsolete_release_preflight: Some(unstarted),
+            },
+        }
+    }
+
+    pub(crate) fn obsolete_release_preflight(&self) -> Option<&Arc<AtomicBool>> {
+        match &self.phase {
+            Phase::Propose {
+                obsolete_release_preflight,
+                ..
+            } => obsolete_release_preflight.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
         let paid_credits = match &self.phase {
             Phase::Propose { paid_credits, .. } => paid_credits,
@@ -923,8 +975,12 @@ impl Pass {
                 run,
                 inheritance,
                 probe,
+                obsolete_release_preflight,
                 ..
             } => {
+                if obsolete_release_preflight.is_some() {
+                    return Err(AdmissionError::Budget);
+                }
                 let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
                 if !probe && !pays_for_use(uses_paid_credits) {
                     return Ok(());
@@ -1482,6 +1538,27 @@ impl Budget {
             None => (self.flight(&original).lock_owned().await, None),
         };
         let mut turn = Some(turn);
+        let pending_release = if caller.spend_check_wait && !continuation {
+            self.0
+                .lock()
+                .unwrap()
+                .obsolete_placements
+                .pending(&original, crate::now_ms())
+        } else {
+            None
+        };
+        if let Some(pending) = pending_release {
+            let unstarted = Arc::new(AtomicBool::new(false));
+            let reply = allocate(Pass::before_obsolete_release(unstarted.clone()));
+            // Replay and body conflicts take precedence, including an
+            // admission committed on a route that didn't negotiate waiting.
+            if !unstarted.load(Ordering::Relaxed)
+                || !reply.is_spend_check_unavailable()
+                || !self.release_obsolete(&original, pending).await
+            {
+                return Attempt::Answered(reply);
+            }
+        }
         let now = crate::now_ms();
         let (previous, kept_generation, mut existing_hold) = {
             let mut state = self.0.lock().unwrap();
@@ -1556,6 +1633,7 @@ impl Budget {
                 plans_only: false,
                 probe: extension_replay.is_some() || strict_card.is_some(),
                 needs_live_terms,
+                obsolete_release_preflight: None,
             },
         };
         let reply = allocate(pass);
@@ -2137,6 +2215,23 @@ impl Budget {
         if caller.spend_check_wait && (readable || reply.is_some()) {
             self.forget_kept(kept_scope);
         }
+        if caller.spend_check_wait && !continuation && request.request_id == original.1 {
+            if let (
+                Some(endpoint),
+                Some(Verdict::Allow {
+                    hold_id: Some(id), ..
+                }),
+            ) = (&endpoint, reply.as_ref().map(|reply| &reply.verdict))
+            {
+                if self.0.lock().unwrap().obsolete_placements.contains(
+                    &original,
+                    endpoint.module(),
+                    id,
+                ) {
+                    return Attempt::Answered(R::refused(spend_check_unavailable()));
+                }
+            }
+        }
         let placement = (original.0.clone(), request.request_id.clone());
         let mismatch = match reply.as_ref().map(|reply| &reply.verdict) {
             Some(Verdict::PlacementMismatch) => true,
@@ -2194,7 +2289,11 @@ impl Budget {
                 allocate,
             );
         }
-        if let Some(Verdict::Allow { hold_id, .. }) = reply.as_ref().map(|reply| &reply.verdict) {
+        if let Some(Verdict::Allow {
+            hold_id,
+            hold_expires_at_ms,
+        }) = reply.as_ref().map(|reply| &reply.verdict)
+        {
             if extension_replay.is_some()
                 && (replay_terms_changed
                     || hold_id
@@ -2220,9 +2319,29 @@ impl Budget {
                     // the newly chosen login or price. A live run still owns
                     // its own hold even when this particular move fails.
                     self.0.lock().unwrap().refused.remove(&original);
-                    if let (Some(endpoint), Some(hold_id)) = (&endpoint, hold_id) {
-                        if moving.is_none() && run_key.is_none() {
-                            self.give_back(endpoint.clone(), hold_id).await;
+                    if let (Some(endpoint), Some(hold_id), Some(expires)) =
+                        (&endpoint, hold_id, hold_expires_at_ms)
+                    {
+                        if moving.is_none() && run_key.is_none() && request.request_id == original.1
+                        {
+                            let pending = {
+                                let mut state = self.0.lock().unwrap();
+                                state.obsolete_placements.remember(
+                                    &original,
+                                    endpoint.clone(),
+                                    BudgetHold::new(hold_id, *expires),
+                                );
+                                state
+                                    .obsolete_placements
+                                    .pending(&original, crate::now_ms())
+                            };
+                            if let Some(pending) = pending {
+                                if !self.release_obsolete(&original, pending).await {
+                                    return Attempt::Answered(
+                                        R::refused(spend_check_unavailable()),
+                                    );
+                                }
+                            }
                         }
                     }
                     return Attempt::Answered(R::refused(refusal));
@@ -2469,10 +2588,7 @@ impl Budget {
                     kept_watch.as_ref(),
                 );
             }
-            return Attempt::Answered(R::refused(Refusal::new(
-                RefusalCode::SpendCheckUnavailable,
-                "Routing could not check the spending limit. Retry the same account request.",
-            )));
+            return Attempt::Answered(R::refused(spend_check_unavailable()));
         }
         let hold = match verdict {
             Some(Verdict::Allow {
