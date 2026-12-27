@@ -1036,10 +1036,36 @@ pub(super) fn pool_recovery_reset(
     model: &str,
     now: i64,
 ) -> Option<i64> {
-    pool_recovery(decision, roster, fences, policy, model, now).0
+    pool_recovery(decision, roster, fences, policy, model, now, false).retry_at
 }
 
-/// A provider reset and the allocator's next check need not be the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuotaBlock {
+    Reserved,
+    Exhausted(Option<i64>),
+}
+
+#[derive(Default)]
+pub(super) struct PoolRecovery {
+    pub retry_at: Option<i64>,
+    pub blocks: Vec<QuotaBlock>,
+}
+
+impl PoolRecovery {
+    fn add_block(&mut self, block: QuotaBlock) {
+        // The first witness establishes the remedy. A later account cannot
+        // supply a date for that witness, even if its own date is known.
+        if !self
+            .blocks
+            .iter()
+            .any(|first| std::mem::discriminant(first) == std::mem::discriminant(&block))
+        {
+            self.blocks.push(block);
+        }
+    }
+}
+
+/// Compute the earliest recheck separately from the account-specific quota blockers.
 pub(super) fn pool_recovery(
     decision: &Decision,
     roster: Option<&Roster>,
@@ -1047,36 +1073,224 @@ pub(super) fn pool_recovery(
     policy: &AllocatorPolicy,
     model: &str,
     now: i64,
-) -> (Option<i64>, Option<i64>) {
+    explain_quota: bool,
+) -> PoolRecovery {
     use striatum_core::accounts::recovery::{account_reset_at, ask_again_at};
     let family = policy.family_for_model(model);
+    let mut recovery = PoolRecovery::default();
     let Some(roster) = roster else {
-        return (None, None);
+        return recovery;
     };
-    let accounts = &roster.accounts;
-    decision
-        .explanation
-        .accounts
-        .iter()
-        .filter_map(|note| {
-            let account = accounts
-                .iter()
-                .find(|account| account.account_id == note.account_id)?;
-            let pool = request_pool(None, &account.routing_provider, model);
-            let applicable = fences.iter().filter(|fence| {
-                fence.applies_to(model, family, pool.as_deref(), &policy.model_pools)
-            });
-            account_reset_at(&note.exclusions, account, applicable, model)
-        })
-        .fold((None, None), |(retry, provider_reset), reset| {
+    for note in &decision.explanation.accounts {
+        let Some(account) = roster
+            .accounts
+            .iter()
+            .find(|account| account.account_id == note.account_id)
+        else {
+            continue;
+        };
+        let pool = request_pool(None, &account.routing_provider, model);
+        let applicable = fences
+            .iter()
+            .filter(|fence| fence.applies_to(model, family, pool.as_deref(), &policy.model_pools));
+        if let Some(reset) = account_reset_at(&note.exclusions, account, applicable.clone(), model)
+        {
             let ask = ask_again_at(reset, now, policy);
+            recovery.retry_at = Some(recovery.retry_at.map_or(ask, |at| at.min(ask)));
+        }
+        if explain_quota && recovery.blocks.len() < 2 {
+            if let Some(block) = quota_block(note, account, applicable, model, now) {
+                recovery.add_block(block);
+            }
+        }
+    }
+    recovery
+}
+
+fn quota_block<'a>(
+    note: &striatum_core::accounts::decision::AccountNote,
+    account: &AccountView,
+    fences: impl Iterator<Item = &'a Fence> + Clone,
+    model: &str,
+    now: i64,
+) -> Option<QuotaBlock> {
+    use striatum_core::accounts::{ApplicableWindow, ExclusionReason};
+    let mut reserved = false;
+    // Outer None: no exhausted window proven. Inner None: an exhausted
+    // window has no known future reset, so the account has no dated remedy.
+    let mut exhausted: Option<Option<i64>> = None;
+    let mut exhaust = |reset: Option<i64>| {
+        let future = reset.filter(|at| *at > now);
+        exhausted = Some(match exhausted {
+            None => future,
+            Some(earlier) => earlier.zip(future).map(|(a, b)| a.max(b)),
+        });
+    };
+    for reason in &note.exclusions {
+        match reason {
+            ExclusionReason::ConfirmedFence { pool } => {
+                // Credit walls enter as non-quota route fences. An old or
+                // unnamed quota fence need not identify a provider window.
+                if pool.as_ref().and_then(|key| key.name.as_deref()) == Some("credit") {
+                    return None;
+                }
+                for fence in fences
+                    .clone()
+                    .filter(|fence| fence.account_id == note.account_id && fence.pool == *pool)
+                {
+                    exhaust(
+                        pool.as_ref()
+                            .and_then(|key| key.window_minutes)
+                            .and_then(|_| fence.reset.at_ms()),
+                    );
+                }
+            }
+            ExclusionReason::ScopeExhausted { .. } => {
+                let ScopedList::Listed(scoped) = &account.quota.as_ref()?.scoped else {
+                    return None;
+                };
+                for window in scoped.iter().filter(|window| {
+                    striatum_core::accounts::types::model_matches_scope(model, &window.scope_id)
+                        && window.used_percent.is_finite()
+                        && window.used_percent >= 100.0
+                        && window.resets_at.at_ms().is_none_or(|at| at > now)
+                }) {
+                    exhaust(window.resets_at.at_ms());
+                }
+            }
+            ExclusionReason::BelowReserve { windows } => {
+                // The allocator uses this reason both for a full window and
+                // for a reserved share. Its weights carry the distinction.
+                reserved |= note.keep_free_percent.is_some_and(|percent| percent > 0.0)
+                    && windows.contains(&ApplicableWindow::SevenDay);
+                for weight in note.window_weights.iter().filter(|weight| {
+                    windows.contains(&weight.window) && !weight.reset_passed && weight.weight <= 0.0
+                }) {
+                    if weight.used_percent == 100.0 {
+                        exhaust(exhausted_general_reset(account, weight.window));
+                    } else if (0.0..100.0).contains(&weight.used_percent)
+                        && weight.reserve > 0.0
+                        && weight.spendable == 0.0
+                    {
+                        reserved = true;
+                    }
+                }
+            }
+            ExclusionReason::BelowBrocaFloor { window, .. } => {
+                let window = ApplicableWindow::from(*window);
+                if note.window_weights.iter().any(|weight| {
+                    weight.window == window && !weight.reset_passed && weight.used_percent == 100.0
+                }) {
+                    exhaust(exhausted_general_reset(account, window));
+                }
+            }
+            // An account blocked independently of quota is not a quota remedy.
+            _ => return None,
+        }
+    }
+    exhausted
+        .map(QuotaBlock::Exhausted)
+        .or_else(|| reserved.then_some(QuotaBlock::Reserved))
+}
+
+fn exhausted_general_reset(account: &AccountView, key: ApplicableWindow) -> Option<i64> {
+    let reading = account.quota.as_ref()?;
+    let mut matching = reading
+        .required_windows()
+        .into_iter()
+        .filter(|id| ApplicableWindow::from(*id) == key);
+    let window = reading.window(matching.next()?)?;
+    // Two windows with the same reported length cannot be distinguished by
+    // the explanation's key. Don't name either reset for that witness.
+    (matching.next().is_none() && window.used_percent == 100.0)
+        .then(|| window.resets_at.at_ms())
+        .flatten()
+}
+
+#[cfg(test)]
+mod quota_cause_tests {
+    use super::*;
+    use striatum_core::accounts::decision::AccountNote;
+    use striatum_core::accounts::{ConfirmationSource, ExclusionReason, GeneralWindow, PoolKey};
+
+    #[test]
+    fn an_unknown_or_past_reset_does_not_borrow_a_later_accounts_reset() {
+        let now = 1_800_000_000_000;
+        let future = now + 86_400_000;
+        let policy = AllocatorPolicy::default();
+        let pool = Some(PoolKey::general(GeneralWindow::SevenDay));
+        let roster = Roster {
+            view_digest: "two-accounts".into(),
+            fetched_at_ms: now,
+            accounts: ["first", "second"]
+                .into_iter()
+                .map(|name| AccountView {
+                    account_id: name.into(),
+                    routing_provider: "synthetic".into(),
+                    refresh_adapter: "test-limits".into(),
+                    credentials: vec![],
+                    model_reach: ModelReach::All,
+                    quota: None,
+                })
+                .collect(),
+        };
+        let request = admission::synthetic_request("synthetic", "model", "request".into());
+        let state = AllocatorState {
+            roster: Some(roster.clone()),
+            affinity: None,
+            fences: vec![],
+            principal_exclusions: vec![],
+            admissions: Default::default(),
+            operator_override: None,
+            policy: policy.clone(),
+        };
+        let mut decision = striatum_core::accounts::decide_with_context(
+            &request,
+            &state,
+            now,
+            &Default::default(),
+        );
+        decision.explanation.accounts = roster
+            .accounts
+            .iter()
+            .map(|account| {
+                let mut note = AccountNote::new(&account.account_id);
+                note.exclusions
+                    .push(ExclusionReason::ConfirmedFence { pool: pool.clone() });
+                note
+            })
+            .collect();
+
+        for (first_reset, expected_retry) in [
+            (ResetTime::Missing, future),
             (
-                Some(retry.map_or(ask, |at: i64| at.min(ask))),
-                if reset > now {
-                    Some(provider_reset.map_or(reset, |at: i64| at.min(reset)))
-                } else {
-                    provider_reset
-                },
-            )
-        })
+                ResetTime::At(now - 1),
+                now + i64::try_from(policy.quota_unknown_retry_s).unwrap() * 1_000,
+            ),
+        ] {
+            let fences: Vec<_> = [("first", first_reset), ("second", ResetTime::At(future))]
+                .into_iter()
+                .map(|(name, reset)| Fence {
+                    account_id: name.into(),
+                    pool: pool.clone(),
+                    recovery_set: vec![],
+                    observed_at_ms: now - 60_000,
+                    reset,
+                    retry_hint_ms: None,
+                    source: ConfirmationSource::BrocaAccountLimit,
+                })
+                .collect();
+            let recovering = pool_recovery(
+                &decision,
+                Some(&roster),
+                &fences,
+                &policy,
+                "model",
+                now,
+                true,
+            );
+            assert_eq!(recovering.retry_at, Some(expected_retry));
+            assert_eq!(recovering.blocks, [QuotaBlock::Exhausted(None)]);
+        }
+    }
 }

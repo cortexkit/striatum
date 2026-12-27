@@ -10,7 +10,6 @@ use serde_json::Value as Json;
 use super::{attach_to_detail, attach_to_fields, local_cause, merge, selection};
 
 const PROVIDER: StaticValueSpec = StaticValueSpec::thing("provider", "provider").optional();
-const MODEL: StaticValueSpec = StaticValueSpec::thing("model", "model").optional();
 const DELAY: StaticValueSpec = StaticValueSpec::new("delay", ValueType::Duration).optional();
 
 pub(crate) const DEFINITIONS: &[Definition] = &[
@@ -33,26 +32,23 @@ pub(crate) const LOGIN_NEEDED: Definition = Definition::new(
     "login_needed",
     "sign_in",
     "No usable sign-in or key is available. Add one for this service.",
-)
-.with_values(&[PROVIDER]);
+);
 pub(crate) const CALLER_NOT_ALLOWED: Definition = Definition::new(
     "caller_not_allowed",
     "permission",
     "The calling program may not request this account operation. Signing in again will not fix it.",
-)
-.with_values(&[StaticValueSpec::thing("module", "module").optional()]);
+);
 const QUOTA_UNKNOWN: Definition = Definition::new(
     "quota_unknown",
     "connection",
     "The remaining allowance could not be established. Check Usage Limits.",
-)
-.with_values(&[PROVIDER]);
+);
 pub(crate) const ACCOUNT_PAUSED: Definition = Definition::new(
     "account_paused",
     "wait",
     "This account is temporarily paused. The caller can ask again later.",
 )
-.with_values(&[PROVIDER, DELAY]);
+.with_values(&[DELAY]);
 pub(crate) const CREDIT_EXHAUSTED: Definition = Definition::new(
     "credit_exhausted",
     "limit",
@@ -64,25 +60,22 @@ pub(crate) const MODEL_NOT_IN_PLAN: Definition = Definition::new(
     "provider",
     "This login cannot use that model. Check access or select another model.",
 )
-.with_values(&[MODEL, PROVIDER]);
+.with_values(&[PROVIDER]);
 const ACCOUNT_LISTS_DIFFER: Definition = Definition::new(
     "account_lists_differ",
     "settings",
     "The runner and routing have no eligible login in common. Check the allowed accounts.",
-)
-.with_values(&[PROVIDER]);
+);
 const CURRENT_SPEED_UNAVAILABLE: Definition = Definition::new(
     "current_speed_unavailable",
     "limit",
     "No account can continue at the speed this run requires.",
-)
-.with_values(&[MODEL]);
+);
 const REQUESTED_SPEED_UNAVAILABLE: Definition = Definition::new(
     "requested_speed_unavailable",
     "input",
     "No eligible account offers this speed. Choose another speed.",
-)
-.with_values(&[MODEL]);
+);
 pub(crate) const ACCOUNT_CHECK_PENDING: Definition = Definition::new(
     "account_check_pending",
     "wait",
@@ -93,8 +86,7 @@ pub(crate) const ACCOUNT_UNAVAILABLE: Definition = Definition::new(
     "account_unavailable",
     "other",
     "No eligible account can handle this request as submitted.",
-)
-.with_values(&[PROVIDER]);
+);
 pub(crate) const ADMISSION_CONFLICT: Definition = Definition::new(
     "admission_conflict",
     "defect",
@@ -177,7 +169,6 @@ pub(crate) fn allocator(
             }
             "account_not_authorized" => local_cause(&CALLER_NOT_ALLOWED, []),
             "account_quota_unknown" => local_cause(&QUOTA_UNKNOWN, []),
-            "account_pool_reserve_limited" => local_cause(&selection::QUOTA_RESERVED, []),
             "account_hold" => wait(&ACCOUNT_PAUSED, deadline.and_then(|at| at.checked_sub(now))),
             "concurrency_full"
                 if detail.is_some_and(|d| d["waiting_for"] == crate::saved_resets::WAITING_FOR) =>

@@ -3086,14 +3086,21 @@ pub(super) fn serve_with_details(
                     "auth_required"
                 };
             }
-            let (reset, provider_reset) = pool_recovery(
+            let timed = matches!(
+                code,
+                "account_pool_exhausted" | "account_pool_reserve_limited"
+            );
+            let explain_quota = timed && !params.moves_a_run();
+            let recovery = pool_recovery(
                 &decision,
                 state.roster.as_ref(),
                 &state.fences,
                 &ctx.policy,
                 &params.model,
                 now,
+                explain_quota,
             );
+            let reset = recovery.retry_at;
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
@@ -3104,10 +3111,6 @@ pub(super) fn serve_with_details(
                     json!(exclusions()),
                 ));
             }
-            let timed = matches!(
-                code,
-                "account_pool_exhausted" | "account_pool_reserve_limited"
-            );
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
@@ -3144,28 +3147,22 @@ pub(super) fn serve_with_details(
                 ) {
                     detail["limit_window"] = json!(window);
                 }
-                use striatum_core::accounts::decision::ExclusionReason;
-                let quota = decision.explanation.accounts.iter().any(|note| {
-                    !note.exclusions.is_empty()
-                        && note.exclusions.iter().all(|reason| {
-                            matches!(
-                                reason,
-                                ExclusionReason::ConfirmedFence { .. }
-                                    | ExclusionReason::BelowReserve { .. }
-                                    | ExclusionReason::ScopeExhausted { .. }
-                            )
-                        })
-                });
-                if quota && !params.moves_a_run() {
-                    use crate::causes::{accounts, selection};
+            }
+            if explain_quota {
+                use crate::causes::{accounts, local_cause, selection};
+                if limit_window::detail_window(&detail) == Some("credit") {
                     detail = accounts::detail(
                         detail,
-                        selection::quota_exhausted(
-                            Some(provider),
-                            provider_reset,
-                            now.max(0) as u64,
-                        ),
+                        selection::for_provider(&accounts::CREDIT_EXHAUSTED, Some(provider)),
                     );
+                } else {
+                    let entries = recovery.blocks.into_iter().filter_map(|block| match block {
+                        QuotaBlock::Reserved => local_cause(&selection::QUOTA_RESERVED, []),
+                        QuotaBlock::Exhausted(when) => {
+                            selection::quota_exhausted(Some(provider), when, now.max(0) as u64)
+                        }
+                    });
+                    detail = accounts::detail(detail, entries);
                 }
             }
             Ok(OpReply::typed(

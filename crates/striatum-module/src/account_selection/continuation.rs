@@ -140,6 +140,11 @@ fn project_account_cause(answer: &mut Value, quota: Option<QuotaReplay>, now: u6
         {
             local_cause(&selection::RESET_IN_PROGRESS, [])
         }
+        (Some("hold"), Some("account_pool_exhausted"))
+            if limit_window::detail_window(&answer["detail"]) == Some("credit") =>
+        {
+            local_cause(&accounts::CREDIT_EXHAUSTED, [])
+        }
         (Some("hold"), Some("account_pool_exhausted")) => quota.and_then(|quota| {
             selection::quota_exhausted(None, quota.routing_quota_wait.provider_reset_at_ms, now)
         }),
@@ -192,6 +197,26 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
         project_account_cause(&mut answer, quota, crate::now_ms());
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+#[test]
+fn a_stored_credit_wait_never_projects_a_quota_reset() {
+    let now = 1_800_000_000_000;
+    let retry = now + 60_000;
+    let mut answer = json!({"kind":"hold","routing_code":"account_pool_exhausted","until_ms":retry,
+        "detail":{"message":"no compatible account is available","limit_window":"credit"}});
+    let unrelated = QuotaReplay {
+        routing_quota_wait: QuotaWait {
+            provider_reset_at_ms: Some(retry as i64),
+        },
+    };
+    project_account_cause(&mut answer, Some(unrelated), now);
+    assert_eq!(
+        answer["detail"]["causes"],
+        json!([{"code":"credit_exhausted","group":"limit"}])
+    );
+    assert_eq!(answer["until_ms"], retry);
 }
 
 /// Whether the credential still has a block from a refusal that its reading
@@ -641,18 +666,23 @@ pub(crate) fn continue_account_with_call(
             let reported_at = request.exhausted.observed_at_ms as i64;
             let reported_reset = request.exhausted.resets_at_ms.map(|at| at as i64).filter(|at| *at > reported_at);
             let same_refusal_at = reported_at.min(ctx.now_ms);
-            // The runner may have sent the reset in its bound observation even
-            // if it does not repeat the timestamp in the continuation request.
-            let observed_reset = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
-                load_fences(tx, provider)?.iter().filter(|fence| {
-                    fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
-                         && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
-                }).filter_map(|fence| fence.reset.at_ms().filter(|at| *at > reported_at)).max()
-            } else { None };
-            let own_reset = reported_reset.or(observed_reset);
             let reported_pool = striatum_core::accounts::PoolKey::for_report(
                 Some(&request.exhausted.limit_window), request.exhausted.pool.as_deref(), family,
             ).filter(|pool| pool.window_minutes.is_some());
+            // The runner may have sent the reset in its bound observation even
+            // if it does not repeat the timestamp in the continuation request.
+            let (observed_reset, same_pool_reset) = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
+                load_fences(tx, provider)?.iter().filter(|fence| {
+                    fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
+                         && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
+                }).fold((None, None), |(latest, same_pool), fence| {
+                    let at = fence.reset.at_ms().filter(|at| *at > reported_at);
+                    let matching = (reported_pool.is_some() && reported_pool == fence.pool).then_some(at).flatten();
+                    (latest.max(at), same_pool.max(matching))
+                })
+            } else { (None, None) };
+            let own_reset = reported_reset.or(observed_reset);
+            let provider_reset = reported_reset.or(same_pool_reset);
             // A later reading with the window at most half used proves that the
             // limit was set back, by a saved reset or by itself. With a single
             // account it's this one that the run waits for.
@@ -776,6 +806,7 @@ pub(crate) fn continue_account_with_call(
             let mut all_held = !compatible.is_empty();
             let mut until: Option<i64> = None;
             let mut windows = Vec::new();
+            let mut reported_wait = None;
             for (account,credential) in compatible {
                 let own_held = still_exhausted && account.account_id == current.account_id;
                 let account_hold = account_holds.get(account.account_id.as_str());
@@ -797,7 +828,15 @@ pub(crate) fn continue_account_with_call(
                 }
                 all_held &= own_held || account_hold.is_some() || wake_at.is_some();
                 let window = if own_held && own_reset == wake_at {
-                    limit_window::runner_window(&request.exhausted.limit_window)
+                    let window = limit_window::runner_window(&request.exhausted.limit_window);
+                    if let Some(window) = window.filter(|_| saved_reset::is_usage_window(
+                        Some(&request.exhausted.limit_window), reported_pool.as_ref(),
+                    )) {
+                        // Keep the witness tied to this eligible account and
+                        // window, not any other blocker with the same deadline.
+                        reported_wait = Some((wake_at, window));
+                    }
+                    window
                 } else if let Some(at) = wake_at {
                     (account_hold == Some(&Some(at))).then(|| {
                         limit_window::earliest(fence_windows.get(account.account_id.as_str()).into_iter().flatten().copied().filter(|(reset, _)| *reset == Some(at)))
@@ -927,13 +966,9 @@ pub(crate) fn continue_account_with_call(
                     if code == "account_pool_exhausted" && signed_out.is_empty() {
                         if let Some(window) = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == until)) {
                             hold_detail = json!({"message":"no compatible account is available", "limit_window":window});
-                            // Only the run's confirmed exhaustion names a reset here.
-                            // Other deadlines can be probe times or routine rechecks.
-                            if still_exhausted && reported_pool.is_some()
-                                && limit_window::runner_window(&request.exhausted.limit_window) == Some(window)
-                            {
+                            if reported_wait == Some((until, window)) {
                                 quota_replay = Some(QuotaReplay { routing_quota_wait: QuotaWait {
-                                    provider_reset_at_ms: own_reset.filter(|at| Some(*at) == until && *at > ctx.now_ms),
+                                    provider_reset_at_ms: provider_reset.filter(|at| Some(*at) == until && *at > ctx.now_ms),
                                 }});
                             }
                         }

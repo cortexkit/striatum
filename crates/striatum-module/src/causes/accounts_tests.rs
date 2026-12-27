@@ -203,6 +203,10 @@ fn read_usage(provider: &str, source: &str, used: f64, reset: Option<u64>, saved
     if let Some(at) = reset {
         reading["usage"]["secondary"]["resetsAt"] = json!(rfc(at));
     }
+    publish_usage(source, reading);
+}
+
+fn publish_usage(source: &str, reading: Value) {
     crate::account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
         source,
@@ -299,6 +303,92 @@ async fn reserved_quota_keeps_the_capped_retry() {
         "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
             "exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],
             "reset_at_ms":NOW + 900_000,"retry_after_s":900}})
+    );
+}
+
+#[tokio::test]
+async fn full_week_and_family_keep_the_old_reserve_limited_reply() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, credentials) = setup(PROVIDER, false);
+    only_oauth(&harness, credentials);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let weekly_reset = NOW + 86_400_000;
+    usage(100.0, Some(weekly_reset));
+    let week = paired(
+        "account-week-fully-used",
+        account(&runner, &request("full-week"), FrameType::Error).await,
+        json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":PROVIDER},"when":weekly_reset}}]),
+        false,
+    );
+    let decision = week["detail"]["decision_id"].as_str().unwrap();
+    assert_eq!(
+        week,
+        json!({"code":"account_pool_reserve_limited",
+        "message":"no account admitted: account_pool_reserve_limited",
+        "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
+            "exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],
+            "reset_at_ms":NOW + 900_000,"retry_after_s":900}})
+    );
+
+    let family_reset = NOW + 31_000;
+    let rfc = |ms| crate::account_selection::rfc3339(ms as i64);
+    publish_usage(
+        "test-limits",
+        json!({"provider":"test-limits","apiProvider":PROVIDER,
+        "account":"oauth-account","credentialRef":"oauth:test","source":"vault","fetchedAt":rfc(NOW),
+        "usage":{
+            "primary":{"usedPercent":10.0,"windowMinutes":300,"resetsAt":rfc(NOW + 60_000)},
+            "secondary":{"usedPercent":10.0,"windowMinutes":10080,"resetsAt":rfc(weekly_reset)},
+            "extraRateWindows":[{"id":"model","window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":rfc(family_reset)}}]
+        }}),
+    );
+    let mut scoped = request("full-family");
+    scoped["hold_wait_max_s"] = json!(0);
+    let family = paired(
+        "account-family-fully-used",
+        account(&runner, &scoped, FrameType::Error).await,
+        json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":PROVIDER},"when":family_reset}}]),
+        false,
+    );
+    assert_eq!(family["code"], "account_pool_reserve_limited");
+    assert_eq!(
+        family["message"],
+        "no account admitted: account_pool_reserve_limited"
+    );
+    assert_eq!(
+        family["detail"]["exclusions"][0]["reason"],
+        "scope_exhausted"
+    );
+    assert_eq!(family["detail"]["reset_at_ms"], family_reset);
+    assert_eq!(family["detail"]["retry_after_s"], 91);
+}
+
+#[tokio::test]
+async fn credit_is_not_a_valid_reported_continuation_window() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, credentials) = setup(PROVIDER, false);
+    only_oauth(&harness, credentials);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let admitted = account(&runner, &request("credit-run"), FrameType::Response).await;
+    let started = runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"admission_started",
+        "event_id":"started", "admission_id":"credit-run", "run_id":"credit-run"}),
+        )
+        .await;
+    assert_eq!(started.0, FrameType::Response, "{started:?}");
+    let retry = NOW + 62_000;
+    let next = json!({"mode":"continue", "run_id":"credit-run", "admission_id":"credit-run",
+        "conversation_key":"credit-run", "selection_id":"credit-hold",
+        "previous_decision_id":admitted["result"]["reason"]["decision_id"],
+        "exhausted":{"credential_id":"oauth:test", "account":"oauth-account",
+            "limit_window":"credit", "observed_at_ms":NOW, "resets_at_ms":retry}});
+    let reply = account(&runner, &next, FrameType::Error).await;
+    assert_eq!(
+        reply,
+        json!({"code":"invalid_request", "detail":{"field":"exhausted.limit_window"},
+        "message":"expected a declared continuation window"})
     );
 }
 
