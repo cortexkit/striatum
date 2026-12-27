@@ -58,7 +58,7 @@ pub(crate) const LOGINS_LOADING: Definition = Definition::new(
 pub(crate) const LOGINS_STALE: Definition = Definition::new(
     "logins_stale",
     "connection",
-    "The vault has not answered for over 15 minutes. Routing keeps trying.",
+    "The last list of sign-ins and keys is too old to use. Routing keeps trying to get a new one.",
 );
 pub(crate) const LOGINS_MISSING: Definition = Definition::new(
     "logins_missing",
