@@ -162,19 +162,60 @@ impl RouteIdentity {
                 RouteIdentity::from_pair(route, &capacity).to_owned_identity()
             }
         };
-        if candidate.typed().is_some() {
+        if let Some(id) = candidate.typed() {
             let different: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM model_route_state
                   WHERE route_key=?1 AND spelling_only=0 AND identity_key!=?2)",
                 rusqlite::params![route, candidate.key()],
                 |row| row.get(0),
             )?;
-            if !different {
+            if !different && !ledger_disagrees(conn, route, id.capacity())? {
                 return Ok(candidate);
             }
         }
         Ok(Self::Spelling(route.to_owned()))
     }
+}
+
+// Only an old report with no capacity and more than one slash needs this
+// check. A previous decision can remain after its catalog entry and last
+// restriction are gone. Filter by route spelling in the decision index before
+// reading the full rows. Ordinary reports supply the capacity and skip this.
+fn ledger_disagrees(
+    conn: &Connection,
+    route: &str,
+    candidate: &CapacityId<&str>,
+) -> rusqlite::Result<bool> {
+    if !route
+        .split_once('/')
+        .is_some_and(|(_, rest)| rest.contains('/'))
+    {
+        return Ok(false);
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT selected_provider_id,selected_model_id FROM model_route_decisions
+         INDEXED BY model_route_decisions_created_at_idx
+         WHERE selected_route_key=?1 AND selected_provider_id IS NOT NULL AND selected_model_id IS NOT NULL
+         AND (selected_provider_id<>?2 OR selected_model_id<>?3)",
+    )?;
+    let mut rows = statement.query(rusqlite::params![
+        route,
+        candidate.provider(),
+        candidate.model()
+    ])?;
+    while let Some(row) = rows.next()? {
+        let provider: String = row.get(0)?;
+        let model: String = row.get(1)?;
+        if RouteIdentity::with_capacity(
+            route,
+            CapacityId::from_parts(provider.as_str(), model.as_str()),
+        )
+        .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn install_migration_function(conn: &Connection) -> rusqlite::Result<()> {

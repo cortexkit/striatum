@@ -28,6 +28,58 @@ fn snapshots_at(rig: &Rig, now: i64) -> [ModelRouteStateSnapshot; 2] {
 }
 
 #[test]
+fn an_older_decision_alone_can_disprove_a_text_only_capacity_guess() {
+    let [effort, literal] = collision_rows();
+    for (old, saved) in [(&effort, &literal), (&literal, &effort)] {
+        let rig = Rig::new("ledger-only-ambiguity");
+        let store = rig.open();
+        store.upsert_fact(saved, FactSource::Override).unwrap();
+        let record = |model: Option<&ModelFact>| {
+            store
+                .record_decision(&DecisionInput {
+                    target_agent: "fixture-worker".into(),
+                    requirements_json: "{}".into(),
+                    selected_route_key: Some(KEY.into()),
+                    selected_provider_id: model.map(|m| m.provider_id.clone()),
+                    selected_model_id: model.map(|m| m.model_id.clone()),
+                    score_json: "{}".into(),
+                    rejected_json: "[]".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        record(Some(old));
+        let id = record(None);
+        set_outcome(
+            &store,
+            &id,
+            RouteOutcome::QuotaExhausted {
+                retry_after_secs: 30,
+            },
+            None,
+            NOW,
+        );
+        drop(store);
+        for snapshot in snapshots(&rig) {
+            assert_eq!(
+                snapshot.unresolved_routes[KEY].state.quota_exhausted_until,
+                Some(31_000.0)
+            );
+            for model in [old, saved] {
+                let route = model.route_id();
+                let sibling = RouteId::with_capacity(*route.capacity(), Some("large"));
+                assert!(striatum_core::route_state_store::route_cooled(
+                    None, &snapshot, route, NOW as f64
+                ));
+                assert!(!striatum_core::route_state_store::route_cooled(
+                    None, &snapshot, sibling, NOW as f64
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn snapshot_restart_keeps_outcome_walls_on_the_decisions_route() {
     let [effort, base] = collision_rows();
     for (recorded, saved) in [(&effort, &base), (&base, &effort)] {
