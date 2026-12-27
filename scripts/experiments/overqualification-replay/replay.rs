@@ -35,7 +35,7 @@ use striatum_core::model_router::price_selection_shortlist;
 use striatum_core::provider_model_spec::ExclusionPolicy;
 use striatum_core::route_state_store::RouteStateStore;
 use striatum_core::{
-    admit_routes, select_model_route_with_config, ModelRouteStateSnapshot, RouteRuntimeState,
+    admit_routes, select_model_route_with_config, CapacityId, ModelRouteStateSnapshot, RouteRuntimeState,
     SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
     OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
 };
@@ -381,7 +381,11 @@ fn main() {
         if let Some(p) = d["pressure"].as_object() {
             for (cap, v) in p {
                 if let Some(v) = v.as_f64() {
-                    snapshot.by_capacity.entry(cap.clone()).or_default().quota_pressure = Some(v);
+                    let state = match CapacityId::from_legacy_key(cap) {
+                        Some(id) => snapshot.by_capacity.entry(id.to_owned_id()).or_default(),
+                        None => snapshot.legacy_capacities.entry(cap.clone()).or_default(),
+                    };
+                    state.quota_pressure = Some(v);
                 }
             }
         }
@@ -395,7 +399,7 @@ fn main() {
             .unwrap_or_default();
         for f in &facts {
             if let Some(a) = abundance.get(&f.provider_id) {
-                let cap = f.route_id().capacity().legacy_capacity_key();
+                let cap = f.route_id().capacity().to_owned_id();
                 let s = snapshot.by_capacity.entry(cap).or_default();
                 s.quota_abundance = Some(*a);
                 s.quota_abundance_window = Some("replay".into());
@@ -542,18 +546,17 @@ fn main() {
                 if c.pen > 0.0 {
                     let base_state: RouteRuntimeState = {
                         let mut s = snap
-                            .by_capacity
-                            .get(&route.route.id().capacity().legacy_capacity_key())
+                            .capacity_state(route.route.id().capacity().as_view())
                             .cloned()
                             .unwrap_or_default();
-                        if let Some(r) = snap.by_route.get(&c.key) {
+                        if let Some(r) = snap.route_state(route.route.id().as_view()) {
                             if r.quota_pressure.is_some() {
                                 s.quota_pressure = r.quota_pressure;
                             }
                         }
                         s
                     };
-                    let entry = snap.by_route.entry(c.key.clone()).or_default();
+                    let entry = snap.route_state_or_default(route.route.id().as_view());
                     entry.quota_pressure = Some(
                         base_state.quota_pressure.unwrap_or(0.0) + c.pen / OBJECTIVE_WEIGHT_QUOTA,
                     );
