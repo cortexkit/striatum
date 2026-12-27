@@ -486,8 +486,13 @@ pub(super) async fn handle_control_request_with_readiness(
             );
             // A runner can roll back while its old catalog entry is still visible.
             // Only the program that opened this channel knows what it can read.
-            bound.account_final_on_resume = consumer_capabilities
-                .is_some_and(|caps| caps.iter().any(|cap| cap == "account-final-on-resume/v1"));
+            let supports = |name: &str| {
+                consumer_capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == name))
+            };
+            bound.account_final_on_resume = supports("account-final-on-resume/v1");
+            bound.reads_causes = supports("causes/v1");
             routes.bind(route_channel, bound);
             Ok(())
         }

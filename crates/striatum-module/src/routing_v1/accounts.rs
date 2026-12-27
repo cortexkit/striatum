@@ -1187,7 +1187,7 @@ fn continue_account(
         selection.map(|selection| selection.consumer.as_str()),
     );
     checking("continuation_allocation");
-    account_selection::continue_account_with_call(
+    let mut answer = account_selection::continue_account_with_call(
         &request,
         &authority.principal,
         authority.module,
@@ -1200,7 +1200,9 @@ fn continue_account(
         budget,
         Some(limits),
         decision,
-    )
+    )?;
+    super::budget::project_hold(&mut answer, caller);
+    Ok(answer)
 }
 
 /// The first admission's answer when `body_json` is the same body, and

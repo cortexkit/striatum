@@ -431,8 +431,38 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     })
 }
 
-fn refusal(detail: &SpendLimitReached) -> Refusal {
-    Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail)
+fn spending_causes(pending: bool) -> cortexkit_causes::Causes {
+    use cortexkit_causes::{Cause, Group, Started};
+    let cause = if pending {
+        Cause::new("spending_approval_pending", Group::WAIT)
+    } else {
+        Cause::new("spending_limit", Group::LIMIT)
+    };
+    // This check could follow an earlier send. Only the runner knows how far
+    // the whole turn got, so routing cannot promise a harmless retry.
+    cause.with_started(Started::UNKNOWN).into()
+}
+
+fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
+    let mut refusal = Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail);
+    if caller.reads_causes {
+        refusal.detail.insert(
+            "causes".into(),
+            json!(spending_causes(detail.card_id.is_some())),
+        );
+    }
+    refusal
+}
+
+/// A stored hold may be replayed over a different channel. Project it only
+/// after reading the recorded answer, never into the persisted detail.
+pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
+    if caller.reads_causes && answer["kind"] == "hold" && answer["routing_code"] == CODE {
+        if let Some(detail) = answer.get_mut("detail").and_then(Value::as_object_mut) {
+            let pending = detail.get("card_id").is_some_and(Value::is_string);
+            detail.insert("causes".into(), json!(spending_causes(pending)));
+        }
+    }
 }
 
 fn moved() -> Refusal {
@@ -2008,7 +2038,7 @@ impl Budget {
                     return Attempt::Answered(reply);
                 }
             }
-            let answer = refusal(&limit);
+            let answer = refusal(&limit, caller);
             let mut state = self.0.lock().unwrap();
             if let Some(owner) = pending_owner {
                 state.remember_standing(

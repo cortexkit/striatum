@@ -28,6 +28,7 @@ cortexkit-bus-client = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
 cortexkit-bus-nats = { workspace = true }
 cortexkit-bus-trait = { workspace = true }
+cortexkit-causes = "=0.1.1"
 cortexkit-doctor = { version = "=0.7.4", default-features = false }
 # The model catalog's trust record. Its default features change how serde_json
 # keeps numbers for this whole build, so they stay off.
