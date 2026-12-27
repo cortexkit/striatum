@@ -2,16 +2,20 @@
 
 import argparse
 from contextlib import redirect_stdout
+from hashlib import sha256
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest import mock
+import warnings
 from zipfile import ZipFile, ZipInfo
 
 
@@ -24,6 +28,8 @@ WORKFLOW = ASSETS.parents[2] / ".github" / "workflows" / "release.yml"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 VERSION = "1.2.3"
 REVISION = "a" * 40
+CAUSES = "causes-striatum.json"
+CAUSES_BYTES = b'{\n  "schema": "cortexkit.causes/v1",\n  "owner": "striatum",\n  "causes": []\n}\n'
 VERSION_INFO = """
 Version definition section '.gnu.version_d' contains 1 entry:
   0x0000: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: GLIBC_2.38
@@ -54,17 +60,19 @@ class ReleaseGlibcTests(unittest.TestCase):
         )
         readelf.chmod(0o755)
 
-    def invoke(self, *args, readelf_status=0):
+    def invoke(self, *args, readelf_status=0, causes_status=0):
         return subprocess.run(
             [sys.executable, ASSETS, *args], cwd=self.root, text=True, capture_output=True,
-            env=dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.defpath}", READELF_STATUS=str(readelf_status)),
+            env=dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.defpath}",
+                     READELF_STATUS=str(readelf_status), CAUSES_STATUS=str(causes_status)),
             timeout=10,
         )
 
     def fixture(self, required):
         manifest = {"manifest": {"module_version": VERSION, "provenance": {"build_git_sha": REVISION}}}
         self.binary.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(manifest)}'\nexit 0\n"
+            f"#!/bin/sh\nif [ \"$1\" = --causes ]; then\n  printf '%s' '{CAUSES_BYTES.decode()}'\n"
+            f"  exit \"$CAUSES_STATUS\"\nfi\nprintf '%s\\n' '{json.dumps(manifest)}'\nexit 0\n"
             + VERSION_INFO.format(required=required),
             encoding="utf-8",
         )
@@ -141,6 +149,30 @@ class ReleaseGlibcTests(unittest.TestCase):
             self.assertEqual(archive.read(NOTICES), content)
             self.assertEqual(archive.getinfo(NOTICES).external_attr >> 16, 0o100644)
 
+    def test_verify_target_records_the_packaged_programs_exact_causes_bytes(self):
+        self.fixture("2.28")
+        (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
+        result = self.invoke("pack", self.root, self.archives, "linux-arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.binary.unlink()
+
+        result = self.invoke("verify-target", self.archives, "linux-arm64", VERSION, REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.archives / CAUSES).read_bytes(), CAUSES_BYTES)
+        self.assertTrue((self.archives / "ck-striatum-linux-arm64.zip.sha256").is_file())
+
+    def test_verify_target_refuses_failed_causes_even_if_it_printed_a_list(self):
+        self.fixture("2.28")
+        (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
+        result = self.invoke("pack", self.root, self.archives, "linux-arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        result = self.invoke("verify-target", self.archives, "linux-arm64", VERSION, REVISION, causes_status=3)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("returned non-zero exit status 3", result.stderr)
+        self.assertFalse((self.archives / CAUSES).exists())
+        self.assertFalse((self.archives / "ck-striatum-linux-arm64.zip.sha256").exists())
+
 
 def write_mac_app(path, *, left_out=None, beside=None, mode=0o100755):
     program = ZipInfo(assets.member_name(assets.MAC_TARGET))
@@ -186,30 +218,55 @@ class ReleaseManifestTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        self.built = self.root / "built"
-        self.output = self.root / "release"
+        self.built = self.root / "built-assets"
+        self.output = self.root / "release-assets"
+        self.tool = self.root / "scripts/release/assets.py"
+        self.tool.parent.mkdir(parents=True)
+        shutil.copyfile(ASSETS, self.tool)
+        (self.root / "crates").mkdir()
+        (self.root / "crates/striatum-store").symlink_to(ASSETS.parents[2] / "crates/striatum-store", target_is_directory=True)
+        self.baseline = self.root / "crates/striatum-module/causes-baseline.json"
+        self.baseline.parent.mkdir()
+        self.baseline.write_bytes(b"null\n")
+        self.page = self.root / "docs/module/striatum.md"
+        self.page.parent.mkdir(parents=True)
         (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
-        (self.root / "page.md").write_text("# Fixture page\n", encoding="utf-8")
+        self.page.write_text("# Fixture page\n", encoding="utf-8")
         for target in assets.TARGETS:
-            path = assets.archive_path(self.built, target)
+            directory = self.built / f"build-{target}"
+            path = assets.archive_path(directory, target)
             if target == assets.MAC_TARGET:
-                self.built.mkdir()
+                directory.mkdir(parents=True)
                 write_mac_app(path)
             else:
                 program = self.root / assets.member_name(target)
-                program.write_bytes(b"fixture program")
+                manifest = {"manifest": {"module_version": VERSION, "provenance": {"build_git_sha": REVISION}}}
+                program.write_text(
+                    "#!/bin/sh\ncase \"$1\" in\n"
+                    f"  --causes) printf '%s' '{CAUSES_BYTES.decode()}' ;;\n"
+                    f"  --print-manifest) printf '%s\\n' '{json.dumps(manifest)}' ;;\n"
+                    "  *) exit 2 ;;\nesac\n", encoding="utf-8",
+                )
                 program.chmod(0o755)
-                self.invoke("pack", self.root, self.built, target)
-            path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+                self.invoke("pack", self.root, directory, target)
+            self.write_checksum(path)
+            (directory / CAUSES).write_bytes(CAUSES_BYTES)
 
-    def invoke(self, *args):
-        subprocess.run(
-            [sys.executable, ASSETS, *args], check=True, stdout=subprocess.DEVNULL, timeout=30,
+    @staticmethod
+    def write_checksum(path):
+        path.with_name(f"{path.name}.sha256").write_bytes(assets.checksum(path))
+
+    def invoke(self, *args, check=True):
+        return subprocess.run(
+            [sys.executable, self.tool, *args], check=check, capture_output=True, text=True, timeout=30,
             env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"),
         )
 
+    def assemble(self, *, check=True):
+        return self.invoke("assemble", self.built, self.output, REVISION, "--page", self.page, check=check)
+
     def test_names_both_databases_with_their_newest_migration(self):
-        self.invoke("assemble", self.built, self.output, REVISION, "--page", self.root / "page.md")
+        self.assemble()
         manifest = json.loads((self.output / "release-manifest.json").read_text(encoding="utf-8"))
 
         crate = ASSETS.parents[2] / "crates" / "striatum-store"
@@ -225,13 +282,10 @@ class ReleaseManifestTests(unittest.TestCase):
         })
 
     def check_release(self):
-        return subprocess.run(
-            [sys.executable, ASSETS, "check-release", self.output, REVISION, "--page", self.root / "page.md"],
-            capture_output=True, text=True, timeout=30, env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"),
-        )
+        return self.invoke("check-release", self.output, REVISION, "--page", self.page, check=False)
 
     def test_a_tag_publishes_only_the_assembled_files_unchanged(self):
-        self.invoke("assemble", self.built, self.output, REVISION, "--page", self.root / "page.md")
+        self.assemble()
         whole = self.check_release()
         self.assertEqual(whole.returncode, 0, whole.stderr)
         self.assertIn("  release-manifest.json\n", whole.stdout)
@@ -258,8 +312,173 @@ class ReleaseManifestTests(unittest.TestCase):
         self.assertEqual(self.check_release().returncode, 0)
 
     def test_refuses_a_checkout_without_migrations(self):
+        empty_checkout = self.root / "empty-checkout"
+        empty_checkout.mkdir()
         with self.assertRaisesRegex(ValueError, "no migration names the schema of store.db"):
-            assets.store_formats(self.root)
+            assets.store_formats(empty_checkout)
+
+    def test_assembles_only_public_files_and_matching_causes_bytes_and_checksum(self):
+        self.assemble()
+        archive_names = {f"ck-striatum-{target}.zip" for target in assets.TARGETS}
+        self.assertEqual({path.name for path in self.output.iterdir()}, archive_names | {
+            f"{name}.sha256" for name in archive_names
+        } | {CAUSES, f"{CAUSES}.sha256", "module-striatum.md", "module-striatum.md.sha256", "release-manifest.json"})
+        for target in assets.TARGETS:
+            archived = self.built / f"build-{target}" / f"ck-striatum-{target}.zip"
+            self.assertEqual((self.output / archived.name).read_bytes(), archived.read_bytes())
+        self.assertEqual((self.output / CAUSES).read_bytes(), CAUSES_BYTES)
+        self.assertEqual((self.output / f"{CAUSES}.sha256").read_bytes(),
+                         f"{sha256(CAUSES_BYTES).hexdigest()}  {CAUSES}\n".encode("ascii"))
+
+    def test_assemble_compares_every_capture_byte_to_the_packaged_program(self):
+        for target in assets.TARGETS:
+            with self.subTest(target=target):
+                capture = self.built / f"build-{target}" / CAUSES
+                capture.write_bytes(CAUSES_BYTES.replace(b"\n", b"\r\n"))
+                refused = self.assemble(check=False)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(f"{capture}: differs from ck-striatum-linux-x64.zip --causes", refused.stderr)
+                self.assertFalse(self.output.exists())
+                capture.write_bytes(CAUSES_BYTES)
+
+    def test_assemble_refuses_missing_and_unlisted_files_in_each_artifact(self):
+        directory = self.built / "build-linux-arm64"
+        capture = directory / CAUSES
+        capture.unlink()
+        refused = self.assemble(check=False)
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn(f"missing ['{CAUSES}']", refused.stderr)
+        capture.write_bytes(CAUSES_BYTES)
+
+        # A merged artifact download could overwrite the copy in the right folder.
+        duplicate = "ck-striatum-linux-x64.zip"
+        shutil.copyfile(self.built / "build-linux-x64" / duplicate, directory / duplicate)
+        refused = self.assemble(check=False)
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn(f"unexpected ['{duplicate}']", refused.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_finished_release_rejects_missing_extra_and_different_causes(self):
+        self.assemble()
+        causes = self.output / CAUSES
+        sidecar = self.output / f"{CAUSES}.sha256"
+        for path in (causes, sidecar):
+            with self.subTest(path=path.name):
+                content = path.read_bytes()
+                path.unlink()
+                result = self.check_release()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"missing ['{path.name}']", result.stderr)
+                path.write_bytes(content)
+
+        extra = self.output / "causes-linux-x64.json"
+        extra.write_bytes(CAUSES_BYTES)
+        result = self.check_release()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"unexpected ['{extra.name}']", result.stderr)
+        extra.unlink()
+
+        causes.write_bytes(CAUSES_BYTES + b"\n")
+        result = self.check_release()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("checksum does not match the causes list", result.stderr)
+        self.write_checksum(causes)
+        result = self.check_release()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("differs from ck-striatum-linux-x64.zip --causes", result.stderr)
+
+    def test_assemble_and_check_release_refuse_duplicate_zip_members(self):
+        self.assemble()
+        name = "ck-striatum-linux-arm64.zip"
+        for archive, verify in ((self.built / "build-linux-arm64" / name, lambda: self.assemble(check=False)),
+                                (self.output / name, self.check_release)):
+            with self.subTest(archive=archive):
+                with warnings.catch_warnings(), ZipFile(archive, "a") as zipped:
+                    warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                    zipped.writestr(NOTICES, b"Extra notices\n")
+                self.write_checksum(archive)
+                result = verify()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("duplicate ZIP member names", result.stderr)
+
+    def test_build_and_reuse_require_a_present_well_formed_checkout_baseline(self):
+        # A missing baseline file is not the same as declaring that no earlier causes list exists.
+        self.assemble()
+        self.assertEqual(self.check_release().returncode, 0)
+        for content, reason in ((None, "required release baseline is missing"),
+                                (b"", "invalid causes JSON"), (b"{}", "expected a striatum causes list or null")):
+            with self.subTest(content=content):
+                if content is None:
+                    self.baseline.unlink()
+                else:
+                    self.baseline.write_bytes(content)
+                for result in (self.assemble(check=False), self.check_release()):
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("causes-baseline.json", result.stderr)
+                    self.assertIn(reason, result.stderr)
+
+    def rehearse(self):
+        # Execute the workflow's shell commands without GitHub or credentials.
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
+        check_step = re.search(r"^        run: (.*assets\.py check-release .*)$", publish, re.M)
+        if check_step is None:
+            self.fail("The publish job has no check-release command")
+        draft_step = next(step for step in publish.split("\n      - ") if "gh release create" in step)
+        draft = dedent(draft_step.split("        run: |\n", 1)[1])
+        log = self.root / "gh-calls"
+        log.write_text("", encoding="utf-8")
+        gh = self.root / "gh"
+        gh.write_text(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$2\" >> \"$GH_CALLS\"\n"
+            "case \"$1 $2\" in\n"
+            "  'release create'|'release delete') exit 0 ;;\n"
+            "  'release download') cp -R fixture-draft draft-assets ;;\n"
+            "  *) exit 2 ;;\nesac\n", encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        text = self.root / "release-text"
+        text.mkdir(exist_ok=True)
+        (text / "title.txt").write_text("Fixture release\n", encoding="utf-8")
+        (text / "text.md").write_text("Fixture notes\n", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", f"{check_step[1]}\n{draft}"], cwd=self.root,
+            capture_output=True, text=True, timeout=30,
+            env=dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                     STRIATUM_REQUIRES_CORE="0.25.19", RELEASE_REVISION=REVISION, REHEARSAL="true",
+                     GH_CALLS=str(log), GITHUB_REF_NAME="fixture", GITHUB_RUN_ID="1",
+                     GITHUB_STEP_SUMMARY=str(self.root / "summary")),
+        )
+        return result, log.read_text(encoding="utf-8").splitlines()
+
+    def test_rehearsal_does_not_create_a_draft_if_preflight_fails(self):
+        self.assemble()
+        (self.output / CAUSES).unlink()
+        result, calls = self.rehearse()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"missing ['{CAUSES}']", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_rehearsal_rejects_bad_draft_bytes_and_never_publishes(self):
+        self.assemble()
+        for change in (None, "missing", "different", "duplicate", "unlisted"):
+            with self.subTest(change=change):
+                draft = self.root / "fixture-draft"
+                shutil.copytree(self.output, draft)
+                if change == "missing":
+                    (draft / CAUSES).unlink()
+                elif change == "different":
+                    (draft / CAUSES).write_bytes(CAUSES_BYTES + b"\n")
+                elif change == "duplicate":
+                    with warnings.catch_warnings(), ZipFile(draft / "ck-striatum-linux-x64.zip", "a") as zipped:
+                        warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                        zipped.writestr(NOTICES, b"Extra notices\n")
+                elif change == "unlisted":
+                    (draft / "extra.txt").write_bytes(b"stray")
+                result, calls = self.rehearse()
+                self.assertEqual(result.returncode, 0 if change is None else 1, result.stderr)
+                self.assertEqual(calls, ["release create", "release download", "release delete"])
+                shutil.rmtree(draft)
+                shutil.rmtree(self.root / "draft-assets")
 
 
 class TestedRunTests(unittest.TestCase):
@@ -388,3 +607,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertLess(generate_index, step_index(pack))
                 self.assertLess(step_index(pack), check_index)
         self.assertLess(check_index, step_index("uses: actions/upload-artifact@"))
+
+    def test_native_causes_captures_are_assembled_from_separate_artifacts(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  start-on-macos-15:\n", 1)[0]
+        capture = next(step for step in build.split("\n      - ") if "assets.py verify-target" in step)
+        self.assertNotRegex(capture, r"(?m)^        (if|continue-on-error):")
+        self.assertIn('verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"', capture)
+        self.assertLess(build.index("assets.py verify-target"), build.index("uses: actions/upload-artifact@"))
+        self.assertIn("          name: build-${{ matrix.target }}\n          path: target/release-assets/\n", build)
+
+        assembly = workflow.split("\n  assemble:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("          pattern: build-*\n          path: built-assets\n          merge-multiple: false\n", assembly)
+        self.assertLess(assembly.index("actions/download-artifact@"), assembly.index("assets.py assemble built-assets release-assets"))
+        self.assertLess(assembly.index("assets.py assemble built-assets release-assets"), assembly.index("actions/upload-artifact@"))
+
+        publish = workflow.split("\n  publish:\n", 1)[1]
+        self.assertNotIn("GH_TOKEN", publish.split("    steps:\n", 1)[0])
+        preflight = next(step for step in publish.split("\n      - ") if "assets.py check-release" in step)
+        self.assertNotRegex(preflight, r"(?m)^        (if|continue-on-error|env):")

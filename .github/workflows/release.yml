@@ -282,7 +282,7 @@ jobs:
           program-name: ck-striatum
           archive: target/release-assets/ck-striatum-${{ matrix.target }}.zip
 
-      - name: Verify the packaged binary and checksum the final ZIP
+      - name: Verify the packaged binary, record its causes and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
 
       - name: Get the previous public Linux package
@@ -356,22 +356,23 @@ jobs:
           "$program" doctor check --json | python3 -m json.tool
 
   assemble:
-    name: Verify all assets and generate the release manifest
+    name: Verify all assets and generate the release manifest and causes list
     needs: [verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: build-*
           path: built-assets
-          merge-multiple: true
+          merge-multiple: false
 
-      - name: Verify inventory, checksums and manifest inputs, and attach the module page
+      - name: Verify inventory, checksums and every target's causes, and attach the module page
         shell: bash
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
@@ -412,8 +413,6 @@ jobs:
       contents: write
     env:
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -422,6 +421,8 @@ jobs:
 
       - name: Find the run whose packages were tested
         id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           run=$(python3 scripts/release/assets.py tested-run "$RELEASE_REVISION")
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -435,6 +436,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Check the packages against this commit
+        shell: bash
         run: python3 scripts/release/assets.py check-release release-assets "$RELEASE_REVISION" --page docs/module/striatum.md
 
       - name: Write the release's title and text
@@ -450,6 +452,8 @@ jobs:
       - name: Upload to a draft, verify remote bytes, then publish
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REHEARSAL: ${{ inputs.rehearse_publishing || false }}
         run: |
           name="$GITHUB_REF_NAME"

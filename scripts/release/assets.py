@@ -17,6 +17,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 BINARY = "ck-striatum"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+REFERENCE_TARGET = "linux-x64"
 # The macOS program comes inside an app, which the workflow makes with CortexKit's
 # shared step. Its signature covers the whole app, so the program never runs alone.
 MAC_TARGET = "darwin-arm64"
@@ -26,9 +27,11 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The public documentation page ships with every release so the documentation
 # site can publish the page that matches the installed version.
 PAGE = "module-striatum.md"
+CAUSES = "causes-striatum.json"
+CAUSES_BASELINE = Path(__file__).resolve().parents[2] / "crates/striatum-module/causes-baseline.json"
 MANIFEST = "release-manifest.json"
 # What a release carries beside the archives.
-PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", MANIFEST}
+PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", CAUSES, f"{CAUSES}.sha256", MANIFEST}
 WORKFLOW = ".github/workflows/release.yml"
 # The databases in routing's data folder, with the migrations of each. `ck
 # upgrade` copies only databases that the release names, and undoing an upgrade
@@ -75,7 +78,10 @@ def checksum(archive):
 
 def archive_member(archive, target):
     expected = member_name(target)
-    entries = {entry.filename: entry for entry in archive.infolist()}
+    members = archive.infolist()
+    entries = {entry.filename: entry for entry in members}
+    if len(entries) != len(members):
+        raise ValueError(f"{archive.filename}: duplicate ZIP member names")
     if target == MAC_TARGET:
         # The shared step has compared every file of the app, which takes a Mac.
         # The job that collects all targets runs on Linux, so it only checks
@@ -118,6 +124,47 @@ def probe(path, flag):
     return subprocess.check_output([str(path), flag], text=True, timeout=15).strip()
 
 
+def causes_document(content, source, *, baseline=False):
+    try:
+        document = json.loads(content.decode("utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{source}: invalid causes JSON: {error}") from error
+    if baseline and document is None:
+        return
+    if (not isinstance(document, dict) or document.get("schema") != "cortexkit.causes/v1"
+            or document.get("owner") != "striatum" or not isinstance(document.get("causes"), list)):
+        raise ValueError(f"{source}: expected a striatum causes list" + (" or null" if baseline else ""))
+
+
+def require_causes_baseline():
+    # Even when reusing archives, require the checked-out baseline. The packaged
+    # program checks compatibility with its embedded copy before printing anything.
+    try:
+        content = CAUSES_BASELINE.read_bytes()
+    except FileNotFoundError as error:
+        raise ValueError(f"{CAUSES_BASELINE}: required release baseline is missing") from error
+    causes_document(content, CAUSES_BASELINE, baseline=True)
+
+
+def probe_causes(executable, archive):
+    # Text mode would translate line endings before the cross-target comparison.
+    content = subprocess.check_output([str(executable), "--causes"], timeout=15)
+    causes_document(content, f"{archive}: --causes")
+    return content
+
+
+def check_program_manifest(executable, path, revision, version=None):
+    manifest = json.loads(probe(executable, "--print-manifest"))["manifest"]
+    reported_version = manifest["module_version"]
+    reported_revision = manifest["provenance"]["build_git_sha"]
+    if (version is not None and reported_version != version) or reported_revision != revision:
+        expected = f"version {version!r}, revision {revision!r}" if version is not None else f"revision {revision!r}"
+        raise ValueError(
+            f"{path}: --print-manifest reports version {reported_version!r}, revision {reported_revision!r}; "
+            f"expected {expected}"
+        )
+
+
 def check_glibc(binary, *, label=None):
     label = label or binary
     version_info = subprocess.check_output(
@@ -151,15 +198,11 @@ def verify_target(args):
             subprocess.run([sys.executable, str(checker), str(executable)], check=True)
         if args.target.startswith("linux-"):
             check_glibc(executable, label=f"{path.name}:{BINARY}")
-        manifest = json.loads(probe(executable, "--print-manifest"))["manifest"]
-        version = manifest["module_version"]
-        revision = manifest["provenance"]["build_git_sha"]
-        if version != args.version or revision != args.revision:
-            raise ValueError(
-                f"{path}: --print-manifest reports version {version!r}, revision {revision!r}; "
-                f"expected {args.version!r}, {args.revision!r}"
-            )
-        print(f"{path.name}: {BINARY} {version} ({revision})")
+        check_program_manifest(executable, path, args.revision, args.version)
+        causes = probe_causes(executable, path)
+        print(f"{path.name}: {BINARY} {args.version} ({args.revision})")
+    with (args.directory / CAUSES).open("xb") as capture:
+        capture.write(causes)
     path.with_suffix(".zip.sha256").write_bytes(checksum(path))
 
 
@@ -203,12 +246,17 @@ def release_manifest(revision):
     return json.dumps(manifest, indent=2) + "\n"
 
 
-def check_inventory(directory, expected):
-    actual = {path.name for path in directory.iterdir()}
+def check_inventory(directory, expected, *, directories=False):
+    paths = list(directory.iterdir())
+    actual = {path.name for path in paths}
     if actual != expected:
         raise ValueError(
             f"wrong inventory in {directory}: missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}"
         )
+    for path in paths:
+        if path.is_symlink() or not (path.is_dir() if directories else path.is_file()):
+            kind = "directory" if directories else "file"
+            raise ValueError(f"{path}: expected a regular {kind}")
 
 
 def archive_files():
@@ -216,41 +264,66 @@ def archive_files():
     return names | {f"{name}.sha256" for name in names}
 
 
-def check_archives(directory):
-    """The archive and checksum file of each system, after checking both."""
-    checked = []
-    for target in TARGETS:
-        path = archive_path(directory, target)
-        sidecar = path.with_suffix(".zip.sha256")
-        if sidecar.read_bytes() != checksum(path):
-            raise ValueError(f"{sidecar}: checksum does not match the ZIP")
-        with ZipFile(path) as archive:
-            archive_member(archive, target)
-            if archive.testzip() is not None:
-                raise ValueError(f"{path}: ZIP integrity check failed")
-        checked += [path, sidecar]
-    return checked
+def check_archive(path, target):
+    """Verify an archive and return its checksum file."""
+    sidecar = path.with_suffix(".zip.sha256")
+    if sidecar.read_bytes() != checksum(path):
+        raise ValueError(f"{sidecar}: checksum does not match the ZIP")
+    with ZipFile(path) as archive:
+        archive_member(archive, target)
+        if archive.testzip() is not None:
+            raise ValueError(f"{path}: ZIP integrity check failed")
+    return sidecar
+
+
+def reference_causes(path, revision):
+    with tempfile.TemporaryDirectory() as scratch:
+        executable = extract(path, REFERENCE_TARGET, Path(scratch))
+        check_program_manifest(executable, path, revision)
+        return probe_causes(executable, path)
 
 
 def assemble(args):
     validate_revision(args.revision)
+    require_causes_baseline()
     manifest = release_manifest(args.revision)
-    check_inventory(args.directory, archive_files())
-    checked = check_archives(args.directory)
+    # Keep the artifact folders separate. A merged download could silently
+    # overwrite a file put in the wrong target's artifact.
+    check_inventory(args.directory, {f"build-{target}" for target in TARGETS}, directories=True)
+    checked = []
+    for target in TARGETS:
+        directory = args.directory / f"build-{target}"
+        path = archive_path(directory, target)
+        check_inventory(directory, {path.name, f"{path.name}.sha256", CAUSES})
+        checked.extend((path, check_archive(path, target)))
+    reference = archive_path(args.directory / f"build-{REFERENCE_TARGET}", REFERENCE_TARGET)
+    causes = reference_causes(reference, args.revision)
+    for target in TARGETS:
+        capture = args.directory / f"build-{target}" / CAUSES
+        if capture.read_bytes() != causes:
+            raise ValueError(f"{capture}: differs from {reference.name} --causes")
     args.output.mkdir(parents=True)
     for path in checked:
         shutil.copyfile(path, args.output / path.name)
     attach_page(args.page, args.output)
+    causes_path = args.output / CAUSES
+    causes_path.write_bytes(causes)
+    (args.output / f"{CAUSES}.sha256").write_bytes(checksum(causes_path))
     (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
     check_inventory(args.output, archive_files() | PUBLISHED_BESIDE)
-    print(f"Verified {len(TARGETS)} ZIPs and sidecars; prepared the release in {args.output}")
+    print(f"Verified {len(TARGETS)} ZIPs, sidecars and causes captures; prepared the release in {args.output}")
 
 
 def check_release(args):
     """Check that a finished folder holds this commit's release and nothing else."""
     validate_revision(args.revision)
+    require_causes_baseline()
     check_inventory(args.directory, archive_files() | PUBLISHED_BESIDE)
-    checked = check_archives(args.directory)
+    checked = []
+    for target in TARGETS:
+        path = archive_path(args.directory, target)
+        check_archive(path, target)
+        checked.append(path)
     page = args.directory / PAGE
     if page.read_bytes() != args.page.read_bytes():
         raise ValueError(f"{page}: differs from {args.page} at {args.revision}")
@@ -259,7 +332,13 @@ def check_release(args):
     manifest = args.directory / MANIFEST
     if manifest.read_text(encoding="utf-8") != release_manifest(args.revision):
         raise ValueError(f"{manifest}: isn't the manifest of {args.revision}")
-    for path in [manifest, *checked[::2]]:
+    causes = args.directory / CAUSES
+    if (args.directory / f"{CAUSES}.sha256").read_bytes() != checksum(causes):
+        raise ValueError(f"{causes}.sha256: checksum does not match the causes list")
+    reference = archive_path(args.directory, REFERENCE_TARGET)
+    if causes.read_bytes() != reference_causes(reference, args.revision):
+        raise ValueError(f"{causes}: differs from {reference.name} --causes")
+    for path in [manifest, causes, *checked]:
         print(checksum(path).decode("ascii"), end="")
 
 
