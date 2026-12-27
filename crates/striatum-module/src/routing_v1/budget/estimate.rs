@@ -6,6 +6,7 @@ use striatum_core::ModelFact;
 
 use super::{Budget, Estimate, Proposal};
 use crate::fusiform_catalog::PlaneCatalog;
+use crate::task_profile_refresh::ProfileSnapshot;
 
 const MAX_NANOS: u64 = (1 << 53) - 1;
 
@@ -70,6 +71,7 @@ impl Proposal {
     pub(super) fn step_estimate(
         &self,
         now_ms: u64,
+        profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Estimate, &str> {
         let multiplier = self.price_multiplier(now_ms);
@@ -104,11 +106,7 @@ impl Proposal {
             }
             None => None,
         };
-        let (output, rule) = match fact.and_then(|fact| {
-            crate::task_profile_refresh::cache()
-                .snapshot()
-                .typical_output(fact)
-        }) {
+        let (output, rule) = match fact.and_then(|fact| profiles?.typical_output(fact)) {
             Some(output) => (output, "catalog_rate_with_task_profile"),
             None => {
                 let maximum = fact.and_then(|fact| {
@@ -173,8 +171,9 @@ impl Budget {
         &self,
         proposal: &'a Proposal,
         now_ms: u64,
+        profiles: Option<&ProfileSnapshot>,
     ) -> Result<Estimate, &'a str> {
-        proposal.step_estimate(now_ms, || {
+        proposal.step_estimate(now_ms, profiles, || {
             let route = proposal.fact.as_ref().map_or_else(
                 || ("unknown".into(), "unknown".into()),
                 |fact| (fact.provider_id.clone(), fact.model_id.clone()),

@@ -95,23 +95,28 @@ impl PartialEq for Cell {
 }
 
 #[derive(Default)]
-pub(crate) struct ProfileCache(RwLock<Arc<ProfileSnapshot>>);
+pub(crate) struct ProfileCache(RwLock<Option<Arc<ProfileSnapshot>>>);
 
 impl ProfileCache {
     pub(crate) fn snapshot(&self) -> Arc<ProfileSnapshot> {
-        Arc::clone(
-            &self
-                .0
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        static EMPTY: OnceLock<Arc<ProfileSnapshot>> = OnceLock::new();
+        self.published_snapshot()
+            .unwrap_or_else(|| Arc::clone(EMPTY.get_or_init(Arc::default)))
+    }
+
+    /// An empty published history is usable; an initial cache has no snapshot yet.
+    pub(crate) fn published_snapshot(&self) -> Option<Arc<ProfileSnapshot>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn publish(&self, snapshot: ProfileSnapshot) {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(snapshot);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(snapshot));
     }
 }
 
@@ -123,6 +128,11 @@ pub(crate) fn cache() -> &'static ProfileCache {
 #[cfg(test)]
 pub(crate) fn publish_snapshot_for_test(snapshot: ProfileSnapshot) {
     cache().publish(snapshot);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_for_test() {
+    *cache().0.write().unwrap() = None;
 }
 
 impl ProfileSnapshot {
