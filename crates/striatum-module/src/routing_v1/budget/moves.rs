@@ -11,7 +11,7 @@ use cortexkit_role_budget::{CardPolicy, Kind, VerdictReply, VerdictRequest};
 use cortexkit_role_routing::account::BudgetHold;
 use sha2::{Digest, Sha256};
 
-use super::{Budget, Key, RunHold, Standing, State};
+use super::{same_hold, Budget, Key, RunHold, Standing, State};
 
 /// How a run moves, with the id that the runner gave this move.
 #[derive(Clone, Copy)]
@@ -133,10 +133,12 @@ impl State {
         admission: &Key,
         request: &VerdictRequest,
         reply: &VerdictReply,
+        owner: &str,
     ) -> bool {
         let asks_about_another_key = |(other, prior): (&Key, &Standing)| {
             other != admission
                 && other.0 == admission.0
+                && prior.owner == owner
                 && prior.request.request_id == request.request_id
                 && prior.request.credential_id != request.credential_id
         };
@@ -164,7 +166,7 @@ impl State {
         named: Option<&BudgetHold>,
     ) -> Option<RunHold> {
         let known = self.holds.get(run)?;
-        if !known.unannounced || named.is_some_and(|named| named.hold_id == known.hold.hold_id) {
+        if !known.unannounced || named.is_some_and(|named| same_hold(named, &known.hold)) {
             return None;
         }
         let ended = self.holds.remove(run)?;
@@ -173,7 +175,7 @@ impl State {
         let heir = self
             .holds
             .values_mut()
-            .find(|other| other.hold.hold_id == ended.hold.hold_id);
+            .find(|other| same_hold(&other.hold, &ended.hold));
         if let Some(heir) = heir {
             heir.placed_by = heir.placed_by.take().or(ended.placed_by);
             return None;
@@ -189,7 +191,6 @@ impl Budget {
         &self,
         run: &Key,
         hold: &BudgetHold,
-        owner: &str,
         recovered_from: Option<super::transport::Endpoint>,
         watch: Option<&EndWatch>,
     ) -> Result<RunHold, RunEnded> {
@@ -197,9 +198,8 @@ impl Budget {
         if let Some(named) = watch.and_then(|watch| watch.get()) {
             let known = named
                 .iter()
-                .map(|named| &named.hold_id)
-                .chain(state.holds.values().map(|other| &other.hold.hold_id))
-                .any(|id| *id == hold.hold_id);
+                .chain(state.holds.values().map(|other| &other.hold))
+                .any(|other| same_hold(other, hold));
             return Err(RunEnded {
                 left_behind: !known,
             });
@@ -208,14 +208,14 @@ impl Budget {
             .holds
             .entry(run.clone())
             .and_modify(|kept| {
-                if kept.hold.hold_id == hold.hold_id {
+                if same_hold(&kept.hold, hold) {
                     kept.hold = hold.clone();
                 }
             })
             .or_insert_with(|| RunHold {
                 hold: hold.clone(),
                 recovered_from,
-                placed_by: Some(owner.to_owned()),
+                placed_by: Some(hold.owner().to_owned()),
                 unannounced: true,
             });
         Ok(kept.clone())

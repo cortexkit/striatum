@@ -169,6 +169,37 @@ struct Standing {
 }
 
 impl State {
+    fn standings_for_run(&self, run: &Key) -> impl Iterator<Item = &Standing> {
+        self.continuation_pending
+            .get(run)
+            .into_iter()
+            .chain(self.standing.get(run))
+            .chain(
+                self.standing_by_run
+                    .get(run)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|admission| self.standing.get(admission)),
+            )
+    }
+
+    fn has_other_owner(
+        &self,
+        run: &Key,
+        now: u64,
+        spend_check_wait: bool,
+        mut differs: impl FnMut(&str) -> bool,
+    ) -> bool {
+        self.holds
+            .get(run)
+            .is_some_and(|known| differs(known.hold.owner()))
+            || self.standings_for_run(run).any(|prior| {
+                (!spend_check_wait || prior.limit_resets_at_ms > now) && differs(&prior.owner)
+            })
+            || self.pending_cards.has_other_owner(run, &mut differs)
+            || self.superseded_holds.has_other_owner(run, now, differs)
+    }
+
     fn remember_standing(&mut self, admission: Key, standing: Standing) {
         self.forget_standing(&admission);
         // A run can end after the card is past its withdrawal deadline. Keep
@@ -213,6 +244,7 @@ enum Phase {
         paid_credits: Arc<AtomicBool>,
         run: Arc<Mutex<Option<ServedRun>>>,
         inheritance: Option<InheritanceProbe>,
+        changed_owner: Option<Refusal>,
         plans_only: bool,
         /// Only find out what would be placed now, to compare it with an open
         /// question. Nothing is admitted, not even work that needs no money.
@@ -272,15 +304,18 @@ struct ExtensionCheck {
 #[derive(Clone, Debug)]
 struct InheritanceProbe {
     original: Key,
-    state: Arc<Mutex<State>>,
-    found: Arc<Mutex<Option<InheritedHold>>>,
+    budget: Budget,
+    spend_check_wait: bool,
+    found: Arc<Mutex<Result<Option<InheritedHold>, Refusal>>>,
 }
 
 #[derive(Clone, Debug)]
 struct InheritedHold {
     run: Key,
     hold: BudgetHold,
-    watch: EndWatch,
+    /// Direct placements still use the ordinary same-owner lookup after
+    /// reload. Only shared, unexpired holds can stand in for that lookup.
+    watch: Option<EndWatch>,
 }
 
 /// The live run whose shared pin a renewal or reassignment asks about. The
@@ -310,8 +345,8 @@ pub(crate) struct Question<'a> {
     pub(crate) original: Key,
     /// The id of this move of the run, for [`Surface::Continuation`].
     pub(crate) selection: Option<&'a str>,
-    /// Only a reassignment or continuation can move a running job to another key.
-    pub(crate) reassign: bool,
+    /// Renewals, reassignments and continuations can share a live run's hold.
+    pub(crate) on_pin: bool,
     pub(crate) caller: &'a Caller,
     /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
     /// Spending Tracker to refuse at the limit instead of opening an approval
@@ -583,6 +618,20 @@ fn placement_changed() -> Refusal {
     refusal
 }
 
+fn spending_owner_changed(spend_check_wait: bool) -> Refusal {
+    if spend_check_wait {
+        Refusal::new(
+            RefusalCode::SpendCheckUnavailable,
+            "Routing could not check the spending limit. Retry the same account request.",
+        )
+    } else {
+        Refusal::new(
+            RefusalCode::AccountSelectionUnavailable,
+            "Routing cannot check this run with its spending tracker.",
+        )
+    }
+}
+
 fn missing_quote(tier: &str) -> Refusal {
     Refusal::with(
         RefusalCode::parse("account_selection_unavailable"),
@@ -627,6 +676,7 @@ fn try_plans<R: AllocationReply>(allocate: impl Fn(Pass) -> R) -> Option<R> {
             paid_credits: Arc::default(),
             run: Arc::default(),
             inheritance: None,
+            changed_owner: None,
             plans_only: true,
             probe: false,
             needs_live_terms: false,
@@ -681,6 +731,10 @@ pub(crate) fn stored_hold(reply_json: &str) -> Option<BudgetHold> {
     hold_in(stored_reply(reply_json)?)
 }
 
+pub(crate) fn same_hold(left: &BudgetHold, right: &BudgetHold) -> bool {
+    left.hold_id == right.hold_id && left.owner() == right.owner()
+}
+
 /// Beside `budget_hold` in the stored answer of a renewal or reassignment that
 /// placed the hold itself. The answers on the wire don't carry it.
 pub(crate) const PLACED_HOLD: &str = "budget_hold_placed";
@@ -697,14 +751,10 @@ pub(crate) fn placed_hold(request_mode: &str, reply_json: &str) -> Option<Budget
 }
 
 /// A renewal or reassignment can name a hold placed under another admission.
-pub(crate) fn inherited_hold(request_mode: &str, reply_json: &str) -> Option<BudgetHold> {
-    if !matches!(request_mode, "renew" | "reassign") {
-        return None;
-    }
+pub(crate) fn saved_hold(request_mode: &str, reply_json: &str) -> Option<(BudgetHold, bool)> {
     let reply = stored_reply(reply_json)?;
-    (reply[PLACED_HOLD] != true)
-        .then(|| hold_in(reply))
-        .flatten()
+    let shared = matches!(request_mode, "renew" | "reassign") && reply[PLACED_HOLD] != true;
+    Some((hold_in(reply)?, shared))
 }
 
 fn stored_reply(reply_json: &str) -> Option<Value> {
@@ -757,51 +807,78 @@ impl Pass {
         }
     }
 
-    /// Called by the writer after it has validated the predecessor. The stored
-    /// key can include a session reference that is not part of the spending id.
-    pub(crate) fn note_inherited_hold(
+    /// Called by the writer after it has validated the predecessor. Even an
+    /// expired hold identifies the module that answered for this live run.
+    pub(crate) fn note_saved_hold(
         &self,
-        tx: &crate::account_state::AccountCommand<'_>,
-        principal: &str,
-        admission_key: &str,
+        saved: impl FnOnce() -> Option<(BudgetHold, bool)>,
         spending_id: Option<&str>,
     ) {
         let Phase::Propose {
             inheritance: Some(probe),
+            changed_owner,
             ..
         } = &self.phase
         else {
             return;
         };
+        if changed_owner.is_some() {
+            return;
+        }
         let run = spending_id.map_or_else(
             || probe.original.clone(),
             |id| (probe.original.0.clone(), id.to_owned()),
         );
         let now = crate::now_ms();
-        if probe
-            .state
-            .lock()
-            .unwrap()
-            .holds
-            .get(&run)
-            .is_some_and(|known| known.hold.expires_at_ms > now)
-        {
-            return;
-        }
-        if let Some(hold) = tx
-            .inherited_budget_hold(principal, admission_key)
-            .filter(|hold| hold.expires_at_ms > now)
-        {
+        let endpoint = std::cell::LazyCell::new(|| probe.budget.1.endpoint().ok());
+        let differs = |issuer: &str| {
+            endpoint
+                .as_ref()
+                .is_some_and(|owner| owner.module() != issuer)
+        };
+        let state = &probe.budget.0;
+        let known = {
+            let state = state.lock().unwrap();
+            if state.has_other_owner(&run, now, probe.spend_check_wait, differs) {
+                *probe.found.lock().unwrap() = Err(spending_owner_changed(probe.spend_check_wait));
+                return;
+            }
+            state.holds.contains_key(&run)
+        };
+        if let Some((hold, shared)) = (!known).then(saved).flatten() {
+            if differs(hold.owner()) {
+                *probe.found.lock().unwrap() = Err(spending_owner_changed(probe.spend_check_wait));
+                return;
+            }
             // Watch while the writer still has the open record, so an end
             // committed before the proposal is used cannot revive the hold.
-            let watch = probe.state.lock().unwrap().watch_end(&run);
-            *probe.found.lock().unwrap() = Some(InheritedHold { run, hold, watch });
+            let watch =
+                (shared && hold.expires_at_ms > now).then(|| state.lock().unwrap().watch_end(&run));
+            *probe.found.lock().unwrap() = Ok(Some(InheritedHold { run, hold, watch }));
         }
+    }
+
+    pub(crate) fn owner_refusal(&self) -> Option<Refusal> {
+        let Phase::Propose {
+            changed_owner,
+            inheritance,
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        changed_owner.clone().or_else(|| {
+            inheritance
+                .as_ref()
+                .and_then(|probe| probe.found.lock().unwrap().as_ref().err().cloned())
+        })
     }
 
     pub(crate) fn rolled_back(&self) -> bool {
         match &self.phase {
-            Phase::Propose { output, .. } => output.lock().unwrap().is_some(),
+            Phase::Propose { output, .. } => {
+                output.lock().unwrap().is_some() || self.owner_refusal().is_some()
+            }
             Phase::Commit { changed, .. } => changed.lock().unwrap().is_some(),
             Phase::Continue(_) => false,
         }
@@ -912,6 +989,9 @@ impl Pass {
                 probe,
                 ..
             } => {
+                if let Some(refusal) = self.owner_refusal() {
+                    return Err(AdmissionError::Refusal(refusal));
+                }
                 let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
                 if !probe && !pays_for_use(uses_paid_credits) {
                     return Ok(());
@@ -942,7 +1022,7 @@ impl Pass {
                     run: run.lock().unwrap().clone(),
                     inherited: inheritance
                         .as_ref()
-                        .and_then(|probe| probe.found.lock().unwrap().take()),
+                        .and_then(|probe| probe.found.lock().unwrap().as_mut().ok()?.take()),
                     on_credit: !metered,
                     uses_paid_credits,
                 });
@@ -1095,7 +1175,13 @@ impl Budget {
         let mut state = self.0.lock().unwrap();
         for other in 0..disputes::MAX_DISPUTES {
             let placement = ("fixture-other".to_owned(), format!("fixture-other-{other}"));
-            state.dispute(placement, None, false, crate::now_ms());
+            state.dispute(
+                placement,
+                "fixture-other-owner",
+                None,
+                false,
+                crate::now_ms(),
+            );
         }
         state.disputes.len()
     }
@@ -1151,7 +1237,7 @@ impl Budget {
             let recovered_from = state
                 .holds
                 .get(&original)
-                .and_then(|run| Some((run.recovered_from.clone()?, run.hold.hold_id.clone())));
+                .and_then(|run| Some((run.recovered_from.clone()?, run.hold.clone())));
             // A pending extension identifies the owner of the run's hold even
             // after its card is no longer useful for withdrawal.
             let pending_extension = state
@@ -1172,8 +1258,11 @@ impl Budget {
                                 .flatten()
                                 .filter_map(|admission| state.standing.get(admission)),
                         )
-                        .find(|pending| pending.request.hold_id.as_ref() == Some(&run.hold.hold_id))
-                        .map(|pending| (Some(pending.owner.clone()), run.hold.hold_id.clone()))
+                        .find(|pending| {
+                            pending.owner == run.hold.owner()
+                                && pending.request.hold_id.as_ref() == Some(&run.hold.hold_id)
+                        })
+                        .map(|_| run.hold.clone())
                 });
             state.forget_standing(&original);
             if let Some(admissions) = state.standing_by_run.remove(&original) {
@@ -1187,10 +1276,8 @@ impl Budget {
             });
             state.pending_cards.forget_expired(crate::now_ms());
             state.disputes.run_ended(&original);
-            // Somebody else may use what is under a disputed id.
-            let disputed = state.disputes.contains(&original);
             let asked_for_run = state.pending_cards.admissions_asking_for(&original);
-            let mut cards = state.pending_cards.take(&original);
+            let mut cards: Vec<_> = state.pending_cards.take(&original).into_iter().collect();
             for admission in asked_for_run {
                 state.forget_standing(&admission);
                 cards.extend(state.pending_cards.take(&admission));
@@ -1199,39 +1286,33 @@ impl Budget {
                 let ended = state.holds.remove(&original);
                 match (ended, end) {
                     (Some(ended), _) => {
-                        let hold_id = ended.hold.hold_id;
                         // A renewal or reassignment may have been admitted on
                         // this hold already, and its run can go on. Then giving
                         // the hold back becomes the task of that one's end.
                         let heir = state
                             .holds
                             .values_mut()
-                            .find(|run| run.hold.hold_id == hold_id);
+                            .find(|run| same_hold(&run.hold, &ended.hold));
                         match heir {
                             Some(heir) => {
                                 heir.placed_by = heir.placed_by.take().or(ended.placed_by);
                                 None
                             }
-                            None => ended.placed_by.map(|owner| (Some(owner), hold_id)),
+                            None => ended.placed_by.map(|_| ended.hold),
                         }
                     }
-                    // Routing was restarted since the grant. The stored answer
-                    // doesn't say which module placed the hold.
+                    // Routing was restarted since the grant. Only its issuing
+                    // module can give back the hold named in the stored answer.
                     (
                         None,
                         End::Unused {
                             placed: Some(hold), ..
                         },
                     ) if hold.expires_at_ms > crate::now_ms()
-                        && !superseded
-                            .iter()
-                            .any(|old| old.hold.hold_id == hold.hold_id)
-                        && !state
-                            .holds
-                            .values()
-                            .any(|run| run.hold.hold_id == hold.hold_id) =>
+                        && !superseded.iter().any(|old| same_hold(&old.hold, &hold))
+                        && !state.holds.values().any(|run| same_hold(&run.hold, &hold)) =>
                     {
-                        Some((None, hold.hold_id))
+                        Some(hold)
                     }
                     _ => None,
                 }
@@ -1241,67 +1322,91 @@ impl Budget {
                     .get(&original)
                     .and_then(|run| {
                         cards
-                            .values()
-                            .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
-                            .map(|card| (Some(card.owner.clone()), run.hold.hold_id.clone()))
+                            .iter()
+                            .find(|(_, card)| {
+                                card.owner == run.hold.owner()
+                                    && card.hold_id.as_ref() == Some(&run.hold.hold_id)
+                            })
+                            .map(|_| run.hold.clone())
                     })
                     .or(pending_extension);
                 if hold.is_some() {
                     state.holds.remove(&original);
                 }
                 hold.or_else(|| {
-                    let ended = state.take_unannounced(&original, end.named())?;
-                    Some((ended.placed_by, ended.hold.hold_id))
+                    state
+                        .take_unannounced(&original, end.named())
+                        .map(|ended| ended.hold)
                 })
             };
             let superseded = superseded
                 .into_iter()
                 .filter(|old| {
-                    !disputed
-                        && hold.as_ref().is_none_or(|(_, id)| *id != old.hold.hold_id)
+                    !state.disputes.contains(&original, old.hold.owner())
+                        && hold.as_ref().is_none_or(|hold| !same_hold(hold, &old.hold))
                         && state
                             .holds
                             .values()
-                            .all(|run| run.hold.hold_id != old.hold.hold_id)
+                            .all(|run| !same_hold(&run.hold, &old.hold))
                 })
                 .collect::<Vec<_>>();
             (
                 cards,
-                hold.filter(|_| !disputed),
+                hold.filter(|hold| !state.disputes.contains(&original, hold.owner())),
                 recovered_from,
                 superseded,
             )
         };
         let mut returned = false;
-        if let Some((owner, hold_id)) = hold {
-            if let Some(endpoint) = recovered_from
-                .filter(|(_, recovered_id)| *recovered_id == hold_id)
-                .map(|(endpoint, _)| endpoint)
-                .or_else(|| self.1.endpoint_for(owner.as_deref()))
-            {
-                returned = self.give_back(endpoint, &hold_id).await;
-            }
+        if let Some(hold) = hold {
+            let endpoint = recovered_from
+                .filter(|(_, recovered)| same_hold(recovered, &hold))
+                .map(|(endpoint, _)| endpoint);
+            returned = self.give_back(endpoint, &hold).await;
         }
         for old in superseded {
-            returned |= self.give_back(old.endpoint, &old.hold.hold_id).await;
+            returned |= self.give_back(Some(old.endpoint), &old.hold).await;
         }
         self.withdraw_cards(&original.0, cards).await || returned
     }
 
     /// Give a hold back, unless the Spending Tracker said that it was placed for
     /// other terms than routing asked for.
-    async fn give_back(&self, endpoint: transport::Endpoint, hold_id: &str) -> bool {
-        let disputed = self.0.lock().unwrap().disputes.covers_hold(hold_id);
-        !disputed && self.1.release(endpoint, hold_id).await
+    async fn give_back(&self, previous: Option<transport::Endpoint>, hold: &BudgetHold) -> bool {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .disputes
+            .covers_hold(hold.owner(), &hold.hold_id)
+        {
+            return false;
+        }
+        let endpoint = self
+            .1
+            .endpoint_for(hold.owner())
+            .or_else(|| previous.filter(|endpoint| endpoint.module() == hold.owner()));
+        match endpoint {
+            Some(endpoint) => self.1.release(endpoint, &hold.hold_id).await,
+            None => false,
+        }
     }
 
     /// Whether the Spending Tracker took any of the cards back. One that was
     /// answered already stays as it is.
-    async fn withdraw_cards(&self, principal: &str, cards: HashMap<String, PendingCard>) -> bool {
+    async fn withdraw_cards(&self, principal: &str, cards: Vec<(String, PendingCard)>) -> bool {
         let mut any = false;
+        let mut withdrawn = HashSet::new();
         for (request_id, card) in cards {
             let placement = (principal.to_owned(), request_id.clone());
-            if self.0.lock().unwrap().disputes.contains(&placement) {
+            if self
+                .0
+                .lock()
+                .unwrap()
+                .disputes
+                .contains(&placement, &card.owner)
+                || !withdrawn.insert((card.owner.clone(), request_id.clone()))
+            {
                 continue;
             }
             if self
@@ -1331,7 +1436,8 @@ impl Budget {
             state.pending_cards.forget_expired(crate::now_ms());
             state.pending_cards.take(original)
         };
-        self.withdraw_cards(&original.0, cards).await;
+        self.withdraw_cards(&original.0, cards.into_iter().collect())
+            .await;
     }
 
     fn remember_refusal(
@@ -1416,8 +1522,7 @@ impl Budget {
 
     async fn release_unused(&self, allowed: Option<Box<Allowed>>) {
         if let Some(allowed) = allowed.filter(|allowed| allowed.releasable) {
-            self.give_back(allowed.endpoint, &allowed.hold.hold_id)
-                .await;
+            self.give_back(Some(allowed.endpoint), &allowed.hold).await;
         }
     }
 
@@ -1430,7 +1535,7 @@ impl Budget {
         run_hold
             .into_iter()
             .chain(state.holds.values())
-            .all(|run| run.hold.hold_id != hold.hold_id)
+            .all(|run| !same_hold(&run.hold, hold))
     }
 
     /// `reached` is the answer from the attempt that the settings change ended.
@@ -1445,7 +1550,7 @@ impl Budget {
             surface,
             original,
             selection,
-            reassign,
+            on_pin,
             caller,
             card,
             settings,
@@ -1486,6 +1591,24 @@ impl Budget {
         let strict_card = previous
             .as_ref()
             .filter(|prior| prior.request.strict_placement.is_some());
+        let changed_owner = {
+            let endpoint = std::cell::LazyCell::new(|| self.1.endpoint().ok());
+            let differs = |issuer: &str| {
+                endpoint
+                    .as_ref()
+                    .is_some_and(|owner| owner.module() != issuer)
+            };
+            (allowed
+                .as_ref()
+                .is_some_and(|prior| differs(prior.hold.owner()))
+                || self.0.lock().unwrap().has_other_owner(
+                    &original,
+                    now,
+                    caller.spend_check_wait,
+                    differs,
+                ))
+            .then(|| spending_owner_changed(caller.spend_check_wait))
+        };
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
             // A continuation or strict card checks the live roster before
@@ -1510,13 +1633,13 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
-                inheritance: (continuation || reassign && strict_card.is_none()).then(|| {
-                    InheritanceProbe {
-                        original: original.clone(),
-                        state: self.0.clone(),
-                        found: Arc::default(),
-                    }
+                inheritance: on_pin.then(|| InheritanceProbe {
+                    original: original.clone(),
+                    budget: self.clone(),
+                    spend_check_wait: caller.spend_check_wait,
+                    found: Arc::new(Mutex::new(Ok(None))),
                 }),
+                changed_owner,
                 plans_only: false,
                 probe: extension_replay.is_some() || strict_card.is_some(),
                 needs_live_terms: strict_card.is_some(),
@@ -1568,12 +1691,20 @@ impl Budget {
         if let Some(run) = moving.as_ref().map(|(run, _)| run).or(run_key.as_ref()) {
             self.0.lock().unwrap().disputes.run_is_live(run, now);
         }
-        let inherited_watch = if let Some(saved) =
-            inherited.filter(|saved| moving.as_ref().is_some_and(|(run, _)| *run == saved.run))
-        {
+        let saved_owner = inherited
+            .as_ref()
+            .map(|saved| saved.hold.owner().to_owned());
+        let inherited_watch = if let Some((saved, watch)) = inherited.and_then(|mut saved| {
+            if moving.as_ref().is_some_and(|(run, _)| *run == saved.run) {
+                let watch = saved.watch.take()?;
+                Some((saved, watch))
+            } else {
+                None
+            }
+        }) {
             let kept = {
                 let mut state = self.0.lock().unwrap();
-                if saved.watch.get().is_some() {
+                if watch.get().is_some() {
                     Err(run_moved())
                 } else {
                     let now = crate::now_ms();
@@ -1606,28 +1737,33 @@ impl Budget {
                     return Attempt::Answered(R::refused(refusal));
                 }
             }
-            Some(saved.watch)
+            Some(watch)
         } else {
             None
         };
         let (endpoint, mut attempt_generation) = self.1.verdict_endpoint(caller.spend_check_wait);
-        if let (true, Ok(endpoint), Some((run, _))) = (caller.spend_check_wait, &endpoint, &moving)
-        {
-            let active = if continuation {
-                &mut existing_hold
-            } else {
-                &mut run_hold
-            };
-            if active
-                .as_ref()
-                .and_then(|hold| hold.recovered_from.as_ref())
-                .is_some_and(|issuer| issuer.module() != endpoint.module())
-            {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .fence_recovered_hold(run, active.take().unwrap());
-            }
+        let held_owner = [existing_hold.as_ref(), run_hold.as_ref()]
+            .map(|known| known.map(|known| known.hold.owner().to_owned()));
+        let owner_changed = |owner: &str, carried: Option<&str>| {
+            let differs = |issuer: &str| issuer != owner;
+            let state = self.0.lock().unwrap();
+            carried.is_some_and(differs)
+                || saved_owner.as_deref().is_some_and(differs)
+                || previous.as_ref().is_some_and(|prior| differs(&prior.owner))
+                || held_owner.iter().flatten().any(|issuer| differs(issuer))
+                || state.has_other_owner(&original, now, caller.spend_check_wait, differs)
+                || run_key.as_ref().is_some_and(|run| {
+                    state.has_other_owner(run, now, caller.spend_check_wait, differs)
+                })
+        };
+        if endpoint.as_ref().is_ok_and(|owner| {
+            owner_changed(
+                owner.module(),
+                allowed.as_ref().map(|prior| prior.hold.owner()),
+            )
+        }) {
+            self.release_unused(allowed).await;
+            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
         }
         let watch = inherited_watch.or_else(|| {
             run_key
@@ -1681,11 +1817,10 @@ impl Budget {
                 None => extended.is_none().then_some(placement_id.as_str()),
             };
             if placement.is_some_and(|id| {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .disputes
-                    .is_open(&(original.0.clone(), id.to_owned()))
+                self.0.lock().unwrap().disputes.is_open(
+                    &(original.0.clone(), id.to_owned()),
+                    endpoint.as_ref().ok().map(transport::Endpoint::module),
+                )
             }) {
                 // The runner needs an update to understand a permanent mismatch
                 // in spending terms, even when the owner is no longer listed.
@@ -1725,7 +1860,12 @@ impl Budget {
                     None => outdated.filter(|_| {
                         moving.is_none()
                             && !renews
-                            && self.0.lock().unwrap().disputes.contains(&original)
+                            && self
+                                .0
+                                .lock()
+                                .unwrap()
+                                .disputes
+                                .contains(&original, owner.module())
                     }),
                 }
             };
@@ -1765,6 +1905,7 @@ impl Budget {
                     return self.refuse_placement(
                         &original,
                         &card.request,
+                        Some(&card.owner),
                         moving.is_some(),
                         proposal.decision_id,
                         continuation,
@@ -1870,16 +2011,19 @@ impl Budget {
                     hold_id,
                     hold_expires_at_ms,
                 }) if !self.superseded_allow(caller, accepted_generation) => Ok((
-                    owner,
                     hold_id
                         .as_ref()
                         .zip(*hold_expires_at_ms)
-                        .map(|(id, expires)| BudgetHold::new(id, expires)),
+                        .zip(owner.as_ref())
+                        .map(|((id, expires), endpoint)| {
+                            BudgetHold::new(id, expires).with_owner(endpoint.module())
+                        }),
+                    owner,
                 )),
                 _ => Err((owner, reply, observation)),
             };
             match found {
-                Ok((owner, hold)) => {
+                Ok((hold, owner)) => {
                     lookup_allowed = true;
                     if attempt_generation.is_some() {
                         // A readable reply from one of several owners can itself select
@@ -1890,20 +2034,14 @@ impl Budget {
                     self.note_allowed(
                         &original.0,
                         &question,
+                        owner.as_ref().map(transport::Endpoint::module),
                         hold.as_ref().map(|hold| hold.hold_id.as_str()),
                     );
                     self.forget_recovery(&original, &question.request_id);
                     match (hold, &owner) {
                         (Some(hold), Some(endpoint)) => {
-                            let owner = endpoint.module();
                             let recovered_from = caller.spend_check_wait.then(|| endpoint.clone());
-                            match self.keep_for_run(
-                                run,
-                                &hold,
-                                owner,
-                                recovered_from,
-                                watch.as_ref(),
-                            ) {
+                            match self.keep_for_run(run, &hold, recovered_from, watch.as_ref()) {
                                 Ok(kept) => {
                                     request.hold_id = Some(kept.hold.hold_id.clone());
                                     if continuation {
@@ -1933,6 +2071,15 @@ impl Budget {
                                 );
                             }
                         }
+                    }
+                    if self
+                        .1
+                        .endpoint()
+                        .is_ok_and(|owner| owner_changed(owner.module(), None))
+                    {
+                        return Attempt::Answered(R::refused(spending_owner_changed(
+                            caller.spend_check_wait,
+                        )));
                     }
                 }
                 Err(unanswered) => {
@@ -2045,7 +2192,7 @@ impl Budget {
             {
                 self.discard_superseded_hold(
                     endpoint,
-                    BudgetHold::new(id, expires),
+                    BudgetHold::new(id, expires).with_owner(endpoint.module()),
                     &original,
                     carried_ask.as_ref().unwrap_or(&request),
                     if carried_allow {
@@ -2062,11 +2209,56 @@ impl Budget {
                 );
             }
         }
+        let answered_owner = endpoint.as_ref().map(transport::Endpoint::module);
+        let current = self.1.endpoint().ok();
+        let change = current.as_ref().is_some_and(|owner| {
+            let allowed_owner = reply.as_ref().and_then(|reply| match &reply.verdict {
+                Verdict::Allow {
+                    hold_id: Some(_),
+                    hold_expires_at_ms: Some(_),
+                }
+                | Verdict::Pending { .. }
+                | Verdict::Ask { .. } => answered_owner,
+                _ => None,
+            });
+            owner_changed(owner.module(), allowed_owner)
+        });
+        if change
+            && !matches!(
+                reply.as_ref().map(|reply| &reply.verdict),
+                Some(Verdict::Pending { .. } | Verdict::Ask { .. })
+            )
+        {
+            if let (
+                false,
+                Some(endpoint),
+                Some(Verdict::Allow {
+                    hold_id: Some(id),
+                    hold_expires_at_ms: Some(expires),
+                }),
+            ) = (
+                stale_allow,
+                &endpoint,
+                reply.as_ref().map(|reply| &reply.verdict),
+            ) {
+                self.discard_superseded_hold(
+                    endpoint,
+                    BudgetHold::new(id, *expires).with_owner(endpoint.module()),
+                    &original,
+                    carried_ask.as_ref().unwrap_or(&request),
+                    moving.as_ref().map(|(run, _)| run).or(run_key.as_ref()),
+                    watch.as_ref(),
+                    &mut turn,
+                );
+            }
+            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
+        }
         let placement = (original.0.clone(), request.request_id.clone());
+        let placement_owner = answered_owner.or(current.as_ref().map(transport::Endpoint::module));
         let mismatch = match reply.as_ref().map(|reply| &reply.verdict) {
             Some(Verdict::PlacementMismatch) => true,
             Some(Verdict::Allow { hold_id, .. }) => {
-                self.note_allowed(&original.0, &request, hold_id.as_deref());
+                self.note_allowed(&original.0, &request, answered_owner, hold_id.as_deref());
                 false
             }
             Some(Verdict::Refuse { .. } | Verdict::Pending { .. }) => false,
@@ -2075,7 +2267,12 @@ impl Budget {
             _ => {
                 request.hold_id.is_none()
                     && !renews
-                    && self.0.lock().unwrap().disputes.is_open(&placement)
+                    && self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .disputes
+                        .is_open(&placement, placement_owner)
             }
         };
         if mismatch {
@@ -2087,6 +2284,7 @@ impl Budget {
                     self.remember_placement_dispute(
                         &original,
                         &request,
+                        placement_owner,
                         moving.is_some(),
                         continuation,
                     );
@@ -2096,6 +2294,7 @@ impl Budget {
             return self.refuse_placement(
                 &original,
                 &request,
+                placement_owner,
                 moving.is_some(),
                 proposal.decision_id,
                 continuation,
@@ -2150,18 +2349,12 @@ impl Budget {
             }),
         ) = (&moving, &endpoint, &reply)
         {
-            let hold = BudgetHold::new(id, *expires);
+            let hold = BudgetHold::new(id, *expires).with_owner(endpoint.module());
             let recovered_from = (caller.spend_check_wait
                 && request.hold_id.is_none()
                 && request.request_id == run.1)
                 .then(|| endpoint.clone());
-            match self.keep_for_run(
-                run,
-                &hold,
-                endpoint.module(),
-                recovered_from,
-                watch.as_ref(),
-            ) {
+            match self.keep_for_run(run, &hold, recovered_from, watch.as_ref()) {
                 Ok(kept) if continuation => existing_hold = Some(kept),
                 Ok(kept) => run_hold = Some(kept),
                 Err(ended) => {
@@ -2177,7 +2370,7 @@ impl Budget {
                 nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
             };
         }
-        if let (Some((run, _)), Some(reply)) = (&moving, &reply) {
+        if let (Some((run, _)), Some(reply), Some(owner)) = (&moving, &reply, answered_owner) {
             // An extension's id names its key, so only the run's own id can
             // have a card for another one.
             recovering |= previous.is_none()
@@ -2188,7 +2381,7 @@ impl Budget {
                     .0
                     .lock()
                     .unwrap()
-                    .is_older_card(&original, &request, reply);
+                    .is_older_card(&original, &request, reply, owner);
         }
         let (verdict, mut card_expires_at_ms) = reply.map_or((None, None), |reply| {
             (Some(reply.verdict), reply.card_expires_at_ms)
@@ -2202,7 +2395,7 @@ impl Budget {
                 Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. } => {
                     let prior_expiry = state
                         .pending_cards
-                        .deadline(&original, &request.request_id, card_id)
+                        .deadline(&original, &request.request_id, endpoint.module(), card_id)
                         .or_else(|| {
                             let refused = state.refused.get(&original)?;
                             (refused.request_id == request.request_id
@@ -2274,6 +2467,28 @@ impl Budget {
             } else {
                 estimate
             };
+            if change {
+                if let Some(owner) = pending_owner {
+                    let mut state = self.0.lock().unwrap();
+                    let standing = Standing {
+                        proposal,
+                        request,
+                        owner,
+                        limit_resets_at_ms: limit.limit.resets_at_ms,
+                        unpriced,
+                        estimate,
+                        recovery: recovering,
+                    };
+                    if continuation {
+                        state.continuation_pending.insert(original, standing);
+                    } else {
+                        state.remember_standing(original, standing);
+                    }
+                }
+                return Attempt::Answered(R::refused(spending_owner_changed(
+                    caller.spend_check_wait,
+                )));
+            }
             if continuation {
                 let mut state = self.0.lock().unwrap();
                 if let Some(owner) = pending_owner {
@@ -2342,6 +2557,9 @@ impl Budget {
             }
             return Attempt::Answered(R::refused(answer));
         }
+        if change {
+            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
+        }
         if !has_answer
             && caller.spend_check_wait
             && (superseded || !self.may_go_on_without_verdict())
@@ -2356,11 +2574,14 @@ impl Budget {
                 "Routing could not check the spending limit. Retry the same account request.",
             )));
         }
-        let hold = match verdict {
-            Some(Verdict::Allow {
-                hold_id: Some(id),
-                hold_expires_at_ms: Some(expires),
-            }) => Some(BudgetHold::new(id, expires)),
+        let hold = match (verdict, &endpoint) {
+            (
+                Some(Verdict::Allow {
+                    hold_id: Some(id),
+                    hold_expires_at_ms: Some(expires),
+                }),
+                Some(endpoint),
+            ) => Some(BudgetHold::new(id, expires).with_owner(endpoint.module())),
             _ => None,
         };
         // Releasing an extension of the still-running original hold would close
@@ -2440,7 +2661,7 @@ impl Budget {
             }
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 if releasable || (run_changed && self.left_behind(run_hold.as_ref(), hold)) {
-                    self.give_back(endpoint, &hold.hold_id).await;
+                    self.give_back(Some(endpoint), hold).await;
                 }
             }
             // A changed placement needs its own verdict. The runner decides
@@ -2465,7 +2686,7 @@ impl Budget {
                 if request.hold_id.is_none() {
                     owner.clone().filter(|_| request.request_id == admission.1)
                 } else {
-                    kept.filter(|kept| kept.hold.hold_id == hold.hold_id)
+                    kept.filter(|kept| same_hold(&kept.hold, &hold))
                         .and_then(|kept| kept.placed_by.clone())
                 }
             };
@@ -2500,15 +2721,21 @@ impl Budget {
 
     /// The Spending Tracker allowed `request`, which may be about a request id
     /// that is disputed.
-    fn note_allowed(&self, principal: &str, request: &VerdictRequest, hold: Option<&str>) {
-        if request.hold_id.is_none() {
+    fn note_allowed(
+        &self,
+        principal: &str,
+        request: &VerdictRequest,
+        owner: Option<&str>,
+        hold: Option<&str>,
+    ) {
+        if let Some(owner) = owner.filter(|_| request.hold_id.is_none()) {
             let placement = (principal.to_owned(), request.request_id.clone());
             let strict = request.strict_placement.is_some();
             self.0
                 .lock()
                 .unwrap()
                 .disputes
-                .allowed(&placement, hold, strict);
+                .allowed(&placement, owner, hold, strict);
         }
     }
 
@@ -2519,12 +2746,13 @@ impl Budget {
         &self,
         original: &Key,
         request: &VerdictRequest,
+        owner: Option<&str>,
         for_live_run: bool,
         decision_id: String,
         continuation: bool,
         allocate: impl Fn(Pass) -> R,
     ) -> Attempt<R> {
-        self.remember_placement_dispute(original, request, for_live_run, continuation);
+        self.remember_placement_dispute(original, request, owner, for_live_run, continuation);
         let refusal = placement_changed();
         Attempt::Answered(if continuation {
             allocate(Pass {
@@ -2546,6 +2774,7 @@ impl Budget {
         &self,
         original: &Key,
         request: &VerdictRequest,
+        owner: Option<&str>,
         for_live_run: bool,
         continuation: bool,
     ) {
@@ -2557,12 +2786,15 @@ impl Budget {
         } else {
             state.forget_standing(original);
         }
-        state.dispute(
-            (original.0.clone(), request.request_id.clone()),
-            request.hold_id.clone(),
-            for_live_run,
-            crate::now_ms(),
-        );
+        if let Some(owner) = owner {
+            state.dispute(
+                (original.0.clone(), request.request_id.clone()),
+                owner,
+                request.hold_id.clone(),
+                for_live_run,
+                crate::now_ms(),
+            );
+        }
     }
 
     /// Have paid work wait until the modules can check it safely.
@@ -2629,7 +2861,7 @@ impl Budget {
             state.refused.remove(original);
         }
         if ended.left_behind {
-            self.give_back(endpoint.clone(), &hold.hold_id).await;
+            self.give_back(Some(endpoint.clone()), hold).await;
         }
         Attempt::Answered(R::refused(run_moved()))
     }

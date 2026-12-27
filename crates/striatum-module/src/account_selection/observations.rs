@@ -518,7 +518,7 @@ pub(super) fn record_observation(
 fn unused_end(tx: &crate::account_state::AccountCommand<'_>, row: &AccountAdmissionRow) -> End {
     let placed = crate::routing_v1::budget::placed_hold(&row.request_mode, &row.reply_json);
     End::Unused {
-        placed: placed.filter(|hold| !tx.another_admission_needs_hold(row, &hold.hold_id)),
+        placed: placed.filter(|hold| !tx.another_admission_needs_hold(row, hold)),
         named: crate::routing_v1::budget::stored_hold(&row.reply_json),
     }
 }

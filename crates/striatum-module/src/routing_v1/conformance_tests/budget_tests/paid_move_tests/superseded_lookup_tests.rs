@@ -116,14 +116,13 @@ async fn recovery_can_only_extend_a_hold_at_its_original_owner() {
             assert_eq!(asked[2]["params"]["hold_id"], HOLD);
         }
 
-        let answer = granted(&runner, Reassign, &params).await;
-        assert!(answer.get("budget_hold").is_none(), "{answer}");
         if replaced {
-            let asked = calls(&new);
-            assert_eq!(asked.len(), 2, "{asked:?}");
-            looks_for_hold(&asked[0]);
-            assert!(asked[1]["params"].get("hold_id").is_none(), "{asked:?}");
+            assert_wait(runner.call("route.account_for", &params).await);
+            no_admission(&subject, "fixture-moved");
+            assert!(calls(&new).is_empty(), "{:?}", calls(&new));
         } else {
+            let answer = granted(&runner, Reassign, &params).await;
+            assert!(answer.get("budget_hold").is_none(), "{answer}");
             assert_eq!(calls(&old)[3]["params"]["hold_id"], HOLD);
         }
         finish(&runner, RUN, "fixture-finish-original").await;

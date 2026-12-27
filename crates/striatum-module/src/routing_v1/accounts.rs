@@ -524,7 +524,8 @@ async fn account_for_under(
                         surface,
                         original,
                         selection: selection_id,
-                        reassign: params["mode"] == "reassign",
+                        on_pin: continuation
+                            || matches!(params["mode"].as_str(), Some("renew" | "reassign")),
                         caller,
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),

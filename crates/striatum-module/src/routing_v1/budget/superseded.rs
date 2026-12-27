@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use super::{
-    transport, Budget, BudgetHold, Caller, End, EndWatch, Key, RunHold, State, VerdictRequest,
+    same_hold, transport, Budget, BudgetHold, Caller, End, EndWatch, Key, VerdictRequest,
     MAX_REFUSED,
 };
 
@@ -28,10 +28,7 @@ impl Holds {
     fn remember(&mut self, run: &Key, endpoint: &transport::Endpoint, hold: BudgetHold) {
         let now = crate::now_ms();
         self.0.retain(|old| {
-            old.hold.expires_at_ms > now
-                && !(old.run == *run
-                    && old.endpoint.module() == endpoint.module()
-                    && old.hold.hold_id == hold.hold_id)
+            old.hold.expires_at_ms > now && !(old.run == *run && same_hold(&old.hold, &hold))
         });
         if self.0.len() == MAX_REFUSED {
             self.0.pop_front();
@@ -57,11 +54,9 @@ impl Holds {
                 live.push_back(old);
                 continue;
             }
-            let runner_knows_hold = end
-                .named()
-                .is_some_and(|named| named.hold_id == old.hold.hold_id);
+            let runner_knows_hold = end.named().is_some_and(|named| same_hold(named, &old.hold));
             let placed_unused = matches!(end, End::Unused { placed: Some(placed), .. }
-                if placed.hold_id == old.hold.hold_id);
+                if same_hold(placed, &old.hold));
             if !runner_knows_hold || placed_unused {
                 ended.push(old);
             }
@@ -69,25 +64,16 @@ impl Holds {
         self.0 = live;
         ended
     }
-}
 
-impl State {
-    pub(super) fn fence_recovered_hold(&mut self, run: &Key, recovered: RunHold) {
-        let Some(endpoint) = recovered.recovered_from else {
-            return;
-        };
-        if self.holds.get(run).is_some_and(|active| {
-            active.unannounced
-                && active.hold.hold_id == recovered.hold.hold_id
-                && active
-                    .recovered_from
-                    .as_ref()
-                    .is_some_and(|issuer| issuer.module() == endpoint.module())
-        }) {
-            self.holds.remove(run);
-            self.superseded_holds
-                .remember(run, &endpoint, recovered.hold);
-        }
+    pub(super) fn has_other_owner(
+        &self,
+        run: &Key,
+        now: u64,
+        mut differs: impl FnMut(&str) -> bool,
+    ) -> bool {
+        self.0
+            .iter()
+            .any(|old| old.run == *run && old.hold.expires_at_ms > now && differs(old.hold.owner()))
     }
 }
 
@@ -116,8 +102,8 @@ impl Budget {
             if state
                 .holds
                 .values()
-                .any(|known| known.hold.hold_id == hold.hold_id)
-                || state.disputes.covers_hold(&hold.hold_id)
+                .any(|known| same_hold(&known.hold, &hold))
+                || state.disputes.covers_hold(hold.owner(), &hold.hold_id)
             {
                 return;
             }
@@ -130,7 +116,7 @@ impl Budget {
                         state.superseded_holds.remember(run, endpoint, hold);
                         return;
                     }
-                    Some(Some(named)) if named.hold_id == hold.hold_id => return,
+                    Some(Some(named)) if same_hold(named, &hold) => return,
                     Some(_) => {}
                 }
             } else if request.request_id != original.1 {
@@ -148,7 +134,7 @@ impl Budget {
         let endpoint = endpoint.clone();
         tokio::spawn(async move {
             let _turn = turn;
-            budget.give_back(endpoint, &hold.hold_id).await;
+            budget.give_back(Some(endpoint), &hold).await;
         });
     }
 }

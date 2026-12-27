@@ -284,7 +284,7 @@ async fn capture_admission_allow(samples: &mut BTreeMap<String, Vec<u8>>) {
     assert_eq!(ty, FrameType::Response, "{admitted}");
     assert_eq!(
         admitted["result"]["budget_hold"],
-        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES})
+        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let requests = owner.requests.lock().unwrap().clone();
     let calls = parsed(&requests);
@@ -880,7 +880,7 @@ async fn capture_decision_admission(
     assert_eq!(result["account"]["method"], "apikey");
     assert_eq!(
         result["budget_hold"],
-        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES})
+        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     if caller_bearing {
         let decoded: cortexkit_role_routing::account::AccountForAnswer =
@@ -892,7 +892,21 @@ async fn capture_decision_admission(
             "{admitted_case}"
         );
     }
-    samples.insert(format!("{admitted_case}.reply.json"), admitted.body);
+    // The historical vectors predate issuer names. Check the live encoding
+    // first, then compare the old bytes after removing just the new member.
+    assert_eq!(serde_json::to_vec(&reply).unwrap(), admitted.body);
+    let mut historical = reply.clone();
+    assert_eq!(
+        historical["result"]["budget_hold"]
+            .as_object_mut()
+            .unwrap()
+            .remove("owner"),
+        Some(json!(BUDGET_MODULE))
+    );
+    samples.insert(
+        format!("{admitted_case}.reply.json"),
+        serde_json::to_vec(&historical).unwrap(),
+    );
     let requests = owner.requests.lock().unwrap();
     assert_eq!(requests.len(), 1 + usize::from(pause));
     if pause {
@@ -929,11 +943,12 @@ async fn decision_admission_wire_matches_vectors() {
         "each success must echo its request's decision_id"
     );
     assert_eq!(samples.len(), 12);
-    verify(
-        samples,
-        "route-spend-limit-v1.1",
-        "UPDATE_ROUTE_SPEND_LIMIT_DECISION_VECTORS",
+    const UPDATE: &str = "UPDATE_ROUTE_SPEND_LIMIT_DECISION_VECTORS";
+    assert!(
+        std::env::var_os(UPDATE).is_none(),
+        "the published decision vectors are immutable"
     );
+    verify(samples, "route-spend-limit-v1.1", UPDATE);
 }
 
 pub(super) const RUN_PRICE_NANOS: u64 = 3_000_000;

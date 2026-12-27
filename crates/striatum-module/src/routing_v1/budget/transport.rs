@@ -678,14 +678,14 @@ impl Transport {
         cortexkit_role_budget::decode_release_reply(&reply).is_ok_and(|reply| reply.released)
     }
 
-    /// The Spending Tracker, unless `module` names another one.
-    pub(super) fn endpoint_for(&self, module: Option<&str>) -> Option<Endpoint> {
+    /// Cleanup can only use the module that issued the hold or card.
+    pub(super) fn endpoint_for(&self, module: &str) -> Option<Endpoint> {
         self.0
             .lock()
             .unwrap()
             .endpoint()
             .ok()
-            .filter(|endpoint| module.is_none_or(|module| endpoint.module() == module))
+            .filter(|endpoint| endpoint.module() == module)
     }
 
     pub(super) async fn withdraw(
@@ -700,7 +700,7 @@ impl Transport {
             if expires_at_ms.is_some_and(|at| at <= crate::now_ms()) {
                 return None;
             }
-            let Some(endpoint) = self.endpoint_for(Some(owner)) else {
+            let Some(endpoint) = self.endpoint_for(owner) else {
                 continue;
             };
             match timeout(

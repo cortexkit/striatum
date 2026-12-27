@@ -93,7 +93,7 @@ async fn an_unknown_price_is_left_out_and_the_limit_still_decides() {
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(
         answer["result"]["budget_hold"],
-        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES,"owner":BUDGET_MODULE})
     );
     let asked = asked(&owner);
     assert_eq!(asked.len(), 2);

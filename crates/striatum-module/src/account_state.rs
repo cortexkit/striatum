@@ -714,7 +714,7 @@ impl AccountCommand<'_> {
     pub(crate) fn another_admission_needs_hold(
         &self,
         ended: &AccountAdmissionRow,
-        hold_id: &str,
+        ended_hold: &cortexkit_role_routing::account::BudgetHold,
     ) -> bool {
         let Some(state) = self.state.as_deref() else {
             return true;
@@ -727,7 +727,7 @@ impl AccountCommand<'_> {
                 && row.principal.as_str() == ended.principal
                 && row.admission_id != ended.admission_id
                 && crate::routing_v1::budget::stored_hold(&row.reply_json)
-                    .is_some_and(|hold| hold.hold_id == hold_id)
+                    .is_some_and(|hold| crate::routing_v1::budget::same_hold(&hold, ended_hold))
         })
     }
 
@@ -919,19 +919,16 @@ impl AccountCommand<'_> {
         }
     }
 
-    /// Only the writer's open admission can name a shared hold for a move.
-    pub(crate) fn inherited_budget_hold(
+    /// Only the writer's open admission can name a predecessor's spending hold.
+    pub(crate) fn saved_budget_hold(
         &self,
         principal: &str,
         id: &str,
-    ) -> Option<cortexkit_role_routing::account::BudgetHold> {
+    ) -> Option<(cortexkit_role_routing::account::BudgetHold, bool)> {
         let row = &self.admission_state()?.open_admission(principal, id)?.row;
         (row.state.as_str() != "expired")
             .then(|| {
-                crate::routing_v1::budget::inherited_hold(
-                    row.request_mode.as_str(),
-                    &row.reply_json,
-                )
+                crate::routing_v1::budget::saved_hold(row.request_mode.as_str(), &row.reply_json)
             })
             .flatten()
     }
