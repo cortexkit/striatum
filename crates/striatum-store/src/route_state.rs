@@ -1717,16 +1717,22 @@ mod tests {
         insert_legacy_account_wall(&store, "anthropic/opus/medium", "quota");
         insert_legacy_account_wall(&store, "anthropic/billing", "billing");
         let now = now_ms();
-        store.store.with_conn(|conn|conn.execute("UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,updated_at=?2 WHERE route_key='anthropic/billing'",params![now+86_400_000,now-1_800_000])).unwrap();
+        let billing_until = now + 86_400_000;
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE model_route_state SET cooldown_until=?1,quota_exhausted_until=?1,
+                     updated_at=?2 WHERE route_key='anthropic/billing'",
+                    params![billing_until, now - 1_800_000],
+                )
+            })
+            .unwrap();
         drop(store);
         let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        let mut snapshot = store.build_snapshot(now as f64).unwrap();
-        let scoped = &snapshot.by_route[&striatum_core::RouteId::from_parts(
-            "anthropic",
-            "opus",
-            Some("medium"),
-        )
-        .to_owned_id()];
+        let snapshot = store.build_snapshot(now as f64).unwrap();
+        let medium = striatum_core::RouteId::from_parts("anthropic", "opus", Some("medium"));
+        let scoped = &snapshot.by_route[&medium.to_owned_id()];
         assert_eq!(scoped.cooldown_until, None);
         assert_eq!(scoped.quota_exhausted_until, None);
         assert!(scoped
@@ -1734,31 +1740,46 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("00000000-0000-4000-8000-0000000000a1"));
-        // The old fixture stores the billing route against the opus capacity.
-        // Even without catalog evidence, a lookup for `anthropic/billing`
-        // must still find the restriction on that exact route.
+        // The billing row names the wrong capacity. Its original deadline
+        // still holds for the exact spelling, not for routes in that capacity.
+        let billing = striatum_core::RouteId::from_parts("anthropic", "billing", None);
+        assert!(snapshot.legacy_routes.is_empty());
+        assert!(!snapshot.by_route.contains_key(&billing.to_owned_id()));
+        let unresolved = &snapshot.unresolved_routes["anthropic/billing"];
+        assert_eq!(unresolved.capacity_key, "anthropic/opus");
+        assert_eq!(unresolved.state.wall_class, Some(RouteWallClass::Billing));
+        assert_eq!(unresolved.state.cooldown_until, Some(billing_until as f64));
         assert_eq!(
-            snapshot.legacy_routes["anthropic/billing"].capacity_key,
-            "anthropic/opus"
+            unresolved.state.quota_exhausted_until,
+            Some(billing_until as f64)
         );
-        striatum_core::model_router::resolve_legacy_route_states(&mut snapshot, &[]);
-        assert!(snapshot.unresolved_routes.contains_key("anthropic/billing"));
+        assert_eq!(snapshot.route_state(billing), Some(&unresolved.state));
         assert_eq!(
-            snapshot
-                .route_state(striatum_core::RouteId::from_parts(
-                    "anthropic",
-                    "billing",
-                    None
-                ))
-                .unwrap()
-                .quota_exhausted_until,
-            Some((now + 1_800_000) as f64)
+            striatum_core::model_router::route_wall_until(&snapshot, medium),
+            None
         );
-        store.store.with_conn(|conn| {
-            let stored:(i64,String) = conn.query_row("SELECT quota_exhausted_until,last_error FROM model_route_state WHERE route_key='anthropic/opus/medium'",[],|row| Ok((row.get(0)?,row.get(1)?)))?;
-            assert_eq!(stored,(1791493229401,legacy_account_wall_error()),"quarantine is read-only");
-            Ok::<_,rusqlite::Error>(())
-        }).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                let stored: (String, i64, i64, String) = conn.query_row(
+                    "SELECT capacity_key,cooldown_until,quota_exhausted_until,last_error
+                     FROM model_route_state WHERE identity_key=json_array('anthropic','opus','medium')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                assert_eq!(
+                    stored,
+                    (
+                        "anthropic/opus".into(),
+                        1791493229401,
+                        1791493229401,
+                        legacy_account_wall_error()
+                    ),
+                    "quarantine is read-only"
+                );
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
         // An independent sibling keeps the capacity closed; quarantining one
         // account's row never clears a real pool-wide or billing wall.
         store
@@ -1795,12 +1816,19 @@ mod tests {
                 },
             )
             .unwrap();
+        let snapshot = store.build_snapshot(now as f64).unwrap();
+        let current = &snapshot.by_route[&medium.to_owned_id()];
         assert_eq!(
-            store.build_snapshot(now as f64).unwrap().by_route
-                [&striatum_core::RouteId::from_parts("anthropic", "opus", Some("medium"))
-                    .to_owned_id()]
-                .quota_exhausted_until,
+            current.quota_exhausted_until,
             Some((now + 3_600_010) as f64)
+        );
+        assert_eq!(
+            current.last_error.as_deref(),
+            Some("route wall (scope unknown)")
+        );
+        assert_eq!(
+            snapshot.route_state(billing).unwrap().quota_exhausted_until,
+            Some(billing_until as f64)
         );
     }
 

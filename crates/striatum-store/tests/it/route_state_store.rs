@@ -1657,45 +1657,31 @@ fn wall_classes_round_trip_and_a_legacy_row_has_none() {
         .unwrap();
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
-    assert_eq!(
-        snapshot.by_route
-            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
-            .wall_class,
-        Some(RouteWallClass::Billing)
-    );
-    assert_eq!(
-        snapshot.by_route
-            [&striatum_core::RouteId::from_parts("xai".to_owned(), "grok-4.6".to_owned(), None)]
-            .last_error
-            .as_deref(),
-        Some(billing_error)
-    );
+    let billing = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("xai", "grok-4.6", None).to_owned_id()];
+    assert_eq!(billing.wall_class, Some(RouteWallClass::Billing));
+    assert_eq!(billing.last_error.as_deref(), Some(billing_error));
+    assert_eq!(billing.cooldown_until, Some(5_000.0));
+    assert_eq!(billing.quota_exhausted_until, Some(5_000.0));
     // Identity-free quota is a capped cooldown, not account quota. Keep the
     // caller's class in original evidence while excluding it from inference.
-    assert_eq!(
-        snapshot.by_route
-            [&striatum_core::RouteId::from_parts("p".to_owned(), "quota".to_owned(), None)]
-            .wall_class,
-        None
-    );
+    let quota =
+        &snapshot.by_route[&striatum_core::RouteId::from_parts("p", "quota", None).to_owned_id()];
+    assert_eq!(quota.wall_class, None);
+    assert_eq!(quota.quota_exhausted_until, Some(6_000.0));
     let raw: String = rusqlite::Connection::open(rig.db_path())
         .unwrap()
         .query_row(
-            "SELECT wall_class FROM block WHERE kind='route' AND source_present=1 AND origin_key=json_array('p/quota')",
+            "SELECT wall_class FROM block WHERE kind='route' AND source_present=1 AND origin_key=json_array('p','quota',NULL)",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(raw, "quota");
-    assert_eq!(
-        snapshot.by_route[&striatum_core::RouteId::from_parts(
-            "legacy".to_owned(),
-            "pre-migration".to_owned(),
-            None
-        )]
-            .wall_class,
-        None
-    );
+    let unclassified = &snapshot.by_route
+        [&striatum_core::RouteId::from_parts("legacy", "pre-migration", None).to_owned_id()];
+    assert_eq!(unclassified.wall_class, None);
+    assert_eq!(unclassified.quota_exhausted_until, Some(7_000.0));
 }
 
 #[test]
@@ -3796,6 +3782,62 @@ fn stored_route_columns(rig: &Rig, route_key: &str) -> (String, String, String, 
         .unwrap()
 }
 
+const COLLIDING_ROUTE: &str = "p/team/small";
+
+fn assert_colliding_route_columns(rig: &Rig) {
+    let conn = rusqlite::Connection::open(rig.db_path()).unwrap();
+    let rows = conn
+        .prepare(
+            "SELECT capacity_key, provider_id, model_id, variant, spelling_only
+             FROM model_route_state WHERE route_key = ?1 ORDER BY capacity_key",
+        )
+        .unwrap()
+        .query_map([COLLIDING_ROUTE], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "p/team".into(),
+                "p".into(),
+                "team".into(),
+                Some("small".into()),
+                false
+            ),
+            (
+                "p/team/small".into(),
+                "p".into(),
+                "team/small".into(),
+                None,
+                false
+            ),
+        ]
+    );
+}
+
+fn assert_colliding_route_walls(store: &SqliteRouteStateStore, expected: [Option<f64>; 2]) {
+    let snapshot = store.build_snapshot(1_000.0).unwrap();
+    let routes = [
+        striatum_core::RouteId::from_parts("p", "team", Some("small")),
+        striatum_core::RouteId::from_parts("p", "team/small", None),
+    ];
+    assert_eq!(
+        routes.map(|route| striatum_core::model_router::route_wall_until(&snapshot, route)),
+        expected,
+        "effort and literal model walls must follow their own identities"
+    );
+}
+
 #[test]
 fn a_route_state_write_keeps_the_catalog_identity_of_a_slash_bearing_model() {
     // Aggregator providers serve model ids that contain "/". The route key
@@ -3829,7 +3871,6 @@ fn a_route_state_write_keeps_the_catalog_identity_of_a_slash_bearing_model() {
 
 #[test]
 fn direct_cooldown_route_columns_keep_caller_capacity_even_when_catalog_disagrees() {
-    const ROUTE: &str = "p/team/small";
     let rig = Rig::new("direct-cooldown-caller-capacity");
     let store = rig.open();
     store
@@ -3837,7 +3878,7 @@ fn direct_cooldown_route_columns_keep_caller_capacity_even_when_catalog_disagree
         .unwrap();
     store
         .update_route_state(
-            ROUTE,
+            COLLIDING_ROUTE,
             "p/team",
             &RouteStateUpdate {
                 cooldown_until: Some(5_000.0),
@@ -3846,10 +3887,8 @@ fn direct_cooldown_route_columns_keep_caller_capacity_even_when_catalog_disagree
             },
         )
         .unwrap();
-    assert_eq!(
-        stored_route_columns(&rig, ROUTE),
-        ("p/team".into(), "p".into(), "team/small".into(), None)
-    );
+    assert_colliding_route_columns(&rig);
+    assert_colliding_route_walls(&store, [Some(5_000.0), None]);
 }
 
 #[test]
@@ -3877,9 +3916,17 @@ fn stored_outcome_route_columns(
     saved_fact: Option<(&str, Option<&str>)>,
     selected_model: Option<&str>,
 ) -> (String, String, String, Option<String>) {
-    const ROUTE: &str = "p/team/small";
     let rig = Rig::new("decision-outcome-route-columns");
     let store = rig.open();
+    record_route_columns_outcome(&store, saved_fact, selected_model);
+    stored_route_columns(&rig, COLLIDING_ROUTE)
+}
+
+fn record_route_columns_outcome(
+    store: &SqliteRouteStateStore,
+    saved_fact: Option<(&str, Option<&str>)>,
+    selected_model: Option<&str>,
+) {
     if let Some((model, variant)) = saved_fact {
         let mut saved = fact("p", model);
         saved.variant = variant.map(str::to_owned);
@@ -3889,7 +3936,7 @@ fn stored_outcome_route_columns(
         .record_decision(&DecisionInput {
             target_agent: "mason".into(),
             requirements_json: "{}".into(),
-            selected_route_key: Some(ROUTE.into()),
+            selected_route_key: Some(COLLIDING_ROUTE.into()),
             selected_provider_id: selected_model.map(|_| "p".into()),
             selected_model_id: selected_model.map(str::to_owned),
             selected_variant: Some("different-effort".into()),
@@ -3899,7 +3946,7 @@ fn stored_outcome_route_columns(
         })
         .unwrap();
     set_outcome(
-        &store,
+        store,
         &id,
         RouteOutcome::QuotaExhausted {
             retry_after_secs: 30,
@@ -3907,28 +3954,24 @@ fn stored_outcome_route_columns(
         None,
         1_000,
     );
-    stored_route_columns(&rig, ROUTE)
 }
 
 #[test]
 fn outcome_route_columns_keep_decision_effort_over_colliding_catalog_model() {
-    assert_eq!(
-        stored_outcome_route_columns(Some(("team/small", None)), Some("team")),
-        (
-            "p/team".into(),
-            "p".into(),
-            "team".into(),
-            Some("small".into())
-        )
-    );
+    let rig = Rig::new("decision-effort-catalog-model");
+    let store = rig.open();
+    record_route_columns_outcome(&store, Some(("team/small", None)), Some("team"));
+    assert_colliding_route_columns(&rig);
+    assert_colliding_route_walls(&store, [Some(31_000.0), None]);
 }
 
 #[test]
 fn outcome_route_columns_keep_decision_model_over_colliding_catalog_effort() {
-    assert_eq!(
-        stored_outcome_route_columns(Some(("team", Some("small"))), Some("team/small")),
-        ("p/team/small".into(), "p".into(), "team/small".into(), None)
-    );
+    let rig = Rig::new("decision-model-catalog-effort");
+    let store = rig.open();
+    record_route_columns_outcome(&store, Some(("team", Some("small"))), Some("team/small"));
+    assert_colliding_route_columns(&rig);
+    assert_colliding_route_walls(&store, [None, Some(31_000.0)]);
 }
 
 #[test]
