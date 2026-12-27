@@ -12,6 +12,7 @@ description = "Pure model-routing core for Alfonso: the saturating-adequacy qual
 test-support = []
 
 [dependencies]
+cortexkit-causes = "=0.1.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 # SHA-256 for the account allocator's Retry-After jitter (ported exactly from

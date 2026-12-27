@@ -9,10 +9,76 @@ use subc_protocol::FrameType;
 
 use super::account_classes_tests::setup;
 use super::conformance_tests::{reserved, Harness, Route};
+use crate::causes::common::tests::paired;
 
 const DISK_FULL: &str = "The disk is full, so routing can't save its decision.";
 const LOCKED: &str =
     "Routing's database is locked or busy, so routing can't read or save its data.";
+
+fn database_cause(code: &str, group: &str) -> Value {
+    json!({"code":code,"group":group,"module":"cortexkit-store","values":{"module":{"id":"striatum"}}})
+}
+
+#[tokio::test]
+async fn legacy_store_error_extends_only_a_proven_sqlite_fault() {
+    let (harness, _) = setup("synthetic", false);
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    harness
+        .store()
+        .with_writer_for_test(|conn| conn.execute_batch("DROP TABLE model_route_decisions"))
+        .unwrap();
+    let (ty, reply) = operator
+        .call("route.explain", &json!({"decisionID":"fixture-choice"}))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    let old = paired(
+        "legacy-store-error",
+        reply,
+        json!([database_cause("database_unavailable", "disk")]),
+        true,
+    );
+    assert_eq!(
+        old,
+        json!({"code":"store_error",
+        "message":"route.explain decisionID lookup: route-state store: storage backend: no such table: model_route_decisions"})
+    );
+}
+
+#[test]
+fn identical_storage_text_is_not_evidence_of_a_sqlite_fault() {
+    use crate::storage_answers::StoreFailure;
+    let (harness, _) = setup("synthetic", false);
+    let typed = harness
+        .store()
+        .with_writer_for_test(|_| {
+            Err::<(), _>(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("synthetic damage".into()),
+            ))
+        })
+        .unwrap_err();
+    let bare = striatum_core::RouteStateStoreError::new(typed.kind, typed.text.clone());
+    assert_eq!(typed, bare);
+    assert!(typed.cause.is_some());
+    assert!(bare.cause.is_none());
+    let typed = StoreFailure::from(typed);
+    let bare = StoreFailure::from(bare);
+    assert_eq!(typed, bare);
+    let bare = serde_json::to_value(bare.body()).unwrap();
+    assert!(bare.get("detail").is_none());
+    let shared = typed.cause().unwrap();
+    assert_eq!(
+        serde_json::to_string(shared).unwrap(),
+        r#"{"code":"database_damaged","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}"#
+    );
+    let checked = paired(
+        "typed-damage",
+        serde_json::to_value(typed.body()).unwrap(),
+        json!([database_cause("database_damaged", "disk")]),
+        true,
+    );
+    assert_eq!(checked, bare);
+}
 
 /// Another program holds the write lock.
 fn lock(harness: &Harness) -> rusqlite::Connection {

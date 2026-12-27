@@ -94,21 +94,31 @@ pub enum StoreErrorKind {
     Other,
 }
 
-/// Errors a route-state store backend can surface. Kept backend-agnostic (a
-/// kind and a `String` detail) so the trait does not leak
-/// `rusqlite`/`tokio-postgres` types into `-core`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors a route-state store backend can surface without exposing driver types.
+#[derive(Debug, Clone)]
 pub struct RouteStateStoreError {
     pub kind: StoreErrorKind,
     /// For people and logs.
     pub text: String,
+    /// Optional explanation already obtained from the typed backend error.
+    pub cause: Option<Box<cortexkit_causes::Cause>>,
 }
+
+impl PartialEq for RouteStateStoreError {
+    fn eq(&self, other: &Self) -> bool {
+        // Translation evidence is not part of the error's identity.
+        self.kind == other.kind && self.text == other.text
+    }
+}
+
+impl Eq for RouteStateStoreError {}
 
 impl RouteStateStoreError {
     pub fn new(kind: StoreErrorKind, text: impl Into<String>) -> Self {
         Self {
             kind,
             text: text.into(),
+            cause: None,
         }
     }
 

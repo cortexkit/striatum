@@ -610,7 +610,9 @@ pub(super) async fn handle_legacy_request(
                 detail,
             } = reply
             {
-                let refusal = routing_v1::accounts::caller_bearing_refusal(&code, message, detail);
+                let mut refusal =
+                    routing_v1::accounts::caller_bearing_refusal(&code, message, detail);
+                causes::limit_account_detail(&mut refusal.detail, caller.reads_causes);
                 return send_route_error_body(
                     writer,
                     ver,
@@ -1118,7 +1120,10 @@ pub(crate) fn answer_legacy_account(
                 && config.account_flags().enabled
                 && !crate::broca_credentials::wait_for_first_listing(broca_credentials)
             {
-                return crate::broca_credentials::listing_not_ready(params);
+                return crate::broca_credentials::listing_not_ready(
+                    params,
+                    account_selection::admission::parse_account_for(params).is_ok(),
+                );
             }
             let policy = striatum_core::accounts::AllocatorPolicy {
                 model_pools: config.quota_model_pools_ref().to_vec(),

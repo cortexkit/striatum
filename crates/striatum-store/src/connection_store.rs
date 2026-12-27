@@ -2,7 +2,10 @@
 //! Test-only SQL copies remain an independent reference for checking repairs.
 
 use super::*;
+use cortexkit_causes::Cause;
 use std::sync::Arc;
+
+const ROUTING_STORE_MODULE: &str = "striatum";
 
 /// The time the store's SQL readers evaluate expiry at: the wall clock, or a
 /// replayed request's recorded time in test builds. Readers of the account
@@ -27,7 +30,20 @@ pub(super) fn err(
     error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> RouteStateStoreError {
     let error = error.into();
-    RouteStateStoreError::new(crate::storage_fault::kind_of(&*error), error.to_string())
+    let mut failure =
+        RouteStateStoreError::new(crate::storage_fault::kind_of(&*error), error.to_string());
+    failure.cause = if let Some(error) = error.downcast_ref::<ConnectionError>() {
+        error.cause.clone()
+    } else if let Some(error) = error.downcast_ref::<RouteStateStoreError>() {
+        error.cause.clone()
+    } else if let Some(error) = error.downcast_ref::<cortexkit_store::StoreError>() {
+        Some(Box::new(error.cause(ROUTING_STORE_MODULE)))
+    } else {
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(sqlite_cause)
+    };
+    failure
 }
 
 /// A value from the caller that the store can't keep.
@@ -41,22 +57,30 @@ pub(super) fn refused(text: &str) -> RouteStateStoreError {
 pub(crate) struct ConnectionError {
     pub(crate) kind: StoreErrorKind,
     error: cortexkit_store::StoreError,
+    cause: Option<Box<Cause>>,
 }
 
 impl ConnectionError {
     /// `sqlite` is the kind of the error that the caller's SQL ended with. The
     /// library can also fail without running it.
-    fn new(sqlite: Option<StoreErrorKind>, error: cortexkit_store::StoreError) -> Self {
-        Self {
-            kind: sqlite.unwrap_or_else(|| crate::storage_fault::kind_of(&error)),
-            error,
-        }
+    fn new(
+        sqlite: Option<(StoreErrorKind, Option<Box<Cause>>)>,
+        error: cortexkit_store::StoreError,
+    ) -> Self {
+        let (kind, cause) = sqlite.unwrap_or_else(|| {
+            (
+                crate::storage_fault::kind_of(&error),
+                Some(Box::new(error.cause(ROUTING_STORE_MODULE))),
+            )
+        });
+        Self { kind, error, cause }
     }
 
     /// For SQL on a connection that is already at hand.
     pub(crate) fn from_sqlite(error: rusqlite::Error) -> Self {
         Self {
             kind: crate::storage_fault::kind_of(&error),
+            cause: sqlite_cause(&error),
             error: cortexkit_store::StoreError::Backend(error.to_string()),
         }
     }
@@ -84,12 +108,21 @@ const ACCOUNT_COPY_BLOCK_TABLES: [&str; 10] = [
     "model_retired_event",
 ];
 
-/// The kind of the error that a caller's SQL ended with, if it failed.
-fn sqlite_kind<T>(result: &rusqlite::Result<T>) -> Option<StoreErrorKind> {
+fn sqlite_cause(error: &rusqlite::Error) -> Option<Box<Cause>> {
+    // Rust-side decoding, conversions and refusals aren't database failures.
+    error.sqlite_error_code()?;
+    Some(Box::new(cortexkit_store::sqlite_error_cause(
+        error,
+        ROUTING_STORE_MODULE,
+    )))
+}
+
+/// Capture the original driver error before the shared store formats it.
+fn sqlite_failure<T>(result: &rusqlite::Result<T>) -> Option<(StoreErrorKind, Option<Box<Cause>>)> {
     result
         .as_ref()
         .err()
-        .map(|error| crate::storage_fault::kind_of(error))
+        .map(|error| (crate::storage_fault::kind_of(error), sqlite_cause(error)))
 }
 
 // Durable stores keep the shared library's lease and pooled reads unchanged.
@@ -443,7 +476,7 @@ impl ConnectionStore {
             let start = std::time::Instant::now();
             let commit_before = COMMIT_NS.with(|n| n.get());
             let result = f(conn);
-            failed.set(sqlite_kind(&result));
+            failed.set(sqlite_failure(&result));
             finish_commit_timing();
             let commit = COMMIT_NS.with(|n| n.get()) - commit_before;
             let elapsed = start.elapsed();
@@ -475,7 +508,7 @@ impl ConnectionStore {
                     .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string()))
             }
         }
-        .map_err(|error| ConnectionError::new(failed.get(), error));
+        .map_err(|error| ConnectionError::new(failed.take(), error));
         if let Err(error) = &result {
             self.note_failed_write(error.kind, error);
         }
@@ -519,7 +552,7 @@ impl ConnectionStore {
                 .with_read(|conn| {
                     let start = std::time::Instant::now();
                     let result = f(conn);
-                    failed.set(sqlite_kind(&result));
+                    failed.set(sqlite_failure(&result));
                     let sql = start.elapsed().as_nanos() as u64;
                     self.metrics.sql_ns.fetch_add(sql, Ordering::Relaxed);
                     record_stage_timing(StoreStageTiming {
@@ -528,7 +561,7 @@ impl ConnectionStore {
                     });
                     result
                 })
-                .map_err(|error| ConnectionError::new(failed.get(), error)),
+                .map_err(|error| ConnectionError::new(failed.take(), error)),
             #[cfg(any(test, feature = "test-support"))]
             Backend::Projection(_) => self.with_conn(f),
         }
@@ -544,10 +577,10 @@ impl ConnectionStore {
             Backend::Live(store) => store
                 .with_conn_mut(|conn| {
                     let result = f(conn);
-                    failed.set(sqlite_kind(&result));
+                    failed.set(sqlite_failure(&result));
                     result
                 })
-                .map_err(|error| ConnectionError::new(failed.get(), error)),
+                .map_err(|error| ConnectionError::new(failed.take(), error)),
             Backend::Projection(conn) => f(&mut conn.lock().unwrap_or_else(|p| p.into_inner()))
                 .map_err(ConnectionError::from_sqlite),
         }
@@ -563,6 +596,11 @@ impl ConnectionStore {
 }
 
 impl SqliteRouteStateStore {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shared_causes_json_for_test() -> &'static str {
+        cortexkit_store::CAUSES_JSON
+    }
+
     /// The storage fault that made the last write to the store fail. `None` once
     /// a write has succeeded.
     pub fn failed_write(&self) -> Option<StorageFault> {

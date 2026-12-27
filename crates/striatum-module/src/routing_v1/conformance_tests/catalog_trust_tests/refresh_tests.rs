@@ -76,7 +76,7 @@ async fn recovery_refreshes_even_when_the_catalog_version_did_not_move() {
         ]);
     });
     world.trust.put(Some(sample!("withdrawn-file")));
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
 
     world.producer.set(|served| {
         served.raw.clear();
@@ -84,7 +84,10 @@ async fn recovery_refreshes_even_when_the_catalog_version_did_not_move() {
     });
     world.trust.put(Some(sample!("recovered-file")));
     // The polling interval is ten minutes, so only this refusal can start it.
-    assert_not_ready(&select(&world.harness).await);
+    assert_not_ready(
+        &select(&world.harness).await,
+        Some(("catalog_reloading", "wait")),
+    );
     eventually("the recovered catalog", || {
         all_loaded(&world.harness, RECOVERED)
     })
@@ -129,7 +132,10 @@ async fn variant_marks_follow_the_catalog_id_they_were_read_under() {
         served.parts.insert("page 2", Some(VERIFIED.into()));
     });
     world.trust.put(Some(sample!("recovered-file")));
-    assert_not_ready(&select(&world.harness).await);
+    assert_not_ready(
+        &select(&world.harness).await,
+        Some(("catalog_reloading", "wait")),
+    );
     eventually("a dropped refresh", || world.producer.count("page 2") >= 2).await;
     assert_eq!(marked(), (false, false));
 
@@ -192,13 +198,19 @@ async fn a_refresh_with_parts_from_different_catalogs_is_dropped() {
                 served.parts.insert(part, other.map(str::to_owned));
             });
             world.trust.put(Some(sample!("recovered-file")));
-            assert_not_ready(&select(&world.harness).await);
+            assert_not_ready(
+                &select(&world.harness).await,
+                Some(("catalog_reloading", "wait")),
+            );
             // Reading the part twice means the cycle started again.
             eventually(part, || world.producer.count(part) >= 2).await;
             assert!(all_loaded(&world.harness, VERIFIED), "{part} {other:?}");
             assert_eq!(world.stored_id().as_deref(), Some(VERIFIED));
             world.trust.forget();
-            assert_not_ready(&select(&world.harness).await);
+            assert_not_ready(
+                &select(&world.harness).await,
+                Some(("catalog_reloading", "wait")),
+            );
 
             world.producer.set(|served| served.parts.clear());
             eventually("one consistent catalog", || {
@@ -219,7 +231,10 @@ async fn a_slow_refresh_that_ends_under_an_old_id_is_dropped() {
         served.calls.clear();
     });
     world.trust.put(Some(sample!("recovered-file")));
-    assert_not_ready(&select(&world.harness).await);
+    assert_not_ready(
+        &select(&world.harness).await,
+        Some(("catalog_reloading", "wait")),
+    );
     // Every other part has been read when trust changes again.
     reached.acquire().await.unwrap().forget();
     world.trust.put(Some(sample!("restored-file-after")));
@@ -311,8 +326,8 @@ async fn a_restart_during_a_withdrawal_with_model_catalog_down_still_refuses() {
     drop(world.producer);
     let trust = restart(&world.harness);
     trust.put(Some(sample!("withdrawn-file")));
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
-    assert_withdrawn(&admit(&world.harness, "restarted").await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
+    assert_withdrawn(&admit(&world.harness, "restarted").await, "withdrawn", true);
 }
 
 #[tokio::test]
@@ -359,7 +374,7 @@ async fn a_stored_withdrawal_survives_a_restart_without_its_file() {
         served.id = None;
     });
     // The refused call wakes the loop, which stores what the call saw.
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
     let store = world.harness.store().clone();
     eventually("the stored mark", || {
         store.fusiform_catalog_withdrawn().unwrap()
@@ -371,8 +386,8 @@ async fn a_stored_withdrawal_survives_a_restart_without_its_file() {
     trust.put(None);
     let credentials = world.harness.credentials();
     credentials.lock().unwrap().connection_file_path = Some(world.producer.path.clone());
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
-    assert_withdrawn(&admit(&world.harness, "restarted").await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
+    assert_withdrawn(&admit(&world.harness, "restarted").await, "withdrawn", true);
     // Nor does the refresh accept a catalog from a Model Catalog without trust.
     world.producer.set(|served| served.calls.clear());
     let refresh = world.producer.run_loop(&world.harness);
@@ -449,7 +464,10 @@ async fn an_unreadable_entry_keeps_its_row_only_within_one_catalog() {
 
     unreadable(RECOVERED);
     world.trust.put(Some(sample!("recovered-file")));
-    assert_not_ready(&select(&world.harness).await);
+    assert_not_ready(
+        &select(&world.harness).await,
+        Some(("catalog_reloading", "wait")),
+    );
     eventually("the new catalog", || all_loaded(&world.harness, RECOVERED)).await;
     assert!(!present(), "the withdrawn catalog's row outlived it");
 }
@@ -484,7 +502,7 @@ async fn a_withdrawn_refusal_of_any_read_counts_as_the_record_when_there_is_no_f
         let store = world.harness.store();
         eventually(part, || store.fusiform_catalog_withdrawn().unwrap()).await;
         world.trust.forget();
-        assert_withdrawn(&select(&world.harness).await, "withdrawn");
+        assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
         assert!(all_loaded(&world.harness, VERIFIED), "{part}");
     }
 }
@@ -500,7 +518,10 @@ async fn the_trust_file_is_never_read_on_a_runtime_worker() {
         .producer
         .set(|served| served.id = Some(RECOVERED.into()));
     world.trust.put(Some(sample!("recovered-file")));
-    assert_not_ready(&select(&world.harness).await);
+    assert_not_ready(
+        &select(&world.harness).await,
+        Some(("catalog_reloading", "wait")),
+    );
     eventually("the recovered catalog", || {
         all_loaded(&world.harness, RECOVERED)
     })
@@ -521,7 +542,7 @@ async fn the_trust_file_is_never_read_on_a_runtime_worker() {
             .insert("status", (FrameType::Response, older_status()));
     });
     crate::catalog_trust::note_refusal(&credentials, "catalog_withdrawn").await;
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
     let store = world.harness.store();
     eventually("the stored mark", || {
         store.fusiform_catalog_withdrawn().unwrap()

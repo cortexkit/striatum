@@ -16,6 +16,7 @@ use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use striatum_core::make_route_key;
 use striatum_core::ModelFact;
 
+use crate::causes::{self, common};
 use crate::health_report::{Area, Concern, Health};
 use crate::shared::Shared;
 
@@ -414,6 +415,7 @@ pub struct CredentialData {
     /// How those seat keys relate to the vault's own account ids.
     pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
+    model_list_granted: bool,
     gateway_grant_warned: bool,
     /// The groups of keys that routing may not list. A person can take such a
     /// permission back; the vault then only leaves the keys out.
@@ -620,13 +622,25 @@ pub(crate) fn wait_for_first_listing(credentials: &SharedBrocaCredentials) -> bo
     *ready
 }
 
-pub(crate) fn listing_not_ready(params: &serde_json::Value) -> crate::account_selection::OpReply {
-    not_loaded(
+pub(crate) fn listing_not_ready(
+    params: &serde_json::Value,
+    valid: bool,
+) -> crate::account_selection::OpReply {
+    let mut reply = not_loaded(
         params,
         "Routing is awaiting its first credential listing; retry shortly.",
         "credential_listing_not_loaded",
         "routing just started and hasn't read the credential list yet",
-    )
+    );
+    if valid {
+        if let crate::account_selection::OpReply::Error { detail, .. } = &mut reply {
+            *detail = causes::attach_to_detail(
+                detail.take(),
+                common::single(&common::LOGINS_LOADING).as_ref(),
+            );
+        }
+    }
+    reply
 }
 
 /// The answer to an account request while routing has not loaded one of its own inputs.
@@ -720,29 +734,47 @@ pub(crate) async fn wait_for_billing_catalog(
     credentials: &SharedBrocaCredentials,
     bound: std::time::Duration,
 ) -> bool {
+    billing_readiness(credentials, bound).await == BillingReadiness::Loaded
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BillingReadiness {
+    Loaded,
+    Pending,
+    Unknown,
+}
+
+pub(crate) async fn billing_readiness(
+    credentials: &SharedBrocaCredentials,
+    bound: std::time::Duration,
+) -> BillingReadiness {
     let Ok(loaded) = credentials
         .lock()
         .map(|guard| Arc::clone(&guard.billing_loaded))
     else {
-        return false;
+        return BillingReadiness::Unknown;
     };
-    tokio::time::timeout(bound, async {
+    let mut last = BillingReadiness::Unknown;
+    let outcome = tokio::time::timeout(bound, async {
         loop {
             let notified = loaded.notified();
             tokio::pin!(notified);
             // Register before checking readiness so publication cannot be missed.
             notified.as_mut().enable();
-            if credentials
-                .lock()
-                .is_ok_and(|guard| guard.billing_catalog.is_loaded())
-            {
-                return;
-            }
+            last = match credentials.lock() {
+                Ok(guard) if guard.billing_catalog.is_loaded() => return,
+                Ok(_) => BillingReadiness::Pending,
+                Err(_) => BillingReadiness::Unknown,
+            };
             notified.await;
         }
     })
-    .await
-    .is_ok()
+    .await;
+    if outcome.is_ok() {
+        BillingReadiness::Loaded
+    } else {
+        last
+    }
 }
 
 impl CredentialData {
@@ -835,31 +867,43 @@ impl CredentialData {
 
     /// What a choice needs and routing doesn't have, and how long to wait before
     /// asking again. Without it, "no model can do this" isn't known to be true.
-    pub(crate) fn unread_for_selection(&self, now_ms: u64) -> Option<(&'static str, u64)> {
+    pub(crate) fn unread_for_selection(
+        &self,
+        now_ms: u64,
+    ) -> Option<(
+        &'static str,
+        u64,
+        Option<&'static cortexkit_causes::StaticCauseDefinition>,
+    )> {
         if self.view.is_none() {
             Some((
                 "Routing just started and hasn't read the vault's list of logins yet. Ask again in a moment.",
                 1_000,
+                Some(&common::LOGINS_LOADING),
             ))
         } else if self.awaiting_runners {
             Some((
                 "Routing just started and hasn't asked every runner yet what it can run. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else if self.vault_list_lapsed(now_ms) {
             Some((
                 "The vault's list of logins got too old, probably because the computer slept, and routing is reading it again. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else if !self.listing_serves_selection(now_ms) {
             Some((
                 "The vault hasn't given routing its list of logins for more than a day, so routing starts no new work from the old one. Ask again once the vault answers.",
                 60_000,
+                (!self.listing_is_fresh(now_ms)).then_some(&common::LOGINS_STALE),
             ))
         } else if self.runner_list_lapsed(now_ms) {
             Some((
                 "The lists of what the runners can run got too old, probably because the computer slept, and routing is reading them again. Ask again in a moment.",
                 1_000,
+                None,
             ))
         } else {
             None
@@ -1265,6 +1309,15 @@ impl CredentialData {
             .collect()
     }
 
+    pub(crate) fn confirmed_empty_model_listing(&self, now_ms: u64) -> bool {
+        self.listing_is_fresh(now_ms)
+            && self.last_error.is_none()
+            && !self.listing_incomplete
+            && self.model_list_granted
+            && self.unreadable == 0
+            && self.listed.is_empty()
+    }
+
     /// Ask the runners for their lists again, because somebody looks at a picker
     /// without models and may just have installed the program. The reader asks
     /// several times over half a minute, so a page that stays open doesn't start
@@ -1310,6 +1363,9 @@ impl CredentialData {
             self.gateway_grant_warned = true;
         }
         self.media_list_granted = may_list(listing, MEDIA_KEYS);
+        self.model_list_granted = listing.undecodable_grants.is_empty()
+            && may_list(listing, MODEL_KEYS)
+            && may_list(listing, GATEWAY_KEYS);
         self.permissions_named |= !listing.grant_tuples.is_empty();
         // A list that never named a permission says nothing about them, and nor
         // does one with a permission that couldn't be read.

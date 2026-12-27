@@ -871,7 +871,7 @@ impl AccountForParams {
     }
 }
 
-pub(super) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
+pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
     if !params["card"].is_null() && crate::routing_v1::accounts::requested_card(params).is_none() {
         return Err(OpReply::typed(
             "invalid_request",

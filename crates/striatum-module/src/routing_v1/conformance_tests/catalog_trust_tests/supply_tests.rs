@@ -79,7 +79,7 @@ async fn supply_catalog_return_seen_only_by_a_request_wakes_after_both_calls_wor
         .unwrap()
         .forget();
     world.trust.put(Some(sample!("withdrawn-file")));
-    assert_withdrawn(&select(&world.harness).await, "withdrawn");
+    assert_withdrawn(&select(&world.harness).await, "withdrawn", true);
     assert!(!world.harness.store().fusiform_catalog_withdrawn().unwrap());
     hints.none().await;
 

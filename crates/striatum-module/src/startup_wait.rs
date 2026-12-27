@@ -21,6 +21,7 @@ use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
 use crate::{
     background::{closed_without_goodbye, read_next_frame},
+    causes::{self, common},
     health_report::{Area, Concern},
     managed_settings::{is_settings_frame, problem, Problem, Session, RETRY_AFTER_S, WAITING},
     registration_session::ClaimSession,
@@ -43,18 +44,24 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// What requests are waiting for, as health checks and refusals name it.
 enum WaitingFor {
     /// The saved state, and the fault that keeps routing from loading it.
-    State(Option<StorageFault>),
+    State(Option<StartupStorageFault>),
     /// The first settings for this file.
     Settings(PathBuf),
 }
 
 /// Why waiting alone may not end the wait.
-enum Trouble {
-    Storage(StorageFault),
+enum Trouble<'a> {
+    Storage(&'a StartupStorageFault),
     Settings(Problem),
 }
 
-impl Trouble {
+#[derive(Clone)]
+struct StartupStorageFault {
+    fault: StorageFault,
+    cause: Option<Box<cortexkit_causes::Cause>>,
+}
+
+impl Trouble<'_> {
     fn cause(&self) -> &'static str {
         match self {
             Self::Storage(_) => storage_answers::CAUSE,
@@ -64,14 +71,14 @@ impl Trouble {
 
     fn concern(&self) -> Concern {
         match self {
-            Self::Storage(fault) => storage_answers::while_starting(*fault),
+            Self::Storage(failure) => storage_answers::while_starting(failure.fault),
             Self::Settings(problem) => problem.while_starting(),
         }
     }
 
     fn refusal(&self) -> String {
         match self {
-            Self::Storage(fault) => storage_answers::before_start(*fault),
+            Self::Storage(failure) => storage_answers::before_start(failure.fault),
             Self::Settings(problem) => problem.refusal(),
         }
     }
@@ -85,10 +92,23 @@ impl Trouble {
 }
 
 impl WaitingFor {
-    fn trouble(&self) -> Option<Trouble> {
+    fn trouble(&self) -> Option<Trouble<'_>> {
         match self {
-            Self::State(fault) => fault.map(Trouble::Storage),
+            Self::State(fault) => fault.as_ref().map(Trouble::Storage),
             Self::Settings(path) => problem(path).map(Trouble::Settings),
+        }
+    }
+
+    fn typed_causes(&self, trouble: Option<&Trouble<'_>>) -> Option<cortexkit_causes::Causes> {
+        match (self, trouble) {
+            (_, Some(Trouble::Storage(failure))) => {
+                storage_answers::relay(failure.cause.as_deref().cloned())
+            }
+            (_, Some(Trouble::Settings(problem))) => {
+                causes::merge(problem.typed_cause(false), None)
+            }
+            (Self::State(_), None) => common::single(&common::LOADING_DATA),
+            (Self::Settings(_), None) => common::single(&common::LOADING_SETTINGS),
         }
     }
 
@@ -124,7 +144,7 @@ pub(super) struct StartupWait<'c, 'r, R> {
     quota_cache: &'c SharedQuotaCache,
     credentials: SharedBrocaCredentials,
     waiting_for: WaitingFor,
-    storage_fault: Option<StorageFault>,
+    storage_fault: Option<StartupStorageFault>,
     routes: BoundRoutes,
     held: VecDeque<HeldRequest>,
     /// Settings frames that came before the settings session, which starts only
@@ -187,7 +207,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
         work: impl Future<Output = T>,
         session: Option<&Session>,
     ) -> Result<Option<T>, ModuleError> {
-        self.waiting_for = WaitingFor::State(self.storage_fault);
+        self.waiting_for = WaitingFor::State(self.storage_fault.clone());
         tokio::pin!(work);
         loop {
             match self.next_event(work.as_mut()).await? {
@@ -231,10 +251,14 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 Some(Err(error)) => error,
             };
             let fault = match &error {
-                ModuleError::Store(failure) => StorageFault::of(failure.kind),
+                ModuleError::Store(failure) => StorageFault::of(failure.kind)
+                    .filter(|fault| fault.can_pass())
+                    .map(|fault| StartupStorageFault {
+                        fault,
+                        cause: failure.cause().cloned().map(Box::new),
+                    }),
                 _ => None,
-            }
-            .filter(|fault| fault.can_pass());
+            };
             if fault.is_none() {
                 return Err(error);
             }
@@ -303,7 +327,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 () = wait_for_hold_deadline(deadline) => {
                     let (_, frame) =
                         self.held.pop_front().expect("only a held request has a deadline");
-                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for, &self.routes).await?;
                 }
                 output = &mut work => return Ok(Event::Done(output)),
                 (reader, frame) = &mut self.next => {
@@ -362,7 +386,8 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
             }
             FrameType::Request if self.routes.is_bound(header.channel, header.epoch) => {
                 if self.held.len() == STARTUP_HOLD_LIMIT {
-                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for, &self.routes)
+                        .await?;
                 } else {
                     self.held
                         .push_back((Instant::now() + STARTUP_HOLD_TIME, frame));
@@ -391,10 +416,12 @@ async fn refuse_unready_request(
     writer: &mpsc::Sender<Frame>,
     frame: Frame,
     waiting_for: &WaitingFor,
+    routes: &BoundRoutes,
 ) -> Result<(), ModuleError> {
     let trouble = waiting_for.trouble();
     let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
-    let body = if request["method"] == crate::account_selection::ACCOUNT_FOR_OP {
+    let method = request["method"].as_str().unwrap_or_default();
+    let mut body = if method == crate::account_selection::ACCOUNT_FOR_OP {
         let (cause, message, reason) = match (waiting_for, &trouble) {
             (_, Some(trouble)) => (trouble.cause(), trouble.refusal(), trouble.concern().note),
             (WaitingFor::State(_), None) => (
@@ -453,6 +480,20 @@ async fn refuse_unready_request(
         }
     };
     let header = frame.header;
+    if crate::routing_v1::early_cause_allowed(method, &request["params"]) {
+        body.detail = causes::attach_to_detail(
+            body.detail,
+            waiting_for.typed_causes(trouble.as_ref()).as_ref(),
+        );
+        if method == crate::account_selection::ACCOUNT_FOR_OP {
+            if let Some(detail) = body.detail.as_mut().and_then(Value::as_object_mut) {
+                let reads_causes = routes
+                    .get(header.channel, header.epoch)
+                    .is_some_and(|binding| binding.reads_causes);
+                causes::limit_account_detail(detail, reads_causes);
+            }
+        }
+    }
     send_route_error_body(
         writer,
         header.ver,

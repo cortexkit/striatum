@@ -302,38 +302,69 @@ async fn admit(harness: &Arc<Harness>, id: &str) -> (FrameType, Value) {
     runner.call("route.account_for", &admission(id)).await
 }
 
-fn assert_withdrawn(reply: &(FrameType, Value), state: &str) {
+fn assert_withdrawn(reply: &(FrameType, Value), state: &str, has_cause: bool) {
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    let before = if has_cause {
+        let expected = if state == "withdrawn" {
+            ("catalog_withdrawn", "wait")
+        } else {
+            ("catalog_unreadable", "defect")
+        };
+        paired_catalog(&reply.1, expected)
+    } else {
+        reply.1.clone()
+    };
     // The whole body, so that no price or estimate can hide beside the code.
     assert_eq!(
-        reply.1,
+        before,
         json!({"code":"catalog_withdrawn",
             "message":"The model list on this computer is no longer trusted, so routing chose nothing. New requests work again when Model Catalog has a verified list.",
             "detail":{"state":state}})
     );
 }
 
-fn assert_not_ready(reply: &(FrameType, Value)) {
+fn assert_not_ready(reply: &(FrameType, Value), expected: Option<(&str, &str)>) {
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "routing_not_ready", "{}", reply.1);
+    let before = expected.map_or_else(
+        || reply.1.clone(),
+        |expected| paired_catalog(&reply.1, expected),
+    );
     assert_eq!(
-        reply.1["detail"],
+        before["detail"],
         json!({"retryable":true,"retry_after_ms":1000})
     );
+}
+
+fn paired_catalog(reply: &Value, (code, group): (&str, &str)) -> Value {
+    use crate::causes::common::tests::{entry, paired};
+    paired(code, reply.clone(), json!([entry(code, group)]), false)
 }
 
 /// The same for an operation of [`Ready::choose`]. A runner's account question
 /// gets the code that it gets for every other passing cause.
 fn assert_choice_not_ready(op: &str, reply: &(FrameType, Value), cause: &str) {
-    if op != "route.account_for" {
-        return assert_not_ready(reply);
+    let expected = match cause {
+        "catalog_changed" => ("catalog_reloading", "wait"),
+        "first_catalog_pending" => ("catalog_not_confirmed", "wait"),
+        "catalog_unchecked" => ("catalog_unreachable", "connection"),
+        _ => panic!("unexpected catalog cause {cause}"),
+    };
+    if !op.starts_with("route.account_for") {
+        return assert_not_ready(reply, (op == "route.select").then_some(expected));
     }
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    let before = if op == "route.account_for" {
+        paired_catalog(&reply.1, expected)
+    } else {
+        assert!(reply.1["detail"].get("causes").is_none());
+        reply.1.clone()
+    };
     assert_eq!(
-        reply.1["code"], "account_selection_unavailable",
+        before["code"], "account_selection_unavailable",
         "{}",
         reply.1
     );
-    assert_eq!(reply.1["detail"]["cause"], cause, "{}", reply.1);
-    assert_eq!(reply.1["detail"]["retry_after_s"], 3, "{}", reply.1);
+    assert_eq!(before["detail"]["cause"], cause, "{}", reply.1);
+    assert_eq!(before["detail"]["retry_after_s"], 3, "{}", reply.1);
 }

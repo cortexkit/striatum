@@ -10,11 +10,12 @@ use serde_json::Value as JsonValue;
 
 use crate::DEFAULT_MODULE_ID;
 
+pub(crate) mod common;
 pub(crate) mod spending;
 #[cfg(test)]
 mod tests;
 
-const DOMAINS: &[&[StaticCauseDefinition]] = &[spending::DEFINITIONS];
+const DOMAINS: &[&[StaticCauseDefinition]] = &[common::DEFINITIONS, spending::DEFINITIONS];
 pub(crate) const MAX_ENCODED_CAUSE_BYTES: usize = 4_096;
 
 pub(crate) fn registered_list() -> &'static CauseList {
@@ -131,4 +132,29 @@ pub(crate) fn attach_to_detail(
         }
     }
     detail
+}
+
+pub(crate) fn attach_to_fields(
+    detail: &mut serde_json::Map<String, JsonValue>,
+    causes: Option<&Causes>,
+) {
+    if let Some(array) = causes.and_then(|causes| serde_json::to_value(causes).ok()) {
+        detail.insert("causes".into(), array);
+    }
+}
+
+/// Older account readers can tolerate only a small extension. An incomplete
+/// list could change the remedy they show, so omit the whole list if too large.
+pub(crate) fn limit_account_detail(
+    detail: &mut serde_json::Map<String, JsonValue>,
+    reads_causes: bool,
+) {
+    const LEGACY_ACCOUNT_CAUSE_BYTES: usize = 256;
+    if !reads_causes
+        && detail.get("causes").is_some_and(|array| {
+            serde_json::to_vec(array).map_or(true, |bytes| bytes.len() > LEGACY_ACCOUNT_CAUSE_BYTES)
+        })
+    {
+        detail.remove("causes");
+    }
 }
