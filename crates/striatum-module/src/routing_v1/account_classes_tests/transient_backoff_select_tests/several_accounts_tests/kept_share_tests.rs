@@ -148,6 +148,61 @@ async fn automatic_selection_waits_when_the_only_unreserved_account_is_busy() {
 }
 
 #[tokio::test]
+async fn concurrency_views_keep_the_reserved_account_in_the_general_listing() {
+    use crate::account_selection::class_context::SELECT_ELIGIBILITY_PROBES;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    fixture.harness.edit_config(|config| {
+        config["concurrency"] =
+            json!({"enforcement_enabled":true,"providers":{"openai":{"limit":1}}});
+    });
+    keep(&fixture.harness, 15);
+    let _pools = fixture.weeks(&[40.0, 91.0]);
+    let selected = fixture.selected().await;
+    assert_eq!(fixture.served(&selected, "holder").await, LOGINS[0].0);
+    let model = selected["route"]["model"].as_str().unwrap();
+    let capacity = striatum_core::CapacityId::from_parts("openai", model).to_owned_id();
+    let harness = &fixture.harness;
+    let classes = crate::account_selection::ClassContext::load(
+        harness.store(),
+        &harness.credentials(),
+        harness.operator_config(),
+        crate::ACCOUNT_QUOTA.get(),
+        NOW as i64,
+    )
+    .unwrap();
+    let listed = classes.select_eligible_accounts("openai", model, false);
+    assert!(listed.iter().any(|id| id == LOGINS[1].0), "{listed:?}");
+
+    let mut facts = harness.store().get_facts().unwrap();
+    let mut variant = facts
+        .iter()
+        .find(|fact| fact.model_id == model)
+        .unwrap()
+        .clone();
+    variant.variant = Some("high".into());
+    facts.push(variant);
+    let before = SELECT_ELIGIBILITY_PROBES.load(Relaxed);
+    let views = crate::select_concurrency::capture_views_with_snapshot(
+        harness.store(),
+        Some(&classes),
+        &facts,
+        false,
+        NOW as i64,
+        None,
+        |fact| fact.model_id == model,
+    )
+    .unwrap();
+    assert_eq!(SELECT_ELIGIBILITY_PROBES.load(Relaxed) - before, 1);
+    assert!(!views.for_attempt(false).is_full(&capacity));
+    let busy = &views.for_attempt(true).full_routes[&capacity];
+    assert_eq!(busy.len(), 1);
+    assert_eq!(busy[0].account_id, LOGINS[0].0);
+}
+
+#[tokio::test]
 async fn exempt_pin_and_automatic_fallback_see_different_room_on_the_same_plan() {
     let _clock = crate::InjectedClock::set(NOW);
     let fixture = ordered_logins(
@@ -157,6 +212,13 @@ async fn exempt_pin_and_automatic_fallback_see_different_room_on_the_same_plan()
     .await;
     let first = format!("openai/{}", MODELS[0]);
     let second = format!("openai/{}", MODELS[1]);
+    fixture.harness.edit_config(|config| {
+        config["pin_origin_callers"] = json!(["reserved:prefrontal"]);
+        config["providers"]["openai"]["accounts"]["metered_fallback"] = json!(true);
+        config["concurrency"] = json!({"enforcement_enabled":true,
+            "providers":{"openai":{"limit":1,"scope":"account_model"}}});
+    });
+    keep(&fixture.harness, 15);
     fixture
         .harness
         .attach_reasoning_catalog(striatum_store::ReasoningCatalog {
@@ -167,13 +229,6 @@ async fn exempt_pin_and_automatic_fallback_see_different_room_on_the_same_plan()
             .into_iter()
             .collect(),
         });
-    fixture.harness.edit_config(|config| {
-        config["pin_origin_callers"] = json!(["reserved:prefrontal"]);
-        config["providers"]["openai"]["accounts"]["metered_fallback"] = json!(true);
-        config["concurrency"] = json!({"enforcement_enabled":true,
-            "providers":{"openai":{"limit":1,"scope":"account_model"}}});
-    });
-    keep(&fixture.harness, 15);
     let _pools = fixture.weeks(&[40.0, 91.0]);
     let mut body = select();
     body["available_routes"] = json!([first]);
