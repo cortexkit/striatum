@@ -38,6 +38,7 @@ struct State {
     report_bytes: Vec<Vec<u8>>,
     report_attempts: usize,
     report_refusal: Option<String>,
+    drop_report_reply: bool,
     global_gets: usize,
     global_refusals: usize,
     describes: usize,
@@ -227,6 +228,9 @@ impl Daemon {
                                 } else {
                                 state.reports.push(serde_json::from_value(value).unwrap());
                                 state.report_bytes.push(request.body.to_vec());
+                                if state.drop_report_reply {
+                                    continue;
+                                }
                                 response(&request, kind, ConfigAppliedReply::new())
                                 }
                             }
@@ -375,6 +379,14 @@ impl Daemon {
 
     pub(crate) fn report_attempts(&self) -> usize {
         self.state.lock().unwrap().report_attempts
+    }
+
+    pub(crate) fn drop_report_replies(&self, drop: bool) {
+        self.state.lock().unwrap().drop_report_reply = drop;
+    }
+
+    pub(crate) fn remove_project(&self, project: &str) {
+        self.state.lock().unwrap().projects.remove(project);
     }
 
     /// Send a global change notice without waiting for routing to fetch.
