@@ -209,7 +209,7 @@ fn active_cli_definitions_match_the_wire_census() {
     let scratch = ScratchDir::new("striatum-cause-census");
     let capture = scratch.join("captured-causes.jsonl");
     std::fs::File::create_new(&capture).unwrap();
-    let bin = std::env::current_exe().unwrap();
+    let bin = crate::test_exe::current_test_exe().unwrap();
     let fixtures = fixture_names(&bin);
     let output = Command::new(bin)
         .args(["--exact", "--test-threads=1"])
