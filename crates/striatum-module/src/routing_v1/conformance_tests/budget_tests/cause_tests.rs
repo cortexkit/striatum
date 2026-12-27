@@ -16,6 +16,62 @@ fn pending() -> Value {
 }
 
 #[tokio::test]
+async fn spending_legacy_refusals_and_holds_keep_their_full_wire_shape() {
+    let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
+    for (name, reason, card) in [
+        ("pending", None, Some("sample-card-pending")),
+        ("implicit-limit", None, None),
+        ("explicit-limit", Some("limit_reached"), None),
+        ("unsynced", Some("totals_unsynced"), None),
+        ("unknown", Some("future_reason"), None),
+    ] {
+        let (subject, old) = setup(true, false).await;
+        let harness = subject.harness();
+        let mut total = limit();
+        if let Some(reason) = reason {
+            total["reason"] = json!(reason);
+        }
+        if reason == Some("totals_unsynced") {
+            total["spent_nanos"] = json!(0);
+        }
+        let mut detail = json!({"limit":total});
+        if let Some(card) = card {
+            detail["card_id"] = json!(card);
+        }
+        let mut verdict = detail.clone();
+        verdict["decision"] = json!(if card.is_some() { "pending" } else { "refuse" });
+        let owner = Provider::register(
+            &harness,
+            running_owner(),
+            vec![Some(verdict.clone()), Some(allow()), Some(verdict)],
+        )
+        .await;
+        let (ty, direct) = old
+            .call("route.account_for", &request("fixture-legacy-direct"))
+            .await;
+        assert_eq!(ty, FrameType::Error, "{name}: {direct}");
+        assert_eq!(
+            direct,
+            json!({"code":"spend_limit_reached",
+                "message":"The configured spending limit was reached.", "detail":detail}),
+            "{name}"
+        );
+
+        let (_, params) = start_continuation(&old, "fixture-legacy-hold").await;
+        let (ty, held) = old.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{name}: {held}");
+        assert_eq!(
+            held,
+            json!({"result":{"kind":"hold","routing_code":"spend_limit_reached",
+                "detail":detail,"until_ms":EXPIRES}}),
+            "{name}"
+        );
+        assert_eq!(old.call("route.account_for", &params).await.1, held);
+        assert_eq!(owner.calls.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn held_amount_and_spending_cause_follow_independent_readers_even_on_replay() {
     let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
     let (subject, old) = setup(true, false).await;
