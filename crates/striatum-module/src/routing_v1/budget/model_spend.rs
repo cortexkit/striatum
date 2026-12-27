@@ -185,6 +185,12 @@ impl Facts {
                 if snapshot.providers.len() > 1 {
                     self.wanted.multiple_owners = true;
                 } else if snapshot.complete == Some(true) {
+                    if self.wanted.multiple_owners && self.wanted.owner_module_id.as_deref() == only
+                    {
+                        // Questions may still be in flight to an excluded owner,
+                        // even though the retained owner hasn't changed.
+                        self.generation += 1;
+                    }
                     self.change_owner(only);
                     self.wanted.multiple_owners = false;
                 } else if self.wanted.owner_module_id.is_none() {

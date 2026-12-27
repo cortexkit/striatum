@@ -229,6 +229,67 @@ fn multiple_owners_keep_the_word_masked_until_a_complete_singleton() {
 }
 
 #[test]
+fn narrowing_a_complete_list_invalidates_the_excluded_owners_allow() {
+    assert_narrowing_rejects_late_none(
+        &json!([provider(B, "running"), provider(A, "stopped")]),
+        Some(true),
+    );
+}
+
+#[test]
+fn narrowing_after_a_partial_sighting_invalidates_the_excluded_owners_allow() {
+    assert_narrowing_rejects_late_none(&json!([provider(B, "running")]), Some(false));
+}
+
+fn assert_narrowing_rejects_late_none(ambiguous: &Value, complete: Option<bool>) {
+    let mut initial = confirmed_none();
+    initial.limits = ModelSpendLimits::Set;
+    let spend = ModelSpend::new(initial, None);
+    spend.observe_catalog(ambiguous, complete);
+    assert!(wanted(&spend).multiple_owners);
+    let outstanding = spend.question(true);
+
+    spend.observe_catalog(&json!([provider(A, "running")]), Some(true));
+    assert!(!wanted(&spend).multiple_owners);
+    let late = allow(&spend, B, outstanding, Limits::None);
+    assert!(
+        !spend.may_go_on(),
+        "B's late none must not override A's set"
+    );
+    assert_eq!(wanted(&spend).owner_module_id.as_deref(), Some(A));
+    assert_eq!(wanted(&spend).limits, ModelSpendLimits::Set);
+    assert!(late.superseded);
+    assert_eq!(late.accepted_generation, None);
+}
+
+#[test]
+fn superseded_answer_can_still_tighten_the_tracked_owners_limits() {
+    let spend = ModelSpend::new(confirmed_none(), None);
+    spend.observe_catalog(
+        &json!([provider(A, "running"), provider(B, "stopped")]),
+        Some(true),
+    );
+    let outstanding = spend.question(true);
+    spend.observe_catalog(&json!([provider(A, "running")]), Some(true));
+    assert!(spend.may_go_on());
+    let newer = spend.question(true);
+
+    let late = allow(&spend, A, outstanding, Limits::Set);
+    assert!(
+        late.superseded,
+        "narrowing supersedes even A's outstanding permission"
+    );
+    assert_eq!(late.accepted_generation, None);
+    assert!(!spend.may_go_on());
+    assert_eq!(wanted(&spend).limits, ModelSpendLimits::Set);
+    allow(&spend, A, newer, Limits::None);
+    assert!(
+        !spend.may_go_on(),
+        "the superseded set must still block an older none"
+    );
+}
+
+#[test]
 fn repeated_set_blocks_every_older_none_even_when_the_fact_does_not_change() {
     let spend = ModelSpend::new(confirmed_none(), None);
     allow(&spend, A, spend.question(true), Limits::Set);
