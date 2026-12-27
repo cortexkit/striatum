@@ -50,9 +50,19 @@ fn slash_collisions_are_distinct_structural_keys() {
     assert_eq!(model.legacy_pin(), "p/team/small");
     assert_eq!(HashSet::from([effort, model]).len(), 2);
     assert_eq!(BTreeSet::from([effort, model]).len(), 2);
+    // The wire spelling ties, but a ranked list must not depend on which
+    // of the two records the catalog supplied first.
+    assert_eq!(
+        legacy_route_key_bytes(&effort).cmp(legacy_route_key_bytes(&model)),
+        Ordering::Equal
+    );
     assert_eq!(
         compare_legacy_route_keys(&effort.to_owned_id(), &model.to_owned_id()),
-        Ordering::Equal
+        Ordering::Less
+    );
+    assert_eq!(
+        compare_legacy_route_keys(&model, &effort),
+        Ordering::Greater
     );
     assert_ne!(effort.capacity(), model.capacity());
     assert_eq!(
