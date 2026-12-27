@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::sql_integer::{bind_u64, get_optional_u64};
-use striatum_core::RouteId;
 use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
+use striatum_core::RouteId;
 
 /// One catalog row served to read-only consumers. `excluded` stays separate from
 /// the model fact because it describes routing policy state rather than a model
