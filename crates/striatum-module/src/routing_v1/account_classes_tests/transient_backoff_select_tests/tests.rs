@@ -214,6 +214,36 @@ async fn account_for_refusal_while_shared_route_recovery_test_is_running() {
     assert_account_wait_for_running_test(&harness).await;
 }
 
+#[tokio::test]
+async fn a_direct_chat_cannot_claim_a_sibling_efforts_cooldown() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = one_account();
+    let base = format!("openai/{}", MODELS[0]);
+    harness
+        .store()
+        .update_route_state(
+            &format!("{base}/high"),
+            &base,
+            &striatum_core::RouteStateUpdate {
+                cooldown_until: Some((NOW + 5_000) as f64),
+                observed_at_ms: Some(NOW as i64),
+                unscoped_wall: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let runner = harness.bind(reserved("broca"), None).await;
+    let _due = crate::InjectedClock::set(NOW + 5_001);
+    let before = harness.store().fence_rechecks().unwrap();
+    assert!(before
+        .iter()
+        .any(|r| r.kind == "route" && r.claim_owner.is_none()));
+    let (a, b) = concurrent_admissions(&runner, "direct-one", "direct-two").await;
+    assert_credential(&a, CREDENTIAL);
+    assert_credential(&b, CREDENTIAL);
+    assert_eq!(harness.store().fence_rechecks().unwrap(), before);
+}
+
 async fn assert_account_wait_for_running_test(harness: &Arc<Harness>) {
     let runner = harness.bind(reserved("broca"), None).await;
     let claimed_at = NOW + 5_001;
