@@ -638,19 +638,16 @@ pub(crate) const PLACED_HOLD: &str = "budget_hold_placed";
 /// plan, and absent otherwise.
 pub(crate) const PAID_CREDITS: &str = "paid_credits";
 
-/// Whether the Spending Tracker was asked about a run's paid extra, by the stored
-/// answer of the run's current choice. `own` is the answer that the run was
-/// admitted with: a renewal repeats that very question. A later choice asked
-/// under the same run only if it names the hold it got. Without one the tracker
-/// may have been silent, and the hold under the run's id says nothing about the
-/// extra.
-pub(crate) fn covers_paid_extra(reply_json: &str, own: bool) -> bool {
+/// The hold that a stored answer marked with [`PAID_CREDITS`] names, or `None`
+/// for an answer without the mark. A marked one without a hold can come from a
+/// tracker that was silent, not only from one without a limit.
+pub(crate) fn marked_extra(reply_json: &str) -> Option<Option<BudgetHold>> {
     // Hardly any answer has the mark, and parsing them all would cost more.
     if !reply_json.contains(PAID_CREDITS) {
-        return false;
+        return None;
     }
-    serde_json::from_str::<Value>(reply_json)
-        .is_ok_and(|reply| reply[PAID_CREDITS] == true && (own || hold_in(reply).is_some()))
+    let reply: Value = serde_json::from_str(reply_json).ok()?;
+    (reply[PAID_CREDITS] == true).then(|| hold_in(reply))
 }
 
 /// The hold that an admission placed itself, from its stored answer. `None` for
@@ -713,6 +710,23 @@ impl Pass {
             Phase::Commit { proposal, .. } => proposal.run.as_ref(),
             _ => None,
         }
+    }
+
+    /// Whether routing remembers `hold` as the open one of the run that asks
+    /// for money under `spending_id`.
+    pub(crate) fn is_hold_of_run(&self, spending_id: &str, hold: &BudgetHold) -> bool {
+        let Phase::Propose {
+            inheritance: Some(probe),
+            ..
+        } = &self.phase
+        else {
+            return false;
+        };
+        let run = (probe.original.0.clone(), spending_id.to_owned());
+        let state = probe.state.lock().unwrap();
+        state.holds.get(&run).is_some_and(|known| {
+            known.hold.hold_id == hold.hold_id && known.hold.expires_at_ms > crate::now_ms()
+        })
     }
 
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {

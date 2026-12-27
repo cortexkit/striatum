@@ -2958,14 +2958,22 @@ pub(super) fn serve_with_details(
                             // A run that never reported its start isn't counted
                             // as live for long, but it's still the renewed one.
                             .or_else(|| params.renewed_run.running().map(str::to_owned))
-                            .map(|key| crate::routing_v1::budget::ServedRun {
-                                admission_id: crate::routing_v1::accounts::sent_admission_id(
+                            .map(|key| {
+                                let admission_id = crate::routing_v1::accounts::sent_admission_id(
                                     principal,
                                     key.clone(),
-                                ),
-                                stays: same_login
-                                    && (!paid_extra || tx.was_asked_about_paid_extra(pin, &key)),
-                                key,
+                                );
+                                let was_asked = || {
+                                    tx.was_asked_about_paid_extra(pin, &key, |hold| {
+                                        budget.is_hold_of_run(&admission_id, hold)
+                                    })
+                                };
+                                let stays = same_login && (!paid_extra || was_asked());
+                                crate::routing_v1::budget::ServedRun {
+                                    admission_id,
+                                    key,
+                                    stays,
+                                }
                             })
                     });
                     if let Some(run) = served.as_ref().filter(|run| !run.stays) {

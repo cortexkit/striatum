@@ -198,6 +198,17 @@ fn conversation(
     (principal.into(), hash.into(), provider.into())
 }
 
+/// The stored answer that a live run may go on with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RunChoice<'a> {
+    /// The one that the run was admitted with.
+    Admitted(&'a compact_rows::Admission),
+    /// The last offer that the run used.
+    Offered(&'a compact_rows::Admission),
+    /// A renewal or reassignment on the run's pin. It can be another run's.
+    Renewed(&'a compact_rows::Admission),
+}
+
 /// An admission in `reserved`, `started` or `expired`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenAdmission {
@@ -1887,33 +1898,30 @@ impl AdmissionState {
             .map(String::as_str)
     }
 
-    /// The choice that `run` goes on with while its conversation is on `pin`, and
-    /// whether that is the one it was admitted with. A renewal or reassignment on
-    /// this pin replaces it, unless its time ran out unused, and so does the last
-    /// offer that the run used.
+    /// What the newest admission of a conversation says about the choice that
+    /// `run` goes on with on `pin`. Several runs can share a conversation and a
+    /// pin, and a renewal names neither. `None` when that admission is another
+    /// run's, or closed: `run` can have had a later choice than the one it
+    /// started with, and nothing here tells which.
     pub(crate) fn current_choice(
         &self,
         pin: &AccountAffinityRow,
         run: &str,
-        now: i64,
-    ) -> Option<(&compact_rows::Admission, bool)> {
-        let open = |id: &str| Some(&self.open_admission(&pin.principal, id)?.row);
-        let renewed = self
-            .latest
-            .get(&conversation_of(pin))
-            .filter(|latest| {
-                latest.pin_id == pin.pin_id && latest.pin_generation == pin.pin_generation
-            })
-            .and_then(|latest| open(&latest.admission_id))
-            .filter(|row| {
-                matches!(row.request_mode.as_str(), "renew" | "reassign")
-                    && (row.state == "started"
-                        || row.state == "reserved" && row.admission_valid_until > now)
-            });
-        renewed
-            .or_else(|| open(&self.latest_used_reservation(&pin.principal, run)?))
-            .map(|row| (row, row.admission_id == run))
-            .or_else(|| Some((open(run)?, true)))
+    ) -> Option<RunChoice<'_>> {
+        let latest = self.latest.get(&conversation_of(pin)).filter(|latest| {
+            latest.pin_id == pin.pin_id && latest.pin_generation == pin.pin_generation
+        })?;
+        let row = &self
+            .open_admission(&pin.principal, &latest.admission_id)?
+            .row;
+        if row.admission_id == run {
+            return Some(RunChoice::Admitted(row));
+        }
+        let used = self.latest_used_reservation(&pin.principal, run);
+        if used.as_ref() == Some(&row.admission_id) {
+            return Some(RunChoice::Offered(row));
+        }
+        matches!(row.request_mode.as_str(), "renew" | "reassign").then_some(RunChoice::Renewed(row))
     }
 
     pub(crate) fn open_admission(

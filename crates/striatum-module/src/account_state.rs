@@ -709,14 +709,40 @@ impl AccountCommand<'_> {
     }
 
     /// Whether `run`, which is live on `pin`, already goes on with a paid extra
-    /// that the Spending Tracker was asked about. Without a state nobody knows,
-    /// and then the extra counts as a new charge.
-    pub(crate) fn was_asked_about_paid_extra(&self, pin: &AccountAffinityRow, run: &str) -> bool {
-        self.admission_state()
-            .and_then(|state| state.current_choice(pin, run, self.now_ms))
-            .is_some_and(|(choice, own)| {
-                crate::routing_v1::budget::covers_paid_extra(&choice.reply_json, own)
-            })
+    /// that the Spending Tracker was asked about for this very run. Whatever is
+    /// uncertain counts as a new charge, which costs one more question.
+    /// `holds_now` says whether a hold is known to be the run's.
+    pub(crate) fn was_asked_about_paid_extra(
+        &self,
+        pin: &AccountAffinityRow,
+        run: &str,
+        holds_now: impl FnOnce(&cortexkit_role_routing::account::BudgetHold) -> bool,
+    ) -> bool {
+        use crate::routing_v1::budget::{marked_extra, stored_hold};
+        use admissions::RunChoice;
+        let Some(state) = self.admission_state() else {
+            return false;
+        };
+        match state.current_choice(pin, run) {
+            // A renewal repeats the very question of this admission.
+            Some(RunChoice::Admitted(row)) => marked_extra(&row.reply_json).is_some(),
+            Some(RunChoice::Offered(row)) => marked_extra(&row.reply_json).flatten().is_some(),
+            // A hold belongs to one run. So the hold that the answer names shows
+            // whose extra was checked, by what routing remembers or by an
+            // answer that the run itself was given.
+            Some(RunChoice::Renewed(row)) => {
+                marked_extra(&row.reply_json).flatten().is_some_and(|hold| {
+                    let used = state.latest_used_reservation(&pin.principal, run);
+                    let own = [Some(run), used.as_deref()].into_iter().flatten();
+                    let named = own
+                        .filter_map(|id| state.open_admission(&pin.principal, id))
+                        .filter_map(|open| stored_hold(&open.row.reply_json))
+                        .any(|own| own.hold_id == hold.hold_id);
+                    named || holds_now(&hold)
+                })
+            }
+            None => false,
+        }
     }
 
     /// Whether another open admission of the same conversation was granted on

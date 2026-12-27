@@ -71,10 +71,12 @@ async fn new_runs(samples: &mut Samples) {
 async fn renewals(samples: &mut Samples) {
     let (subject, _) = setup(false, false).await;
     let harness = subject.harness();
+    let mut for_side_question = allow();
+    for_side_question["hold_id"] = json!("fixture-side-question-hold");
     let answers = vec![
         Some(json!({"decision":"allow"})),
         Some(allow()),
-        Some(allow()),
+        Some(for_side_question),
     ];
     let _owner = Provider::register(&harness, strict_owner(), answers).await;
     let runner = strict_runner(&subject).await;
@@ -92,9 +94,13 @@ async fn renewals(samples: &mut Samples) {
     assert_eq!(extra["account"], first["account"]);
     let mut params = request("sample-side-question");
     params["fork_of"] = json!({"admission_id":"fixture-run"});
-    samples
+    let side = samples
         .record(&harness, &runner, "06-side-question", &params, true)
         .await;
+    let [run_hold, side_hold] =
+        [&extra, &side].map(|answer| answer["budget_hold"]["hold_id"].as_str().unwrap());
+    assert!(!run_hold.is_empty() && !side_hold.is_empty());
+    assert_ne!(run_hold, side_hold);
     plans(10.0, 100.0);
     let params = under_pin("sample-renewed-plan", "renew", &extra);
     let covered = samples

@@ -314,6 +314,123 @@ async fn an_extra_that_the_tracker_never_answered_is_asked_about_again() {
     assert_eq!(asked[1]["params"]["hold_id"], HOLD, "{asked:?}");
 }
 
+/// Two runs of one conversation share its pin, and a renewal doesn't say whose it
+/// is. The newest run got an answer about its extra. The other one may not go on
+/// with that answer, nor with the hold that it has for something else.
+#[tokio::test]
+async fn a_run_cannot_borrow_the_checked_extra_of_another_run() {
+    const OTHER: &str = "fixture-second-run";
+    let other_hold = "fixture-second-hold";
+    let gives_other =
+        || json!({"decision":"allow","hold_id":other_hold,"hold_expires_at_ms":EXPIRES});
+    // The run has no hold yet, or one from before its plan was reset. The other
+    // run is on credit by a renewal, or since its own admission.
+    for has_hold in [false, true] {
+        for by_renewal in [true, false] {
+            let case = format!("has a hold: {has_hold}, other by renewal: {by_renewal}");
+            let (subject, _) = setup(false, false).await;
+            let mut answers = Vec::new();
+            if has_hold {
+                answers.push(allow());
+            }
+            if by_renewal {
+                answers.push(no_hold());
+            }
+            answers.push(gives_other());
+            if by_renewal {
+                // The other run's next renewal goes on with what was checked.
+                answers.push(gives_other());
+            }
+            let before = answers.len();
+            if !has_hold {
+                answers.push(no_hold());
+            }
+            answers.push(refuse());
+            let (runner, owner) = strict_pair(&subject, answers).await;
+
+            plans(if has_hold { 100.0 } else { 10.0 }, 100.0);
+            let mut pinned = started(&runner).await;
+            assert_eq!(is_marked(&pinned), has_hold, "{case}");
+            plans(10.0, 100.0);
+            if has_hold {
+                let covered = under_pin("fixture-covered", "renew", &pinned);
+                pinned = granted(&runner, &covered).await;
+                assert!(!is_marked(&pinned), "{case}");
+            }
+
+            if !by_renewal {
+                plans(100.0, 100.0);
+            }
+            let mut second = request(OTHER);
+            second["conversation_key"] = json!(RUN);
+            let second = granted(&runner, &second).await;
+            assert_eq!(second["pin"]["id"], pinned["pin"]["id"], "{case}");
+            assert_eq!(second["pin"]["generation"], pinned["pin"]["generation"]);
+            observe(&runner, "admission_started", OTHER).await;
+            plans(100.0, 100.0);
+            if by_renewal {
+                for id in ["fixture-other-extra", "fixture-other-next"] {
+                    let extra = granted(&runner, &under_pin(id, "renew", &second)).await;
+                    assert!(is_marked(&extra), "{case}: {extra}");
+                    assert_eq!(extra["budget_hold"]["hold_id"], other_hold, "{case}");
+                }
+                let asked = asked(&owner);
+                let last = &asked.last().unwrap()["params"];
+                assert_eq!(last["request_id"], OTHER, "{case}: {last}");
+                assert!(last.get("strict_placement").is_none(), "{case}: {last}");
+                assert!(last.get("hold_id").is_none(), "{case}: {last}");
+            } else {
+                assert!(is_marked(&second), "{case}: {second}");
+                assert_eq!(second["budget_hold"]["hold_id"], other_hold, "{case}");
+            }
+            observe(&runner, "run_finished", OTHER).await;
+            assert_eq!(asked(&owner).len(), before, "{case}");
+
+            let params = under_pin("fixture-extra", "renew", &pinned);
+            let (ty, stopped) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Error, "{case}: {stopped}");
+            assert_eq!(stopped["code"], "spend_limit_reached", "{case}: {stopped}");
+            no_admission(&subject, "fixture-extra");
+            let asked = asked(&owner);
+            assert_eq!(asked.len(), before + 1 + usize::from(!has_hold), "{case}");
+            let ask = &asked.last().unwrap()["params"];
+            if has_hold {
+                assert_eq!(ask["hold_id"], HOLD, "{case}: {ask}");
+                assert!(ask["request_id"].as_str().unwrap().starts_with("move-"));
+            } else {
+                looks_for_hold(&asked[before]);
+                assert_eq!(ask["request_id"], RUN, "{case}: {ask}");
+                assert_eq!(ask["strict_placement"], true, "{case}: {ask}");
+            }
+        }
+    }
+}
+
+/// A renewal is never reported as started, so it counts as expired after a
+/// minute. The Spending Tracker's answer about the run's extra still stands.
+#[tokio::test]
+async fn a_checked_extra_needs_no_new_question_after_the_answer_expired() {
+    let now = crate::now_ms();
+    let _clock = crate::InjectedClock::set(now);
+    let (subject, _) = setup(false, false).await;
+    let (runner, owner) = strict_pair(&subject, vec![no_hold(), allow(), allow()]).await;
+    plans(10.0, 100.0);
+    let first = started(&runner).await;
+    plans(100.0, 100.0);
+    let extra = granted(&runner, &under_pin("fixture-extra", "renew", &first)).await;
+    assert!(is_marked(&extra), "{extra}");
+
+    let _later = crate::InjectedClock::set(now + 90_000);
+    let next = granted(&runner, &under_pin("fixture-next", "renew", &extra)).await;
+    assert!(is_marked(&next), "{next}");
+    let asked = asked(&owner);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    let ask = &asked[2]["params"];
+    assert_eq!(ask["request_id"], RUN, "{ask}");
+    assert!(ask.get("strict_placement").is_none(), "{ask}");
+    assert!(ask.get("hold_id").is_none(), "{ask}");
+}
+
 /// Without the strict form nobody would notice that the answer is about an
 /// earlier question of the run.
 #[tokio::test]

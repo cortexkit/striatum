@@ -29,8 +29,15 @@ a move to another key (see
 looks for the run's hold and extends it, or places the first one under the run's
 own id with a strict placement. An extension's request id has the form that is
 given there for a reassignment, with the `admission_id` of the renewal and
-`0x01` for the paid extra. Later renewals repeat the run's question until an
-answer has no mark.
+`0x01` for the paid extra.
+
+A later renewal only repeats the run's question while the extra stays checked for
+that run: the run was admitted with the mark, or its latest marked answer names a
+hold that routing knows to be this run's. Otherwise the renewal is asked about as a
+new charge again. That is so after an answer without a mark, after a marked one
+without a `budget_hold` (there may be no limit, or the Spending Tracker was
+silent), and when the latest answer on the pin is about another run of the same
+conversation.
 
 Compare the samples with the handlers:
 
