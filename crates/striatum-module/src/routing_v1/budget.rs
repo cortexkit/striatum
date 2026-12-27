@@ -431,25 +431,38 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     })
 }
 
-fn spending_causes(pending: bool) -> cortexkit_causes::Causes {
-    use cortexkit_causes::{Cause, Group, Started};
-    let cause = if pending {
-        Cause::new("spending_approval_pending", Group::WAIT)
-    } else {
-        Cause::new("spending_limit", Group::LIMIT)
+fn spending_causes(detail: &SpendLimitReached) -> cortexkit_causes::Causes {
+    use cortexkit_causes::{Cause, Group, Value as Fact, MAX_SAFE_INTEGER};
+    use cortexkit_role_budget::RefuseReason;
+    let cause = match &detail.limit.reason {
+        _ if detail.card_id.is_some() => Cause::new("spending_approval_pending", Group::WAIT),
+        Some(RefuseReason::TotalsUnsynced) => {
+            Cause::new("spending_totals_unavailable", Group::CONNECTION)
+        }
+        None | Some(RefuseReason::LimitReached) => {
+            let cause = Cause::new("spending_limit", Group::LIMIT);
+            // This is the period boundary, not a promise to resume. A hold
+            // might end sooner, or a replay might outlive the period.
+            let until = detail.limit.resets_at_ms;
+            if until > crate::now_ms() && until <= MAX_SAFE_INTEGER {
+                cause.with_value("until", Fact::time(until))
+            } else {
+                cause
+            }
+        }
+        Some(_) => Cause::new("spending_check_refused", Group::OTHER),
     };
-    // This check could follow an earlier send. Only the runner knows how far
-    // the whole turn got, so routing cannot promise a harmless retry.
-    cause.with_started(Started::UNKNOWN).into()
+    // The spending decision is known, not a lost reply. Only the runner can
+    // say whether the whole turn started, so leave `started` to its entry.
+    cause.into()
 }
 
 fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
     let mut refusal = Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail);
     if caller.reads_causes {
-        refusal.detail.insert(
-            "causes".into(),
-            json!(spending_causes(detail.card_id.is_some())),
-        );
+        refusal
+            .detail
+            .insert("causes".into(), json!(spending_causes(detail)));
     }
     refusal
 }
@@ -458,9 +471,9 @@ fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
 /// after reading the recorded answer, never into the persisted detail.
 pub(super) fn project_hold(answer: &mut Value, caller: &Caller) {
     if caller.reads_causes && answer["kind"] == "hold" && answer["routing_code"] == CODE {
-        if let Some(detail) = answer.get_mut("detail").and_then(Value::as_object_mut) {
-            let pending = detail.get("card_id").is_some_and(Value::is_string);
-            detail.insert("causes".into(), json!(spending_causes(pending)));
+        if let Ok(limit) = <SpendLimitReached as serde::Deserialize>::deserialize(&answer["detail"])
+        {
+            answer["detail"]["causes"] = json!(spending_causes(&limit));
         }
     }
 }
