@@ -506,7 +506,7 @@ const NOT_LISTED: &str = "credential listing unavailable";
 fn unknown_reach(
     reason: &str,
     summary: &'static str,
-    cause: Option<&cortexkit_causes::StaticCauseDefinition>,
+    cause: &cortexkit_causes::StaticCauseDefinition,
 ) -> Concern {
     // Answers in the older request format say from this listing whether the
     // Broca runner can be reached, so the note names that runner.
@@ -515,7 +515,7 @@ fn unknown_reach(
         area: Area::Logins,
         note: format!("{runner} reachability unknown: {reason}"),
         summary,
-        cause: cause.and_then(|definition| causes::local_cause(definition, [])),
+        cause: causes::local_cause(cause, []),
     }
 }
 
@@ -526,7 +526,7 @@ pub(crate) fn lost_health() -> (Health, serde_json::Value) {
     health.add(unknown_reach(
         NOT_LISTED,
         "After an internal error, AI Model Routing can't read the list of your logins, so new requests can fail; to repair this, run `ck module restart striatum`.",
-        Some(&causes::health::LOGIN_CHECK_FAILED),
+        &causes::health::LOGIN_CHECK_FAILED,
     ));
     (health, CredentialData::default().health_metrics())
 }
@@ -1925,20 +1925,29 @@ impl CredentialData {
             (
                 NOT_LISTED,
                 "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.",
-                Some(&common::LOGINS_LOADING),
+                &common::LOGINS_LOADING,
             )
         } else if !self.listing_is_fresh(now_ms) {
             (
                 "credential listing stale (over 15 minutes)",
                 "AI Model Routing has had no answer from the Credential Vault about your logins for over 15 minutes; it uses the last list for up to a day and keeps asking by itself.",
                 // This concern starts earlier than the cutoff for new work.
-                (!self.listing_serves_selection(now_ms)).then_some(&common::LOGINS_STALE),
+                if self.listing_serves_selection(now_ms) {
+                    &causes::health::LOGINS_REFRESH_DELAYED
+                } else {
+                    &common::LOGINS_STALE
+                },
             )
         } else if self.providers.is_empty() {
             (
                 "no credentials map to catalog providers",
                 "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
-                Some(&common::LOGINS_MISSING),
+                // An unreadable row might be the only usable sign-in.
+                if self.unreadable > 0 {
+                    &causes::health::LOGINS_UNREADABLE
+                } else {
+                    &common::LOGINS_MISSING
+                },
             )
         } else {
             return None;

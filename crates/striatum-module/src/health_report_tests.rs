@@ -409,6 +409,8 @@ fn health_deduplicates_before_counting_but_keeps_distinct_values() {
         .chain(std::iter::once(second.clone()));
     let causes = crate::causes::health::complete(entries.map(Some)).unwrap();
     assert_eq!(&causes[..], &[first, second]);
+    let known = Cause::new("fixture", "other");
+    assert!(crate::causes::health::complete([Some(known), None]).is_none());
 }
 
 #[tokio::test]
@@ -509,9 +511,10 @@ async fn login_health_distinguishes_unreadable_missing_and_stale_lists() {
         .as_str()
         .unwrap()
         .contains("credential listing stale (over 15 minutes)"));
-    assert!(
-        usable.get("causes").is_none(),
-        "don't hide an unmapped concern: {usable}"
+    assert_paired(
+        "health-logins-refresh-delayed",
+        &usable,
+        r#"[{"code":"settings_not_delivered","group":"connection","values":{"previous":"kept"}},{"code":"logins_refresh_delayed","group":"connection"}]"#,
     );
     publish("unusable", NOW - 24 * 60 * 60_000, false, false);
     let unusable = check().await;
@@ -521,6 +524,26 @@ async fn login_health_distinguishes_unreadable_missing_and_stale_lists() {
         "health-logins-too-old-to-use",
         &unusable,
         r#"[{"code":"settings_not_delivered","group":"connection","values":{"previous":"kept"}},{"code":"logins_stale","group":"connection"}]"#,
+    );
+}
+
+#[tokio::test]
+async fn unreadable_entries_are_not_proof_that_the_person_needs_to_sign_in() {
+    let credentials = crate::tests::mapped_broca_credentials("example");
+    credentials.lock().unwrap().apply_listing(
+        &cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "unreadable".into(),
+            undecodable_credentials: vec!["skipped-row".into()],
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+    let health = health_check(&credentials, &Default::default(), None, Vec::new()).await;
+    assert_eq!(health["status"], "degraded");
+    assert_paired(
+        "health-logins-all-unreadable",
+        &health,
+        r#"[{"code":"logins_unreadable","group":"defect"}]"#,
     );
 }
 

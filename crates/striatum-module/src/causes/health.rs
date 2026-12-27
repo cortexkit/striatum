@@ -3,10 +3,15 @@
 use cortexkit_causes::{Cause, Causes, StaticCauseDefinition as Definition, MAX_CAUSES};
 use subc_protocol::session::HEALTH_CAUSES_MAX_BYTES;
 
+pub(crate) const LOGINS_REFRESH_DELAYED: Definition = Definition::new(
+    "logins_refresh_delayed",
+    "connection",
+    "Routing can still choose models from an older list of sign-ins and keys while it waits for an update.",
+);
 pub(crate) const LOGINS_UNREADABLE: Definition = Definition::new(
     "logins_unreadable",
     "defect",
-    "Routing skipped unreadable entries and can still use the others.",
+    "Routing could not read one or more entries in the Credential Vault.",
 );
 pub(crate) const LOGIN_CHECK_FAILED: Definition = Definition::new(
     "login_check_failed",
@@ -30,6 +35,7 @@ pub(crate) const USAGE_CHECK_FAILED: Definition = Definition::new(
 );
 
 pub(super) const DEFINITIONS: &[Definition] = &[
+    LOGINS_REFRESH_DELAYED,
     LOGINS_UNREADABLE,
     LOGIN_CHECK_FAILED,
     USAGE_STALE,
