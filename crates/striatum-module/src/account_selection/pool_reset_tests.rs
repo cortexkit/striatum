@@ -504,11 +504,13 @@ fn runner_report_is_one_observation_and_provider_credit_is_a_named_window() {
     stored.retry_hint_ms = Some(M);
     let report = Report {
         account: "a",
+        credential: "oauth:anthropic:first",
         window: "seven_day",
         pool: Some(&pool),
         observed_at_ms: NOW,
         provider_reset: Some(M as u64),
         set_back: false,
+        still_exhausted: true,
     };
     for (report, date) in [
         (report, dated(2, M, "seven_day")),
@@ -522,6 +524,7 @@ fn runner_report_is_one_observation_and_provider_credit_is_a_named_window() {
         (
             Report {
                 provider_reset: Some((NOW - 1) as u64),
+                still_exhausted: false,
                 ..report
             },
             json!({"accounts":2}),
@@ -529,6 +532,7 @@ fn runner_report_is_one_observation_and_provider_credit_is_a_named_window() {
         (
             Report {
                 set_back: true,
+                still_exhausted: false,
                 ..report
             },
             Value::Null,
@@ -634,11 +638,13 @@ fn a_named_credit_origin_is_distinct_from_a_key_billing_wall() {
     );
     let report = Report {
         account: "a",
+        credential: "apikey:anthropic:metered",
         window: "credit",
         pool: None,
         observed_at_ms: NOW,
         provider_reset: Some(M as u64),
         set_back: false,
+        still_exhausted: true,
     };
     collected(
         &classes,
@@ -654,6 +660,54 @@ fn a_named_credit_origin_is_distinct_from_a_key_billing_wall() {
     collected(&classes, &params(), &[], None, None, Value::Null, |_, _| {
         true
     });
+}
+
+#[test]
+fn a_route_origin_needs_evidence_of_the_same_reported_pool() {
+    let credential = "oauth:anthropic:first";
+    let mut classes = fixture(vec![login("a", credential, "oauth")], &[], NOW);
+    let pool = PoolKey::general(GeneralWindow::SevenDay);
+    let other_pool = PoolKey {
+        name: Some("fixture-pool".into()),
+        ..pool.clone()
+    };
+    let report = Report {
+        account: "a",
+        credential,
+        window: "seven_day",
+        pool: Some(&pool),
+        observed_at_ms: NOW,
+        provider_reset: Some(M as u64),
+        set_back: false,
+        still_exhausted: true,
+    };
+    let block = origin("non_quota_route", "a", credential, false);
+    for (evidence, expected) in [
+        (
+            json!([F, NOW, "seven_day", {"used_percent":60.0,"pool":pool}]),
+            dated(1, M, "seven_day"),
+        ),
+        (
+            json!([F, NOW, "seven_day", {"used_percent":60.0,"pool":other_pool}]),
+            json!({"accounts":1}),
+        ),
+        (json!([F, NOW, "seven_day"]), json!({"accounts":1})),
+        (json!([F, NOW]), Value::Null),
+    ] {
+        classes.replace_rechecks(vec![striatum_store::FenceRecheck {
+            evidence: evidence.to_string(),
+            ..block.clone()
+        }]);
+        collected(
+            &classes,
+            &params(),
+            &[],
+            Some(report),
+            None,
+            expected,
+            |_, _| true,
+        );
+    }
 }
 
 #[test]

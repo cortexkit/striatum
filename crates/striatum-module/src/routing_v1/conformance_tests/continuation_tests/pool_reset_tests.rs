@@ -537,8 +537,8 @@ async fn bound_tier_preparation_freezes_its_snapshot() {
         let (runner, mut request) = start(&subject, Some("fast"), Some(MONDAY)).await;
         install(&subject, 2, reversed).await;
         fast_tier(&subject).await;
-        // The tier check sees no live Fast accounts. The ordinary allocator
-        // would not get far enough to load the runner's stored quota block.
+        // The tier check sees no live Fast accounts. The stored route block
+        // names no window, so shared timestamps do not tie it to the report.
         let store = subject.harness();
         store
             .store()
@@ -552,16 +552,24 @@ async fn bound_tier_preparation_freezes_its_snapshot() {
             })
             .unwrap();
         reading(2, 100.0, NOW + 60_000);
-        let original = held(&runner, &request, &weekly(1, MONDAY)).await;
+        let count_only = json!({"accounts":1});
+        let original = held(&runner, &request, &count_only).await;
         // Preparation's detail is preserved instead of the final hold's message.
         assert_eq!(original["detail"]["exclusions"], json!([]), "{original}");
+        assert_eq!(original["until_ms"], NOW + 900_000, "{original}");
+        assert_eq!(
+            original["detail"]["reset_at_ms"],
+            NOW + 900_000,
+            "{original}"
+        );
+        assert_eq!(original["detail"]["retry_after_s"], 900, "{original}");
 
         let _later = crate::InjectedClock::set(MONDAY + 1_000);
         install(&subject, 3, reversed).await;
         fast_tier(&subject).await;
         reading(1, 0.0, FRIDAY);
         reading(2, 100.0, FRIDAY);
-        assert_eq!(held(&runner, &request, &weekly(1, MONDAY)).await, original);
+        assert_eq!(held(&runner, &request, &count_only).await, original);
 
         request["selection_id"] = json!("tier-after-reset");
         let offer = result(runner.call("route.account_for", &request).await);

@@ -36,11 +36,13 @@ pub(super) struct Request<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Report<'a> {
     pub account: &'a str,
+    pub credential: &'a str,
     pub window: &'a str,
     pub pool: Option<&'a PoolKey>,
     pub observed_at_ms: i64,
     pub provider_reset: Option<u64>,
     pub set_back: bool,
+    pub still_exhausted: bool,
 }
 
 #[derive(Default)]
@@ -161,9 +163,7 @@ pub(super) fn collect(
             .indexed_origins(&provider, account, credential, model)
             .filter(|origin| classes.origin_targets(origin, &provider, account, credential, model))
             .collect();
-        if nonquota_closed(
-            classes, &provider, model, account, credential, &origins, report,
-        ) {
+        if nonquota_closed(classes, &provider, model, account, credential, &origins) {
             continue;
         }
         let (view, usage) = classes.view_with_usage(row, fact, true);
@@ -246,7 +246,7 @@ pub(super) fn collect(
         for origin in origins.iter().filter(|origin| {
             quota_route_origin(origin) && !classes.origin_due(origin, account, model)
         }) {
-            if report.is_some_and(|report| report.observed_at_ms == origin.evidence_at) {
+            if report.is_some_and(|report| report.replaces_route_origin(origin, model)) {
                 continue;
             }
             let name = limit_window::origin_window(origin);
@@ -298,7 +298,7 @@ pub(super) fn collect(
                 }
             }
         }
-        if let Some(report) = report.filter(|report| !report.set_back) {
+        if let Some(report) = report.filter(|report| report.still_exhausted) {
             let key = report
                 .pool_for_model(model)
                 .or_else(|| PoolKey::for_report(Some(report.window), None, family));
@@ -324,7 +324,6 @@ fn nonquota_closed(
     account: &str,
     credential: &str,
     origins: &[&striatum_store::FenceRecheck],
-    report: Option<Report<'_>>,
 ) -> bool {
     classes
         .pool_walls
@@ -344,9 +343,6 @@ fn nonquota_closed(
                     origin.kind.as_str(),
                     "credential" | "observation" | "transient_route" | "non_quota_route"
                 )
-                && !report.is_some_and(|report| {
-                    origin.kind == "non_quota_route" && report.observed_at_ms == origin.evidence_at
-                })
                 && !classes.origin_due(origin, account, model)
         })
 }
@@ -380,13 +376,33 @@ impl Report<'_> {
     }
 
     fn same_fence(self, fence: &Fence, stored_name: Option<&str>, model: &str) -> bool {
-        fence.observed_at_ms == self.observed_at_ms
+        // An elapsed report alone stops holding the run, but does not clear a
+        // stored block. The stored evidence still needs its own recovery check.
+        (self.still_exhausted || self.set_back)
+            && fence.observed_at_ms == self.observed_at_ms
             && fence.source == ConfirmationSource::BrocaAccountLimit
             && (self.pool_for_model(model).as_ref() == fence.pool.as_ref()
                 || (self.pool.is_none()
                     && (stored_name == Some(self.window)
                         || (stored_name.is_none()
                             && limit_window::runner_window(self.window).is_none()))))
+    }
+
+    fn replaces_route_origin(self, origin: &striatum_store::FenceRecheck, model: &str) -> bool {
+        if !self.still_exhausted
+            || origin.kind != "non_quota_route"
+            || origin.credential_id.as_deref() != Some(self.credential)
+            || origin.model.as_deref() != Some(model)
+            || origin.evidence_at != self.observed_at_ms
+            || limit_window::origin_window(origin) != Some(self.window)
+        {
+            return false;
+        }
+        // Credit blocks are credential-wide. Usage blocks without a recorded
+        // pool may be from a different limit on the same credential.
+        self.window == "credit"
+            || contradicted_limit(origin)
+                .is_some_and(|(pool, _)| Some(pool) == self.pool_for_model(model))
     }
 }
 
