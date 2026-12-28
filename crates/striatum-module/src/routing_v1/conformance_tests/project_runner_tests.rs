@@ -1,8 +1,10 @@
 use super::{install_catalog, install_panel_families, reserved, Harness};
-use crate::managed_settings::test_daemon::ID;
+use crate::managed_settings::test_daemon::{Advertise, Daemon, ID};
+use crate::preferences_changed::Wake;
 use cortexkit_role_routing_conformance::fixture;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use subc_protocol::FrameType;
 
 const MASON: &str = "prefrontal.mason";
@@ -1086,6 +1088,78 @@ async fn unknown_project_waits_for_mason_but_returns_no_layer_for_ordinary_route
     daemon.set(ID, runner_layer(MASON, json!([agent("pi")])));
     daemon.changed(ID).await;
     assert_agent(&result(caller.call("route.select", &params).await), "pi");
+}
+
+async fn project_daemon_with_wake(harness: &Harness) -> (Daemon, tokio::sync::watch::Receiver<()>) {
+    let (wake, changes) = Wake::for_test();
+    let user = harness.config.lock().unwrap().clone();
+    let (daemon, connection) = Daemon::connect_reporting(
+        crate::DEFAULT_MODULE_ID,
+        &harness.config_path_for_test(),
+        user,
+        Advertise::Hello,
+        wake,
+    )
+    .await;
+    *harness.settings_connection.lock().unwrap() = Some(connection);
+    (daemon, changes)
+}
+
+fn settings_request(consumer: &str, project: &str) -> Value {
+    let mut params = request(consumer);
+    params["settings"] = json!({"project_id":project});
+    params
+}
+
+#[tokio::test]
+async fn settings_recovery_unknown_waits_until_a_fresh_miss_confirms_absence() {
+    let harness = fixture_with_runners(&HARNESSES);
+    let (daemon, mut changes) = project_daemon_with_wake(&harness).await;
+    let project = "example-absent";
+    let caller = harness
+        .bind(reserved(fixture::CONSUMER), Some(project))
+        .await;
+    let delegated = settings_request(MASON, project);
+    let ordinary = settings_request(NONDELEGATED, project);
+    tokio::time::pause();
+
+    super::project_provider_tests::assert_waiting(&caller.call("route.select", &delegated).await);
+    let answer = result(caller.call("route.select", &ordinary).await);
+    assert_eq!(answer["runner"]["module"], "broca", "{answer}");
+    assert_eq!(answer["project_settings"], "none", "{answer}");
+    assert_eq!(daemon.gets(project), 1, "both routes read the same miss");
+    assert!(
+        !changes.has_changed().unwrap(),
+        "an unknown project still waits"
+    );
+
+    tokio::time::advance(Duration::from_secs(29)).await;
+    super::project_provider_tests::assert_waiting(&caller.call("route.select", &delegated).await);
+    assert_eq!(daemon.gets(project), 2);
+    assert!(!changes.has_changed().unwrap());
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let absent = result(caller.call("route.select", &delegated).await);
+    assert_eq!(absent["runner"]["module"], "broca", "{absent}");
+    assert_eq!(absent["project_settings"], "unresolved", "{absent}");
+    assert_eq!(daemon.gets(project), 3, "absence required a fresh reply");
+    assert!(
+        changes.has_changed().unwrap(),
+        "absence releases delegated waiters"
+    );
+    changes.borrow_and_update();
+    let answer = result(caller.call("route.select", &ordinary).await);
+    assert_eq!(answer["project_settings"], "none", "{answer}");
+
+    daemon.no_overrides(project);
+    daemon.changed(project).await;
+    let current = result(caller.call("route.select", &delegated).await);
+    assert_eq!(current["project_settings"], "none", "{current}");
+    assert_eq!(daemon.gets(project), 4);
+    assert!(
+        changes.has_changed().unwrap(),
+        "a current view is distinct from absence"
+    );
 }
 
 #[tokio::test]
