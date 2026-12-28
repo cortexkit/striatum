@@ -65,6 +65,7 @@ mod media_conformance;
 mod new_customer_tests;
 mod pinned_platform_key_tests;
 mod plans_before_keys_tests;
+mod pool_reset_kit_tests;
 mod pool_reset_samples_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
@@ -98,6 +99,8 @@ pub(super) struct Harness {
     subscription_pools: Mutex<Option<Box<dyn Send + Sync>>>,
     settings_connection: Mutex<Option<crate::managed_settings::test_daemon::Connection>>,
     kit_template: Option<Arc<cortexkit_test_support::ScratchDir>>,
+    kit_request_now_ms: Mutex<Option<u64>>,
+    kit_selection_probes: Mutex<Option<account_selection::ClassContext>>,
     // Keep the test directory until the SQLite connections above are dropped.
     _scratch: cortexkit_test_support::ScratchDir,
 }
@@ -200,6 +203,8 @@ impl Harness {
             subscription_pools: Default::default(),
             settings_connection: Default::default(),
             kit_template: None,
+            kit_request_now_ms: Default::default(),
+            kit_selection_probes: Default::default(),
             dir,
             _scratch: scratch,
         });
@@ -1387,6 +1392,13 @@ struct KitRoute {
 #[async_trait]
 impl RoutingRoute for KitRoute {
     async fn request(&self, method: &str, params: &Value) -> Result<Reply, RouteFailure> {
+        let _clock = self
+            .route
+            .harness
+            .kit_request_now_ms
+            .lock()
+            .unwrap()
+            .map(crate::InjectedClock::set);
         let profiles = self.profiles.lock().unwrap().clone();
         if method == "route.select" && !profiles.is_empty() {
             let lookup = move |_: &str, _: f64, facts: &[striatum_core::RouteId<&str>]| {
@@ -1718,6 +1730,13 @@ impl RoutingSubject for KitSubject {
                 json!({"limit":cap});
         });
         Ok(())
+    }
+
+    async fn prepare_pool_reset(
+        &self,
+        fixture: &cortexkit_role_routing_conformance::PoolResetFixture,
+    ) -> Result<Option<cortexkit_role_routing_conformance::PoolResetBaseline>, String> {
+        pool_reset_kit_tests::prepare(self, fixture).await.map(Some)
     }
 
     async fn configure_continue_credentials(
