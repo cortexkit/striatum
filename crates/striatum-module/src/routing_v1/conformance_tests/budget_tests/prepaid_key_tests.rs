@@ -421,10 +421,14 @@ async fn withheld_credit_plan_reset_does_not_end_a_standing_quota_fence() {
             after_plan_reset["detail"]["exclusions"][0]["reason"], "confirmed_fence",
             "{after_plan_reset}"
         );
-        assert_ne!(
-            display.get("resets_at_ms"),
-            Some(&json!(plan_reset)),
+        let weekly = json!({"accounts":1, "limit_window":"seven_day", "resets_at_ms":fence_reset});
+        assert_eq!(
+            display, &weekly,
             "before: {withheld}; after plan reset: {after_plan_reset}"
+        );
+        assert_eq!(
+            after_plan_reset["detail"]["pool_reset"], weekly,
+            "{after_plan_reset}"
         );
     }
 }

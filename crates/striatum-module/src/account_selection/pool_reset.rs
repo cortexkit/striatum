@@ -48,8 +48,6 @@ struct Account {
     eligible: bool,
     uncertain: bool,
     windows: Windows,
-    /// Only a plan window reopens a key kept from purchased credit.
-    regular_login: bool,
     readings: Vec<QuotaReading>,
 }
 
@@ -244,12 +242,8 @@ pub(super) fn collect(
             entry.windows.standing(None, None, None);
         }
 
-        if credit.is_some() {
-            // Only the full quota windows of the plan say when this key stops
-            // drawing on bought credit. The next spending check is not evidence.
-            continue;
-        }
-        entry.regular_login = true;
+        // A key kept from purchased credit needs headroom in its plan, but
+        // a standing provider fence can still keep the account closed.
         if let Some(reading) = view
             .quota
             .filter(|reading| !entry.readings.contains(reading))
@@ -267,7 +261,7 @@ pub(super) fn collect(
             entry.windows.standing(key, name, None);
         }
     }
-    for (&account, entry) in accounts.iter_mut().filter(|(_, entry)| entry.regular_login) {
+    for (&account, entry) in accounts.iter_mut().filter(|(_, entry)| entry.eligible) {
         let report = request
             .report
             .filter(|report| report.account == account && report.window != "signed_out");
