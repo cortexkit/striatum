@@ -189,3 +189,91 @@ async fn project_payment_parity_purchased_credit_and_unread_balances_remain_with
         assert!(budget.calls.lock().unwrap().is_empty());
     }
 }
+
+fn paid_verdicts(count: usize) -> Vec<Option<Value>> {
+    (0..count)
+        .map(|index| {
+            let mut answer = allow();
+            answer["hold_id"] = json!(format!("fixture-payment-{index}"));
+            Some(answer)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn project_payment_parity_metered_fallback_only_changes_unrestricted_admission() {
+    use cortexkit_claustrum_client::ScopedCredentialListing;
+
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = review_fixture(false);
+    let mut credentials = harness.credentials().lock().unwrap().clone();
+    let mut listing = credentials.listed_credentials().to_vec();
+    let mut fallback = listing
+        .iter()
+        .find(|row| row.id == "apikey:test")
+        .unwrap()
+        .clone();
+    fallback.id = "apikey:review-fallback".into();
+    fallback.account_id = Some("review-fallback-account".into());
+    fallback.provider_ids = vec![PLAN.into()];
+    fallback.serves = vec![PLAN.into()];
+    listing.push(fallback);
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "payment-review-with-fallback".into(),
+            credentials: listing,
+            ..Default::default()
+        },
+        classes::NOW,
+    );
+    harness.set_credentials(credentials);
+    harness.edit_config(|config| {
+        config["providers"][PLAN]["accounts"]["metered_fallback"] = json!(true);
+    });
+    let [ordinary, project] = project_routes(&harness).await;
+    let runner = harness.bind(reserved(classes::RUNNER), None).await;
+    let single = pinned(PLAN_PIN);
+    let unrestricted = choices(&ordinary, PLAN_PIN, &single).await;
+    let restricted = choices(&project, PLAN_PIN, &single).await;
+    for (choices, limited) in [(&unrestricted, false), (&restricted, true)] {
+        for (shape, answer) in choices {
+            assert_eq!(answer["route"]["provider"], PLAN, "{shape}: {answer}");
+            assert_eq!(limit_bit(&harness, answer), limited, "{shape}: {answer}");
+        }
+    }
+
+    // Let the same plan exhaust between route selection and account admission.
+    classes::oauth_reading(100.0);
+    let budget = Provider::register(&harness, running_owner(), paid_verdicts(3)).await;
+    for (shape, answer) in restricted {
+        let id = format!("restricted-{shape}");
+        let (kind, refusal) = admit(&runner, &answer, &id).await;
+        assert_eq!(kind, FrameType::Error, "{shape}: {refusal}");
+        assert_eq!(
+            refusal["code"], "account_pool_reserve_limited",
+            "{shape}: {refusal}"
+        );
+        assert!(
+            refusal["detail"]["retry_after_s"].is_number(),
+            "{shape}: {refusal}"
+        );
+        assert!(harness
+            .store()
+            .v1_admission(&format!("reserved:{}", classes::RUNNER), &id)
+            .unwrap()
+            .is_none());
+    }
+    assert!(budget.calls.lock().unwrap().is_empty());
+    for (shape, answer) in unrestricted {
+        let account = result(admit(&runner, &answer, &format!("ordinary-{shape}")).await);
+        assert_eq!(
+            account["account"]["credential_id"], "apikey:review-fallback",
+            "{shape}: {account}"
+        );
+        assert!(
+            account["budget_hold"]["hold_id"].is_string(),
+            "{shape}: {account}"
+        );
+    }
+    assert_eq!(budget.calls.lock().unwrap().len(), 3);
+}
