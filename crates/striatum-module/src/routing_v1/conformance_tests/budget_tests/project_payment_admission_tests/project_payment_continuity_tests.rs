@@ -1,5 +1,7 @@
 use super::*;
 
+mod fork_continue_tests;
+
 fn name_decision(params: &mut Value, legacy: bool, decision: Option<&str>) {
     let field = if legacy {
         params["caller"] = json!({"runner":fixture::RUNNER_ONE});
