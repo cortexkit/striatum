@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::routing_v1::budget::End;
+use cortexkit_role_routing::account_continue::BILLING_EXHAUSTED;
+use striatum_store::ObservationEvidence;
 
 pub(crate) mod model_retirement;
 
@@ -296,10 +298,13 @@ pub(super) fn record_observation(
         Some(id) => tx.admission(admission_principal, id)?,
         None => None,
     };
-    tx.insert_observation(&AccountObservationRow {
+    // Inserting the first report we recognize by run and credential, without an
+    // admission, immediately makes it count as prior evidence. Check first.
+    let refusal = refusal_evidence(tx, principal, parsed, admission.as_ref())?;
+    let row = AccountObservationRow {
         observation_id: observation_id.clone(),
-        principal: principal.to_string(),
-        runner: runner.clone(),
+        principal: principal.to_owned(),
+        runner,
         event_id: parsed.event_id.clone(),
         kind: parsed.kind.clone(),
         admission_id: parsed.admission_id.clone(),
@@ -307,7 +312,8 @@ pub(super) fn record_observation(
         observation_json: raw.to_string(),
         effects_json: "[]".into(),
         received_at: now,
-    })?;
+    };
+    tx.insert_observation((&row, refusal.unwrap_or(ObservationEvidence::None)))?;
     let mut effects: Vec<Value> = Vec::new();
     let bound;
     let mut continued_admission = None;
@@ -441,7 +447,9 @@ pub(super) fn record_observation(
     }
     let serving_admission = continued_admission.as_ref().or(admission.as_ref());
     if parsed.kind == "credential_refused" {
-        apply_credential_refused(&*tx, ctx, parsed, serving_admission, &mut effects)?;
+        if refusal.is_some() {
+            apply_credential_refused(&*tx, ctx, parsed, serving_admission, &mut effects)?;
+        }
     } else if parsed.kind == "transient_backoff" && parsed.retry_at_ms.is_some() && bound {
         let until = parsed.retry_at_ms.unwrap().min(
             (now.max(0) as u64)
@@ -539,6 +547,71 @@ fn used_end(row: &AccountAdmissionRow) -> End {
     }
 }
 
+/// `None` stores the report without repeating its billing-block effect.
+fn refusal_evidence(
+    tx: &AccountCommand<'_>,
+    principal: &str,
+    parsed: &ObserveParams,
+    original: Option<&AccountAdmissionRow>,
+) -> RouteStateResult<Option<ObservationEvidence>> {
+    let ordinary = Some(ObservationEvidence::None);
+    if parsed.kind != "credential_refused"
+        || parsed.provider_code.as_deref() != Some(BILLING_EXHAUSTED)
+    {
+        return Ok(ordinary);
+    }
+    let Some(credential) = parsed
+        .credential_id
+        .as_deref()
+        .or_else(|| original.map(|row| row.credential_id.as_str()))
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(ordinary);
+    };
+    if let Some(admission) = parsed.admission_id.as_deref() {
+        let run = match original {
+            Some(row) if row.principal == principal => row.run_id.as_deref().filter(|run| {
+                parsed
+                    .run_id
+                    .as_deref()
+                    .is_none_or(|reported| reported == *run)
+            }),
+            None => parsed.run_id.as_deref().or(tx
+                .run_evidence()?
+                .billing_marker_run(principal, admission, credential)),
+            _ => None,
+        };
+        let Some(run) = run else {
+            return Ok(ordinary);
+        };
+        let evidence = tx.run_evidence()?;
+        if evidence.billing_block_written(principal, run, Some(admission), credential)
+            || (evidence.has_billing_marker(principal, run, admission, credential)
+                && evidence.has_billing_refusal(principal, run, admission, credential))
+        {
+            return Ok(None);
+        }
+        return Ok(ordinary);
+    }
+    let Some(run) = parsed.run_id.as_deref().filter(|run| !run.is_empty()) else {
+        return Ok(ordinary);
+    };
+    let evidence = tx.run_evidence()?;
+    if !evidence.has_run_billing_marker(principal, run, credential) {
+        return Ok(ordinary);
+    }
+    if evidence.billing_block_written(principal, run, None, credential)
+        || evidence.has_run_only_billing_refusal(principal, run, credential)
+    {
+        return Ok(None);
+    }
+    Ok(if tx.run_has_started(principal, run)? {
+        Some(ObservationEvidence::RunOnlyBillingRefusal)
+    } else {
+        ordinary
+    })
+}
+
 fn apply_credential_refused(
     tx: &AccountCommand<'_>,
     ctx: &CommandContext,
@@ -574,18 +647,7 @@ pub(super) fn record_credential_refusal(
     let (Some(credential), Some(classes)) = (credential, &ctx.classes) else {
         return Ok(BTreeSet::new());
     };
-    // Resolve membership even if the vault already marked the credential
-    // invalid. Its current usability must not erase the provider's refusal.
-    let mut providers: BTreeSet<String> = classes
-        .credentials
-        .listed_credentials()
-        .iter()
-        .filter(|row| row.id == credential)
-        .flat_map(|row| crate::broca_credentials::credential_providers(row, &classes.catalog.auth))
-        .collect();
-    if let Some(row) = admission.filter(|row| row.credential_id == credential) {
-        providers.insert(row.provider.clone());
-    }
+    let providers = refusal_providers(classes, credential, admission);
     let fingerprint = match classes.credentials.refusal_fingerprint(credential) {
         crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
         _ => None,
@@ -666,6 +728,83 @@ pub(super) fn record_credential_refusal(
         }
     }
     Ok(providers)
+}
+
+fn refusal_providers(
+    classes: &ClassContext,
+    credential: &str,
+    admission: Option<&AccountAdmissionRow>,
+) -> BTreeSet<String> {
+    // A key marked invalid by the vault can still have an upstream refusal.
+    let mut providers: BTreeSet<_> = classes
+        .credentials
+        .listed_credentials()
+        .iter()
+        .filter(|row| row.id == credential)
+        .flat_map(|row| crate::broca_credentials::credential_providers(row, &classes.catalog.auth))
+        .collect();
+    if let Some(row) = admission.filter(|row| row.credential_id == credential) {
+        providers.insert(row.provider.clone());
+    }
+    providers
+}
+
+pub(super) fn has_later_billing_evidence(
+    tx: &AccountCommand<'_>,
+    ctx: &CommandContext,
+    admission: &AccountAdmissionRow,
+    observed_at: i64,
+) -> RouteStateResult<bool> {
+    use crate::broca_credentials::ListingLookup;
+
+    let Some(classes) = &ctx.classes else {
+        return Ok(false);
+    };
+    let credential = &admission.credential_id;
+    if classes.has_newer_positive_balance(
+        credential,
+        &admission.provider,
+        &admission.model,
+        observed_at,
+    ) {
+        return Ok(true);
+    }
+    let Some(blocks) = tx.working_blocks()? else {
+        return Ok(false);
+    };
+    let fingerprint = classes.credentials.refusal_fingerprint(credential);
+    let pool_fingerprint = classes.credentials.pool_billing_fingerprint(credential);
+    for provider in refusal_providers(classes, credential, Some(admission)) {
+        for kind in ["credential", "pool_billing"] {
+            let Some((evidence_at, cleared_at, recorded)) =
+                blocks.billing_refusal_evidence(kind, &provider, credential)
+            else {
+                continue;
+            };
+            if evidence_at > observed_at || cleared_at.is_some_and(|at| at > observed_at) {
+                return Ok(true);
+            }
+            // A fingerprint from a clearance that predates the reported
+            // refusal cannot establish a replacement after that refusal.
+            let replaced = cleared_at.is_none()
+                && recorded.is_some_and(|recorded| {
+                    if kind == "pool_billing" {
+                        pool_fingerprint
+                            .as_deref()
+                            .is_some_and(|current| current != recorded)
+                    } else if let ListingLookup::Listed(current) = &fingerprint {
+                        recorded != current
+                            && !crate::credential_fences::is_earlier_fingerprint(recorded, current)
+                    } else {
+                        false
+                    }
+                });
+            if replaced {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]

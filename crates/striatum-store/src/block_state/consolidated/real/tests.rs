@@ -8,6 +8,7 @@ fn synthetic_state(value: f64) -> BlockState {
         enabled: true,
         structured_routes: false,
         tables: vec![Table::default(); TABLES.len()],
+        retained_billing: Default::default(),
     };
     let mut source = StoredBlock::from_origin(ViewOrigin {
         kind: "provider".into(),

@@ -1,5 +1,152 @@
 use super::*;
 
+#[test]
+fn billing_evidence_reads_cleared_credential_and_pool_rows_after_reopen() {
+    use striatum_core::route_state_store::CredentialRefusal;
+
+    for queued in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("billing-block-evidence");
+        let descriptor = crate::dev_descriptor(
+            "billing-block-evidence",
+            scratch.path().join("state.db").to_string_lossy(),
+        );
+        let now = crate::now_ms();
+        let store = crate::SqliteRouteStateStore::open(&descriptor).unwrap();
+        let write = move |tx: &crate::AccountTx<'_>| {
+            tx.record_credential_refusal(
+                &CredentialRefusal {
+                    provider_id: "provider-a".into(),
+                    credential_id: "key-a".into(),
+                    code: "billing_exhausted".into(),
+                },
+                Some("old-key-listing"),
+                None,
+                now,
+            )?;
+            tx.pool_wall(
+                "provider-b",
+                "key-b",
+                crate::PoolWallKind::Billing,
+                now + 60_000,
+                "billing_exhausted",
+                now,
+                Some("old-pool-listing"),
+            )?;
+            tx.clear_blocks_for_login("key-a", &[], now + 1)?;
+            tx.clear_blocks_for_login("key-b", &[], now + 2)?;
+            Ok(())
+        };
+        if queued {
+            store
+                .account_command(crate::AccountCommandKind::Repair, write)
+                .unwrap();
+        } else {
+            store.account_transaction(write).unwrap();
+        }
+        drop(store);
+
+        let store = crate::SqliteRouteStateStore::open(&descriptor).unwrap();
+        let blocks = store.account_read(|tx| tx.load_block_state()).unwrap();
+        assert!(blocks
+            .clock("credential", r#"["provider-a","key-a"]"#)
+            .is_none());
+        assert!(blocks
+            .clock("pool_billing", r#"["provider-b","key-b"]"#)
+            .is_none());
+        assert_eq!(
+            blocks.billing_refusal_evidence("credential", "provider-a", "key-a"),
+            Some((now, Some(now + 1), Some("old-key-listing")))
+        );
+        assert_eq!(
+            blocks.billing_refusal_evidence("pool_billing", "provider-b", "key-b"),
+            Some((now, Some(now + 2), Some("old-pool-listing")))
+        );
+        assert_eq!(
+            blocks.billing_refusal_evidence("credential", "provider-a", "key-missing"),
+            None
+        );
+        assert_eq!(
+            blocks.billing_refusal_evidence("pool_rate", "provider-b", "key-b"),
+            None
+        );
+    }
+}
+
+#[test]
+fn billing_evidence_follows_reactivation_rollback_and_pruning() {
+    use striatum_core::route_state_store::CredentialRefusal;
+
+    const PROVIDER: &str = "provider-a";
+    const KEY: &str = "key-a";
+    let rig = native_rig("billing-evidence-publish");
+    let now = crate::now_ms();
+    let refusal = CredentialRefusal {
+        provider_id: PROVIDER.into(),
+        credential_id: KEY.into(),
+        code: "billing_exhausted".into(),
+    };
+    rig.store
+        .record_credential_entitlement_fence(&refusal, Some("old-listing"), now)
+        .unwrap();
+    rig.store.clear_blocks_for_login(KEY, &[], now + 1).unwrap();
+    assert_eq!(
+        rig.published()
+            .billing_refusal_evidence("credential", PROVIDER, KEY),
+        Some((now, Some(now + 1), Some("old-listing")))
+    );
+
+    rig.store
+        .account_command(crate::AccountCommandKind::Repair, move |tx| {
+            tx.record_credential_refusal(&refusal, Some("replacement"), None, now + 2)?;
+            assert_eq!(
+                tx.working_blocks()?
+                    .unwrap()
+                    .billing_refusal_evidence("credential", PROVIDER, KEY),
+                Some((now + 2, None, Some("replacement")))
+            );
+            tx.clear_blocks_for_login(KEY, &[], now + 3)?;
+            assert_eq!(
+                tx.working_blocks()?
+                    .unwrap()
+                    .billing_refusal_evidence("credential", PROVIDER, KEY),
+                Some((now + 2, Some(now + 3), Some("replacement")))
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rig.published(), rig.fresh());
+
+    let rolled_back: striatum_core::RouteStateResult<()> =
+        rig.store
+            .account_command(crate::AccountCommandKind::Maintenance, move |tx| {
+                assert_eq!(tx.prune_retired_fence_origins(now + 4, 16)?, 1);
+                assert!(tx
+                    .working_blocks()?
+                    .unwrap()
+                    .billing_refusal_evidence("credential", PROVIDER, KEY)
+                    .is_none());
+                Err(crate::err("test rollback after pruning"))
+            });
+    assert!(rolled_back
+        .unwrap_err()
+        .to_string()
+        .contains("test rollback after pruning"));
+    assert_eq!(
+        rig.published()
+            .billing_refusal_evidence("credential", PROVIDER, KEY),
+        Some((now + 2, Some(now + 3), Some("replacement")))
+    );
+    assert_eq!(
+        rig.store.prune_retired_fence_origins(now + 4, 16).unwrap(),
+        1
+    );
+    assert!(rig
+        .published()
+        .billing_refusal_evidence("credential", PROVIDER, KEY)
+        .is_none());
+    assert_eq!(rig.published(), rig.fresh());
+}
+
 pub(super) fn native_rig(name: &str) -> crate::block_state::tests::Rig {
     let rig = crate::block_state::tests::rig_before_block_migration(name);
     rig.store

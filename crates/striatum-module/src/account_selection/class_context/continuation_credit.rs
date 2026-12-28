@@ -33,7 +33,7 @@ impl ClassContext {
             return Balance::Missing;
         }
         let console = self.org_credit_reading(&row.id);
-        let provider_pools = self.continuation_provider_pools(row, fact, console);
+        let provider_pools = self.continuation_provider_pools(row, fact, console, None);
         let console = console.and_then(|reading| {
             crate::account_quota::console_credit::continuation_credit(reading, self.now_ms)
         });
@@ -43,18 +43,45 @@ impl ClassContext {
         if let Some((true, expiry)) = console {
             return Balance::Funded(expiry);
         }
-        if provider_pools.iter().any(|pool| {
-            pool.holds_open_purchased_credit()
-                || (pool.has_supported_funding()
-                    && pool.spendable != Some(false)
-                    && pool
-                        .remaining
-                        .as_ref()
-                        .is_some_and(|balance| !balance.is_non_positive()))
-        }) {
+        if provider_pools.iter().any(positive_pool) {
             return Balance::Funded(None);
         }
         Balance::Missing
+    }
+
+    pub(in crate::account_selection) fn has_newer_positive_balance(
+        &self,
+        credential: &str,
+        provider: &str,
+        model: &str,
+        observed_at: i64,
+    ) -> bool {
+        let console = self.org_credit_reading(credential);
+        if console.is_some_and(|reading| {
+            reading["fetchedAt"]
+                .as_str()
+                .and_then(parse_rfc3339_ms)
+                .is_some_and(|at| at > observed_at)
+                && crate::account_quota::console_credit::continuation_credit(reading, self.now_ms)
+                    .is_some_and(|(positive, _)| positive)
+        }) {
+            return true;
+        }
+        let listing = self.credentials.listing_version().map(|(view, _)| view);
+        if !listing.is_some_and(|view| self.quota.roster.as_ref().is_some_and(|r| r.view == view)) {
+            return false;
+        }
+        let row = self
+            .credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == credential);
+        let fact = self.fact_for(provider, self.catalog_spelling(provider, model));
+        row.zip(fact).is_some_and(|(row, fact)| {
+            self.continuation_provider_pools(row, fact, console, Some(observed_at))
+                .iter()
+                .any(positive_pool)
+        })
     }
 
     fn continuation_provider_pools(
@@ -62,6 +89,7 @@ impl ClassContext {
         row: &ListedCredential,
         fact: &ModelFact,
         console: Option<&Value>,
+        after: Option<i64>,
     ) -> Vec<SpendPool> {
         let capacity = fact.route_id().capacity().legacy_capacity_key();
         self.provider_readings(row, &fact.provider_id)
@@ -75,6 +103,9 @@ impl ClassContext {
                         .is_none_or(|credential| credential == row.id)
             })
             .max_by_key(|reading| reading.fetched)
+            .filter(|reading| {
+                after.is_none_or(|after| reading.fetched.is_some_and(|at| at > after))
+            })
             .and_then(|reading| reading.decoded.as_ref())
             .filter(|entry| {
                 !entry.has_error()
@@ -95,4 +126,14 @@ impl ClassContext {
             .filter_map(|pool| serde_json::from_value(pool.clone()).ok())
             .collect()
     }
+}
+
+fn positive_pool(pool: &SpendPool) -> bool {
+    pool.holds_open_purchased_credit()
+        || (pool.has_supported_funding()
+            && pool.spendable != Some(false)
+            && pool
+                .remaining
+                .as_ref()
+                .is_some_and(|balance| !balance.is_non_positive()))
 }

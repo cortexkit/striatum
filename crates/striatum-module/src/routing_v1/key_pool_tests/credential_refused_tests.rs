@@ -8,6 +8,65 @@ const PLAIN_KEY: &str = "apikey:catalog:main";
 const ONE_HOUR: i64 = 3_600_000;
 
 #[tokio::test]
+async fn billing_continuation_writes_a_pooled_wall_once_at_clamped_evidence_time() {
+    use cortexkit_role_routing::{
+        account_continue::BILLING_EXHAUSTED, capabilities::ACCOUNT_CONTINUE_BILLING,
+    };
+
+    let now = 1_800_000_000_000;
+    let _clock = crate::InjectedClock::set(now);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    let id = "pool-billing-admission";
+    let admitted = result(runner.call("route.account_for", &json!({
+        "provider":POOL, "model":POOL_MODEL_SHORT, "conversation_key":id, "admission_id":id,
+    })).await);
+    assert_eq!(admitted["account"]["credential_id"], POOL_KEY, "{admitted}");
+    observe(
+        &runner,
+        json!({"kind":"admission_started", "event_id":"pool-billing-start",
+        "admission_id":id, "run_id":id}),
+    )
+    .await;
+
+    let question = json!({"mode":"continue", "admission_id":id, "run_id":id, "conversation_key":id,
+        "previous_decision_id":admitted["reason"]["decision_id"], "selection_id":"pool-billing-hold",
+        "exhausted":{"credential_id":POOL_KEY, "account":admitted["account"]["account_id"],
+            "limit_window":BILLING_EXHAUSTED, "observed_at_ms":now+5_000}});
+    let reply = result(
+        crate::routing_v1::describe::with_candidate_capabilities(
+            &[ACCOUNT_CONTINUE_BILLING],
+            runner.call("route.account_for", &question),
+        )
+        .await,
+    );
+    assert_eq!(reply["kind"], "hold", "{reply}");
+    let wall = || {
+        let snapshot = crate::account_state::snapshot(harness.store()).unwrap();
+        assert!(snapshot.blocks.entitlement_fence(POOL, POOL_KEY).is_none());
+        let key = json!([POOL, POOL_KEY]).to_string();
+        snapshot
+            .blocks
+            .clock("pool_billing", &key)
+            .map(|(block, _)| block.clone())
+            .unwrap()
+    };
+    let first = wall();
+    assert_eq!(first.evidence_at, now as i64);
+    assert_eq!(first.next_recheck_at, now as i64 + ONE_HOUR);
+
+    let _later = crate::InjectedClock::set(now + 10_000);
+    let observed = observe(
+        &runner,
+        json!({"kind":"credential_refused", "event_id":"pool-billing-delayed",
+        "admission_id":id,"provider_code":BILLING_EXHAUSTED}),
+    )
+    .await;
+    assert_eq!(observed["observation"]["effects"], json!([]), "{observed}");
+    assert_eq!(wall(), first);
+}
+
+#[tokio::test]
 async fn llm_run_finished_does_not_lift_a_successful_probe_fence() {
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
     let harness = harness_with_routed_accounts(Some(&["apikey"]));

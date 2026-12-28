@@ -118,14 +118,16 @@ fn billing_evidence(
         &request.admission_id,
         credential,
     );
+    let observed_at = i64::try_from(request.exhausted.observed_at_ms).unwrap_or(i64::MAX);
     let block_written = !already_recorded
+        && !observations::has_later_billing_evidence(tx, ctx, current, observed_at)?
         && !observations::record_credential_refusal(
             tx,
             ctx,
             Some(credential),
             Some(current),
             BILLING_EXHAUSTED,
-            (request.exhausted.observed_at_ms as i64).min(ctx.now_ms),
+            observed_at.min(ctx.now_ms),
         )?
         .is_empty();
     Ok(BillingContinuationMarker {
