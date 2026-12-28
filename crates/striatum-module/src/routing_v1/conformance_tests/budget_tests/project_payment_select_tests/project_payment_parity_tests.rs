@@ -275,6 +275,46 @@ async fn project_payment_parity_purchased_credit_and_unread_balances_remain_with
     }
 }
 
+#[tokio::test]
+async fn project_payment_parity_listed_task_can_spend_bought_credit_with_an_explicit_pin() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = review_fixture(false);
+    harness.edit_config(|config| config["purchased_credit_for"][KEY] = json!([CONSUMER]));
+    credit_reading(&harness, 0, Some(1300));
+    let [ordinary, project] = project_routes(&harness).await;
+    let runner = harness.bind(reserved(classes::RUNNER), None).await;
+    let budget = Provider::register(&harness, running_owner(), paid_verdicts(2)).await;
+    for (scope, caller) in [(OMITTED, &ordinary), (ALL, &project)] {
+        let selected = result(caller.call(SELECT, &pinned(KEY_PIN)).await);
+        assert_eq!(selected["route"]["provider"], KEY, "{scope}: {selected}");
+        assert!(!limit_bit(&harness, &selected), "{scope}: {selected}");
+        let admitted = result(admit(&runner, &selected, &format!("{scope}-bought")).await);
+        assert_eq!(
+            admitted["account"]["credential_id"], "apikey:test",
+            "{scope}: {admitted}"
+        );
+        assert!(
+            admitted["budget_hold"]["hold_id"].is_string(),
+            "{scope}: {admitted}"
+        );
+        let panel = result(caller.call(PANEL, &panel_request(&[KEY_PIN])).await);
+        assert_eq!(panel["seats"], json!([]), "{scope}: {panel}");
+        let replacement = replace_with(caller, KEY_PIN).await;
+        assert_eq!(
+            replacement["cause"], "no_candidate",
+            "{scope}: {replacement}"
+        );
+    }
+    let calls = budget.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["method"] == "budget.verdict" && call["params"]["card"] == "never"),
+        "{calls:?}"
+    );
+}
+
 fn paid_verdicts(count: usize) -> Vec<Option<Value>> {
     (0..count)
         .map(|index| {
