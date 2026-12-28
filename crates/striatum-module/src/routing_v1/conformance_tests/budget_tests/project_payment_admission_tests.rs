@@ -743,6 +743,133 @@ async fn project_payment_continuation_copies_the_bound_limit_without_its_ledger_
 }
 
 #[tokio::test]
+async fn project_review_retention_keeps_running_continuation_decisions() {
+    use crate::retention::{run_retention_pass, PassBudget, RetentionWindows};
+
+    for (legacy, restricted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let _clock = crate::InjectedClock::set(classes::NOW);
+        let (subject, runner) = setup(false, true).await;
+        let harness = subject.harness();
+        let store = harness.store();
+        for id in ["fixture-predecessor", "fixture-unused"] {
+            bind(
+                &harness,
+                id,
+                fixture::SUBSCRIPTION_PROVIDER,
+                "model-c",
+                fixture::RUNNER_ONE,
+                restricted,
+            );
+        }
+        let mut admit = kit_admission("original", false);
+        if legacy {
+            admit["caller"] = json!({"runner":fixture::RUNNER_ONE});
+            admit["model_decision_id"] = json!("fixture-predecessor");
+        } else {
+            admit["decision_id"] = json!("fixture-predecessor");
+        }
+        let first = start_kit_run(&runner, &admit).await;
+        assert_eq!(first["account"]["account_id"], "account-1", "{first}");
+        let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+        let started: (String, String) = store
+            .with_writer_for_test(|conn| {
+                conn.query_row(
+                    "SELECT state, model_decision_id FROM account_admission
+                     WHERE principal = ?1 AND admission_id = 'original'",
+                    [&principal],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(started.0, "started");
+        assert_eq!(started.1, "fixture-predecessor");
+        assert_eq!(
+            store
+                .v1_admission(&principal, "original")
+                .unwrap()
+                .is_none(),
+            legacy
+        );
+
+        let previous = store
+            .bound_decision("fixture-predecessor")
+            .unwrap()
+            .unwrap();
+        let past_cutoff = previous.binding.expires_at_ms + 7 * 24 * 60 * 60_000 + 1;
+        let pass = run_retention_pass(
+            store,
+            &RetentionWindows::default(),
+            past_cutoff,
+            &PassBudget {
+                pause: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pass.v1_decisions, 1, "{pass:?}");
+        assert!(store.bound_decision("fixture-unused").unwrap().is_none());
+        assert!(store
+            .get_decision_by_id("fixture-unused")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store.bound_decision("fixture-predecessor").unwrap(),
+            Some(previous.clone())
+        );
+
+        subject
+            .configure_continue_credentials(&fixture::continue_credentials())
+            .await
+            .unwrap();
+        let owner = Provider::register(&harness, running_owner(), vec![]).await;
+        let now = crate::now_ms();
+        let request = json!({"mode":"continue", "run_id":"fixture-run", "admission_id":"original",
+            "conversation_key":"fixture-run", "previous_decision_id":"fixture-predecessor", "selection_id":"fixture-move",
+            "exhausted":{"credential_id":first["account"]["credential_id"], "account":first["account"]["account_id"],
+                "limit_window":"five_hour", "observed_at_ms":now, "resets_at_ms":now+300_000}});
+        let mut unsupported = request.clone();
+        unsupported["caller"] = json!({"runner":fixture::RUNNER_ONE});
+        let (frame, refusal) = runner.call("route.account_for", &unsupported).await;
+        assert_eq!(frame, FrameType::Error, "{refusal}");
+        assert_eq!(refusal["code"], "invalid_request", "{refusal}");
+        assert_eq!(refusal["detail"]["field"], "caller", "{refusal}");
+
+        let mut pruned = request.clone();
+        pruned["previous_decision_id"] = json!("fixture-unused");
+        pruned["selection_id"] = json!("fixture-wrong-predecessor");
+        let (frame, refusal) = runner.call("route.account_for", &pruned).await;
+        assert_eq!(frame, FrameType::Response, "{refusal}");
+        assert_eq!(refusal["result"]["kind"], "refuse", "{refusal}");
+        assert_eq!(
+            refusal["result"]["routing_code"], "unknown_decision",
+            "{refusal}"
+        );
+        assert_eq!(
+            refusal["result"]["detail"], "previous decision is unknown",
+            "{refusal}"
+        );
+
+        let (frame, answer) = runner.call("route.account_for", &request).await;
+        assert_eq!(frame, FrameType::Response, "{answer}");
+        let offer = &answer["result"];
+        assert_eq!(offer["kind"], "offer", "{offer}");
+        assert_eq!(offer["account"], "account-2", "{offer}");
+        let next = store
+            .bound_decision(offer["decision_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.facts, previous.facts);
+        assert_eq!(next.facts.project_nonpayable, restricted);
+        assert_eq!(next.binding.project_id, previous.binding.project_id);
+        assert_eq!(
+            runner.call("route.account_for", &request).await,
+            (frame, answer)
+        );
+        assert!(owner.calls.lock().unwrap().is_empty());
+        eprintln!("running (legacy admit={legacy}, restricted={restricted}): pruned id refused unknown_decision; retained id offered account-2 and replayed; caller in continue is unsupported");
+    }
+}
+
+#[tokio::test]
 async fn project_payment_never_treats_unreadable_facts_as_permission() {
     let _clock = crate::InjectedClock::set(classes::NOW);
     let (harness, credentials) = classes::setup("synthetic", false);
