@@ -2,6 +2,7 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
+use cortexkit_role_routing::service_tier::ServiceTier;
 use striatum_core::make_capacity_key;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
@@ -1060,6 +1061,7 @@ pub(crate) fn account_for_parsed(
         Err(error) => return store_error(error),
     }
     let mut finish = finish;
+    let mut prepared_reset = None;
     match prepare_and_admit(
         parsed,
         principal,
@@ -1068,6 +1070,7 @@ pub(crate) fn account_for_parsed(
         request_fingerprint.clone(),
         &mut finish,
         limits,
+        &mut prepared_reset,
     ) {
         Ok(reply) => reply,
         Err(refusal) => {
@@ -1081,7 +1084,19 @@ pub(crate) fn account_for_parsed(
                     finish,
                     decision_id,
                 ),
-                Ok(None) => refusal,
+                Ok(None) => match prepared_reset {
+                    Some(prepared) => prepared.reset.attach(
+                        refusal,
+                        &prepared.params,
+                        ctx.classes.as_ref(),
+                        &ctx.provider_policy(&normalize(&prepared.params.provider)),
+                        None,
+                        None,
+                        None,
+                        |_, _| true,
+                    ),
+                    None => refusal,
+                },
                 Err(error) => store_error(error),
             }
         }
@@ -1200,7 +1215,7 @@ pub(super) fn refuse_unread_tier_inputs(
 /// Prepare the roster and run the admission command. `Err` is a refusal made
 /// before the writer, which the caller must check against a closed admission
 /// of the same id before answering.
-pub(super) fn prepare_and_admit(
+fn prepare_and_admit(
     mut parsed: AccountForParams,
     principal: &str,
     ctx: &Ctx<'_>,
@@ -1208,6 +1223,7 @@ pub(super) fn prepare_and_admit(
     request_fingerprint: String,
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    prepared_reset: &mut Option<PreparationReset>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
     if parsed.mode == RequestMode::Renew {
@@ -1245,6 +1261,7 @@ pub(super) fn prepare_and_admit(
             request_fingerprint,
             finish,
             limits,
+            prepared_reset,
         );
     }
     checking("roster_prepare");
@@ -1255,11 +1272,11 @@ pub(super) fn prepare_and_admit(
         .or_else(|| parsed.service_tier.map(|tier| tier.as_str()));
     refuse_unread_tier_inputs(&parsed, ctx, tier)?;
     let keep_route_fenced = parsed.fork_of.is_none();
-    let (mut roster, mut route_fenced, class, bound_tier) =
-        match prepare_roster(&parsed, ctx, keep_route_fenced) {
-            Ok(prepared) => prepared,
-            Err(reply) => return Err(reply),
-        };
+    let (prepared, original) = prepare_roster_with_class(&parsed, ctx, keep_route_fenced);
+    let (mut roster, mut route_fenced, class, bound_tier) = match prepared {
+        Ok(prepared) => prepared,
+        Err(reply) => return Err(reply),
+    };
     let check_held_test = |params: &AccountForParams, reply| match &ctx.classes {
         Some(classes) => classes.account_test_check_refusal(
             params,
@@ -1270,6 +1287,26 @@ pub(super) fn prepare_and_admit(
         ),
         None => reply,
     };
+    let reset_bound = bound_tier
+        .as_ref()
+        .filter(|bound| bound.tier.is_standard())
+        .cloned();
+    let mut finish_preparation_refusal =
+        |params: AccountForParams, reply, original, bound, tier| {
+            let reply = check_held_test(&params, reply);
+            if pool_refusal(&reply) {
+                // A saved reply for a closed admission can replace this refusal.
+                *prepared_reset = Some(PreparationReset {
+                    params,
+                    reset: AdmissionReset {
+                        original,
+                        bound,
+                        tier,
+                    },
+                });
+            }
+            Err(reply)
+        };
     checking("service_tier");
     parsed.bound_tier = bound_tier
         .filter(|bound| !bound.tier.is_standard())
@@ -1293,7 +1330,14 @@ pub(super) fn prepare_and_admit(
             let refusal =
                 bound_tier_empty_refusal(&parsed, ctx, principal, &provider, class, &roster);
             if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
-                return Err(check_held_test(&parsed, refusal));
+                let tier = bound.tier;
+                return finish_preparation_refusal(
+                    parsed,
+                    refusal,
+                    original,
+                    reset_bound,
+                    Some(tier),
+                );
             }
             route_refusal = Some(refusal);
         }
@@ -1319,9 +1363,27 @@ pub(super) fn prepare_and_admit(
             },
         ) {
             Ok(tier) => tier,
-            Err(reply) => return Err(reply),
+            Err(reply) => {
+                let tier = reset_bound
+                    .as_ref()
+                    .map(|bound| bound.tier)
+                    .or(parsed.service_tier);
+                // This helper already chose the refusal and its retry fields.
+                if pool_refusal(&reply) {
+                    *prepared_reset = Some(PreparationReset {
+                        params: parsed,
+                        reset: AdmissionReset {
+                            original,
+                            bound: reset_bound,
+                            tier,
+                        },
+                    });
+                }
+                return Err(reply);
+            }
         }
     };
+    let tier = parsed.service_tier_chosen;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,
         principal,
@@ -1337,7 +1399,7 @@ pub(super) fn prepare_and_admit(
     ) {
         let reply = because("route_fence", reply);
         if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
-            return Err(check_held_test(&parsed, reply));
+            return finish_preparation_refusal(parsed, reply, original, reset_bound, tier);
         }
         route_refusal.get_or_insert(reply);
     }
@@ -1384,7 +1446,7 @@ pub(super) fn prepare_and_admit(
                 ctx.now_ms,
                 Some(&parsed),
             ) {
-                return Err(check_held_test(&parsed, reply));
+                return finish_preparation_refusal(parsed, reply, original, reset_bound, tier);
             }
             if let Some(reply) = disjoint_candidates_refusal(&parsed, ctx, &roster, class) {
                 return Err(reply);
@@ -1441,6 +1503,11 @@ pub(super) fn prepare_and_admit(
     let parsed = std::sync::Arc::new(parsed);
     let writer_params = parsed.clone();
     let writer_provider = provider.clone();
+    let reset = AdmissionReset {
+        original,
+        bound: reset_bound,
+        tier,
+    };
     let reply = crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
@@ -1449,7 +1516,10 @@ pub(super) fn prepare_and_admit(
             // released before the admission decides.
             tx.release_expired(command_ctx.now_ms)?;
             tx.release_expired_continuations(command_ctx.now_ms)?;
-            let mut details = ServeDetails::default();
+            let mut details = ServeDetails {
+                reset: Some(&reset),
+                ..ServeDetails::default()
+            };
             let reply = serve_with_details(
                 tx,
                 &command_ctx,
@@ -2116,9 +2186,130 @@ pub(super) fn serve(
 }
 
 #[derive(Default)]
-pub(super) struct ServeDetails {
+pub(super) struct ServeDetails<'a> {
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
+    // Continuation serves an inner admission but builds its own snapshot.
+    reset: Option<&'a AdmissionReset>,
+}
+
+struct PreparationReset {
+    params: AccountForParams,
+    reset: AdmissionReset,
+}
+
+struct AdmissionReset {
+    original: Option<PreparedRouteClass>,
+    bound: Option<BoundTier>,
+    tier: Option<ServiceTier>,
+}
+
+fn pool_refusal(reply: &OpReply) -> bool {
+    matches!(
+        reply.code(),
+        Some("account_pool_exhausted" | "account_pool_reserve_limited")
+    )
+}
+
+impl AdmissionReset {
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &self,
+        mut reply: OpReply,
+        params: &AccountForParams,
+        classes: Option<&ClassContext>,
+        policy: &AllocatorPolicy,
+        fences: Option<&[Fence]>,
+        pin: Option<&AccountAffinityRow>,
+        running_account: Option<&str>,
+        allows_credential: impl Fn(&str, &str) -> bool,
+    ) -> OpReply {
+        if !pool_refusal(&reply) {
+            return reply;
+        }
+        let Some((classes, class)) = classes.zip(self.original.as_ref()) else {
+            return reply;
+        };
+        let class = class.reborrow(classes);
+        let renew = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
+        let bound = params.bound_tier.as_ref().or(self.bound.as_ref());
+        let tier = bound.map(|bound| bound.tier).or(self.tier);
+        // A selected but unbound level can also have logins excluded by quota. Its
+        // admission roster keeps only currently usable logins at that tier.
+        let tier_support = tier
+            .filter(|tier| !tier.is_standard() && bound.is_none())
+            .map(|tier| {
+                let registry = classes.runner_registry();
+                let fact = classes.fact_for(&normalize(&params.provider), &params.model);
+                let mut supported = BTreeSet::new();
+                if let Some((runner, fact)) = registry.get(&params.caller.runner).zip(fact) {
+                    if registry.runs(&runner.policy, fact.route_id()) {
+                        for row in &class.rows {
+                            if crate::service_tiers::level_charge(
+                                &classes.credentials,
+                                fact,
+                                row,
+                                class.subscription,
+                                tier.as_str(),
+                                false,
+                                classes.now_ms.max(0) as u64,
+                            )
+                            .is_ok()
+                                && crate::service_tiers::runner_supports(
+                                    &classes.credentials,
+                                    runner,
+                                    fact,
+                                    row,
+                                    tier.as_str(),
+                                )
+                            {
+                                supported.insert(row.id.as_str());
+                            }
+                        }
+                    }
+                }
+                supported
+            });
+        let reset = pool_reset::collect(
+            classes,
+            pool_reset::Request {
+                params,
+                class: Some(&class),
+                policy,
+                tier,
+                fences,
+                report: None,
+                keep_free_percent: params.keep_free_percent(Some(classes)),
+                running_account,
+                at_limit: Some(&params.opened.at_limit),
+                last_percent: Some(&params.opened.last_percent),
+                apply_size: !params.keeps_login(),
+            },
+            |account, credential| {
+                (!renew
+                    || pin.map_or_else(
+                        || params.renewed_run.own_login() == Some(credential),
+                        |pin| pin.account_id == account && pin.credential_id == credential,
+                    ))
+                    && bound.is_none_or(|bound| bound.supports(credential))
+                    && tier_support
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(credential))
+                    && allows_credential(account, credential)
+            },
+        );
+        if let (
+            Some(reset),
+            OpReply::Error {
+                detail: Some(Value::Object(detail)),
+                ..
+            },
+        ) = (reset, &mut reply)
+        {
+            detail.insert("pool_reset".into(), json!(reset));
+        }
+        reply
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2133,7 +2324,7 @@ pub(super) fn serve_with_details(
     route_refusal: Option<&OpReply>,
     continuation_pin_view: Option<std::sync::Arc<AccountView>>,
     request_fingerprint: &str,
-    details: &mut ServeDetails,
+    details: &mut ServeDetails<'_>,
 ) -> RouteStateResult<OpReply> {
     if let Some(call) = &params.call {
         call.reset();
@@ -2181,7 +2372,19 @@ pub(super) fn serve_with_details(
         None => false,
     };
     if let Some(reply) = route_refusal.filter(|_| !established) {
-        return Ok(reply.clone());
+        return Ok(match &details.reset {
+            Some(reset) => reset.attach(
+                reply.clone(),
+                params,
+                ctx.classes.as_ref(),
+                &policy,
+                None,
+                affinity_row.as_ref(),
+                None,
+                |_, _| true,
+            ),
+            None => reply.clone(),
+        });
     }
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
@@ -2790,10 +2993,42 @@ pub(super) fn serve_with_details(
             }
         }
     };
+    let final_refusal = |reply| match &details.reset {
+        Some(reset) => reset.attach(
+            reply,
+            params,
+            ctx.classes.as_ref(),
+            &policy,
+            Some(&block_fences),
+            affinity_row.as_ref(),
+            affinity_row
+                .as_ref()
+                .filter(|_| inputs.mid_run)
+                .map(|pin| pin.account_id.as_str()),
+            |_, credential| {
+                !state.principal_exclusions.iter().any(|exclusion| {
+                    exclusion.principal == principal
+                        && exclusion.credential_id == credential
+                        && now - exclusion.recorded_at_ms
+                            < policy
+                                .principal_exclusion_max_ms
+                                .min(striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS)
+                        && state
+                            .roster
+                            .as_ref()
+                            .is_none_or(|roster| roster.view_digest == exclusion.roster_view_digest)
+                        && request.candidates.as_ref().is_none_or(|candidates| {
+                            candidates.view_digest == exclusion.runner_view_digest
+                        })
+                })
+            },
+        ),
+        None => reply,
+    };
     if let Some(reply) = route_refusal {
         if !matches!(&decision.outcome, Outcome::Hold(hold) if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff)
         {
-            return Ok(reply.clone());
+            return Ok(final_refusal(reply.clone()));
         }
     }
     let prepared_refusal = if !matches!(decision.outcome, Outcome::Admit(_))
@@ -2883,10 +3118,10 @@ pub(super) fn serve_with_details(
                 ),
                 _ => None,
             };
-            return Ok(because(
+            return Ok(final_refusal(because(
                 "route_fence",
                 limit_window::pool_reply(reply, window, provider, now),
-            ));
+            )));
         }
     }
     if reserved_probe && !matches!(decision.outcome, Outcome::Admit(_)) {
@@ -2904,33 +3139,35 @@ pub(super) fn serve_with_details(
             ) {
                 // A reserved probe is a lost race too: the timed rule below
                 // applies, whatever the emptied roster's own code says.
-                return Ok(match lost_probe_fences.values().copied().min() {
-                    Some(lost) => {
-                        let (decision_id, exclusions, reset) = match &reply {
-                            OpReply::Error {
-                                detail: Some(detail),
-                                ..
-                            } => (
-                                detail["decision_id"].clone(),
-                                detail["exclusions"].clone(),
-                                detail["reset_at_ms"].as_i64(),
-                            ),
-                            _ => (Value::Null, json!([]), None),
-                        };
-                        let exclusions = if exclusions.is_null() {
-                            json!([])
-                        } else {
-                            exclusions
-                        };
-                        lost_probe_refusal(
-                            reset.map_or(lost, |reset| reset.min(lost)),
-                            now,
-                            decision_id,
-                            exclusions,
-                        )
-                    }
-                    None => reply,
-                });
+                return Ok(final_refusal(
+                    match lost_probe_fences.values().copied().min() {
+                        Some(lost) => {
+                            let (decision_id, exclusions, reset) = match &reply {
+                                OpReply::Error {
+                                    detail: Some(detail),
+                                    ..
+                                } => (
+                                    detail["decision_id"].clone(),
+                                    detail["exclusions"].clone(),
+                                    detail["reset_at_ms"].as_i64(),
+                                ),
+                                _ => (Value::Null, json!([]), None),
+                            };
+                            let exclusions = if exclusions.is_null() {
+                                json!([])
+                            } else {
+                                exclusions
+                            };
+                            lost_probe_refusal(
+                                reset.map_or(lost, |reset| reset.min(lost)),
+                                now,
+                                decision_id,
+                                exclusions,
+                            )
+                        }
+                        None => reply,
+                    },
+                ));
             }
         }
     }
@@ -3100,12 +3337,12 @@ pub(super) fn serve_with_details(
             if let Some(until) =
                 prepared_until.filter(|until| hold.pin_id.is_empty() && *until < hold.reset_at_ms)
             {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
             tx.insert_hold(&AccountHoldRow {
                 decision_id: decision_id.clone(),
@@ -3210,24 +3447,24 @@ pub(super) fn serve_with_details(
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
             // such as `auth_required` would make the runner stop for a login.
             if let Some(lost) = lost_probe_fences.values().copied().min() {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     reset.map_or(lost, |reset| reset.min(lost)),
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
             let mut detail = json!({
                 "code": code,
@@ -3271,11 +3508,11 @@ pub(super) fn serve_with_details(
                     detail = accounts::detail(detail, entries);
                 }
             }
-            Ok(OpReply::typed(
+            Ok(final_refusal(OpReply::typed(
                 code,
                 format!("no account admitted: {code}"),
                 detail,
-            ))
+            )))
         }
     }
 }

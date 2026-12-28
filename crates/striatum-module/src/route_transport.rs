@@ -708,9 +708,10 @@ pub(super) async fn send_account_reply(
             message,
             mut detail,
         } => {
-            // The allocator's limit name is for the routing/v1 refusal adapter.
+            // These display fields belong to the routing/v1 refusal adapter.
             if let Some(detail) = detail.as_mut().and_then(serde_json::Value::as_object_mut) {
                 detail.remove("limit_window");
+                detail.remove("pool_reset");
             }
             (
                 FrameType::Error,
