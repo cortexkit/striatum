@@ -121,18 +121,14 @@ fn billing_preparation_answer(answer: ContinueAnswer) -> ContinueAnswer {
 fn billing_allocation_hold(
     mut code: String,
     detail: Option<Value>,
-    allocator_at: Option<i64>,
-    quota_at: Option<i64>,
+    other_at: Option<i64>,
     now: i64,
 ) -> ContinueAnswer {
-    let allocator_at = allocator_at.or_else(|| {
-        detail
-            .as_ref()?
-            .get("transient_retry_at_ms")?
-            .as_i64()
-            .filter(|at| *at > now)
-    });
-    let until = match (allocator_at, quota_at) {
+    let allocator_at = detail
+        .as_ref()
+        .and_then(|detail| detail["reset_at_ms"].as_i64())
+        .filter(|at| *at > now);
+    let until = match (allocator_at, other_at) {
         (Some(at), quota) if quota.is_none_or(|quota| at <= quota) => Some(at),
         (_, quota) => {
             code = "account_pool_exhausted".into();
@@ -619,7 +615,11 @@ pub(crate) fn continue_account_with_call(
                 return Err(bound_service_tier_refusal(&params));
             }
         }
-        if route_fence_refusal(&roster, &fenced, params, ctx.now_ms, None).is_none()
+        // Billing only uses preparation to recognize permanent disjointness.
+        // These diagnostics aggregate clocks before payment and run exclusions
+        // are known, so a timed diagnostic cannot override that result.
+        if (billing && !inputs_pending) || (!billing
+            && route_fence_refusal(&roster, &fenced, params, ctx.now_ms, None).is_none()
             && ctx.classes.as_ref().is_some_and(|classes| {
                 empty_roster_refusal(
                     classes,
@@ -631,7 +631,7 @@ pub(crate) fn continue_account_with_call(
                     Some(params),
                 )
                 .is_none()
-            })
+            }))
         {
             if let Some(reply) = disjoint_candidates_refusal(params, ctx, &roster, class) {
                 return Err(reply);
@@ -950,6 +950,12 @@ pub(crate) fn continue_account_with_call(
                 excluded.insert(current.credential_id.clone());
                 let candidates = PaidCandidates::for_command(tx, input.as_ref().unwrap(), classes, &roster, excluded)?;
                 candidates.retain(&mut roster);
+                if let Some(roster) = &mut roster.roster {
+                    for account in &mut roster.accounts {
+                        account.credentials.retain(|credential| params.offers_pair(&account.account_id, &credential.credential_id));
+                    }
+                    roster.accounts.retain(|account| !account.credentials.is_empty());
+                }
                 Some(candidates)
             } else {
                 None
@@ -1054,7 +1060,8 @@ pub(crate) fn continue_account_with_call(
             // Class/service-tier restrictions were prepared using the previous decision.
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
-            let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
+            let mut other_paid_wake = None;
+            let mut serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
                 let mut details = ServeDetails::default();
@@ -1064,6 +1071,7 @@ pub(crate) fn continue_account_with_call(
                     tx, &scoped, principal, params, provider, &roster, None, None,
                     continuation_pin_view.clone(), &fingerprint(params), &mut details,
                 )?;
+                other_paid_wake = details.other_paid_wake;
                 params.model_decision_id = select_id;
                 admission::budget_checked(result, params, &scoped, &fingerprint(params))
             };
@@ -1128,7 +1136,7 @@ pub(crate) fn continue_account_with_call(
                     Ok(ContinueAnswer::Offer(offer))
                 }
                 OpReply::Error {code,detail,..} => {
-                    if code == "account_unservable" || code == "no_eligible_account" {
+                    if code == "account_unservable" || (!billing && code == "no_eligible_account") {
                         let (code, detail) = if code == "no_eligible_account" {
                             let refusal = Refusal::account_unservable(
                                 cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount,
@@ -1140,10 +1148,18 @@ pub(crate) fn continue_account_with_call(
                         };
                         return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(code, detail)));
                     }
-                    let refusal_reset = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms);
                     if billing {
-                        return Ok(billing_allocation_hold(code, detail, refusal_reset, until, ctx.now_ms));
+                        let other_at = until.into_iter().chain(other_paid_wake).min();
+                        let queued = code == "concurrency_full";
+                        let answer = billing_allocation_hold(code, detail, other_at, ctx.now_ms);
+                        if let (true, ContinueAnswer::Hold(hold)) = (queued, &answer) {
+                            if let Some(at) = hold.until_ms {
+                                tx.retime_waiter(&(principal.to_owned(), admitted.conversation_hash.clone()), at as i64, ctx.now_ms);
+                            }
+                        }
+                        return Ok(answer);
                     }
+                    let refusal_reset = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms);
                     if let Some(at) = refusal_reset {
                         until=Some(until.map_or(at,|old|old.min(at)));
                     }

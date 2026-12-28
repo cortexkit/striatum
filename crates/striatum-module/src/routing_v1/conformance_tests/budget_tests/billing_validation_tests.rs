@@ -6,6 +6,7 @@ use cortexkit_role_routing::{
 use striatum_core::route_state_store::CredentialEntitlementFence;
 
 mod billing_refusal_tests;
+mod no_offer_tests;
 mod replacement_tests;
 mod run_continuity_tests;
 
@@ -442,10 +443,16 @@ async fn billing_refusal_records_evidence_for_a_pin_but_not_unreadable_state() {
         ),
     );
     let unreadable = answer(ask(&runner, &question).await);
+    assert_eq!(unreadable["kind"], "refuse", "{unreadable}");
+    assert_eq!(
+        unreadable["routing_code"], "account_unservable",
+        "{unreadable}"
+    );
     assert_eq!(
         unreadable["detail"]["reason"], "stored_state_invalid",
         "{unreadable}"
     );
+    assert!(unreadable.get("until_ms").is_none(), "{unreadable}");
     assert_no_evidence(&harness, &question);
 
     question["selection_id"] = json!("fixture-pinned-billing");
@@ -453,6 +460,7 @@ async fn billing_refusal_records_evidence_for_a_pin_but_not_unreadable_state() {
     assert_eq!(pinned["kind"], "refuse", "{pinned}");
     assert_eq!(pinned["routing_code"], "pin_unavailable", "{pinned}");
     assert_eq!(pinned["detail"]["reason"], "caller_pinned", "{pinned}");
+    assert!(pinned.get("until_ms").is_none(), "{pinned}");
     marker(&harness, &question, true);
 }
 

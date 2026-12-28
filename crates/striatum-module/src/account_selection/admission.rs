@@ -2027,13 +2027,20 @@ pub(crate) fn lost_probe_retry_at(
     owner: Option<&str>,
     now: i64,
 ) -> i64 {
+    future_probe_retry_at(origins, owner, now).unwrap_or(now.saturating_add(LOST_PROBE_RETRY_MS))
+}
+
+fn future_probe_retry_at(
+    origins: &[striatum_store::FenceRecheck],
+    owner: Option<&str>,
+    now: i64,
+) -> Option<i64> {
     let quota_until = striatum_store::FenceRecheck::quota_group_at(origins, owner);
     origins
         .iter()
         .map(|origin| probe_origin_retry(origin, owner, quota_until))
         .filter(|until| *until > now)
         .max()
-        .unwrap_or(now.saturating_add(LOST_PROBE_RETRY_MS))
 }
 
 fn probe_origin_retry(
@@ -2082,6 +2089,7 @@ pub(super) struct ServeDetails<'a> {
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
     pub(super) continuation_exclusions: Option<&'a dyn Fn(&str) -> bool>,
+    pub(super) other_paid_wake: Option<i64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2158,7 +2166,14 @@ pub(super) fn serve_with_details(
     let transient_pauses = ctx
         .classes
         .as_ref()
-        .filter(|_| !established && params.offered().is_none() && !params.keeps_login())
+        .filter(|_| {
+            // Billing needs the wait for each eligible key. The account-wide
+            // pause can combine clocks belonging to other keys on the account.
+            details.paid_candidates.is_none()
+                && !established
+                && params.offered().is_none()
+                && !params.keeps_login()
+        })
         .map(|classes| classes.transient_pauses(roster, provider, &params.model))
         .unwrap_or_default();
     if let Some(expected) = &params.expected_pin {
@@ -2225,6 +2240,9 @@ pub(super) fn serve_with_details(
     let blocks = load_blocks(tx, provider)?;
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
+    if details.paid_candidates.is_some() {
+        origins.retain(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"));
+    }
     let owns_route_probe = |origin: &striatum_store::FenceRecheck| {
         params
             .model_decision_id
@@ -2776,26 +2794,36 @@ pub(super) fn serve_with_details(
                 // (see `lost_probe_retry_at`); removing only the credential
                 // misreports missing candidates.
                 let owner = params.model_decision_id.as_deref();
-                let until = lost_probe_retry_at(&applicable, owner, now);
-                if let Some(parent) = &inputs.fork_parent {
-                    break fork::hold_after_lost_probe(decision, parent, until, now);
+                let until = if details.paid_candidates.is_some() {
+                    future_probe_retry_at(&applicable, owner, now)
+                } else {
+                    Some(lost_probe_retry_at(&applicable, owner, now))
+                };
+                if let Some(until) = until {
+                    if let Some(parent) = &inputs.fork_parent {
+                        break fork::hold_after_lost_probe(decision, parent, until, now);
+                    }
+                    note_lost_probe(&admission.account_id, until);
+                    let quota_until =
+                        striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
+                    let window = limit_window::earliest_evidence(
+                        applicable
+                            .iter()
+                            .filter(|origin| {
+                                probe_origin_retry(origin, owner, quota_until) == until
+                            })
+                            .map(|origin| {
+                                (origin.reset_check_at, limit_window::origin_window(origin))
+                            }),
+                    );
+                    lost_probe_windows.insert(admission.account_id.clone(), window);
+                    if applicable.iter().all(|origin| {
+                        matches!(origin.kind.as_str(), "observation" | "transient_route")
+                    }) {
+                        inputs.pauses.insert(admission.account_id.clone(), until);
+                    }
                 }
-                note_lost_probe(&admission.account_id, until);
-                let quota_until = striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
-                let window = limit_window::earliest_evidence(
-                    applicable
-                        .iter()
-                        .filter(|origin| probe_origin_retry(origin, owner, quota_until) == until)
-                        .map(|origin| (origin.reset_check_at, limit_window::origin_window(origin))),
-                );
-                lost_probe_windows.insert(admission.account_id.clone(), window);
                 inputs.credential_probe_notes.remove(&credential);
-                if applicable
-                    .iter()
-                    .all(|origin| matches!(origin.kind.as_str(), "observation" | "transient_route"))
-                {
-                    inputs.pauses.insert(admission.account_id.clone(), until);
-                }
                 if let Some(roster) = &mut state.roster {
                     for account in &mut roster.accounts {
                         account
@@ -2839,6 +2867,26 @@ pub(super) fn serve_with_details(
         .into_iter()
         .chain(decision.explanation.free_again_at_ms)
         .min();
+    if details.paid_candidates.is_some() && !matches!(decision.outcome, Outcome::Admit(_)) {
+        // The returned code may describe a full account or just one short
+        // hold. Keep other eligible keys' clocks, including quota walls that
+        // prevented a key from reaching the probe or concurrency gate.
+        let quota = pool_recovery(
+            &decision,
+            state.roster.as_ref(),
+            &state.fences,
+            &policy,
+            &params.model,
+            now,
+            false,
+        );
+        details.other_paid_wake = lost_probe_fences
+            .values()
+            .copied()
+            .filter(|at| *at > now)
+            .chain(quota.future_reset_at)
+            .min();
+    }
     if let Some(pin) = affinity_row
         .as_ref()
         .filter(|_| params.bound_tier.is_some())
@@ -2874,7 +2922,10 @@ pub(super) fn serve_with_details(
             }
         }
     }
-    if !matches!(decision.outcome, Outcome::Admit(_)) && !lost_probe_fences.is_empty() {
+    if details.paid_candidates.is_none()
+        && !matches!(decision.outcome, Outcome::Admit(_))
+        && !lost_probe_fences.is_empty()
+    {
         let mut remaining = state.roster.clone();
         if let Some(roster) = &mut remaining {
             roster
@@ -2914,7 +2965,10 @@ pub(super) fn serve_with_details(
             ));
         }
     }
-    if reserved_probe && !matches!(decision.outcome, Outcome::Admit(_)) {
+    if details.paid_candidates.is_none()
+        && reserved_probe
+        && !matches!(decision.outcome, Outcome::Admit(_))
+    {
         if let Some(classes) = &ctx.classes {
             if let Some(reply) = empty_roster_refusal(
                 classes,
