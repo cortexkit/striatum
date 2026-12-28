@@ -9,7 +9,7 @@ const EMPTY: &str = "fixture-empty";
 const SHARED: &str = "fixture-shared-account";
 const NOW: u64 = 1_800_000_000_000;
 
-fn catalog(ids: &[&str]) -> Catalog {
+pub(super) fn catalog(ids: &[&str]) -> Catalog {
     let mut catalog = fixture::continue_catalog();
     catalog
         .models
@@ -36,7 +36,7 @@ fn catalog(ids: &[&str]) -> Catalog {
     catalog
 }
 
-fn credit(key: &str, at: u64, expiry: u64, cents: i64) {
+pub(super) fn credit(key: &str, at: u64, expiry: u64, cents: i64) {
     // Give each key its own Console organization so a reading cannot fund
     // another key, including either of the two logins on the same account.
     let org = format!("console-{key}");

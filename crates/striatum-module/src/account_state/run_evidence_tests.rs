@@ -427,6 +427,48 @@ fn run_evidence_publishes_all_answers_rolls_back_and_reopens() {
 }
 
 #[test]
+fn direct_pruning_one_billing_answer_keeps_the_other_answers_exclusion() {
+    let scratch = ScratchDir::new("direct-run-evidence-duplicate");
+    let desc =
+        striatum_store::dev_descriptor("run-evidence", scratch.path().join("db").to_string_lossy());
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, false, |tx| {
+        open_admission(tx, PRINCIPAL, "admission", KEY, Some(RUN))?;
+        for selection in ["first", "second"] {
+            answer(
+                tx,
+                selection,
+                "admission",
+                KEY,
+                "billing_exhausted",
+                "hold",
+                Some(false),
+            )?;
+        }
+        assert!(tx.mark_admission_finished(PRINCIPAL, "admission", NOW + 1)?);
+        Ok(())
+    })
+    .unwrap();
+    let prune = |store: &SqliteRouteStateStore| {
+        store
+            .account_transaction(|tx| tx.prune_account_continuations(NOW + 2, 1))
+            .unwrap()
+    };
+    assert_eq!(prune(&store), 1);
+    drop(store);
+
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    assert_eq!(
+        evidence(&store, false).billing_exclusions(PRINCIPAL, RUN),
+        [KEY.to_owned()].into()
+    );
+    assert_eq!(prune(&store), 1);
+    assert!(evidence(&store, false)
+        .billing_exclusions(PRINCIPAL, RUN)
+        .is_empty());
+}
+
+#[test]
 fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
     let mut index = run_evidence::RunEvidence::default();
     let marker = BillingContinuationMarker {
