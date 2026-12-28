@@ -62,6 +62,91 @@ async fn admit(runner: &Route, selected: &Value, id: &str) -> (FrameType, Value)
         .await
 }
 
+#[tokio::test]
+async fn project_payment_parity_zero_rate_keys_are_not_covered_or_permission_to_pay() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = review_fixture(true);
+    let [ordinary, project] = project_routes(&harness).await;
+    let runner = harness.bind(reserved(classes::RUNNER), None).await;
+    let budget = Provider::register(&harness, running_owner(), vec![]).await;
+    let mut single = demand();
+    single["pin"] = json!(KEY_PIN);
+    single["settings"] = json!({"project_id":OMITTED});
+
+    let mut estimate = panel_request(&[KEY_PIN]);
+    estimate["estimate"] = json!(true);
+    for (caller, count) in [(&ordinary, 1), (&project, 0)] {
+        let panel = result(caller.call(PANEL, &estimate).await);
+        assert_eq!(panel["seats"].as_array().unwrap().len(), count, "{panel}");
+    }
+
+    let selected = result(ordinary.call(SELECT, &single).await);
+    assert_eq!(selected["project_settings"], "none", "{selected}");
+    let panel = result(ordinary.call(PANEL, &panel_request(&[KEY_PIN])).await);
+    let request = panel_request(&[SEED_PIN, KEY_PIN]);
+    let original = result(ordinary.call(PANEL, &request).await);
+    assert_eq!(
+        only_seat(&original)["route"]["provider"],
+        SEED,
+        "{original}"
+    );
+    let replacement = result(
+        ordinary
+            .call(
+                PANEL,
+                &json!({
+                    "replace":{"panel_id":original["panel_id"],"slot":0}
+                }),
+            )
+            .await,
+    );
+    for (id, answer) in [
+        ("zero-single", &selected),
+        ("zero-panel", only_seat(&panel)),
+        ("zero-replacement", &replacement["seat"]["answer"]),
+    ] {
+        assert_eq!(answer["route"]["provider"], KEY, "{answer}");
+        assert!(!limit_bit(&harness, answer));
+        let account = result(admit(&runner, answer, id).await);
+        assert_eq!(
+            account["account"]["credential_id"], "apikey:test",
+            "{account}"
+        );
+        assert!(account.get("budget_hold").is_none(), "{account}");
+    }
+
+    single["settings"] = json!({"project_id":ALL});
+    charge_refusal(project.call(SELECT, &single).await, "pin_unavailable", None);
+    let panel = result(project.call(PANEL, &panel_request(&[KEY_PIN])).await);
+    assert_eq!(panel["seats"], json!([]), "{panel}");
+    let causes = panel["shortfall"]["detail"]["causes"].as_array().unwrap();
+    let key = causes
+        .iter()
+        .find(|cause| cause["model"] == KEY_PIN)
+        .unwrap();
+    assert_eq!(key["reason"], "project_settings", "{panel}");
+    let original = result(project.call(PANEL, &request).await);
+    assert_eq!(
+        only_seat(&original)["route"]["provider"],
+        SEED,
+        "{original}"
+    );
+    let panel_id = original["panel_id"].as_str().unwrap();
+    let principal = format!("reserved:{}", classes::OWNER);
+    let before = harness.store().v1_panel(panel_id, &principal).unwrap();
+    let replacement = result(
+        project
+            .call(PANEL, &json!({"replace":{"panel_id":panel_id,"slot":0}}))
+            .await,
+    );
+    assert_eq!(replacement["cause"], "no_candidate", "{replacement}");
+    assert_eq!(
+        harness.store().v1_panel(panel_id, &principal).unwrap(),
+        before
+    );
+    assert!(budget.calls.lock().unwrap().is_empty());
+}
+
 fn pinned(pin: &str) -> Value {
     let mut request = demand();
     request["pin"] = json!(pin);
