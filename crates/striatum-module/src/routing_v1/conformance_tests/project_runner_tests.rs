@@ -1237,6 +1237,79 @@ async fn settings_recovery_wakes_for_changed_harness_after_busy_or_timeout() {
     assert_eq!(daemon.busy_refusals(), 3);
 }
 
+async fn recover_after_warm_project_miss(restored_harness: &str) -> bool {
+    let harness = fixture_with_runners(&HARNESSES);
+    let (daemon, changes) = project_daemon_with_wake(&harness).await;
+    let project = "example-warm-miss";
+    daemon.set(project, recovery_layer("opencode2"));
+    let caller = harness
+        .bind(reserved(fixture::CONSUMER), Some(project))
+        .await;
+    let delegated = settings_request(MASON, project);
+    let ordinary = settings_request(NONDELEGATED, project);
+    let initial = result(caller.call("route.select", &delegated).await);
+    assert_agent(&initial, "opencode2");
+    assert_eq!(initial["project_settings"], "applied");
+    assert!(!changes.has_changed().unwrap(), "cold load");
+
+    daemon.remove_project(project);
+    daemon.changed(project).await;
+    let retained = result(caller.call("route.select", &delegated).await);
+    assert_agent(&retained, "opencode2");
+    assert_eq!(retained["project_settings"], "applied");
+    let miss = result(caller.call("route.select", &ordinary).await);
+    assert_eq!(miss["runner"]["module"], "broca");
+    assert_eq!(miss["project_settings"], "none");
+    assert_eq!(daemon.gets(project), 2);
+
+    daemon.delay(project);
+    daemon.notify_changed(project);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while daemon.gets(project) == 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the project refresh did not start");
+    let outage = result(caller.call("route.select", &ordinary).await);
+    assert_eq!(outage["runner"]["module"], "broca");
+    assert_eq!(outage["project_settings"], "unresolved");
+    let mut needs_new_harness = delegated.clone();
+    needs_new_harness["harness"] = json!("claude-code");
+    let refused = caller.call("route.select", &needs_new_harness).await;
+    assert_eq!(refused.0, FrameType::Error, "{refused:?}");
+    assert_eq!(refused.1["detail"]["reason"], "harness_unavailable");
+    assert_eq!(daemon.gets(project), 3);
+    assert!(!changes.has_changed().unwrap(), "miss and timeout");
+
+    daemon.set(project, recovery_layer(restored_harness));
+    daemon.changed(project).await;
+    for mut request in [delegated, ordinary] {
+        request["harness"] = json!(restored_harness);
+        let restored = result(caller.call("route.select", &request).await);
+        assert_agent(&restored, restored_harness);
+        assert_eq!(restored["project_settings"], "applied");
+    }
+    assert_eq!(daemon.gets(project), 4);
+    changes.has_changed().unwrap()
+}
+
+#[tokio::test]
+async fn settings_recovery_warm_miss_and_timeout_wakes_for_changed_harness() {
+    assert!(
+        recover_after_warm_project_miss("claude-code").await,
+        "newly serviceable harness did not wake after the warm miss and timeout"
+    );
+}
+
+#[tokio::test]
+async fn settings_recovery_warm_miss_and_timeout_stays_quiet_for_unchanged_harness() {
+    assert!(
+        !recover_after_warm_project_miss("opencode2").await,
+        "restoring the same harness should not wake callers"
+    );
+}
+
 #[tokio::test]
 async fn empty_project_child_preserves_user_runner_pin_and_exclusions() {
     let harness = fixture_with_runners(&HARNESSES);
