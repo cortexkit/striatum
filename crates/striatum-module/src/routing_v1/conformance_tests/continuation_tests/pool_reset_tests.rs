@@ -119,6 +119,13 @@ fn quota_reading(account: usize, usage: Value) {
     .unwrap();
 }
 
+fn assert_no_pool_fences(store: &striatum_store::SqliteRouteStateStore) {
+    let fences = store
+        .account_read(|tx| tx.active_pool_fences(PROVIDER))
+        .unwrap();
+    assert!(fences.is_empty(), "{fences:?}");
+}
+
 fn credential_fence(subject: &KitSubject, account: usize, code: &str, observed_at: i64) {
     let credential_id = format!("credential-{account}");
     let harness = subject.harness();
@@ -290,12 +297,13 @@ async fn a_set_back_report_no_longer_blocks_the_current_account() {
 async fn an_elapsed_report_without_a_block_does_not_hide_the_live_window_reset() {
     let short_reset = NOW + 7_200_000;
     let expected = json!({"accounts":1,"resets_at_ms":short_reset,"limit_window":"five_hour"});
-    for (short_used, week_used) in [(0, 60), (100, 50), (100, 60)] {
+    for (live_fence, week_used) in [(false, 60), (true, 50), (true, 60)] {
         let _clock = crate::InjectedClock::set(NOW);
         let subject = subject();
         install(&subject, 1, false).await;
         let (runner, request) = start(&subject, None, Some(NOW + 1_000)).await;
         let _later = crate::InjectedClock::set(NOW + 2_000);
+        let short_used = if live_fence { 100 } else { 0 };
         quota_reading(
             1,
             json!({
@@ -307,13 +315,42 @@ async fn an_elapsed_report_without_a_block_does_not_hide_the_live_window_reset()
         );
         let harness = subject.harness();
         let store = harness.store();
-        assert!(store.active_pool_fences(PROVIDER).unwrap().is_empty());
+        assert_no_pool_fences(store);
         assert!(store.fence_rechecks().unwrap().is_empty());
+        if live_fence {
+            let observation = result(
+                runner
+                    .call(
+                        "route.account_observe",
+                        &json!({"event_id":"live-short-limit","kind":"account_limit_exhausted",
+                            "admission_id":"admission","run_id":"run","served_account_id":"account-1",
+                            "credential_id":"credential-1","limit_window":"five_hour",
+                            "observed_at_ms":NOW + 2_000,"resets_at_ms":short_reset,
+                            "resets_at_source":"body"}),
+                    )
+                    .await,
+            );
+            assert_eq!(observation["observation"]["bound"], true, "{observation}");
+        }
+        let assert_independent_fence_state = || {
+            let fences = store
+                .account_read(|tx| tx.active_pool_fences(PROVIDER))
+                .unwrap();
+            let origins = store.fence_rechecks().unwrap();
+            assert_eq!(fences.len(), usize::from(live_fence), "{fences:?}");
+            assert_eq!(origins.len(), usize::from(live_fence), "{origins:?}");
+            if let Some(fence) = fences.first() {
+                assert_eq!(fence.evidence.account_id, "account-1");
+                assert_eq!(fence.evidence.observed_at, (NOW + 2_000) as i64);
+                assert_eq!(fence.pool_key.as_ref().unwrap().window_minutes, Some(300));
+                assert_eq!(origins[0].kind, "account");
+            }
+        };
+        assert_independent_fence_state();
         let answer = result(runner.call("route.account_for", &request).await);
-        assert!(store.active_pool_fences(PROVIDER).unwrap().is_empty());
-        assert!(store.fence_rechecks().unwrap().is_empty());
-        eprintln!("five_hour={short_used} seven_day={week_used}: {answer}");
-        if short_used == 0 {
+        assert_independent_fence_state();
+        eprintln!("live_fence={live_fence} seven_day={week_used}: {answer}");
+        if !live_fence {
             assert_eq!(answer["kind"], "offer", "{answer}");
             assert_eq!(answer["account"], "account-1", "{answer}");
             assert!(answer.get("pool_reset").is_none(), "{answer}");
@@ -351,7 +388,7 @@ async fn a_runner_report_does_not_replace_another_window_at_the_same_time() {
             );
             assert_eq!(observation["observation"]["bound"], true, "{observation}");
         }
-        assert!(store.active_pool_fences(PROVIDER).unwrap().is_empty());
+        assert_no_pool_fences(store);
         let origins = store.fence_rechecks().unwrap();
         assert_eq!(origins.len(), usize::from(with_origin), "{origins:?}");
         let _later = crate::InjectedClock::set(NOW + 2_000);
