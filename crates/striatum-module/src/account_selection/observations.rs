@@ -439,15 +439,15 @@ pub(super) fn record_observation(
             }
         }
     }
-    let admission = continued_admission.or(admission);
+    let serving_admission = continued_admission.as_ref().or(admission.as_ref());
     if parsed.kind == "credential_refused" {
-        apply_credential_refused(&*tx, ctx, parsed, admission.as_ref(), &mut effects)?;
+        apply_credential_refused(&*tx, ctx, parsed, serving_admission, &mut effects)?;
     } else if parsed.kind == "transient_backoff" && parsed.retry_at_ms.is_some() && bound {
         let until = parsed.retry_at_ms.unwrap().min(
             (now.max(0) as u64)
                 .saturating_add(striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS as u64),
         );
-        if let Some(admission) = &admission {
+        if let Some(admission) = serving_admission {
             effects.push(
                 json!({"effect":"transient_backoff", "provider":admission.provider,
                 "account_id":admission.account_id, "retry_at_ms":until}),
@@ -460,7 +460,7 @@ pub(super) fn record_observation(
         }
     } else if !OBSERVATION_KINDS.contains(&parsed.kind.as_str()) {
         effects.push(json!({ "effect": "advisory", "why": "unknown observation kind" }));
-    } else if let (true, Some(row)) = (bound, admission.as_ref()) {
+    } else if let (true, Some(row)) = (bound, serving_admission) {
         let policy = ctx.provider_policy(&row.provider);
         let scoped_ctx = CommandContext {
             flags: ctx.flags,
@@ -485,7 +485,7 @@ pub(super) fn record_observation(
     let finished = effects
         .iter()
         .any(|effect| effect["effect"] == "admission_finished");
-    let end = match &admission {
+    let end = match serving_admission {
         // `row` is the admission as it was before this observation.
         Some(row) => finished.then(|| {
             // An attempt is work even when the start report got lost.
@@ -498,7 +498,12 @@ pub(super) fn record_observation(
         None => (parsed.kind == "run_finished").then_some(End::Unknown),
     };
     let effects_value = Value::Array(effects);
-    tx.set_observation_effects(&observation_id, bound, &effects_value.to_string())?;
+    tx.set_observation_effects(
+        &observation_id,
+        bound,
+        &effects_value.to_string(),
+        admission.as_ref(),
+    )?;
     let mut result = json!({
         "observation": {
             "id": observation_id,

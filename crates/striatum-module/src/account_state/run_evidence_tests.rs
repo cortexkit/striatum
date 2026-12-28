@@ -108,7 +108,8 @@ fn bound_report(
         effects_json: if bind_later { "[]" } else { effects }.into(),
     })?;
     if bind_later {
-        tx.set_observation_effects(id, true, effects)?;
+        let original = tx.admission(PRINCIPAL, admission)?;
+        tx.set_observation_effects(id, true, effects, original.as_ref())?;
     }
     Ok(())
 }
@@ -204,7 +205,7 @@ fn run_only_billing_refusal_lifecycle(queued: bool) {
             &run_only_report("first", KEY, NOW + 2),
             ObservationEvidence::RunOnlyBillingRefusal,
         ))?;
-        tx.set_observation_effects("first", false, "[]")?;
+        tx.set_observation_effects("first", false, "[]", None)?;
         bound_report(
             tx,
             "bound",
@@ -423,6 +424,237 @@ fn run_evidence_publishes_all_answers_rolls_back_and_reopens() {
         let store = SqliteRouteStateStore::open(&desc).unwrap();
         assert_eq!(evidence(&store, queued), before, "{mode}");
     }
+}
+
+#[test]
+fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
+    let mut index = run_evidence::RunEvidence::default();
+    let marker = BillingContinuationMarker {
+        credential_id: KEY.into(),
+        block_written: false,
+    };
+    let block = BillingContinuationMarker {
+        block_written: true,
+        ..marker.clone()
+    };
+    let other_key = BillingContinuationMarker {
+        credential_id: "key-b".into(),
+        ..marker.clone()
+    };
+    index.record_billing(PRINCIPAL, RUN, "a1", "first", &marker);
+    index.record_billing(PRINCIPAL, RUN, "a1", "second", &block);
+    index.record_billing(PRINCIPAL, "other-run", "a1", "other-key", &other_key);
+    index.record_billing(PRINCIPAL, "other-run", "a2", "other-id", &marker);
+    index.record_billing("runner-b", "other-run", "a1", "other-owner", &marker);
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
+    assert_eq!(
+        index.billing_marker_run(PRINCIPAL, "a1", "key-b"),
+        Some("other-run")
+    );
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "none", KEY), None);
+    assert_eq!(index.billing_marker_run("runner-c", "a1", KEY), None);
+
+    index.record_billing(PRINCIPAL, "other-run", "a1", "ambiguous", &marker);
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
+
+    let deleted = |selection: &str, run: &str| striatum_store::PrunedContinuation {
+        rowid: 0,
+        principal: PRINCIPAL.into(),
+        selection_id: selection.into(),
+        admission_id: "a1".into(),
+        run_id: run.into(),
+        previous_decision_id: "decision-a".into(),
+        decision_id: None,
+        used: false,
+    };
+    index.prune_continuations(&[deleted("first", RUN)]);
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
+    index.prune_continuations(&[deleted("ambiguous", "other-run")]);
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
+    index.prune_continuations(&[deleted("second", RUN)]);
+    assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
+    assert_eq!(
+        index.billing_marker_run(PRINCIPAL, "a1", "key-b"),
+        Some("other-run")
+    );
+}
+
+#[test]
+fn closed_bound_billing_refusal_survives_queued_close_and_reopen() {
+    closed_bound_billing_refusal_lifecycle(true);
+}
+
+#[test]
+fn closed_bound_billing_refusal_survives_direct_close_and_reopen() {
+    closed_bound_billing_refusal_lifecycle(false);
+}
+
+fn closed_bound_billing_refusal_lifecycle(queued: bool) {
+    let scratch = ScratchDir::new("closed-bound-billing-lifetime");
+    for (mode, report_before_marker) in [("report-first", true), ("marker-first", false)] {
+        let desc = striatum_store::dev_descriptor(
+            "closed-bound-billing",
+            scratch.path().join(mode).to_string_lossy(),
+        );
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        let report = move |tx: &mut AccountCommand<'_>| {
+            bound_report(
+                tx,
+                "independent",
+                "a1",
+                "credential_refused",
+                json!({"provider_code": "billing_exhausted"}),
+                "[]",
+                report_before_marker,
+            )
+        };
+        write(&store, queued, move |tx| {
+            open_admission(tx, PRINCIPAL, "a1", KEY, Some(RUN))?;
+            if report_before_marker {
+                report(tx)?;
+            }
+            answer(
+                tx,
+                "false-marker",
+                "a1",
+                KEY,
+                "billing_exhausted",
+                "hold",
+                Some(false),
+            )?;
+            if !report_before_marker {
+                report(tx)?;
+            }
+            open_admission(tx, PRINCIPAL, "a2", KEY, Some(RUN))
+        })
+        .unwrap();
+        let before = evidence(&store, queued);
+        assert!(before.has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+
+        write(&store, queued, |tx| {
+            assert!(tx.mark_admission_finished(PRINCIPAL, "a1", NOW + 2)?);
+            Ok(())
+        })
+        .unwrap();
+        if queued {
+            assert!(
+                snapshot(&store)
+                    .unwrap()
+                    .run_evidence
+                    .has_billing_refusal(PRINCIPAL, RUN, "a1", KEY),
+                "closing only a1 dropped the published report ({mode})"
+            );
+        }
+
+        let cutoff = NOW + 86_400_000;
+        if queued {
+            assert_eq!(
+                writer::prune_account_admissions(&store, cutoff, 128, cutoff).unwrap(),
+                0
+            );
+        } else {
+            write(&store, false, move |tx| {
+                assert_eq!(tx.prune_account_admissions(cutoff, 128, cutoff)?, 0);
+                Ok(())
+            })
+            .unwrap();
+        }
+        write(&store, queued, move |tx| {
+            assert_eq!(tx.prune_account_observations(cutoff, 128)?, 0);
+            Ok(())
+        })
+        .unwrap();
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        let reloaded = evidence(&store, queued);
+        assert!(reloaded.has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+        assert!(!reloaded.has_billing_refusal(PRINCIPAL, RUN, "a2", KEY));
+        assert_eq!(reloaded.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
+
+        let failure = write(&store, queued, move |tx| -> RouteStateResult<()> {
+            assert!(tx.mark_admission_finished(PRINCIPAL, "a2", NOW + 3)?);
+            if queued {
+                assert!(!tx
+                    .run_evidence()?
+                    .has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+            }
+            Err(RouteStateStoreError::other("reject the final close"))
+        });
+        assert!(failure
+            .unwrap_err()
+            .to_string()
+            .contains("reject the final close"));
+        assert_eq!(evidence(&store, queued), reloaded);
+
+        write(&store, queued, |tx| {
+            assert!(tx.mark_admission_finished(PRINCIPAL, "a2", NOW + 3)?);
+            Ok(())
+        })
+        .unwrap();
+        let closed = evidence(&store, queued);
+        assert!(!closed.has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+        assert!(closed.has_billing_marker(PRINCIPAL, RUN, "a1", KEY));
+        write(&store, queued, move |tx| {
+            assert_eq!(tx.prune_account_observations(cutoff, 128)?, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn closed_bound_billing_refusal_publishes_only_after_report_commit() {
+    let scratch = ScratchDir::new("closed-bound-billing-late-report");
+    let desc = striatum_store::dev_descriptor(
+        "closed-bound-billing",
+        scratch.path().join("db").to_string_lossy(),
+    );
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, true, |tx| {
+        open_admission(tx, PRINCIPAL, "a1", KEY, Some(RUN))?;
+        answer(
+            tx,
+            "false-marker",
+            "a1",
+            KEY,
+            "billing_exhausted",
+            "hold",
+            Some(false),
+        )?;
+        open_admission(tx, PRINCIPAL, "a2", KEY, Some(RUN))?;
+        assert!(tx.mark_admission_finished(PRINCIPAL, "a1", NOW + 2)?);
+        Ok(())
+    })
+    .unwrap();
+    let report = |tx: &mut AccountCommand<'_>| {
+        bound_report(
+            tx,
+            "delayed",
+            "a1",
+            "credential_refused",
+            json!({"provider_code": "billing_exhausted", "run_id": RUN, "credential_id": KEY}),
+            "[]",
+            true,
+        )
+    };
+    let failure = write(&store, true, move |tx| -> RouteStateResult<()> {
+        report(tx)?;
+        assert!(tx
+            .run_evidence()?
+            .has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+        Err(RouteStateStoreError::other("reject the bound report"))
+    });
+    assert!(failure
+        .unwrap_err()
+        .to_string()
+        .contains("reject the bound report"));
+    assert!(!evidence(&store, true).has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+
+    write(&store, true, report).unwrap();
+    let committed = evidence(&store, true);
+    assert!(committed.has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
+    assert!(!committed.has_billing_refusal(PRINCIPAL, RUN, "a2", KEY));
 }
 
 #[test]

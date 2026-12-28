@@ -207,9 +207,11 @@ impl AccountState {
     }
 
     fn close_admission_evidence(&mut self, principal: &str, admission: &str, run: Option<&str>) {
-        self.run_evidence.close_admission(principal, admission);
-        if let Some(run) = run.filter(|run| !self.admissions.run_has_started(principal, run)) {
-            self.run_evidence.close_run(principal, run);
+        match run {
+            Some(run) if !self.admissions.run_has_started(principal, run) => {
+                self.run_evidence.close_run(principal, run);
+            }
+            run => self.run_evidence.close_admission(principal, admission, run),
         }
     }
 
@@ -1217,7 +1219,7 @@ impl AccountCommand<'_> {
             return Ok(());
         }
         if row.bound {
-            self.mirror_bound_observation(row, &row.effects_json);
+            self.mirror_bound_observation(row, &row.effects_json, None);
         } else {
             self.unbound_evidence
                 .insert(row.observation_id.clone(), row.clone());
@@ -1231,6 +1233,7 @@ impl AccountCommand<'_> {
         observation_id: &str,
         bound: bool,
         effects_json: &str,
+        original: Option<&AccountAdmissionRow>,
     ) -> RouteStateResult<()> {
         #[cfg(test)]
         let _writer_entry =
@@ -1239,13 +1242,18 @@ impl AccountCommand<'_> {
             .set_observation_effects(observation_id, bound, effects_json)?;
         if bound {
             if let Some(row) = self.unbound_evidence.remove(observation_id) {
-                self.mirror_bound_observation(&row, effects_json);
+                self.mirror_bound_observation(&row, effects_json, original);
             }
         }
         Ok(())
     }
 
-    fn mirror_bound_observation(&mut self, row: &AccountObservationRow, effects_json: &str) {
+    fn mirror_bound_observation(
+        &mut self,
+        row: &AccountObservationRow,
+        effects_json: &str,
+        original: Option<&AccountAdmissionRow>,
+    ) {
         let (Some(state), Some(admission)) = (self.state.as_deref_mut(), &row.admission_id) else {
             return;
         };
@@ -1259,6 +1267,7 @@ impl AccountCommand<'_> {
             row,
             admission,
             effects_json,
+            original,
         );
     }
 
