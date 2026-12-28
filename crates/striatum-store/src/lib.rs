@@ -164,9 +164,10 @@ pub use account_selection::{
     AccountRouteFence, AccountSizeRefusal, AccountTx, AdmissionGroupRows, AdmissionRunEvidenceRows,
     AdmissionScanRow, AdmissionStateRow, BillingContinuationMarker, BillingContinuationRow,
     BillingRefusalObservationRow, ContinuationRecord, ContinuationStateRow, CredentialProbeClaim,
-    LatestAdmissionRow, PrunedAdmission, PrunedContinuation, ReservationRef,
-    SignedOutObservationRow, TrustedSignedOutObservationRow, ACCOUNT_DEMAND_SQL,
-    DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
+    LatestAdmissionRow, ObservationEvidence, ObservationWrite, PrunedAdmission, PrunedContinuation,
+    ReservationRef, RunOnlyBillingRefusalObservationRow, SignedOutObservationRow,
+    TrustedSignedOutObservationRow, ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION,
+    SIGNED_OUT_OBSERVATIONS_SQL,
 };
 
 mod catalog;
@@ -354,7 +355,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 118] {
+fn route_state_migrations() -> [Migration; 119] {
     [
         Migration {
             version: 1,
@@ -824,6 +825,10 @@ fn route_state_migrations() -> [Migration; 118] {
         Migration {
             version: 119,
             statements: include_str!("../migrations/119_run_evidence_retention.sql"),
+        },
+        Migration {
+            version: 120,
+            statements: include_str!("../migrations/120_run_only_billing_refusal.sql"),
         },
     ]
 }

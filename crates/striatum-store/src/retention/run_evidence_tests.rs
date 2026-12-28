@@ -283,6 +283,95 @@ fn run_evidence_retention_keeps_only_uncovered_bound_billing_reports_on_reopen()
 }
 
 #[test]
+fn run_only_billing_refusal_prune_keeps_only_open_unsuperseded_reports() {
+    let scratch = ScratchDir::new("run-only-billing-prune");
+    for keyed in [false, true] {
+        let desc = crate::dev_descriptor(
+            "run-only-prune",
+            scratch.path().join(keyed.to_string()).to_string_lossy(),
+        );
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        write(&store, keyed, |tx| {
+            tx.conn.execute_batch(&format!(
+                "{PIN_INSERT}
+                 WITH fixtures(principal,id,run,state,finish,model_decision) AS (VALUES
+                     ('owner','marker-source','run','finished',4,NULL),
+                     ('owner','replacement','run','started',NULL,NULL),
+                     ('other-owner','foreign','run','started',NULL,NULL),
+                     ('owner','globally-blocked','covered-run','started',NULL,NULL))
+                 {ADMISSION_INSERT}
+                 WITH fixtures(principal,selection,run,admission,previous,decision,reservation,deadline,used,wrote) AS (VALUES
+                     ('owner','false-only','run','marker-source','d-source',NULL,NULL,NULL,NULL,'false'),
+                     ('owner','covered-false','covered-run','globally-blocked','d-covered',NULL,NULL,NULL,NULL,'false'),
+                     ('owner','covered-true','covered-run','globally-blocked','d-covered',NULL,NULL,NULL,NULL,'true'))
+                 {MARKER_INSERT}"
+            )).map_err(err)?;
+            for (id, principal, run, evidence) in [
+                (
+                    "keep",
+                    "owner",
+                    "run",
+                    crate::ObservationEvidence::RunOnlyBillingRefusal,
+                ),
+                (
+                    "foreign",
+                    "other-owner",
+                    "run",
+                    crate::ObservationEvidence::RunOnlyBillingRefusal,
+                ),
+                (
+                    "superseded",
+                    "owner",
+                    "covered-run",
+                    crate::ObservationEvidence::RunOnlyBillingRefusal,
+                ),
+                ("unmarked", "owner", "run", crate::ObservationEvidence::None),
+            ] {
+                tx.insert_observation((&crate::AccountObservationRow {
+                    observation_id: id.into(),
+                    principal: principal.into(),
+                    runner: "runner-a".into(),
+                    event_id: format!("event-{id}"),
+                    kind: "credential_refused".into(),
+                    admission_id: None,
+                    bound: false,
+                    observation_json: serde_json::json!({
+                        "provider_code":"billing_exhausted", "run_id":run, "credential_id":"key-a"
+                    }).to_string(),
+                    effects_json: "[]".into(),
+                    received_at: 5,
+                }, evidence))?;
+            }
+            Ok(())
+        });
+        assert_eq!(prune_observations(&store, keyed, OLD), 3);
+        assert_eq!(prune_continuations(&store, keyed, OLD), 0);
+        assert_eq!(values::<String>(&store, OBSERVATIONS), ["keep"]);
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        let reports = evidence(&store).run_only_billing_refusals;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].observation_id, "keep");
+        write(&store, keyed, |tx| {
+            assert!(tx.mark_admission_finished("owner", "replacement", CLOSE)?);
+            Ok(())
+        });
+        assert_eq!(prune_observations(&store, keyed, OLD), 1);
+        assert!(evidence(&store).run_only_billing_refusals.is_empty());
+        assert_eq!(prune_continuations(&store, keyed, CLOSE), 0);
+        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 1);
+        assert_eq!(
+            values::<String>(
+                &store,
+                "SELECT selection_id FROM account_continue ORDER BY selection_id"
+            ),
+            ["covered-false", "covered-true"],
+        );
+    }
+}
+
+#[test]
 fn run_evidence_retention_index_upgrade_preserves_legacy_rows() {
     let scratch = ScratchDir::new("run-evidence-retention-upgrade");
     let desc = crate::dev_descriptor(
