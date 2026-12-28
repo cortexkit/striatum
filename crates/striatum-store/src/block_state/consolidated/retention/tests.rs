@@ -1,5 +1,18 @@
 use super::*;
 
+// The fixture starts before block consolidation, but observation writes and
+// cleanup use the current run evidence column and indexes.
+fn install_retention_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    block_storage::install_migration_function(conn)?;
+    conn.execute_batch(block_storage::MIGRATION)?;
+    conn.execute_batch(include_str!(
+        "../../../../migrations/119_run_evidence_retention.sql"
+    ))?;
+    conn.execute_batch(include_str!(
+        "../../../../migrations/120_run_only_billing_refusal.sql"
+    ))
+}
+
 #[test]
 fn retirement_prune_keeps_young_and_nonretirement_tombstones() {
     let rig = super::credential::native_rig("native-retirement-prune");
@@ -41,8 +54,7 @@ fn cleared_fence_releases_its_observation_to_the_prune() {
     rig.store.seed_block_parity_fixture_for_test(now);
     rig.store.with_writer_for_test(|conn| {
         conn.execute("UPDATE account_fence SET observation_id='protected-observation' WHERE fence_id='parity-fence'",[])?;
-        block_storage::install_migration_function(conn)?;
-        conn.execute_batch(block_storage::MIGRATION)
+        install_retention_schema(conn)
     }).unwrap();
     rig.reload();
     let fence = rig
@@ -103,8 +115,7 @@ fn only_a_held_fence_keeps_its_observation_through_the_prune() {
     rig.store.seed_block_parity_fixture_for_test(now);
     rig.store.with_writer_for_test(|conn| {
         conn.execute("UPDATE account_fence SET observation_id='held-observation' WHERE fence_id='parity-fence'",[])?;
-        block_storage::install_migration_function(conn)?;
-        conn.execute_batch(block_storage::MIGRATION)
+        install_retention_schema(conn)
     }).unwrap();
     rig.reload();
     assert!(rig.published().account_fence("parity-fence").is_some());

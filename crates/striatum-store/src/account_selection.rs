@@ -2686,13 +2686,17 @@ impl AccountTx<'_> {
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::account_selection::insert_observation");
         let ObservationWrite { row, evidence } = write.into();
-        let run_only_billing_refusal =
-            (evidence == ObservationEvidence::RunOnlyBillingRefusal).then_some(1_i64);
+        // Ordinary observations use the original columns, including when
+        // replaying them against a historical schema in migration tests.
+        let (column, value) = match evidence {
+            ObservationEvidence::None => ("", ""),
+            ObservationEvidence::RunOnlyBillingRefusal => (", run_only_billing_refusal", ", 1"),
+        };
         self.conn
             .execute(
                 &format!(
-                    "INSERT INTO account_observation ({OBSERVATION_COLUMNS}, run_only_billing_refusal) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                    "INSERT INTO account_observation ({OBSERVATION_COLUMNS}{column}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10{value})"
                 ),
                 params![
                     row.observation_id,
@@ -2705,7 +2709,6 @@ impl AccountTx<'_> {
                     row.observation_json,
                     row.effects_json,
                     row.received_at,
-                    run_only_billing_refusal,
                 ],
             )
             .map_err(err)?;
