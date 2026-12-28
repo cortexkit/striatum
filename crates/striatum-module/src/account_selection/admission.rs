@@ -2209,38 +2209,7 @@ impl AdmissionReset {
         // admission roster keeps only currently usable logins at that tier.
         let tier_support = tier
             .filter(|tier| !tier.is_standard() && bound.is_none())
-            .map(|tier| {
-                let registry = classes.runner_registry();
-                let fact = classes.fact_for(&normalize(&params.provider), &params.model);
-                let mut supported = BTreeSet::new();
-                if let Some((runner, fact)) = registry.get(&params.caller.runner).zip(fact) {
-                    if registry.runs(&runner.policy, fact.route_id()) {
-                        for row in &class.rows {
-                            if crate::service_tiers::level_charge(
-                                &classes.credentials,
-                                fact,
-                                row,
-                                class.subscription,
-                                tier.as_str(),
-                                false,
-                                classes.now_ms.max(0) as u64,
-                            )
-                            .is_ok()
-                                && crate::service_tiers::runner_supports(
-                                    &classes.credentials,
-                                    runner,
-                                    fact,
-                                    row,
-                                    tier.as_str(),
-                                )
-                            {
-                                supported.insert(row.id.as_str());
-                            }
-                        }
-                    }
-                }
-                supported
-            });
+            .map(|tier| pool_reset::unbound_tier_logins(classes, &class, params, tier));
         let reset = pool_reset::collect(
             classes,
             pool_reset::Request {
