@@ -1,0 +1,235 @@
+//! Durable source rows for run exclusions and independent billing reports.
+
+use super::{
+    state_rows::{collect, continuations_exist},
+    *,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(super) const BILLING_MARKER_MEMBER: &str = "routing_billing";
+
+/// Router-owned evidence stored next to a validated billing question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingContinuationMarker {
+    pub credential_id: String,
+    /// This answer blocked the credential for all runs of the provider, not only this run.
+    pub block_written: bool,
+}
+
+impl BillingContinuationMarker {
+    pub(super) fn matches_question(&self, question: &Value, run: &str, admission: &str) -> bool {
+        !self.credential_id.is_empty()
+            && question["run_id"].as_str() == Some(run)
+            && question["admission_id"].as_str() == Some(admission)
+            && question["exhausted"]["limit_window"] == "billing_exhausted"
+            && question["exhausted"]["account"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && question["exhausted"]["credential_id"].as_str() == Some(&self.credential_id)
+    }
+}
+
+/// One marker per committed answer. A repeated refusal adds a row rather than
+/// replacing an earlier answer's evidence, including whether it wrote the block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingContinuationRow {
+    pub rowid: i64,
+    pub principal: String,
+    pub selection_id: String,
+    pub run_id: String,
+    pub admission_id: String,
+    pub marker: BillingContinuationMarker,
+}
+
+/// A sign-in exclusion established by a continuation, not a runner claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedSignedOutObservationRow {
+    pub observation_id: String,
+    pub principal: String,
+    pub admission_id: String,
+    pub run_id: String,
+    pub credential_id: String,
+}
+
+/// A runner's billing refusal report for a started admission. It can stop a retry
+/// from renewing the provider's credential block, but cannot exclude a key just for this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingRefusalObservationRow {
+    pub observation_id: String,
+    pub principal: String,
+    pub admission_id: String,
+    pub run_id: String,
+    pub credential_id: String,
+}
+
+/// Durable evidence used to rebuild the run and refusal indexes at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdmissionRunEvidenceRows {
+    /// Validated billing evidence, including answers that never made an offer.
+    pub billing_continuations: Vec<BillingContinuationRow>,
+    /// Router-written sign-in evidence of runs that still have a started admission.
+    pub trusted_signed_out: Vec<TrustedSignedOutObservationRow>,
+    /// Billing reports of started admissions not already resolved by a
+    /// continuation that wrote the block. A run exclusion alone is not enough:
+    /// after a restart the report can still be the only record of the refusal.
+    pub billing_refusals: Vec<BillingRefusalObservationRow>,
+}
+
+impl AdmissionRunEvidenceRows {
+    /// Read all evidence alongside the admission-group load, in the same startup transaction.
+    pub fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
+        let conn = tx.conn;
+        let billing_continuations = if continuations_exist(conn).map_err(err)? {
+            load_billing_continuations(conn).map_err(err)?
+        } else {
+            Vec::new()
+        };
+        let trusted_signed_out = load_trusted_signed_out(conn).map_err(err)?;
+        let billing_refusals = load_billing_refusals(conn, &billing_continuations).map_err(err)?;
+        Ok(Self {
+            billing_continuations,
+            trusted_signed_out,
+            billing_refusals,
+        })
+    }
+}
+
+const BILLING_CONTINUATIONS_SQL: &str = "SELECT rowid, principal, selection_id, run_id, admission_id, request_json
+     FROM account_continue
+     WHERE CASE WHEN json_valid(request_json) THEN json_type(request_json,'$.routing_billing') END = 'object'";
+
+fn load_billing_continuations(conn: &Connection) -> rusqlite::Result<Vec<BillingContinuationRow>> {
+    let rows = collect(conn, BILLING_CONTINUATIONS_SQL, [], |row| {
+        let body: String = row.get(5)?;
+        let Ok(question) = serde_json::from_str::<Value>(&body) else {
+            return Ok(None);
+        };
+        let Ok(marker) = BillingContinuationMarker::deserialize(&question[BILLING_MARKER_MEMBER])
+        else {
+            return Ok(None);
+        };
+        let run_id: String = row.get(3)?;
+        let admission_id: String = row.get(4)?;
+        if !marker.matches_question(&question, &run_id, &admission_id) {
+            return Ok(None);
+        }
+        Ok(Some(BillingContinuationRow {
+            rowid: row.get(0)?,
+            principal: row.get(1)?,
+            selection_id: row.get(2)?,
+            run_id,
+            admission_id,
+            marker,
+        }))
+    })?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+// Select rowids through the sparse signed-out index before reading the bodies.
+// The observation can outlive its own admission, so any of the run's started
+// admissions can keep the evidence open.
+const TRUSTED_SIGNED_OUT_SQL: &str = "SELECT o.observation_id, o.principal, o.admission_id, o.observation_json
+     FROM account_observation o
+     WHERE o.rowid IN (SELECT rowid FROM account_observation
+                       WHERE kind = 'signed_out' AND bound = 1 AND admission_id IS NOT NULL)
+       AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(o.effects_json) THEN
+                            CASE WHEN json_type(o.effects_json) = 'array' THEN o.effects_json END END) AS e
+                   WHERE CASE WHEN e.type = 'object' THEN json_extract(e.value,'$.effect') END = 'signed_out_fence')
+       AND EXISTS (SELECT 1 FROM account_admission a
+                   WHERE a.state = 'started' AND a.principal = o.principal
+                     AND a.run_id = CASE WHEN json_valid(o.observation_json)
+                                         THEN json_extract(o.observation_json,'$.run_id') END)";
+
+fn load_trusted_signed_out(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<TrustedSignedOutObservationRow>> {
+    let rows = collect(conn, TRUSTED_SIGNED_OUT_SQL, [], |row| {
+        let body: String = row.get(3)?;
+        let Ok(body) = serde_json::from_str::<Value>(&body) else {
+            return Ok(None);
+        };
+        let (Some(run), Some(credential)) = (
+            body["run_id"].as_str(),
+            body["exhausted"]["credential_id"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(TrustedSignedOutObservationRow {
+            observation_id: row.get(0)?,
+            principal: row.get(1)?,
+            admission_id: row.get(2)?,
+            run_id: run.to_owned(),
+            credential_id: credential.to_owned(),
+        }))
+    })?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+// Only started admissions can still need uncovered reports. Drive the join
+// from those admissions so unrelated observation history is never read.
+const BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.principal, a.admission_id, a.run_id,
+           a.credential_id, o.observation_json
+     FROM account_admission a CROSS JOIN account_observation o
+       ON o.principal = a.principal AND o.admission_id = a.admission_id
+     WHERE a.state = 'started' AND a.run_id IS NOT NULL
+       AND o.admission_id IS NOT NULL AND o.kind = 'credential_refused'";
+
+fn load_billing_refusals(
+    conn: &Connection,
+    markers: &[BillingContinuationRow],
+) -> rusqlite::Result<Vec<BillingRefusalObservationRow>> {
+    let covered: BTreeSet<_> = markers
+        .iter()
+        .filter(|row| row.marker.block_written)
+        .map(|row| {
+            (
+                row.principal.as_str(),
+                row.run_id.as_str(),
+                row.admission_id.as_str(),
+                row.marker.credential_id.as_str(),
+            )
+        })
+        .collect();
+    let rows = collect(conn, BILLING_REFUSALS_SQL, [], |row| {
+        let body: String = row.get(5)?;
+        let Ok(body) = serde_json::from_str::<Value>(&body) else {
+            return Ok(None);
+        };
+        if body["provider_code"] != "billing_exhausted" {
+            return Ok(None);
+        }
+        let run_id: String = row.get(3)?;
+        if !body["run_id"].is_null() && body["run_id"].as_str() != Some(run_id.as_str()) {
+            return Ok(None);
+        }
+        let credential_id: String = match &body["credential_id"] {
+            Value::Null => row.get(4)?,
+            Value::String(id) => id.clone(),
+            _ => return Ok(None),
+        };
+        let principal: String = row.get(1)?;
+        let admission_id: String = row.get(2)?;
+        if covered.contains(&(
+            principal.as_str(),
+            run_id.as_str(),
+            admission_id.as_str(),
+            credential_id.as_str(),
+        )) {
+            return Ok(None);
+        }
+        Ok(Some(BillingRefusalObservationRow {
+            observation_id: row.get(0)?,
+            principal,
+            admission_id,
+            run_id,
+            credential_id,
+        }))
+    })?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+#[path = "run_evidence_tests.rs"]
+mod tests;

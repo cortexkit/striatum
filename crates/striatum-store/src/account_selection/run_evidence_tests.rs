@@ -1,0 +1,457 @@
+use super::*;
+use crate::{AccountCommandKind, V1Recorded};
+use cortexkit_test_support::ScratchDir;
+use serde_json::json;
+
+fn descriptor(scratch: &ScratchDir, mode: &str) -> crate::StorageDescriptor {
+    crate::dev_descriptor("run-evidence", scratch.path().join(mode).to_string_lossy())
+}
+
+fn write<T: Send + 'static>(
+    store: &SqliteRouteStateStore,
+    mode: &str,
+    command: impl FnMut(&AccountTx<'_>) -> RouteStateResult<T> + Send + 'static,
+) -> RouteStateResult<T> {
+    if mode == "writer" {
+        store.account_command(AccountCommandKind::Repair, command)
+    } else {
+        store.account_transaction(command)
+    }
+}
+
+fn admission(
+    tx: &AccountTx<'_>,
+    principal: &str,
+    id: &str,
+    run: &str,
+    state: &str,
+) -> RouteStateResult<()> {
+    let pin = format!("pin-{principal}-{id}");
+    let decision = format!("decision-{principal}-{id}");
+    tx.insert_pin(&AccountPinRow {
+        pin_id: pin.clone(),
+        principal: principal.into(),
+        conversation_hash: id.into(),
+        provider: "example-provider".into(),
+        pin_generation: 1,
+        affinity_model: "example-model".into(),
+        account_id: "account-a".into(),
+        credential_id: "key-a".into(),
+        pin_mode: "run_frozen".into(),
+        previous_pin_id: None,
+        decision_id: decision.clone(),
+        created_at: 1,
+    })?;
+    tx.insert_admission(&AccountAdmissionRow {
+        principal: principal.into(),
+        admission_id: id.into(),
+        request_fingerprint: "question".into(),
+        request_mode: "admit".into(),
+        decision_id: decision,
+        conversation_hash: id.into(),
+        provider: "example-provider".into(),
+        model: "example-model".into(),
+        account_id: "account-a".into(),
+        credential_id: "key-a".into(),
+        pin_id: pin,
+        pin_generation: 1,
+        state: state.into(),
+        charged: true,
+        request_bytes: 10,
+        request_bytes_estimated: false,
+        committed_at: 1,
+        admission_valid_until: 2,
+        lease_valid_until: 3,
+        reply_json: "{}".into(),
+        run_id: Some(run.into()),
+        started_at: Some(2),
+        started_late: false,
+        released_at: None,
+        finished_at: (state == "finished").then_some(4),
+        last_observed_at: None,
+    })
+}
+
+fn question(run: &str, admission: &str, answer: &str) -> V1Recorded {
+    V1Recorded {
+        body_json: json!({
+            "run_id": run,
+            "admission_id": admission,
+            "exhausted": {"account":"account-a", "credential_id": "key-a", "limit_window":"billing_exhausted"},
+            "routing_held_nanos": 123,
+            "routing_card_owner": "sample-issuer",
+        }).to_string(),
+        answer_json: json!({"kind": answer}).to_string(),
+    }
+}
+
+fn observe(
+    tx: &AccountTx<'_>,
+    id: &str,
+    principal: &str,
+    admission: &str,
+    kind: &str,
+    body: Value,
+    effects: Value,
+) -> RouteStateResult<()> {
+    tx.insert_observation(&AccountObservationRow {
+        observation_id: id.into(),
+        principal: principal.into(),
+        runner: "runner-a".into(),
+        event_id: format!("event-{id}"),
+        kind: kind.into(),
+        admission_id: Some(admission.into()),
+        bound: true,
+        observation_json: body.to_string(),
+        effects_json: effects.to_string(),
+        received_at: 5,
+    })
+}
+
+fn seed(tx: &AccountTx<'_>) -> RouteStateResult<()> {
+    for (principal, id, run, state) in [
+        ("principal-a", "closed", "run-a", "finished"),
+        ("principal-a", "covered", "run-a", "started"),
+        ("principal-a", "marker-only", "run-a", "started"),
+        ("principal-a", "uncovered", "run-a", "started"),
+        ("principal-a", "other-run", "run-b", "started"),
+        ("principal-b", "covered", "run-a", "started"),
+    ] {
+        admission(tx, principal, id, run, state)?;
+    }
+    for (selection, admission, answer, block_written, offer) in [
+        (
+            "first",
+            "covered",
+            "offer",
+            true,
+            Some(("offered", "reservation", 50)),
+        ),
+        ("retry", "covered", "hold", false, None),
+        ("refusal", "covered", "refuse", false, None),
+        ("no-block", "marker-only", "hold", false, None),
+    ] {
+        tx.record_continuation(
+            "principal-a",
+            selection,
+            ContinuationRecord::Billing {
+                record: &question("run-a", admission, answer),
+                marker: &BillingContinuationMarker {
+                    credential_id: "key-a".into(),
+                    block_written,
+                },
+            },
+            "run-a",
+            admission,
+            "prior-decision",
+            offer,
+        )?;
+    }
+    tx.record_continuation(
+        "principal-a",
+        "unmarked",
+        &question("run-a", "covered", "hold"),
+        "run-a",
+        "covered",
+        "prior-decision",
+        None,
+    )?;
+
+    let signed_out =
+        |run: &str| json!({"run_id":run, "exhausted":{"credential_id":"key-signed-out"}});
+    let trusted_effect = json!([{"effect":"signed_out_fence"}]);
+    for (id, principal, run, effects) in [
+        ("trusted", "principal-a", "run-a", trusted_effect.clone()),
+        (
+            "wrong-sign-in-run",
+            "principal-a",
+            "no-open-run",
+            trusted_effect.clone(),
+        ),
+        (
+            "wrong-sign-in-principal",
+            "principal-c",
+            "run-a",
+            trusted_effect,
+        ),
+        (
+            "advisory",
+            "principal-a",
+            "run-a",
+            json!([{"effect":"advisory"}]),
+        ),
+    ] {
+        let mut body = signed_out(run);
+        // A claimed effect and a billing marker in the report body are not router evidence.
+        body["effects"] = json!([{"effect":"signed_out_fence"}]);
+        body["routing_billing"] = json!({"credential_id":"key-a", "block_written":true});
+        observe(tx, id, principal, "closed", "signed_out", body, effects)?;
+    }
+
+    let minimal = json!({"provider_code":"billing_exhausted"});
+    for (id, principal, admission, body) in [
+        ("covered", "principal-a", "covered", minimal.clone()),
+        (
+            "same-run-other-admission",
+            "principal-a",
+            "uncovered",
+            minimal.clone(),
+        ),
+        ("other-run", "principal-a", "other-run", minimal.clone()),
+        ("other-principal", "principal-b", "covered", minimal.clone()),
+        ("closed-billing", "principal-a", "closed", minimal.clone()),
+        (
+            "wrong-billing-run",
+            "principal-a",
+            "uncovered",
+            json!({"provider_code":"billing_exhausted","run_id":"run-b"}),
+        ),
+        (
+            "different-key",
+            "principal-a",
+            "covered",
+            json!({"provider_code":"billing_exhausted","run_id":"run-a","credential_id":"key-b"}),
+        ),
+        (
+            "non-billing-advisory",
+            "principal-a",
+            "uncovered",
+            json!({"provider_code":"credit_insufficient","run_id":"run-a","routing_billing":{"credential_id":"key-a","block_written":true}}),
+        ),
+    ] {
+        observe(
+            tx,
+            id,
+            principal,
+            admission,
+            "credential_refused",
+            body,
+            json!([]),
+        )?;
+    }
+    observe(
+        tx,
+        "delayed",
+        "principal-a",
+        "marker-only",
+        "credential_refused",
+        json!({
+            "provider_code":"billing_exhausted", "run_id":"run-a", "credential_id":"key-a"
+        }),
+        json!([{"effect":"credential_refused", "provider":"example-provider", "credential_id":"key-a"}]),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn run_evidence_is_restored_after_reopen_in_both_writer_modes() {
+    let scratch = ScratchDir::new("run-evidence-reopen");
+    for mode in ["direct", "writer"] {
+        let descriptor = descriptor(&scratch, mode);
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        write(&store, mode, seed).unwrap();
+        let before = store.account_read(AdmissionRunEvidenceRows::load).unwrap();
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let (legacy, rows) = store
+            .account_read(|tx| {
+                Ok((
+                    tx.load_admission_group()?,
+                    AdmissionRunEvidenceRows::load(tx)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            rows.billing_continuations, before.billing_continuations,
+            "{mode}"
+        );
+        assert_eq!(rows.trusted_signed_out, before.trusted_signed_out, "{mode}");
+        assert_eq!(rows.billing_refusals, before.billing_refusals, "{mode}");
+
+        let markers: BTreeSet<_> = rows
+            .billing_continuations
+            .iter()
+            .map(|row| {
+                assert_eq!(row.principal, "principal-a");
+                assert_eq!(row.run_id, "run-a");
+                assert_eq!(row.marker.credential_id, "key-a");
+                (
+                    row.selection_id.as_str(),
+                    row.admission_id.as_str(),
+                    row.marker.block_written,
+                )
+            })
+            .collect();
+        assert_eq!(
+            markers,
+            BTreeSet::from([
+                ("first", "covered", true),
+                ("refusal", "covered", false),
+                ("retry", "covered", false),
+                ("no-block", "marker-only", false),
+            ])
+        );
+        assert_eq!(
+            legacy.signed_out.len(),
+            4,
+            "legacy signed-out rows are unchanged"
+        );
+        assert_eq!(
+            rows.trusted_signed_out,
+            [TrustedSignedOutObservationRow {
+                observation_id: "trusted".into(),
+                principal: "principal-a".into(),
+                admission_id: "closed".into(),
+                run_id: "run-a".into(),
+                credential_id: "key-signed-out".into(),
+            }]
+        );
+        let refusals: BTreeSet<_> = rows
+            .billing_refusals
+            .iter()
+            .map(|row| {
+                (
+                    row.observation_id.as_str(),
+                    row.principal.as_str(),
+                    row.admission_id.as_str(),
+                    row.run_id.as_str(),
+                    row.credential_id.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            refusals,
+            BTreeSet::from([
+                (
+                    "same-run-other-admission",
+                    "principal-a",
+                    "uncovered",
+                    "run-a",
+                    "key-a"
+                ),
+                ("other-run", "principal-a", "other-run", "run-b", "key-a"),
+                (
+                    "other-principal",
+                    "principal-b",
+                    "covered",
+                    "run-a",
+                    "key-a"
+                ),
+                ("different-key", "principal-a", "covered", "run-a", "key-b"),
+                ("delayed", "principal-a", "marker-only", "run-a", "key-a"),
+            ])
+        );
+
+        let hold = store
+            .account_read(|tx| tx.continuation("principal-a", "retry"))
+            .unwrap()
+            .unwrap();
+        let hold_question: Value = serde_json::from_str(&hold.body_json).unwrap();
+        assert_eq!(hold_question["routing_held_nanos"], 123);
+        assert_eq!(hold_question["routing_card_owner"], "sample-issuer");
+        assert_eq!(
+            hold.answer_json,
+            question("run-a", "covered", "hold").answer_json
+        );
+    }
+}
+
+#[test]
+fn run_evidence_cannot_be_smuggled_or_survive_rollback() {
+    let scratch = ScratchDir::new("run-evidence-validation");
+    for mode in ["direct", "writer"] {
+        let store = SqliteRouteStateStore::open(&descriptor(&scratch, mode)).unwrap();
+        let error = write(&store, mode, |tx| {
+            let mut plain = question("run-a", "a", "hold");
+            let mut body: Value = serde_json::from_str(&plain.body_json).unwrap();
+            body[BILLING_MARKER_MEMBER] = json!({"credential_id":"key-a", "block_written":true});
+            plain.body_json = body.to_string();
+            assert!(tx
+                .record_continuation(
+                    "principal-a",
+                    "forged",
+                    &plain,
+                    "run-a",
+                    "a",
+                    "prior-decision",
+                    None
+                )
+                .is_err());
+
+            let stored = question("run-a", "a", "hold");
+            for (run, original, key) in [
+                ("run-b", "a", "key-a"),
+                ("run-a", "b", "key-a"),
+                ("run-a", "a", "key-b"),
+            ] {
+                assert!(tx
+                    .record_continuation(
+                        "principal-a",
+                        "mismatch",
+                        ContinuationRecord::Billing {
+                            record: &stored,
+                            marker: &BillingContinuationMarker {
+                                credential_id: key.into(),
+                                block_written: true
+                            },
+                        },
+                        run,
+                        original,
+                        "prior-decision",
+                        None
+                    )
+                    .is_err());
+            }
+            tx.record_continuation(
+                "principal-a",
+                "aborted",
+                ContinuationRecord::Billing {
+                    record: &stored,
+                    marker: &BillingContinuationMarker {
+                        credential_id: "key-a".into(),
+                        block_written: true,
+                    },
+                },
+                "run-a",
+                "a",
+                "prior-decision",
+                None,
+            )?;
+            Err::<(), _>(err("abort after a valid answer"))
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("abort after a valid answer"),
+            "{error}"
+        );
+        store
+            .account_read(|tx| {
+                assert!(
+                    AdmissionRunEvidenceRows::load(tx)?
+                        .billing_continuations
+                        .is_empty(),
+                    "{mode}"
+                );
+                assert!(tx.continuation("principal-a", "aborted")?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn run_evidence_observation_loads_use_keyed_indexes() {
+    let scratch = ScratchDir::new("run-evidence-plans");
+    let store = SqliteRouteStateStore::open(&descriptor(&scratch, "plans")).unwrap();
+    store.with_reader_for_test(|conn| {
+        let plan = |sql| collect(conn, &format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get::<_, String>(3));
+        let sign_in = plan(TRUSTED_SIGNED_OUT_SQL)?;
+        for index in ["account_observation_signed_out", "account_admission_started_by_run"] {
+            assert!(sign_in.iter().any(|step| step.contains(index)), "{sign_in:?}");
+        }
+        let billing = plan(BILLING_REFUSALS_SQL)?;
+        assert!(billing.iter().any(|step| step.contains("SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)")), "{billing:?}");
+        Ok(())
+    }).unwrap();
+}

@@ -1711,7 +1711,13 @@ impl<'a> AccountTx<'a> {
 
 mod continuation;
 mod row_repr;
+mod run_evidence;
 mod state_rows;
+pub use continuation::ContinuationRecord;
+pub use run_evidence::{
+    AdmissionRunEvidenceRows, BillingContinuationMarker, BillingContinuationRow,
+    BillingRefusalObservationRow, TrustedSignedOutObservationRow,
+};
 pub use state_rows::*;
 
 impl AccountTx<'_> {

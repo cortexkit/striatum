@@ -1,5 +1,21 @@
 use super::*;
 use crate::V1Recorded;
+use run_evidence::BILLING_MARKER_MEMBER;
+
+pub enum ContinuationRecord<'a> {
+    Plain(&'a V1Recorded),
+    /// The caller has validated the refusal before recording the answer.
+    Billing {
+        record: &'a V1Recorded,
+        marker: &'a BillingContinuationMarker,
+    },
+}
+
+impl<'a> From<&'a V1Recorded> for ContinuationRecord<'a> {
+    fn from(record: &'a V1Recorded) -> Self {
+        Self::Plain(record)
+    }
+}
 
 impl AccountTx<'_> {
     /// Sign-in exclusions belong to the run, not to the global fence's clock.
@@ -109,11 +125,11 @@ impl AccountTx<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record_continuation(
+    pub fn record_continuation<'a>(
         &self,
         principal: &str,
         selection: &str,
-        record: &V1Recorded,
+        record: impl Into<ContinuationRecord<'a>>,
         run: &str,
         admission: &str,
         previous: &str,
@@ -123,9 +139,37 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::continuation::record_continuation",
         );
+        let (record, marker) = match record.into() {
+            ContinuationRecord::Plain(record) => (record, None),
+            ContinuationRecord::Billing { record, marker } => (record, Some(marker)),
+        };
+        let question = serde_json::from_str::<serde_json::Value>(&record.body_json);
+        if question
+            .as_ref()
+            .is_ok_and(|body| body.get(BILLING_MARKER_MEMBER).is_some())
+        {
+            return Err(err(
+                "billing evidence must be supplied by the continuation writer",
+            ));
+        }
+        let marked;
+        let request_json = if let Some(marker) = marker {
+            let mut question = question.map_err(err)?;
+            if !marker.matches_question(&question, run, admission) {
+                return Err(err(
+                    "billing evidence does not match the stored continuation question",
+                ));
+            }
+            // Add evidence to the composed question so existing replay metadata stays intact.
+            question[BILLING_MARKER_MEMBER] = serde_json::to_value(marker).map_err(err)?;
+            marked = serde_json::to_string(&question).map_err(err)?;
+            &marked
+        } else {
+            &record.body_json
+        };
         self.conn.execute(
             "INSERT INTO account_continue (principal,selection_id,request_json,answer_json,run_id,admission_id,previous_decision_id,decision_id,reservation_id,valid_until_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![principal,selection,record.body_json,record.answer_json,run,admission,previous,
+            params![principal,selection,request_json,record.answer_json,run,admission,previous,
                 offer.map(|o|o.0),offer.map(|o|o.1),offer.map(|o|o.2)],
         ).map(|_|()).map_err(err)
     }

@@ -244,7 +244,7 @@ fn continuation_from_row(row: &Row<'_>) -> rusqlite::Result<ContinuationStateRow
     })
 }
 
-fn continuations_exist(conn: &Connection) -> rusqlite::Result<bool> {
+pub(super) fn continuations_exist(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_continue')",
         [],
@@ -252,7 +252,7 @@ fn continuations_exist(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-fn collect<T>(
+pub(super) fn collect<T>(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
