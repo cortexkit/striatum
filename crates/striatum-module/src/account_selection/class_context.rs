@@ -173,8 +173,7 @@ struct ClassRowInputs {
 
 pub(super) struct ClassMemoEntry {
     inputs: Vec<ClassRowInputs>,
-    rows: Vec<usize>,
-    subscription: bool,
+    class: IndexedRouteClass,
     #[cfg(test)]
     misses: usize,
 }
@@ -703,6 +702,25 @@ thread_local! {
 pub(crate) struct RouteClass<'a> {
     pub rows: Vec<&'a cortexkit_claustrum_client::ListedCredential>,
     pub subscription: bool,
+}
+
+/// A resolved class can travel with a writer command without copying the vault
+/// rows. The indices are valid for the immutable credential snapshot that was
+/// used to resolve the class.
+#[derive(Clone)]
+pub(super) struct IndexedRouteClass {
+    indices: std::sync::Arc<[usize]>,
+    subscription: bool,
+}
+
+impl IndexedRouteClass {
+    pub(super) fn reborrow<'a>(&self, classes: &'a ClassContext) -> RouteClass<'a> {
+        let rows = classes.credentials.listed_credentials();
+        RouteClass {
+            rows: self.indices.iter().map(|&index| &rows[index]).collect(),
+            subscription: self.subscription,
+        }
+    }
 }
 
 pub(crate) fn media_credential_serves(
@@ -2030,6 +2048,14 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         priced_per_token: bool,
     ) -> RouteClass<'_> {
+        self.indexed_class(fact, priced_per_token).reborrow(self)
+    }
+
+    fn indexed_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> IndexedRouteClass {
         let rows = self.credentials.listed_credentials();
         let entry = self.serving_index.fact(
             &self.config,
@@ -2103,10 +2129,7 @@ impl ClassContext {
             .and_then(|models| models.get(fact.model_id.as_str()))
             .and_then(|slots| slots[slot].as_ref());
         if let Some(entry) = cached.filter(|entry| entry.inputs == inputs) {
-            return RouteClass {
-                rows: entry.rows.iter().map(|&i| &rows[i]).collect(),
-                subscription: entry.subscription,
-            };
+            return entry.class.clone();
         }
         let can_fallback = fallback
             && inputs
@@ -2119,7 +2142,7 @@ impl ClassContext {
                 || inputs
                     .iter()
                     .any(|row| row.serving && row.covered && row.usable));
-        let indices: Vec<_> = inputs
+        let indices = inputs
             .iter()
             .enumerate()
             .filter(|(_, row)| {
@@ -2129,14 +2152,13 @@ impl ClassContext {
             })
             .map(|(i, _)| i)
             .collect();
-        let resolved = RouteClass {
-            rows: indices.iter().map(|&i| &rows[i]).collect(),
+        let class = IndexedRouteClass {
+            indices,
             subscription,
         };
         let entry = ClassMemoEntry {
             inputs,
-            rows: indices,
-            subscription,
+            class: class.clone(),
             #[cfg(test)]
             misses: cached.map_or(1, |entry| entry.misses + 1),
         };
@@ -2144,7 +2166,7 @@ impl ClassContext {
             .or_default()
             .entry(fact.model_id.clone())
             .or_insert_with(|| std::array::from_fn(|_| None))[slot] = Some(entry);
-        resolved
+        class
     }
 
     /// Read the chosen login's plan coverage from the same serving rows that
@@ -3046,17 +3068,27 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
-    ) -> (RosterBuild, BTreeMap<String, i64>, Option<RouteClass<'_>>) {
+    ) -> (
+        RosterBuild,
+        BTreeMap<String, i64>,
+        Option<IndexedRouteClass>,
+    ) {
         let fact = self.fact_for(provider, model);
         let fenced = self.route_fenced_accounts(provider, model);
-        let class = fact.map(|fact| self.class(fact, priced_per_token));
+        let class = fact.map(|fact| self.indexed_class(fact, priced_per_token));
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some((fact, class)) = fact.zip(class.as_ref()) {
-            for row in class.rows.iter().copied().filter(|row| {
-                (include_conditioned || row.condition.is_none())
-                    && self.eligible_without_login_condition(row, fact)
-            }) {
+            let rows = self.credentials.listed_credentials();
+            for row in class
+                .indices
+                .iter()
+                .map(|&index| &rows[index])
+                .filter(|row| {
+                    (include_conditioned || row.condition.is_none())
+                        && self.eligible_without_login_condition(row, fact)
+                })
+            {
                 let view = self.view(row, fact);
                 if let Some(until) = fenced.get(&view.account_id) {
                     skipped.insert(view.account_id.clone(), *until);

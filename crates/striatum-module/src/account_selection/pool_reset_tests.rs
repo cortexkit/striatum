@@ -395,7 +395,7 @@ fn original_class_counts_seats_not_logins_and_preserves_known_mode_restrictions(
         NOW,
     );
     let (_, _, class) = classes.build_route_roster_with_class(PROVIDER, MODEL, false, true);
-    let class = class.unwrap();
+    let class = class.unwrap().reborrow(&classes);
     assert_eq!(class.rows.len(), 4);
     let fences = [
         fence("a", GeneralWindow::SevenDay, Some(F)),
