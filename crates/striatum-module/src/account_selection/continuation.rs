@@ -800,11 +800,13 @@ pub(crate) fn continue_account_with_call(
                     fences: fences.as_deref(),
                     report: Some(pool_reset::Report {
                         account: &current.account_id,
+                        credential: &current.credential_id,
                         window: &request.exhausted.limit_window,
                         pool: report_pool.as_ref(),
                         observed_at_ms: same_refusal_at,
                         provider_reset: provider_reset.or(credit_reset).and_then(|at| u64::try_from(at).ok()),
                         set_back,
+                        still_exhausted,
                     }),
                     keep_free_percent: keep_free_percent.unwrap_or_else(|| params.keep_free_percent(Some(classes))),
                     running_account: Some(&current.account_id),

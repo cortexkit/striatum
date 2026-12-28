@@ -94,14 +94,21 @@ fn subject() -> KitSubject {
 }
 
 fn reading(account: usize, used: f64, reset: u64) {
-    let now = account_selection::now_ms();
-    let reply = json!({"result":[{
-        "provider":QUOTA_SOURCE,"apiProvider":PROVIDER,"account":format!("account-{account}"),
-        "source":"vault","fetchedAt":account_selection::rfc3339(now),"usage":{
+    quota_reading(
+        account,
+        json!({
             "primary":{"usedPercent":0,"windowMinutes":300},
             "secondary":{"usedPercent":used,"windowMinutes":10080,
                 "resetsAt":account_selection::rfc3339(reset as i64)}
-        }
+        }),
+    );
+}
+
+fn quota_reading(account: usize, usage: Value) {
+    let now = account_selection::now_ms();
+    let reply = json!({"result":[{
+        "provider":QUOTA_SOURCE,"apiProvider":PROVIDER,"account":format!("account-{account}"),
+        "source":"vault","fetchedAt":account_selection::rfc3339(now),"usage":usage
     }]});
     account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
@@ -110,6 +117,13 @@ fn reading(account: usize, used: f64, reset: u64) {
         now,
     )
     .unwrap();
+}
+
+fn assert_no_pool_fences(store: &striatum_store::SqliteRouteStateStore) {
+    let fences = store
+        .account_read(|tx| tx.active_pool_fences(PROVIDER))
+        .unwrap();
+    assert!(fences.is_empty(), "{fences:?}");
 }
 
 fn credential_fence(subject: &KitSubject, account: usize, code: &str, observed_at: i64) {
@@ -280,6 +294,144 @@ async fn a_set_back_report_no_longer_blocks_the_current_account() {
 }
 
 #[tokio::test]
+async fn an_elapsed_report_without_a_block_does_not_hide_the_live_window_reset() {
+    let short_reset = NOW + 7_200_000;
+    let expected = json!({"accounts":1,"resets_at_ms":short_reset,"limit_window":"five_hour"});
+    for (live_fence, week_used) in [(false, 60), (true, 50), (true, 60)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let subject = subject();
+        install(&subject, 1, false).await;
+        let (runner, request) = start(&subject, None, Some(NOW + 1_000)).await;
+        let _later = crate::InjectedClock::set(NOW + 2_000);
+        let short_used = if live_fence { 100 } else { 0 };
+        quota_reading(
+            1,
+            json!({
+                "primary":{"usedPercent":short_used,"windowMinutes":300,
+                    "resetsAt":account_selection::rfc3339(short_reset as i64)},
+                "secondary":{"usedPercent":week_used,"windowMinutes":10080,
+                    "resetsAt":account_selection::rfc3339(FRIDAY as i64)}
+            }),
+        );
+        let harness = subject.harness();
+        let store = harness.store();
+        assert_no_pool_fences(store);
+        assert!(store.fence_rechecks().unwrap().is_empty());
+        if live_fence {
+            let observation = result(
+                runner
+                    .call(
+                        "route.account_observe",
+                        &json!({"event_id":"live-short-limit","kind":"account_limit_exhausted",
+                            "admission_id":"admission","run_id":"run","served_account_id":"account-1",
+                            "credential_id":"credential-1","limit_window":"five_hour",
+                            "observed_at_ms":NOW + 2_000,"resets_at_ms":short_reset,
+                            "resets_at_source":"body"}),
+                    )
+                    .await,
+            );
+            assert_eq!(observation["observation"]["bound"], true, "{observation}");
+        }
+        let assert_independent_fence_state = || {
+            let fences = store
+                .account_read(|tx| tx.active_pool_fences(PROVIDER))
+                .unwrap();
+            let origins = store.fence_rechecks().unwrap();
+            assert_eq!(fences.len(), usize::from(live_fence), "{fences:?}");
+            assert_eq!(origins.len(), usize::from(live_fence), "{origins:?}");
+            if let Some(fence) = fences.first() {
+                assert_eq!(fence.evidence.account_id, "account-1");
+                assert_eq!(fence.evidence.observed_at, (NOW + 2_000) as i64);
+                assert_eq!(fence.pool_key.as_ref().unwrap().window_minutes, Some(300));
+                assert_eq!(origins[0].kind, "account");
+            }
+        };
+        assert_independent_fence_state();
+        let answer = result(runner.call("route.account_for", &request).await);
+        assert_independent_fence_state();
+        eprintln!("live_fence={live_fence} seven_day={week_used}: {answer}");
+        if !live_fence {
+            assert_eq!(answer["kind"], "offer", "{answer}");
+            assert_eq!(answer["account"], "account-1", "{answer}");
+            assert!(answer.get("pool_reset").is_none(), "{answer}");
+        } else {
+            assert_eq!(answer["kind"], "hold", "{answer}");
+            assert_eq!(answer["routing_code"], "account_pool_exhausted", "{answer}");
+            assert_eq!(answer["pool_reset"], expected, "{answer}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_runner_report_does_not_replace_another_window_at_the_same_time() {
+    let report_reset = NOW + 7_200_000;
+    for (with_origin, reported_at) in [(false, NOW), (true, NOW + 1_000), (true, NOW)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let subject = subject();
+        install(&subject, 1, false).await;
+        let (runner, mut request) = start(&subject, None, Some(report_reset)).await;
+        request["exhausted"]["observed_at_ms"] = json!(reported_at);
+        quota_reading(1, json!({"primary":{"usedPercent":60,"windowMinutes":300}}));
+        let harness = subject.harness();
+        let store = harness.store();
+        if with_origin {
+            let observation = result(
+                runner
+                    .call(
+                        "route.account_observe",
+                        &json!({"event_id":"undated-short-limit","kind":"account_limit_exhausted",
+                            "admission_id":"admission","run_id":"run","served_account_id":"account-1",
+                            "credential_id":"credential-1","limit_window":"five_hour",
+                            "observed_at_ms":NOW}),
+                    )
+                    .await,
+            );
+            assert_eq!(observation["observation"]["bound"], true, "{observation}");
+        }
+        assert_no_pool_fences(store);
+        let origins = store.fence_rechecks().unwrap();
+        assert_eq!(origins.len(), usize::from(with_origin), "{origins:?}");
+        let _later = crate::InjectedClock::set(NOW + 2_000);
+        if let Some(origin) = origins.first() {
+            assert_eq!(origin.kind, "non_quota_route");
+            assert_eq!(origin.credential_id.as_deref(), Some("credential-1"));
+            assert_eq!(origin.model.as_deref(), Some("model-c"));
+            assert_eq!(origin.evidence_at, NOW as i64);
+            let evidence: Value = serde_json::from_str(&origin.evidence).unwrap();
+            assert_eq!(evidence[2], "five_hour", "{evidence}");
+            assert_eq!(evidence[3]["used_percent"], 60.0, "{evidence}");
+
+            let refused = runner
+                .call(
+                    "route.account_for",
+                    &json!({"provider":PROVIDER,"model":"model-c","admission_id":"fresh",
+                        "conversation_key":"fresh"}),
+                )
+                .await;
+            assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+            assert_eq!(refused.1["code"], "account_pool_exhausted", "{}", refused.1);
+            let detail = &refused.1["detail"];
+            assert_eq!(
+                detail["exclusions"][0]["reason"], "route_fenced",
+                "{detail}"
+            );
+            assert_eq!(detail["pool_reset"], json!({"accounts":1}), "{detail}");
+            eprintln!("ordinary admission with five-hour origin: {detail}");
+        }
+        let answer = result(runner.call("route.account_for", &request).await);
+        eprintln!("with_origin={with_origin} reported_at={reported_at}: {answer}");
+        assert_eq!(answer["kind"], "hold", "{answer}");
+        assert_eq!(answer["routing_code"], "account_pool_exhausted", "{answer}");
+        let expected = if with_origin {
+            json!({"accounts":1})
+        } else {
+            weekly(1, report_reset)
+        };
+        assert_eq!(answer["pool_reset"], expected, "{answer}");
+    }
+}
+
+#[tokio::test]
 async fn final_hold_counts_original_eligible_accounts_after_the_code_rewrite() {
     for reversed in [false, true] {
         for quota_sibling in [false, true] {
@@ -385,8 +537,8 @@ async fn bound_tier_preparation_freezes_its_snapshot() {
         let (runner, mut request) = start(&subject, Some("fast"), Some(MONDAY)).await;
         install(&subject, 2, reversed).await;
         fast_tier(&subject).await;
-        // The tier check sees no live Fast accounts. The ordinary allocator
-        // would not get far enough to load the runner's stored quota block.
+        // The tier check sees no live Fast accounts. The stored route block
+        // names no window, so shared timestamps do not tie it to the report.
         let store = subject.harness();
         store
             .store()
@@ -400,16 +552,24 @@ async fn bound_tier_preparation_freezes_its_snapshot() {
             })
             .unwrap();
         reading(2, 100.0, NOW + 60_000);
-        let original = held(&runner, &request, &weekly(1, MONDAY)).await;
+        let count_only = json!({"accounts":1});
+        let original = held(&runner, &request, &count_only).await;
         // Preparation's detail is preserved instead of the final hold's message.
         assert_eq!(original["detail"]["exclusions"], json!([]), "{original}");
+        assert_eq!(original["until_ms"], NOW + 900_000, "{original}");
+        assert_eq!(
+            original["detail"]["reset_at_ms"],
+            NOW + 900_000,
+            "{original}"
+        );
+        assert_eq!(original["detail"]["retry_after_s"], 900, "{original}");
 
         let _later = crate::InjectedClock::set(MONDAY + 1_000);
         install(&subject, 3, reversed).await;
         fast_tier(&subject).await;
         reading(1, 0.0, FRIDAY);
         reading(2, 100.0, FRIDAY);
-        assert_eq!(held(&runner, &request, &weekly(1, MONDAY)).await, original);
+        assert_eq!(held(&runner, &request, &count_only).await, original);
 
         request["selection_id"] = json!("tier-after-reset");
         let offer = result(runner.call("route.account_for", &request).await);
