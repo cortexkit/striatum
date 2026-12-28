@@ -65,6 +65,15 @@ pub struct BillingRefusalObservationRow {
     pub credential_id: String,
 }
 
+/// A router-confirmed billing report for a run, not bound to any admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOnlyBillingRefusalObservationRow {
+    pub observation_id: String,
+    pub principal: String,
+    pub run_id: String,
+    pub credential_id: String,
+}
+
 /// Durable evidence used to rebuild the run and refusal indexes at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdmissionRunEvidenceRows {
@@ -76,6 +85,8 @@ pub struct AdmissionRunEvidenceRows {
     /// continuation that wrote the block. A run exclusion alone is not enough:
     /// after a restart the report can still be the only record of the refusal.
     pub billing_refusals: Vec<BillingRefusalObservationRow>,
+    /// Admission-less reports following a billing marker that only excluded the key for this run.
+    pub run_only_billing_refusals: Vec<RunOnlyBillingRefusalObservationRow>,
 }
 
 impl AdmissionRunEvidenceRows {
@@ -89,10 +100,12 @@ impl AdmissionRunEvidenceRows {
         };
         let trusted_signed_out = load_trusted_signed_out(conn).map_err(err)?;
         let billing_refusals = load_billing_refusals(conn, &billing_continuations).map_err(err)?;
+        let run_only_billing_refusals = load_run_only_billing_refusals(conn).map_err(err)?;
         Ok(Self {
             billing_continuations,
             trusted_signed_out,
             billing_refusals,
+            run_only_billing_refusals,
         })
     }
 }
@@ -255,6 +268,71 @@ fn load_billing_refusals(
         }))
     })?;
     Ok(rows.into_iter().flatten().collect())
+}
+
+// Match the partial index in migration 120. The flag is not accepted from the
+// observation body: only the router can attest that a report followed a marker.
+const MARKED_RUN_ONLY_BILLING_REPORT: &str = "o.kind = 'credential_refused' AND o.bound = 0
+    AND o.admission_id IS NULL AND o.run_only_billing_refusal IS 1";
+const RUN_ONLY_BODY: &str = "CASE WHEN json_valid(o.observation_json) THEN o.observation_json END";
+const RUN_ONLY_RUN: &str = "json_extract(CASE WHEN json_valid(o.observation_json)
+    THEN o.observation_json END,'$.run_id')";
+const RUN_ONLY_KEY: &str = "json_extract(CASE WHEN json_valid(o.observation_json)
+    THEN o.observation_json END,'$.credential_id')";
+
+fn run_only_billing_marker(block_written: &str) -> String {
+    let question = "CASE WHEN json_valid(m.request_json) THEN m.request_json END";
+    format!(
+        "EXISTS (SELECT 1 FROM account_continue m INDEXED BY account_continue_billing_by_run
+                 WHERE m.principal=o.principal AND m.run_id={RUN_ONLY_RUN} AND {HAS_BILLING_MARKER}
+                   AND json_type({question},'$.routing_billing.block_written')='{block_written}'
+                   AND json_extract({question},'$.routing_billing.credential_id')={RUN_ONLY_KEY}
+                   AND json_extract({question},'$.run_id')=+m.run_id
+                   AND json_extract({question},'$.admission_id')=+m.admission_id
+                   AND json_extract({question},'$.exhausted.limit_window')='billing_exhausted'
+                   AND json_type({question},'$.exhausted.account')='text'
+                   AND json_extract({question},'$.exhausted.account')<>''
+                   AND json_extract({question},'$.exhausted.credential_id')={RUN_ONLY_KEY})"
+    )
+}
+
+/// Startup and pruning must agree on which reports can still restore a refusal.
+/// A true marker for the same run and key already records the global block.
+pub(crate) fn run_only_billing_report() -> String {
+    let false_marker = run_only_billing_marker("false");
+    let true_marker = run_only_billing_marker("true");
+    format!(
+        "{MARKED_RUN_ONLY_BILLING_REPORT}
+         AND json_extract({RUN_ONLY_BODY},'$.provider_code')='billing_exhausted'
+         AND COALESCE(json_type({RUN_ONLY_BODY},'$.admission_id'),'null')='null'
+         AND json_type({RUN_ONLY_BODY},'$.run_id')='text' AND {RUN_ONLY_RUN}<>''
+         AND json_type({RUN_ONLY_BODY},'$.credential_id')='text' AND {RUN_ONLY_KEY}<>''
+         AND EXISTS (SELECT 1 FROM account_admission a
+                     WHERE a.state='started' AND a.principal=o.principal AND a.run_id={RUN_ONLY_RUN})
+         AND {false_marker} AND NOT {true_marker}"
+    )
+}
+
+fn run_only_billing_refusals_sql() -> String {
+    let report = run_only_billing_report();
+    format!(
+        "SELECT o.observation_id, o.principal, {RUN_ONLY_RUN}, {RUN_ONLY_KEY}
+         FROM account_observation o INDEXED BY account_observation_run_only_billing_refusal
+         WHERE {report}"
+    )
+}
+
+fn load_run_only_billing_refusals(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<RunOnlyBillingRefusalObservationRow>> {
+    collect(conn, &run_only_billing_refusals_sql(), [], |row| {
+        Ok(RunOnlyBillingRefusalObservationRow {
+            observation_id: row.get(0)?,
+            principal: row.get(1)?,
+            run_id: row.get(2)?,
+            credential_id: row.get(3)?,
+        })
+    })
 }
 
 #[cfg(test)]

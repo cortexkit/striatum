@@ -1377,6 +1377,36 @@ pub struct AccountObservationRow {
     pub received_at: i64,
 }
 
+/// Router-established provenance, separate from the caller's observation and effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationEvidence {
+    None,
+    /// The first independent billing refusal without an admission ID, reported
+    /// after a continuation that only excluded the credential for this run.
+    RunOnlyBillingRefusal,
+}
+
+/// Input to the observation writer. Reports are unmarked unless routing supplies evidence.
+pub struct ObservationWrite<'a> {
+    row: &'a AccountObservationRow,
+    evidence: ObservationEvidence,
+}
+
+impl<'a> From<&'a AccountObservationRow> for ObservationWrite<'a> {
+    fn from(row: &'a AccountObservationRow) -> Self {
+        Self {
+            row,
+            evidence: ObservationEvidence::None,
+        }
+    }
+}
+
+impl<'a> From<(&'a AccountObservationRow, ObservationEvidence)> for ObservationWrite<'a> {
+    fn from((row, evidence): (&'a AccountObservationRow, ObservationEvidence)) -> Self {
+        Self { row, evidence }
+    }
+}
+
 /// One confirmed-exhaustion fence. `fence_json` is the allocator's `Fence`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountFenceRow {
@@ -1716,7 +1746,8 @@ mod state_rows;
 pub use continuation::ContinuationRecord;
 pub use run_evidence::{
     AdmissionRunEvidenceRows, BillingContinuationMarker, BillingContinuationRow,
-    BillingRefusalObservationRow, TrustedSignedOutObservationRow,
+    BillingRefusalObservationRow, RunOnlyBillingRefusalObservationRow,
+    TrustedSignedOutObservationRow,
 };
 pub use state_rows::*;
 
@@ -2640,15 +2671,21 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
-    pub fn insert_observation(&self, row: &AccountObservationRow) -> RouteStateResult<()> {
+    pub fn insert_observation<'a>(
+        &self,
+        write: impl Into<ObservationWrite<'a>>,
+    ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::account_selection::insert_observation");
+        let ObservationWrite { row, evidence } = write.into();
+        let run_only_billing_refusal =
+            (evidence == ObservationEvidence::RunOnlyBillingRefusal).then_some(1_i64);
         self.conn
             .execute(
                 &format!(
-                    "INSERT INTO account_observation ({OBSERVATION_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                    "INSERT INTO account_observation ({OBSERVATION_COLUMNS}, run_only_billing_refusal) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
                 ),
                 params![
                     row.observation_id,
@@ -2661,6 +2698,7 @@ impl AccountTx<'_> {
                     row.observation_json,
                     row.effects_json,
                     row.received_at,
+                    run_only_billing_refusal,
                 ],
             )
             .map_err(err)?;

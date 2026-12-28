@@ -490,6 +490,258 @@ fn run_evidence_does_not_bind_old_reports_to_a_later_admission() {
     }
 }
 
+fn run_only_report(
+    id: &str,
+    principal: &str,
+    run: Value,
+    credential: Value,
+) -> AccountObservationRow {
+    AccountObservationRow {
+        observation_id: id.into(),
+        principal: principal.into(),
+        runner: "runner-a".into(),
+        event_id: format!("event-{id}"),
+        kind: "credential_refused".into(),
+        admission_id: None,
+        bound: false,
+        observation_json: json!({
+            "provider_code": "billing_exhausted", "run_id": run, "credential_id": credential,
+            "observed_at_ms": 1,
+        })
+        .to_string(),
+        effects_json: "[]".into(),
+        received_at: 5,
+    }
+}
+
+fn run_only_marker(
+    tx: &AccountTx<'_>,
+    selection: &str,
+    admission: &str,
+    block_written: bool,
+) -> RouteStateResult<()> {
+    tx.record_continuation(
+        "principal-a",
+        selection,
+        ContinuationRecord::Billing {
+            record: &question("run-a", admission, "hold"),
+            marker: &BillingContinuationMarker {
+                credential_id: "key-a".into(),
+                block_written,
+            },
+        },
+        "run-a",
+        admission,
+        "prior-decision",
+        None,
+    )
+}
+
+#[test]
+fn run_only_billing_refusal_reopens_only_router_marked_exact_reports() {
+    let scratch = ScratchDir::new("run-only-billing-reopen");
+    for mode in ["direct", "writer"] {
+        let desc = descriptor(&scratch, mode);
+        let old = SqliteRouteStateStore::open_at_version_for_test(&desc, 119).unwrap();
+        let spoof = r#"{ "provider_code":"billing_exhausted", "run_id":"run-a", "credential_id":"key-a", "run_only_billing_refusal":true }"#;
+        old.account_transaction(|tx| {
+            tx.conn.execute(
+                "INSERT INTO account_observation
+                 (observation_id,principal,runner,event_id,kind,bound,observation_json,effects_json,received_at)
+                 VALUES ('old','principal-a','runner-a','event-old','credential_refused',0,?1,'[]',999)",
+                [spoof],
+            ).map_err(err)?;
+            Ok(())
+        }).unwrap();
+        drop(old);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        write(&store, mode, |tx| {
+            for (principal, id, run, state) in [
+                ("principal-a", "marker-source", "run-a", "finished"),
+                ("principal-a", "replacement", "run-a", "started"),
+                ("principal-a", "other-run", "run-b", "started"),
+                ("principal-b", "foreign", "run-a", "started"),
+            ] {
+                admission(tx, principal, id, run, state)?;
+            }
+            let report = |id| run_only_report(id, "principal-a", json!("run-a"), json!("key-a"));
+            tx.insert_observation(&report("before-marker"))?;
+            run_only_marker(tx, "false-only", "marker-source", false)?;
+            let mark = |row: &AccountObservationRow| {
+                tx.insert_observation((row, ObservationEvidence::RunOnlyBillingRefusal))
+            };
+            mark(&report("genuine"))?;
+            tx.insert_observation(&report("later-unmarked"))?;
+            for (id, principal, run, key) in [
+                ("foreign", "principal-b", json!("run-a"), json!("key-a")),
+                ("other-run", "principal-a", json!("run-b"), json!("key-a")),
+                ("wrong-key", "principal-a", json!("run-a"), json!("key-b")),
+                ("empty-run", "principal-a", json!(""), json!("key-a")),
+                ("empty-key", "principal-a", json!("run-a"), json!("")),
+                ("non-string-run", "principal-a", json!(1), json!("key-a")),
+                ("non-string-key", "principal-a", json!("run-a"), json!(true)),
+            ] {
+                mark(&run_only_report(id, principal, run, key))?;
+            }
+            let mut named = report("named-but-unbound");
+            named.admission_id = Some("missing".into());
+            mark(&named)?;
+            let mut non_billing = report("non-billing");
+            non_billing.observation_json =
+                r#"{"provider_code":"other","run_id":"run-a","credential_id":"key-a"}"#.into();
+            mark(&non_billing)?;
+
+            let mut duplicate = report("repeat-old");
+            duplicate.event_id = "event-old".into();
+            assert!(mark(&duplicate).is_err());
+            let mut duplicate = report("repeat-genuine");
+            duplicate.event_id = "event-genuine".into();
+            assert!(mark(&duplicate).is_err());
+            Ok(())
+        })
+        .unwrap();
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        store
+            .account_read(|tx| {
+                let rows = AdmissionRunEvidenceRows::load(tx)?;
+                assert!(rows.billing_refusals.is_empty(), "{mode}");
+                assert_eq!(
+                    rows.run_only_billing_refusals,
+                    [RunOnlyBillingRefusalObservationRow {
+                        observation_id: "genuine".into(),
+                        principal: "principal-a".into(),
+                        run_id: "run-a".into(),
+                        credential_id: "key-a".into(),
+                    }],
+                    "{mode}"
+                );
+                let old = tx
+                    .observation_by_event("principal-a", "runner-a", "event-old")?
+                    .unwrap();
+                assert_eq!(old.observation_json, spoof, "{mode}");
+                let row = tx
+                    .observation_by_event("principal-a", "runner-a", "event-genuine")?
+                    .unwrap();
+                assert!(!row.bound && row.admission_id.is_none(), "{mode}");
+                assert_eq!(row.effects_json, "[]", "{mode}");
+                assert_eq!(
+                    row.observation_json,
+                    run_only_report("genuine", "principal-a", json!("run-a"), json!("key-a"))
+                        .observation_json,
+                    "{mode}"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // The global block supersedes the report for the entire run, even if
+        // the block was written by a different admission from the false marker.
+        write(&store, mode, |tx| {
+            run_only_marker(tx, "wrote-block", "replacement", true)
+        })
+        .unwrap();
+        assert!(
+            store
+                .account_read(AdmissionRunEvidenceRows::load)
+                .unwrap()
+                .run_only_billing_refusals
+                .is_empty(),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn run_only_billing_refusal_and_event_receipt_roll_back_together() {
+    let scratch = ScratchDir::new("run-only-billing-rollback");
+    for mode in ["direct", "writer"] {
+        let desc = descriptor(&scratch, mode);
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        write(&store, mode, |tx| {
+            admission(tx, "principal-a", "a", "run-a", "started")?;
+            run_only_marker(tx, "false-only", "a", false)
+        })
+        .unwrap();
+        let error = write(&store, mode, |tx| {
+            tx.insert_observation((
+                &run_only_report("aborted", "principal-a", json!("run-a"), json!("key-a")),
+                ObservationEvidence::RunOnlyBillingRefusal,
+            ))?;
+            assert_eq!(
+                AdmissionRunEvidenceRows::load(tx)?
+                    .run_only_billing_refusals
+                    .len(),
+                1
+            );
+            Err::<(), _>(err("abort marked report"))
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("abort marked report"),
+            "{mode}: {error}"
+        );
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        store
+            .account_read(|tx| {
+                let rows = AdmissionRunEvidenceRows::load(tx)?;
+                assert_eq!(rows.billing_continuations.len(), 1, "{mode}");
+                assert!(rows.run_only_billing_refusals.is_empty(), "{mode}");
+                assert!(
+                    tx.observation_by_event("principal-a", "runner-a", "event-aborted")?
+                        .is_none(),
+                    "{mode}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn run_only_billing_refusal_load_uses_sparse_and_keyed_indexes() {
+    let scratch = ScratchDir::new("run-only-billing-plans");
+    let store = SqliteRouteStateStore::open(&descriptor(&scratch, "plans")).unwrap();
+    store
+        .with_reader_for_test(|conn| {
+            let plan = collect(
+                conn,
+                &format!("EXPLAIN QUERY PLAN {}", run_only_billing_refusals_sql()),
+                [],
+                |row| row.get::<_, String>(3),
+            )?;
+            assert!(
+                plan.iter().any(|step| step
+                    .contains("SCAN o USING INDEX account_observation_run_only_billing_refusal")),
+                "{plan:?}"
+            );
+            let keyed_seek = |step: &str, prefix: &str, index: &str| {
+                step.starts_with(prefix)
+                    && step.contains(index)
+                    && step.contains("(principal=? AND run_id=?)")
+            };
+            assert!(
+                plan.iter().any(|step| keyed_seek(
+                    step,
+                    "SEARCH a ",
+                    "account_admission_started_by_run"
+                )),
+                "{plan:?}"
+            );
+            let markers = plan
+                .iter()
+                .filter(|step| keyed_seek(step, "SEARCH m ", "account_continue_billing_by_run"))
+                .count();
+            assert_eq!(markers, 2, "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn run_evidence_fails_closed_for_damaged_markers_only() {
     let scratch = ScratchDir::new("run-evidence-damaged");
