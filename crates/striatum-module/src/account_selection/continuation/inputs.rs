@@ -114,14 +114,41 @@ impl Inputs {
         }))
     }
 
+    pub(super) fn route_fact<'a>(
+        &self,
+        classes: &'a ClassContext,
+    ) -> Option<&'a striatum_core::ModelFact> {
+        let provider = normalize(&self.provider);
+        classes.fact_for(&provider, classes.catalog_spelling(&provider, &self.model))
+    }
+
+    pub(super) fn known_pay_per_use(&self, classes: &ClassContext, credential: &str) -> bool {
+        if self.auth_method != "apikey" || self.subscription != Some(false) {
+            return false;
+        }
+        let provider = normalize(&self.provider);
+        let model = classes.catalog_spelling(&provider, &self.model);
+        let route = format!("{provider}/{model}");
+        let borrowed = classes.catalog.targets.contains_key(&provider);
+        // A retired model or now-inactive credential can be absent from the
+        // serving index without changing what the live listing says it pays for.
+        !classes.credentials.listed_credentials().iter().any(|row| {
+            row.id == credential
+                && crate::plan_coverage::row_plan_covered(
+                    &classes.config.compiled_routing_policy().subscription,
+                    &route,
+                    row,
+                    borrowed,
+                )
+        })
+    }
+
     pub(super) fn compatible(&self, classes: &ClassContext, credential: &str) -> bool {
         if classes.method(credential) != self.auth_method {
             return false;
         }
         // An admission made by an older version keeps the name its runner sent.
-        let provider = normalize(&self.provider);
-        let model = classes.catalog_spelling(&provider, &self.model);
-        let Some(fact) = classes.fact_for(&provider, model) else {
+        let Some(fact) = self.route_fact(classes) else {
             return false;
         };
         let entry = classes.serving_index.fact(
