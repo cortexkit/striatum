@@ -52,25 +52,54 @@ pub(super) fn trusted_signed_out() -> String {
     )
 }
 
-fn exact_billing_marker(a: &str, credential: &str, block_written: &str) -> String {
-    let question = "CASE WHEN json_valid(m.request_json) THEN m.request_json END";
+fn marker_question(m: &str) -> String {
+    format!("CASE WHEN json_valid({m}.request_json) THEN {m}.request_json END")
+}
+
+fn marker_credential(m: &str) -> String {
+    let question = marker_question(m);
+    format!("json_extract({question},'$.routing_billing.credential_id')")
+}
+
+fn validated_billing_marker(m: &str, a: &str, block_written: &str) -> String {
+    let question = marker_question(m);
     let marked_key = format!("json_extract({question},'$.routing_billing.credential_id')");
     format!(
-        "EXISTS (SELECT 1 FROM account_continue m INDEXED BY account_continue_by_admission
-              WHERE m.principal={a}.principal AND m.admission_id={a}.admission_id
-                AND m.run_id={a}.run_id
+        "{m}.principal={a}.principal AND {m}.admission_id={a}.admission_id
+                AND {m}.run_id={a}.run_id
                 AND json_type({question},'$.routing_billing.block_written')='{block_written}'
                 AND json_type({question},'$.routing_billing.credential_id')='text'
-                AND {marked_key}<>'' AND {marked_key}={credential}
+                AND {marked_key}<>''
                 AND json_type({question},'$.run_id')='text'
-                AND json_extract({question},'$.run_id')=m.run_id
+                AND json_extract({question},'$.run_id')={m}.run_id
                 AND json_type({question},'$.admission_id')='text'
-                AND json_extract({question},'$.admission_id')=m.admission_id
+                AND json_extract({question},'$.admission_id')={m}.admission_id
                 AND json_extract({question},'$.exhausted.limit_window')='billing_exhausted'
                 AND json_type({question},'$.exhausted.account')='text'
                 AND json_extract({question},'$.exhausted.account')<>''
                 AND json_type({question},'$.exhausted.credential_id')='text'
-                AND json_extract({question},'$.exhausted.credential_id')={marked_key})"
+                AND json_extract({question},'$.exhausted.credential_id')={marked_key}"
+    )
+}
+
+fn exact_billing_marker(a: &str, credential: &str, block_written: &str) -> String {
+    let marker = validated_billing_marker("m", a, block_written);
+    let marked_key = marker_credential("m");
+    format!(
+        "EXISTS (SELECT 1 FROM account_continue m INDEXED BY account_continue_by_admission
+                 WHERE {marker} AND {marked_key}={credential})"
+    )
+}
+
+// Keep a source admission available to bind the first delayed report. The
+// marker can name a successor credential, not just the source's original key.
+fn closed_admission_can_bind_billing_report(a: &str) -> String {
+    let excluded = validated_billing_marker("excluded", a, "false");
+    let credential = marker_credential("excluded");
+    let covered = exact_billing_marker(a, &credential, "true");
+    format!(
+        "EXISTS (SELECT 1 FROM account_continue excluded INDEXED BY account_continue_by_admission
+                 WHERE {excluded} AND NOT {covered})"
     )
 }
 
@@ -117,19 +146,16 @@ pub(super) fn admission_keeps_open_evidence(a: &str) -> String {
     let marker = run_has_marker(a);
     let sign_in = run_has_trusted_signed_out(a);
     let closed = closed_admission_has_started_sibling(a);
-    let report = |closed| {
-        format!(
+    let can_bind = closed_admission_can_bind_billing_report(a);
+    let started_report = format!(
         "EXISTS (SELECT 1 FROM account_observation o INDEXED BY account_observation_by_admission
          WHERE o.principal={a}.principal AND o.admission_id={a}.admission_id AND {})",
-        uncovered_billing_report(a, closed)
-    )
-    };
-    let started_report = report(false);
-    let closed_report = report(true);
+        uncovered_billing_report(a, false)
+    );
     format!(
         "({a}.run_id IS NOT NULL AND
              (({a}.state='started' AND ({marker} OR {sign_in} OR {started_report}))
-              OR ({closed} AND {marker} AND {closed_report})))"
+              OR ({closed} AND {can_bind})))"
     )
 }
 

@@ -627,6 +627,12 @@ fn closed_bound_billing_refusal_publishes_only_after_report_commit() {
         Ok(())
     })
     .unwrap();
+    let cutoff = NOW + 86_400_000;
+    assert_eq!(
+        writer::prune_account_admissions(&store, cutoff, 128, cutoff).unwrap(),
+        0,
+        "admission retention dropped the source before its first report could bind"
+    );
     let report = |tx: &mut AccountCommand<'_>| {
         bound_report(
             tx,
@@ -655,6 +661,16 @@ fn closed_bound_billing_refusal_publishes_only_after_report_commit() {
     let committed = evidence(&store, true);
     assert!(committed.has_billing_refusal(PRINCIPAL, RUN, "a1", KEY));
     assert!(!committed.has_billing_refusal(PRINCIPAL, RUN, "a2", KEY));
+    write(&store, true, move |tx| {
+        assert_eq!(tx.prune_account_observations(cutoff, 128)?, 0);
+        let receipt = tx
+            .observation_by_event(PRINCIPAL, "runner-a", "delayed")?
+            .unwrap();
+        assert!(receipt.bound);
+        assert_eq!(receipt.admission_id.as_deref(), Some("a1"));
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

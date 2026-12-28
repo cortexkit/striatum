@@ -158,10 +158,11 @@ fn run_evidence_retention_keeps_the_open_lineage_and_the_last_close() {
             )).map_err(err)
         });
 
-        assert_eq!(prune_admissions(&store, keyed, OLD), 5);
+        assert_eq!(prune_admissions(&store, keyed, OLD), 4);
         assert_eq!(
             values::<String>(&store, ADMISSIONS),
             [
+                "detached",
                 "last-source",
                 "last-target",
                 "original",
@@ -298,6 +299,7 @@ fn closed_bound_billing_report_survives_admission_first_prune() {
                     ('owner','reported','run','finished',4,NULL),
                     ('owner','replacement','run','started',NULL,NULL),
                     ('owner','covered','run','finished',4,NULL),
+                    ('owner','moved','run','finished',4,NULL),
                     ('owner','no-marker','run','finished',4,NULL),
                     ('owner','unbound','run','finished',4,NULL),
                     ('other-owner','reported','run','finished',4,NULL))
@@ -306,8 +308,13 @@ fn closed_bound_billing_report_survives_admission_first_prune() {
                     ('owner','did-not-write','run','reported','d-first',NULL,NULL,NULL,NULL,'false'),
                     ('owner','covered-false','run','covered','d-second',NULL,NULL,NULL,NULL,'false'),
                     ('owner','covered-true','run','covered','d-second',NULL,NULL,NULL,NULL,'true'),
+                    ('owner','moved-false','run','moved','d-moved',NULL,NULL,NULL,NULL,'false'),
+                    ('owner','moved-true-for-other-key','run','moved','d-moved',NULL,NULL,NULL,NULL,'true'),
                     ('owner','unbound-false','run','unbound','d-third',NULL,NULL,NULL,NULL,'false'))
                  {MARKER_INSERT}
+                 UPDATE account_continue SET request_json=json_set(request_json,
+                   '$.exhausted.credential_id','key-b','$.routing_billing.credential_id','key-b')
+                 WHERE selection_id='moved-false';
                  WITH fixtures(id,principal,kind,admission,bound,body,effects) AS (VALUES
                     ('keep','owner','credential_refused','reported',1,'{{\"provider_code\":\"billing_exhausted\"}}','[]'),
                     ('wrong-credential','owner','credential_refused','reported',1,
@@ -323,10 +330,10 @@ fn closed_bound_billing_report_survives_admission_first_prune() {
             .map_err(err)
         });
 
-        prune_admissions(&store, keyed, OLD);
+        assert_eq!(prune_admissions(&store, keyed, OLD), 3);
         assert_eq!(
             values::<String>(&store, ADMISSIONS),
-            ["replacement", "reported"]
+            ["moved", "replacement", "reported", "unbound"]
         );
         assert_eq!(prune_observations(&store, keyed, OLD), 6);
         assert_eq!(values::<String>(&store, OBSERVATIONS), ["keep"]);
@@ -341,12 +348,12 @@ fn closed_bound_billing_report_survives_admission_first_prune() {
             assert!(tx.mark_admission_finished("owner", "replacement", CLOSE)?);
             Ok(())
         });
-        assert_eq!(prune_admissions(&store, keyed, NOW), 1);
+        assert_eq!(prune_admissions(&store, keyed, NOW), 3);
         assert_eq!(values::<String>(&store, ADMISSIONS), ["replacement"]);
         assert_eq!(prune_observations(&store, keyed, OLD), 1);
         assert!(evidence(&store).billing_refusals.is_empty());
         assert_eq!(prune_continuations(&store, keyed, CLOSE), 0);
-        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 4);
+        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 6);
         assert_eq!(prune_admissions(&store, keyed, NOW), 1);
     }
 }
