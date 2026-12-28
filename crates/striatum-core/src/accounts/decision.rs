@@ -386,6 +386,10 @@ pub struct Explanation {
     pub requested_account: Option<RequestedAccountNote>,
     /// Per-account evaluation, in roster order.
     pub accounts: Vec<AccountNote>,
+    /// The final placement evaluation let finishing work use the kept share
+    /// on every account. Used to describe the refusal, not stored with it.
+    #[serde(skip)]
+    pub kept_share_waived: bool,
     /// Set when bought credit could serve the request, but an account with free
     /// quota is only paused: the time the first such account is tried again.
     /// For the reply to the caller; the stored decision doesn't carry it.

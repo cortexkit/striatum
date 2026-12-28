@@ -389,6 +389,127 @@ async fn a_move_in_the_middle_of_a_run_uses_the_share_last() {
     }
 }
 
+async fn run_needing_another_account() -> (Fixture, Value, Value) {
+    let fixture = ordered(3).await;
+    keep(&fixture.harness, 15);
+    let before = fixture.weeks(&[20.0, 20.0, 20.0]);
+    let selected = fixture.selected().await;
+    assert_eq!(fixture.served(&selected, "run").await, LOGINS[0].0);
+    fixture.start("run").await;
+    drop(before);
+    let continuation = json!({"mode":"continue","run_id":"run","admission_id":"run",
+        "conversation_key":"run","selection_id":"move",
+        "previous_decision_id":selected["decision_id"],
+        "exhausted":{"credential_id":LOGINS[0].1,"account":LOGINS[0].0,
+            "limit_window":"seven_day","observed_at_ms":NOW,
+            "resets_at_ms":NOW as i64 + 4 * DAY}});
+    (fixture, selected, continuation)
+}
+
+fn alternatives_inside_the_share(first_short_usage: f64) -> [Option<Value>; 3] {
+    let alternative = |account, short_used, short_minutes, week_days| {
+        Some(entry(
+            account,
+            &Reading {
+                five_hours: (short_used, short_minutes * MINUTE),
+                week: (91.0, week_days * DAY),
+                ..used(91.0)
+            },
+        ))
+    };
+    [
+        Some(entry(LOGINS[0].0, &used(100.0))),
+        alternative(LOGINS[1].0, first_short_usage, 120, 3),
+        alternative(THIRD_LOGIN.0, 100.0, 180, 5),
+    ]
+}
+
+#[tokio::test]
+async fn a_move_inside_the_kept_share_can_use_the_short_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (fixture, _, continuation) = run_needing_another_account().await;
+    let _after = publish(
+        &fixture.harness,
+        &alternatives_inside_the_share(100.0),
+        true,
+    );
+    let (ty, answer) = fixture
+        .runner
+        .call("route.account_for", &continuation)
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["kind"], "hold", "{answer}");
+    assert_eq!(
+        answer["result"]["routing_code"], "account_pool_reserve_limited",
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["until_ms"], NOW as i64 + 120 * MINUTE);
+    assert_eq!(
+        answer["result"]["pool_reset"],
+        json!({"accounts":3,"resets_at_ms":NOW as i64 + 120 * MINUTE,"limit_window":"five_hour"}),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_kept_share_blocks_new_work_but_not_a_move_with_short_headroom() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (fixture, selected, continuation) = run_needing_another_account().await;
+    let _after = publish(&fixture.harness, &alternatives_inside_the_share(10.0), true);
+    let (ty, answer) = fixture.ask(&selected, "new").await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_pool_reserve_limited", "{answer}");
+    assert_eq!(
+        answer["detail"]["pool_reset"],
+        json!({"accounts":3,"resets_at_ms":NOW as i64 + 3 * DAY,"limit_window":"seven_day"}),
+        "{answer}"
+    );
+    let (ty, answer) = fixture
+        .runner
+        .call("route.account_for", &continuation)
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["kind"], "offer", "{answer}");
+    assert_eq!(answer["result"]["account"], LOGINS[1].0, "{answer}");
+}
+
+#[tokio::test]
+async fn ordinary_admission_uses_the_short_reset_only_while_the_pin_has_a_live_run() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (live, reset_at, window) in [
+        (false, 3 * DAY, "seven_day"),
+        (true, 120 * MINUTE, "five_hour"),
+    ] {
+        let (fixture, selected, _) = run_needing_another_account().await;
+        fixture.harness.edit_config(|config| {
+            config["providers"]["openai"]["accounts"]["strategy"] = json!("round_robin");
+        });
+        if !live {
+            fixture
+                .observe(json!({"kind":"run_finished","event_id":"finished",
+                    "admission_id":"run","run_id":"run"}))
+                .await;
+        }
+        let _after = publish(
+            &fixture.harness,
+            &alternatives_inside_the_share(100.0),
+            true,
+        );
+        let mut next = request("another-admission");
+        next["conversation_key"] = json!("run");
+        next["decision_id"] = selected["decision_id"].clone();
+        next["model"] = selected["route"]["model"].clone();
+        let (ty, answer) = fixture.runner.call("route.account_for", &next).await;
+        assert_eq!(ty, FrameType::Error, "live={live}: {answer}");
+        assert_eq!(answer["code"], "account_pool_reserve_limited", "{answer}");
+        assert_eq!(
+            answer["detail"]["pool_reset"],
+            json!({"accounts":3,"resets_at_ms":NOW as i64 + reset_at,"limit_window":window}),
+            "live={live}: {answer}"
+        );
+    }
+}
+
 /// The plan has quota left. That a part of it is kept is no reason to pay.
 #[tokio::test]
 async fn a_request_with_every_account_inside_the_share_is_refused_and_never_paid() {
