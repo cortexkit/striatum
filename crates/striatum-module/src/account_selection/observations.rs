@@ -541,13 +541,33 @@ fn apply_credential_refused(
     admission: Option<&AccountAdmissionRow>,
     effects: &mut Vec<Value>,
 ) -> RouteStateResult<()> {
-    checking("credential_refused_target");
     let credential = parsed
         .credential_id
         .as_deref()
         .or_else(|| admission.map(|row| row.credential_id.as_str()));
+    let code = parsed
+        .provider_code
+        .as_deref()
+        .unwrap_or("credential_refused");
+    for provider in record_credential_refusal(tx, ctx, credential, admission, code, ctx.now_ms)? {
+        effects.push(json!({"effect":"credential_refused", "provider":provider,
+            "credential_id":credential}));
+    }
+    Ok(())
+}
+
+/// Apply the global refusal policy for a runner observation or a verified continuation.
+pub(super) fn record_credential_refusal(
+    tx: &AccountCommand<'_>,
+    ctx: &CommandContext,
+    credential: Option<&str>,
+    admission: Option<&AccountAdmissionRow>,
+    code: &str,
+    evidence_at: i64,
+) -> RouteStateResult<BTreeSet<String>> {
+    checking("credential_refused_target");
     let (Some(credential), Some(classes)) = (credential, &ctx.classes) else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     // Resolve membership even if the vault already marked the credential
     // invalid. Its current usability must not erase the provider's refusal.
@@ -565,13 +585,7 @@ fn apply_credential_refused(
         crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
         _ => None,
     };
-    let until = ctx
-        .now_ms
-        .saturating_add(crate::credential_fences::CREDENTIAL_REFUSED_REPROBE_MS);
-    let code = parsed
-        .provider_code
-        .as_deref()
-        .unwrap_or("credential_refused");
+    let until = evidence_at.saturating_add(crate::credential_fences::CREDENTIAL_REFUSED_REPROBE_MS);
     let console_credit = crate::credential_fences::is_billing_code(code)
         .then(|| {
             crate::account_quota::console_credit::live_total_micros(
@@ -597,12 +611,12 @@ fn apply_credential_refused(
         .is_some_and(|account| {
             crate::credential_fences::has_quota_signal_for_account(&classes.quota, &account)
         });
-    for provider in providers {
+    for provider in &providers {
         // A provider with no catalog rows borrows a vendor's rows through its
         // active API keys. Even if the refused key is now invalid and no longer
         // supplies that mapping, record its refusal in the pooled-key wall.
-        let pool = classes.catalog.targets.contains_key(&provider)
-            || (!classes.catalog.auth.contains(&provider)
+        let pool = classes.catalog.targets.contains_key(provider)
+            || (!classes.catalog.auth.contains(provider)
                 && classes.credentials.listed_credentials().iter().any(|row| {
                     row.id == credential
                         && row.credential_type == "apikey"
@@ -618,12 +632,12 @@ fn apply_credential_refused(
         if pool && console_credit.is_none() {
             let fingerprint = classes.credentials.pool_billing_fingerprint(credential);
             tx.pool_wall(
-                &provider,
+                provider,
                 credential,
                 striatum_store::PoolWallKind::Billing,
                 until,
                 code,
-                ctx.now_ms,
+                evidence_at,
                 fingerprint.as_deref(),
             )?;
         } else {
@@ -642,13 +656,11 @@ fn apply_credential_refused(
                 },
                 fingerprint.as_deref(),
                 console_credit,
-                ctx.now_ms,
+                evidence_at,
             )?;
         }
-        effects.push(json!({"effect":"credential_refused", "provider":provider,
-            "credential_id":credential}));
     }
-    Ok(())
+    Ok(providers)
 }
 
 #[allow(clippy::too_many_arguments)]

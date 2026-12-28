@@ -4,10 +4,13 @@ use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits, Admissi
 use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
+    BILLING_EXHAUSTED,
 };
 use cortexkit_role_routing::errors::{Refusal, RefusalCode as RoutingRefusalCode};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
-use striatum_store::{DecisionFacts, V1Decision, V1Recorded};
+use striatum_store::{
+    BillingContinuationMarker, ContinuationRecord, DecisionFacts, V1Decision, V1Recorded,
+};
 
 mod inputs;
 pub(crate) use inputs::Inputs;
@@ -62,6 +65,73 @@ fn invalid_stored_state() -> ContinueAnswer {
         refusal.code.as_str(),
         json!(refusal.detail),
     ))
+}
+
+fn unknown_pay_per_use() -> ContinueAnswer {
+    refuse(
+        "unknown_decision",
+        "the refused credential is not a known pay-per-use key",
+    )
+}
+
+fn preparation_answer(reply: &OpReply) -> Option<ContinueAnswer> {
+    let OpReply::Error { code, detail, .. } = reply else {
+        return None;
+    };
+    if !RoutingRefusalCode::parse(code).is_known() {
+        return None;
+    }
+    let mut detail = detail.clone().unwrap_or_else(|| json!({}));
+    if let Some(fields) = detail.as_object_mut() {
+        fields.remove("causes");
+    }
+    // Only a retryable preparation error asks the runner to wake again.
+    Some(match retry_class(code, &detail) {
+        RetryClass::Permanent => ContinueAnswer::Refuse(ContinueRefusal::new(code, detail)),
+        retry => {
+            let mut hold = ContinueHold::new(code, detail);
+            if let RetryClass::RetryAt(at) = retry {
+                hold.until_ms = Some(at);
+            }
+            ContinueAnswer::Hold(hold)
+        }
+    })
+}
+
+fn billing_evidence(
+    tx: &AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    request: &ContinueRequest,
+    current: &AccountAdmissionRow,
+) -> RouteStateResult<BillingContinuationMarker> {
+    let evidence = tx.run_evidence()?;
+    let credential = current.credential_id.as_str();
+    let already_recorded = evidence.has_billing_marker(
+        principal,
+        &request.run_id,
+        &request.admission_id,
+        credential,
+    ) || evidence.has_billing_refusal(
+        principal,
+        &request.run_id,
+        &request.admission_id,
+        credential,
+    );
+    let block_written = !already_recorded
+        && !observations::record_credential_refusal(
+            tx,
+            ctx,
+            Some(credential),
+            Some(current),
+            BILLING_EXHAUSTED,
+            (request.exhausted.observed_at_ms as i64).min(ctx.now_ms),
+        )?
+        .is_empty();
+    Ok(BillingContinuationMarker {
+        credential_id: credential.to_owned(),
+        block_written,
+    })
 }
 
 // After an undo, AI Model Routing 0.1.1 forwards answer_json verbatim but reads
@@ -358,6 +428,7 @@ pub(crate) fn continue_account_with_call(
         }
         _ => request,
     };
+    let billing = request.exhausted.limit_window == BILLING_EXHAUSTED;
     let selection = decision
         .get()
         .map_err(unavailable)?
@@ -615,6 +686,7 @@ pub(crate) fn continue_account_with_call(
         }
         let mut reservation = None;
         let mut quota_replay = None;
+        let mut billing_marker = None;
         let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
             let Some(admitted) = tx.admission(principal, &request.admission_id)? else { return Ok(refuse("unknown_decision", "admission is unknown")); };
             if matches!(admitted.state.as_str(), "finished" | "released") {
@@ -622,7 +694,7 @@ pub(crate) fn continue_account_with_call(
             }
             let Some(previous) = &previous else { return Ok(refuse("unknown_decision", "previous decision is unknown")); };
             let Some(original) = &original else {
-                return Ok(if input.is_some() { invalid_stored_state() } else { refuse("unknown_decision", "admission predates continuation support") });
+                return Ok(if input.is_some() { invalid_stored_state() } else if billing { unknown_pay_per_use() } else { refuse("unknown_decision", "admission predates continuation support") });
             };
             if !original.is_object() || parsed.is_none() { return Ok(invalid_stored_state()); }
             let same_model = parsed.as_ref().is_some_and(|params| {
@@ -653,12 +725,30 @@ pub(crate) fn continue_account_with_call(
                 || admitted.run_id.as_deref() != Some(&request.run_id)
                 || admitted.state != "started"
                 || admitted.conversation_hash != conversation_hash(&salt, principal, &request.conversation_key)
+                || (billing && (current.state != "started" || current.run_id.as_deref() != Some(&request.run_id)))
                 || previous.provider != current.provider || previous.model != current.model
                 || current.credential_id != request.exhausted.credential_id || current.account_id != request.exhausted.account {
                 return Ok(refuse("unknown_decision", "previous decision does not match the run"));
             }
             if tx.continuation_has_used_successor(principal,&request.admission_id,&request.run_id,&request.previous_decision_id)? {
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));
+            }
+            let preparation_refusal = prepared.as_ref().and_then(|result| result.as_ref().err()).and_then(preparation_answer);
+            if billing {
+                if !input.as_ref().zip(ctx.classes.as_ref()).is_some_and(|(input, classes)| {
+                    input.known_pay_per_use(classes, &current.credential_id)
+                }) {
+                    return Ok(unknown_pay_per_use());
+                }
+                if !serde_json::from_str::<Value>(&current.reply_json).is_ok_and(|reply| reply["account"]["method"].is_string()) {
+                    return Ok(invalid_stored_state());
+                }
+                if let Some(answer @ ContinueAnswer::Refuse(refusal)) = &preparation_refusal {
+                    if refusal.routing_code == "unknown_decision"
+                        || (refusal.routing_code == "account_unservable" && refusal.detail["reason"] == "stored_state_invalid") {
+                        return Ok(answer.clone());
+                    }
+                }
             }
             if let Some(budget) = &budget {
                 let saved = |row: &striatum_store::AccountAdmissionRow| {
@@ -673,9 +763,24 @@ pub(crate) fn continue_account_with_call(
                 }
             }
             let provider = &previous.provider;
+            if billing {
+                billing_marker = Some(billing_evidence(tx, ctx, principal, request, &current)?);
+            }
             if tx.model_is_retired(provider, &previous.model)? {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("account_unservable",
                     json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}))));
+            }
+            if billing {
+                if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
+                if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
+                    return Ok(answer);
+                }
+                if original.get("requested_account").is_some_and(|value| !value.is_null()) {
+                    return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("pin_unavailable", json!({"reason":"caller_pinned"}))));
+                }
+                return Ok(preparation_refusal.unwrap_or_else(|| ContinueAnswer::Hold(ContinueHold::new(
+                    "account_pool_exhausted", json!("no compatible account is available"),
+                ))));
             }
             let policy = ctx.provider_policy(provider);
             let scoped = CommandContext {
@@ -758,25 +863,7 @@ pub(crate) fn continue_account_with_call(
             };
             let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
-                Some(Err(OpReply::Error { code, detail, .. })) if RoutingRefusalCode::parse(&code).is_known() => {
-                    let mut detail = detail.unwrap_or_else(|| json!({}));
-                    if let Some(fields) = detail.as_object_mut() {
-                        fields.remove("causes");
-                    }
-                    // A permanent preparation refusal cannot offer a switch for
-                    // this pause. Only a pending cause asks the runner to wake again.
-                    match retry_class(&code, &detail) {
-                        RetryClass::Permanent => return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(code, detail))),
-                        retry => {
-                            let mut hold = ContinueHold::new(code, detail);
-                            if let RetryClass::RetryAt(at) = retry {
-                                hold.until_ms = Some(at);
-                            }
-                            return Ok(ContinueAnswer::Hold(hold));
-                        }
-                    }
-                }
-                _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
+                _ => return Ok(preparation_refusal.unwrap_or_else(|| ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available"))))),
             };
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
@@ -1004,7 +1091,10 @@ pub(crate) fn continue_account_with_call(
         let issuer = budget.as_ref().and_then(|pass| pass.card_issuer());
         let recorded = record_answer(request, &body_json, &answer, quota_replay, issuer)
             .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
-        tx.record_continuation(principal,&request.selection_id,&recorded,
+        let record = billing_marker.as_ref().map_or_else(|| ContinuationRecord::Plain(&recorded), |marker| {
+            ContinuationRecord::Billing { record: &recorded, marker }
+        });
+        tx.record_continuation(principal,&request.selection_id,record,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
         Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable).map(|mut reply| {
             project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);

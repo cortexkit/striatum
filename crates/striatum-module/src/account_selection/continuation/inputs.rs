@@ -101,7 +101,10 @@ impl Inputs {
     }
 
     pub(super) fn body(&self, request: &ContinueRequest, runner: &str) -> Option<Value> {
-        if self.version != 1 || self.harness != runner || self.auth_method.is_empty() {
+        if self.version != 1
+            || self.harness != runner
+            || (self.auth_method.is_empty() && request.exhausted.limit_window != BILLING_EXHAUSTED)
+        {
             return None;
         }
         Some(json!({
@@ -204,7 +207,16 @@ pub(super) fn original(
         return Ok((Some(Value::Null), None));
     };
     let snapshot = context.and_then(|context| context.get("continuation_input").cloned());
-    if let Some(snapshot) = snapshot {
+    if let Some(mut snapshot) = snapshot {
+        if request.exhausted.limit_window == BILLING_EXHAUSTED {
+            if let Some(fields) = snapshot.as_object_mut() {
+                // A missing authentication method is not proof of pay-per-use.
+                // Keep the remaining inputs readable to check the run first.
+                if fields.get("auth_method").is_none_or(Value::is_null) {
+                    fields.insert("auth_method".into(), json!(""));
+                }
+            }
+        }
         let input = serde_json::from_value::<Inputs>(snapshot).ok();
         let body = input.as_ref().and_then(|input| input.body(request, runner));
         return Ok((
