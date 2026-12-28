@@ -38,6 +38,9 @@ use rusqlite::{params, Connection, Transaction};
 use striatum_core::RouteStateResult;
 
 use super::{err, SqliteRouteStateStore, DECISION_MODE_SERVE};
+use crate::account_selection::run_evidence::{HAS_BILLING_MARKER, SIGNED_OUT_RUN};
+
+mod run_evidence;
 
 /// `account_decision.mode` of the retired shadow decisions.
 const RETIRED_SHADOW_MODE: &str = "shadow";
@@ -426,11 +429,10 @@ impl SqliteRouteStateStore {
     /// deadline is later than the cutoff (even with a zero-day log window). A
     /// cleared fence keeps its block row, which is what guards against
     /// replaying it, so it no longer keeps its observation.
-    /// Bound sign-in evidence stays while its admission is open: a cleared
-    /// global fence must not let that run be offered the same credential
-    /// again, and the module's account state holds every such row of an open
-    /// admission as the run's sign-in exclusions, so it must stay in SQL for
-    /// that state to keep equalling a fresh load.
+    /// Trusted sign-in evidence also stays through the retention window after
+    /// the last admission of its run closes. An independent billing refusal
+    /// stays while its admission is started unless a matching continuation
+    /// already blocked the same credential for all runs.
     pub fn prune_account_observations(
         &self,
         received_before: i64,
@@ -578,6 +580,8 @@ impl SqliteRouteStateStore {
     /// already deleted by account retention counts as over. A used offer also
     /// outlives every started row it succeeds, and a predecessor outlives any
     /// continuation naming its decision, so restart resolves the same source.
+    /// Marked billing answers instead use every started admission of the run
+    /// and the last close, even when the answer had no offer clock of its own.
     #[cfg(any(test, feature = "test-support"))]
     pub fn prune_account_continuations(
         &self,
@@ -782,9 +786,14 @@ fn continuation_candidates(keyed: bool) -> String {
     } else {
         "INDEXED BY account_continue_by_last_time WHERE"
     };
+    // A marked answer needs no old source once the run ends. Requiring its
+    // original admission to disappear would pin the answer and its close
+    // clock to each other when the original admission closed last.
+    let keeps_evidence = run_evidence::run_keeps_evidence("c.principal", "c.run_id");
     format!(
         "SELECT c.rowid FROM account_continue c {source} {CONTINUATION_LAST_TIME} < ?1
-          AND NOT (c.used_at_ms IS NOT NULL AND EXISTS (
+          AND CASE WHEN {HAS_BILLING_MARKER} THEN NOT {keeps_evidence} ELSE
+          NOT (c.used_at_ms IS NOT NULL AND EXISTS (
             SELECT 1 FROM account_admission parent
             WHERE parent.principal=c.principal AND parent.admission_id=c.admission_id
               AND parent.state IN ('reserved','started','finished','released')))
@@ -810,6 +819,7 @@ fn continuation_candidates(keyed: bool) -> String {
           AND NOT EXISTS (SELECT 1 FROM account_continue n
             WHERE n.principal=c.principal AND n.admission_id=c.admission_id
               AND n.run_id=c.run_id AND n.previous_decision_id=c.decision_id)
+          END
          ORDER BY c.rowid LIMIT ?2"
     )
 }
@@ -879,6 +889,7 @@ fn has_succeeded_started_admission(keyed: bool) -> String {
 // The cutoff and the pass clock are separate: a short retention window must
 // not remove a still-open reservation or a recently observed started run.
 fn admission_due_by_values(a: &str) -> String {
+    let open_evidence = run_evidence::started_admission_keeps_evidence(a);
     format!(
         "{a}.committed_at < ?1
          AND {a}.admission_valid_until < ?1 AND {a}.lease_valid_until < ?1
@@ -891,7 +902,8 @@ fn admission_due_by_values(a: &str) -> String {
            OR ({a}.state='started' AND (
              ({a}.started_at IS NULL AND {a}.last_observed_at IS NULL)
              OR MAX(COALESCE({a}.last_observed_at,{a}.started_at),
-                    COALESCE({a}.started_at,{a}.last_observed_at)) <= ?4)))"
+                     COALESCE({a}.started_at,{a}.last_observed_at)) <= ?4)))
+         AND NOT {open_evidence}"
     )
 }
 
@@ -918,6 +930,7 @@ fn admission_candidates(keyed: bool) -> String {
     let due = admission_due_by_values("a");
     let reservation_due = admission_due_by_values("r");
     let protects_source = has_succeeded_started_admission(keyed);
+    let close_clock = run_evidence::admission_is_close_clock("a");
     let source = if keyed {
         "WHERE a.rowid IN (SELECT value FROM json_each(?5)) AND"
     } else {
@@ -937,6 +950,7 @@ fn admission_candidates(keyed: bool) -> String {
               AND c.run_id=a.run_id AND r.state IN ('reserved','started')
               AND NOT ({reservation_due}))
          AND NOT {protects_source}
+          AND NOT {close_clock}
          ORDER BY a.committed_at LIMIT ?2"
     )
 }
@@ -961,6 +975,9 @@ mod regression_tests;
 
 #[cfg(test)]
 mod lookup_tests;
+
+#[cfg(test)]
+mod run_evidence_tests;
 
 #[cfg(test)]
 fn normalize_plan_line(line: &str) -> String {
@@ -1222,26 +1239,34 @@ impl crate::AccountTx<'_> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::prune_account_observations");
+        let trusted = run_evidence::trusted_signed_out();
+        let keeps_evidence = run_evidence::run_keeps_evidence("o.principal", SIGNED_OUT_RUN);
+        let report = run_evidence::uncovered_billing_report("a");
         self.command_sql(|conn: &Connection| {
                 conn.execute(
-                    "DELETE FROM account_observation WHERE rowid IN ( \
-                       SELECT rowid FROM account_observation \
+                    &format!("DELETE FROM account_observation WHERE rowid IN ( \
+                       SELECT o.rowid FROM account_observation o \
                          INDEXED BY account_observation_by_received \
                        WHERE received_at < ?1 \
                          AND NOT EXISTS (SELECT 1 FROM block b \
                            WHERE b.is_origin=1 AND b.kind IN ('account','principal') \
                              AND b.source_present=1 AND (b.cleared_by IS NULL OR b.cleared_by='kept') \
-                             AND b.observation_id=account_observation.observation_id) \
+                              AND b.observation_id=o.observation_id) \
                           AND NOT (kind='signed_out' AND bound=1 AND EXISTS ( \
                             SELECT 1 FROM account_admission a \
-                            WHERE a.principal=account_observation.principal \
-                              AND a.admission_id=account_observation.admission_id \
+                             WHERE a.principal=o.principal \
+                               AND a.admission_id=o.admission_id \
                               AND a.state IN ('reserved','started','expired'))) \
+                           AND NOT ({trusted} AND {keeps_evidence}) \
+                           AND NOT (kind='credential_refused' AND bound=1 AND EXISTS ( \
+                             SELECT 1 FROM account_admission a \
+                             WHERE a.principal=o.principal AND a.admission_id=o.admission_id \
+                               AND {report})) \
                           AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN kind='transient_backoff' \
                             AND bound=1 AND json_valid(effects_json) THEN effects_json ELSE '[]' END) e \
                             WHERE json_extract(e.value,'$.effect')='transient_backoff' \
                             AND json_extract(e.value,'$.retry_at_ms')>?1) \
-                       ORDER BY received_at LIMIT ?2)",
+                        ORDER BY received_at LIMIT ?2)"),
                     params![received_before, limit_param(limit)],
                 )
             })
@@ -1401,35 +1426,8 @@ impl crate::AccountTx<'_> {
         );
         self.retention_write(|tx| {
             let mut statement = tx.prepare(&format!(
-                "WITH sources AS MATERIALIZED ({USED_OFFER_SOURCES}) \
-                     DELETE FROM account_continue WHERE rowid IN ( \
-                       SELECT c.rowid FROM account_continue c \
-                        WHERE COALESCE(c.valid_until_ms, 0) < ?1 \
-                         AND COALESCE(c.used_at_ms, 0) < ?1 \
-                          AND COALESCE(c.released_at_ms, 0) < ?1 \
-                          AND NOT (c.used_at_ms IS NOT NULL AND EXISTS ( \
-                            SELECT 1 FROM account_admission parent \
-                            WHERE parent.principal=c.principal AND parent.admission_id=c.admission_id \
-                              AND parent.state IN ('reserved','started','finished','released'))) \
-                         AND NOT EXISTS (SELECT 1 FROM account_admission a \
-                           WHERE a.principal = c.principal \
-                             AND a.admission_id IN (c.admission_id, c.reservation_id) \
-                             AND (a.state IN {LIVE_ADMISSION_STATES} \
-                                OR COALESCE(a.finished_at, 0) >= ?1 \
-                                OR COALESCE(a.released_at, 0) >= ?1)) \
-                          AND NOT EXISTS (SELECT 1 FROM sources u \
-                            JOIN account_admission s \
-                              ON s.principal=u.principal AND s.run_id=u.run_id \
-                             AND s.provider=u.provider AND s.account_id=u.account_id \
-                            WHERE u.principal=c.principal AND u.selection_id=c.selection_id \
-                              AND s.state='started' \
-                              AND (s.admission_id=u.left_id \
-                                OR (s.request_mode!='renew' AND s.started_at<u.used_at_ms))) \
-                          AND NOT EXISTS (SELECT 1 FROM account_continue n \
-                            WHERE n.principal=c.principal AND n.admission_id=c.admission_id \
-                              AND n.run_id=c.run_id AND n.previous_decision_id=c.decision_id) \
-                       ORDER BY c.rowid LIMIT ?2) \
-                     RETURNING {PRUNED_CONTINUATION_COLUMNS}"
+                "DELETE FROM account_continue WHERE rowid IN ({}) RETURNING {PRUNED_CONTINUATION_COLUMNS}",
+                continuation_candidates(false)
             ))?;
             let rows = statement.query_map(params![before, limit_param(limit)], pruned_continuation)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()

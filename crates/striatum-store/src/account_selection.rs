@@ -1711,7 +1711,7 @@ impl<'a> AccountTx<'a> {
 
 mod continuation;
 mod row_repr;
-mod run_evidence;
+pub(crate) mod run_evidence;
 mod state_rows;
 pub use continuation::ContinuationRecord;
 pub use run_evidence::{

@@ -68,14 +68,14 @@ fn model_spend_state_offline_upgrade_reopen_and_undo_restore_the_117_backup() {
     let reopened = SqliteRouteStateStore::open(&descriptor).unwrap();
     assert_eq!(reopened.model_spend_state().unwrap(), limits_state());
     drop(reopened);
-    assert_eq!(schema_version(&db), 118);
+    assert_eq!(schema_version(&db), 119);
     assert_eq!(schema_version(&archive), 1);
 
     let refusal = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 117)
         .err()
         .expect("a 117 chain requires the backup before undo");
     assert_eq!(refusal.kind, StoreErrorKind::NewerSchema);
-    assert!(refusal.text.contains("at version 118"), "{refusal}");
+    assert!(refusal.text.contains("at version 119"), "{refusal}");
     assert!(refusal.text.contains("chain ends at 117"), "{refusal}");
 
     fs::rename(&active, scratch.path().join("upgraded")).unwrap();

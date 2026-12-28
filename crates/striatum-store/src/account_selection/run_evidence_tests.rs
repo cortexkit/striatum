@@ -576,8 +576,8 @@ fn run_evidence_observation_loads_use_keyed_indexes() {
     let scratch = ScratchDir::new("run-evidence-plans");
     let store = SqliteRouteStateStore::open(&descriptor(&scratch, "plans")).unwrap();
     store.with_reader_for_test(|conn| {
-        let plan = |sql| collect(conn, &format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get::<_, String>(3));
-        let sign_in = plan(TRUSTED_SIGNED_OUT_SQL)?;
+        let plan = |sql: &str| collect(conn, &format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get::<_, String>(3));
+        let sign_in = plan(&trusted_signed_out_sql())?;
         for index in ["account_observation_signed_out", "account_admission_started_by_run"] {
             assert!(sign_in.iter().any(|step| step.contains(index)), "{sign_in:?}");
         }

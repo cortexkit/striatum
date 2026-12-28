@@ -99,15 +99,17 @@ impl AdmissionRunEvidenceRows {
 
 // Select any marker value, including null. If the enclosing JSON is broken,
 // the writer's compact member spelling still identifies a marked row.
-const BILLING_CONTINUATIONS_SQL: &str =
-    "SELECT rowid, principal, selection_id, run_id, admission_id, request_json
-     FROM account_continue
-     WHERE CASE WHEN json_valid(request_json)
-                THEN json_type(request_json,'$.routing_billing') IS NOT NULL
-                ELSE instr(request_json, '\"routing_billing\":') > 0 END";
+pub(crate) const HAS_BILLING_MARKER: &str = "CASE WHEN json_valid(request_json)
+          THEN json_type(request_json,'$.routing_billing') IS NOT NULL
+          ELSE instr(request_json, '\"routing_billing\":') > 0 END";
 
 fn load_billing_continuations(conn: &Connection) -> RouteStateResult<Vec<BillingContinuationRow>> {
-    let mut statement = conn.prepare(BILLING_CONTINUATIONS_SQL).map_err(err)?;
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT rowid, principal, selection_id, run_id, admission_id, request_json
+             FROM account_continue WHERE {HAS_BILLING_MARKER}"
+        ))
+        .map_err(err)?;
     let mut rows = statement.query([]).map_err(err)?;
     let mut marked = Vec::new();
     while let Some(row) = rows.next().map_err(err)? {
@@ -145,22 +147,31 @@ fn load_billing_continuations(conn: &Connection) -> RouteStateResult<Vec<Billing
 // Select rowids through the sparse signed-out index before reading the bodies.
 // The observation can outlive its own admission, so any of the run's started
 // admissions can keep the evidence open.
-const TRUSTED_SIGNED_OUT_SQL: &str = "SELECT o.observation_id, o.principal, o.admission_id, o.observation_json
-     FROM account_observation o
-     WHERE o.rowid IN (SELECT rowid FROM account_observation
-                       WHERE kind = 'signed_out' AND bound = 1 AND admission_id IS NOT NULL)
-       AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(o.effects_json) THEN
-                            CASE WHEN json_type(o.effects_json) = 'array' THEN o.effects_json END END) AS e
-                   WHERE CASE WHEN e.type = 'object' THEN json_extract(e.value,'$.effect') END = 'signed_out_fence')
-       AND EXISTS (SELECT 1 FROM account_admission a
-                   WHERE a.state = 'started' AND a.principal = o.principal
-                     AND a.run_id = CASE WHEN json_valid(o.observation_json)
-                                         THEN json_extract(o.observation_json,'$.run_id') END)";
+pub(crate) const SIGNED_OUT_RUN: &str =
+    "CASE WHEN json_valid(o.observation_json) THEN json_extract(o.observation_json,'$.run_id') END";
+pub(crate) const SIGNED_OUT_FENCE: &str =
+    "(SELECT 1 FROM json_each(CASE WHEN json_valid(o.effects_json) THEN
+                            CASE WHEN json_type(o.effects_json) = 'array' THEN o.effects_json END END)
+      WHERE CASE WHEN json_each.type = 'object' THEN json_extract(json_each.value,'$.effect') END = 'signed_out_fence'
+      LIMIT 1) IS 1";
+
+fn trusted_signed_out_sql() -> String {
+    format!(
+        "SELECT o.observation_id, o.principal, o.admission_id, o.observation_json
+         FROM account_observation o
+         WHERE o.rowid IN (SELECT rowid FROM account_observation
+                           WHERE kind = 'signed_out' AND bound = 1 AND admission_id IS NOT NULL)
+           AND {SIGNED_OUT_FENCE}
+           AND EXISTS (SELECT 1 FROM account_admission a
+                       WHERE a.state = 'started' AND a.principal = o.principal
+                         AND a.run_id = {SIGNED_OUT_RUN})"
+    )
+}
 
 fn load_trusted_signed_out(
     conn: &Connection,
 ) -> rusqlite::Result<Vec<TrustedSignedOutObservationRow>> {
-    let rows = collect(conn, TRUSTED_SIGNED_OUT_SQL, [], |row| {
+    let rows = collect(conn, &trusted_signed_out_sql(), [], |row| {
         let body: String = row.get(3)?;
         let Ok(body) = serde_json::from_str::<Value>(&body) else {
             return Ok(None);
