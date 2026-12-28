@@ -283,6 +283,75 @@ fn run_evidence_retention_keeps_only_uncovered_bound_billing_reports_on_reopen()
 }
 
 #[test]
+fn closed_bound_billing_report_survives_admission_first_prune() {
+    let scratch = ScratchDir::new("closed-bound-billing-retention");
+    for keyed in [false, true] {
+        let desc = crate::dev_descriptor(
+            "closed-bound-billing",
+            scratch.path().join(keyed.to_string()).to_string_lossy(),
+        );
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        write(&store, keyed, |tx| {
+            tx.conn.execute_batch(&format!(
+                "{PIN_INSERT}
+                 WITH fixtures(principal,id,run,state,finish,model_decision) AS (VALUES
+                    ('owner','reported','run','finished',4,NULL),
+                    ('owner','replacement','run','started',NULL,NULL),
+                    ('owner','covered','run','finished',4,NULL),
+                    ('owner','no-marker','run','finished',4,NULL),
+                    ('owner','unbound','run','finished',4,NULL),
+                    ('other-owner','reported','run','finished',4,NULL))
+                 {ADMISSION_INSERT}
+                 WITH fixtures(principal,selection,run,admission,previous,decision,reservation,deadline,used,wrote) AS (VALUES
+                    ('owner','did-not-write','run','reported','d-first',NULL,NULL,NULL,NULL,'false'),
+                    ('owner','covered-false','run','covered','d-second',NULL,NULL,NULL,NULL,'false'),
+                    ('owner','covered-true','run','covered','d-second',NULL,NULL,NULL,NULL,'true'),
+                    ('owner','unbound-false','run','unbound','d-third',NULL,NULL,NULL,NULL,'false'))
+                 {MARKER_INSERT}
+                 WITH fixtures(id,principal,kind,admission,bound,body,effects) AS (VALUES
+                    ('keep','owner','credential_refused','reported',1,'{{\"provider_code\":\"billing_exhausted\"}}','[]'),
+                    ('wrong-credential','owner','credential_refused','reported',1,
+                        '{{\"provider_code\":\"billing_exhausted\",\"credential_id\":\"key-b\"}}','[]'),
+                    ('wrong-run','owner','credential_refused','reported',1,
+                        '{{\"provider_code\":\"billing_exhausted\",\"run_id\":\"other-run\"}}','[]'),
+                    ('covered','owner','credential_refused','covered',1,'{{\"provider_code\":\"billing_exhausted\"}}','[]'),
+                    ('no-marker','owner','credential_refused','no-marker',1,'{{\"provider_code\":\"billing_exhausted\"}}','[]'),
+                    ('unbound','owner','credential_refused','unbound',0,'{{\"provider_code\":\"billing_exhausted\"}}','[]'),
+                    ('foreign','other-owner','credential_refused','reported',1,'{{\"provider_code\":\"billing_exhausted\"}}','[]'))
+                 {OBSERVATION_INSERT}"
+            ))
+            .map_err(err)
+        });
+
+        prune_admissions(&store, keyed, OLD);
+        assert_eq!(
+            values::<String>(&store, ADMISSIONS),
+            ["replacement", "reported"]
+        );
+        assert_eq!(prune_observations(&store, keyed, OLD), 6);
+        assert_eq!(values::<String>(&store, OBSERVATIONS), ["keep"]);
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        let reports = evidence(&store).billing_refusals;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].observation_id, "keep");
+        assert_eq!(reports[0].admission_id, "reported");
+        write(&store, keyed, |tx| {
+            assert!(tx.mark_admission_finished("owner", "replacement", CLOSE)?);
+            Ok(())
+        });
+        assert_eq!(prune_admissions(&store, keyed, NOW), 1);
+        assert_eq!(values::<String>(&store, ADMISSIONS), ["replacement"]);
+        assert_eq!(prune_observations(&store, keyed, OLD), 1);
+        assert!(evidence(&store).billing_refusals.is_empty());
+        assert_eq!(prune_continuations(&store, keyed, CLOSE), 0);
+        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 4);
+        assert_eq!(prune_admissions(&store, keyed, NOW), 1);
+    }
+}
+
+#[test]
 fn run_only_billing_refusal_prune_keeps_only_open_unsuperseded_reports() {
     let scratch = ScratchDir::new("run-only-billing-prune");
     for keyed in [false, true] {

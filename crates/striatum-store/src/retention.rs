@@ -892,7 +892,7 @@ fn has_succeeded_started_admission(keyed: bool) -> String {
 // The cutoff and the pass clock are separate: a short retention window must
 // not remove a still-open reservation or a recently observed started run.
 fn admission_due_by_values(a: &str) -> String {
-    let open_evidence = run_evidence::started_admission_keeps_evidence(a);
+    let open_evidence = run_evidence::admission_keeps_open_evidence(a);
     format!(
         "{a}.committed_at < ?1
          AND {a}.admission_valid_until < ?1 AND {a}.lease_valid_until < ?1
@@ -1246,7 +1246,7 @@ impl crate::AccountTx<'_> {
         );
         let trusted = run_evidence::trusted_signed_out();
         let keeps_evidence = run_evidence::run_keeps_evidence("o.principal", SIGNED_OUT_RUN);
-        let report = run_evidence::uncovered_billing_report("a");
+        let report = run_evidence::admission_keeps_billing_observation("a");
         let run_only_report = crate::account_selection::run_evidence::run_only_billing_report();
         self.command_sql(|conn: &Connection| {
                 let mut statement = conn.prepare(

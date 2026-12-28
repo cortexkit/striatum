@@ -2,10 +2,8 @@
 //! admission that recorded it.
 
 use crate::account_selection::run_evidence::{
-    HAS_BILLING_MARKER, SIGNED_OUT_FENCE, SIGNED_OUT_RUN,
+    CLOSE_STATES, HAS_BILLING_MARKER, SIGNED_OUT_FENCE, SIGNED_OUT_RUN,
 };
-
-const CLOSE_STATES: &str = "('finished','released')";
 
 fn close_time(a: &str) -> String {
     format!("MAX(COALESCE({a}.finished_at,0), COALESCE({a}.released_at,0))")
@@ -54,33 +52,20 @@ pub(super) fn trusted_signed_out() -> String {
     )
 }
 
-// Require a bound report. When it omits the run or credential, use the
-// admission's values as the startup loader does. A marker that did not block
-// the credential for all runs cannot stand in for the report that did.
-pub(super) fn uncovered_billing_report(a: &str) -> String {
-    let run_type = format!("json_type({OBS_BODY},'$.run_id')");
-    let credential_type = format!("json_type({OBS_BODY},'$.credential_id')");
-    let credential =
-        format!("COALESCE(json_extract({OBS_BODY},'$.credential_id'), {a}.credential_id)");
-    let question = "CASE WHEN json_valid(cover.request_json) THEN cover.request_json END";
+fn exact_billing_marker(a: &str, credential: &str, block_written: &str) -> String {
+    let question = "CASE WHEN json_valid(m.request_json) THEN m.request_json END";
     let marked_key = format!("json_extract({question},'$.routing_billing.credential_id')");
     format!(
-        "o.kind='credential_refused' AND o.bound=1 AND o.admission_id IS NOT NULL
-         AND {a}.state='started' AND {a}.run_id IS NOT NULL
-         AND json_extract({OBS_BODY},'$.provider_code')='billing_exhausted'
-         AND (COALESCE({run_type},'null')='null' OR
-              ({run_type}='text' AND json_extract({OBS_BODY},'$.run_id')={a}.run_id))
-         AND COALESCE({credential_type},'null') IN ('null','text')
-         AND NOT EXISTS (SELECT 1 FROM account_continue cover INDEXED BY account_continue_by_admission
-              WHERE cover.principal={a}.principal AND cover.admission_id={a}.admission_id
-                AND cover.run_id={a}.run_id
-                AND json_type({question},'$.routing_billing.block_written')='true'
+        "EXISTS (SELECT 1 FROM account_continue m INDEXED BY account_continue_by_admission
+              WHERE m.principal={a}.principal AND m.admission_id={a}.admission_id
+                AND m.run_id={a}.run_id
+                AND json_type({question},'$.routing_billing.block_written')='{block_written}'
                 AND json_type({question},'$.routing_billing.credential_id')='text'
                 AND {marked_key}<>'' AND {marked_key}={credential}
                 AND json_type({question},'$.run_id')='text'
-                AND json_extract({question},'$.run_id')=cover.run_id
+                AND json_extract({question},'$.run_id')=m.run_id
                 AND json_type({question},'$.admission_id')='text'
-                AND json_extract({question},'$.admission_id')=cover.admission_id
+                AND json_extract({question},'$.admission_id')=m.admission_id
                 AND json_extract({question},'$.exhausted.limit_window')='billing_exhausted'
                 AND json_type({question},'$.exhausted.account')='text'
                 AND json_extract({question},'$.exhausted.account')<>''
@@ -89,14 +74,63 @@ pub(super) fn uncovered_billing_report(a: &str) -> String {
     )
 }
 
-pub(super) fn started_admission_keeps_evidence(a: &str) -> String {
+// Require a bound report. When it omits the run or credential, use the
+// admission's values as the startup loader does. A marker that did not block
+// the credential for all runs cannot stand in for the report that did.
+fn uncovered_billing_report(a: &str, closed: bool) -> String {
+    let run_type = format!("json_type({OBS_BODY},'$.run_id')");
+    let credential_type = format!("json_type({OBS_BODY},'$.credential_id')");
+    let credential =
+        format!("COALESCE(json_extract({OBS_BODY},'$.credential_id'), {a}.credential_id)");
+    let covered = exact_billing_marker(a, &credential, "true");
+    let closed_marker = if closed {
+        format!("AND {}", exact_billing_marker(a, &credential, "false"))
+    } else {
+        String::new()
+    };
+    format!(
+        "o.kind='credential_refused' AND o.bound=1 AND o.admission_id IS NOT NULL
+         AND json_extract({OBS_BODY},'$.provider_code')='billing_exhausted'
+         AND (COALESCE({run_type},'null')='null' OR
+              ({run_type}='text' AND json_extract({OBS_BODY},'$.run_id')={a}.run_id))
+         AND COALESCE({credential_type},'null') IN ('null','text')
+         {closed_marker} AND NOT {covered}"
+    )
+}
+
+fn closed_admission_has_started_sibling(a: &str) -> String {
+    let started = has_started_run(&format!("{a}.principal"), &format!("{a}.run_id"));
+    format!("{a}.state IN {CLOSE_STATES} AND {a}.started_at IS NOT NULL AND {started}")
+}
+
+pub(super) fn admission_keeps_billing_observation(a: &str) -> String {
+    let closed = closed_admission_has_started_sibling(a);
+    let started_report = uncovered_billing_report(a, false);
+    let closed_report = uncovered_billing_report(a, true);
+    format!(
+        "{a}.run_id IS NOT NULL AND (({a}.state='started' AND {started_report})
+                 OR ({closed} AND {closed_report}))"
+    )
+}
+
+pub(super) fn admission_keeps_open_evidence(a: &str) -> String {
     let marker = run_has_marker(a);
     let sign_in = run_has_trusted_signed_out(a);
-    let report = uncovered_billing_report(a);
-    format!("({a}.state='started' AND {a}.run_id IS NOT NULL AND
-             ({marker} OR {sign_in} OR EXISTS (
-                SELECT 1 FROM account_observation o INDEXED BY account_observation_by_admission
-                WHERE o.principal={a}.principal AND o.admission_id={a}.admission_id AND {report})))")
+    let closed = closed_admission_has_started_sibling(a);
+    let report = |closed| {
+        format!(
+        "EXISTS (SELECT 1 FROM account_observation o INDEXED BY account_observation_by_admission
+         WHERE o.principal={a}.principal AND o.admission_id={a}.admission_id AND {})",
+        uncovered_billing_report(a, closed)
+    )
+    };
+    let started_report = report(false);
+    let closed_report = report(true);
+    format!(
+        "({a}.run_id IS NOT NULL AND
+             (({a}.state='started' AND ({marker} OR {sign_in} OR {started_report}))
+              OR ({closed} AND {marker} AND {closed_report})))"
+    )
 }
 
 // Admission history can have a shorter window than either evidence log. Keep

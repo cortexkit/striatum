@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
 pub(super) const BILLING_MARKER_MEMBER: &str = "routing_billing";
+pub(crate) const CLOSE_STATES: &str = "('finished','released')";
 
 /// Router-owned evidence stored next to a validated billing question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +55,7 @@ pub struct TrustedSignedOutObservationRow {
     pub credential_id: String,
 }
 
-/// A runner's billing refusal report for a started admission. It can stop a retry
+/// A runner's billing refusal report bound to an admission. It can stop a retry
 /// from renewing the provider's credential block, but cannot exclude a key just for this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BillingRefusalObservationRow {
@@ -81,9 +82,9 @@ pub struct AdmissionRunEvidenceRows {
     pub billing_continuations: Vec<BillingContinuationRow>,
     /// Router-written sign-in evidence of runs that still have a started admission.
     pub trusted_signed_out: Vec<TrustedSignedOutObservationRow>,
-    /// Billing reports of started admissions not already resolved by a
-    /// continuation that wrote the block. A run exclusion alone is not enough:
-    /// after a restart the report can still be the only record of the refusal.
+    /// Billing reports not already resolved by an exact block-writing marker.
+    /// A closed source still counts if it has a matching exclusion-only marker
+    /// and another admission of the run remains started.
     pub billing_refusals: Vec<BillingRefusalObservationRow>,
     /// Admission-less reports following a billing marker that only excluded the key for this run.
     pub run_only_billing_refusals: Vec<RunOnlyBillingRefusalObservationRow>,
@@ -206,15 +207,43 @@ fn load_trusted_signed_out(
     Ok(rows.into_iter().flatten().collect())
 }
 
-// Only started admissions can still need uncovered reports. Drive the join
-// from those admissions so unrelated observation history is never read. Require
-// a binding so a report can't acquire a credential from a later admission.
+// Drive the join from started admissions instead of scanning observation
+// history. Require a binding so reports can't attach to a later admission.
 const BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.principal, a.admission_id, a.run_id,
            a.credential_id, o.observation_json
      FROM account_admission a CROSS JOIN account_observation o
        ON o.principal = a.principal AND o.admission_id = a.admission_id
      WHERE a.state = 'started' AND a.run_id IS NOT NULL
        AND o.admission_id IS NOT NULL AND o.kind = 'credential_refused' AND o.bound = 1";
+
+// For closed sources, start with open runs and seek only marked admissions.
+// Distinct run and marker keys prevent duplicate replay when several admissions
+// are started or when the same exclusion was recorded on multiple selections.
+fn closed_billing_refusals_sql() -> String {
+    let question = "CASE WHEN json_valid(m.request_json) THEN m.request_json END";
+    let report = "CASE WHEN json_valid(o.observation_json) THEN o.observation_json END";
+    format!(
+        "WITH started_runs AS MATERIALIZED (
+           SELECT DISTINCT principal, run_id FROM account_admission
+           INDEXED BY account_admission_started_by_run
+           WHERE state='started' AND run_id IS NOT NULL
+         ), exclusions AS MATERIALIZED (
+           SELECT DISTINCT m.principal, m.run_id, m.admission_id,
+                  json_extract({question},'$.routing_billing.credential_id') AS credential_id
+           FROM started_runs s CROSS JOIN account_continue m INDEXED BY account_continue_billing_by_run
+           WHERE m.principal=s.principal AND m.run_id=s.run_id AND {HAS_BILLING_MARKER}
+             AND json_type({question},'$.routing_billing.block_written')='false'
+         )
+         SELECT o.observation_id, a.principal, a.admission_id, a.run_id, a.credential_id, o.observation_json
+         FROM exclusions e CROSS JOIN account_admission a
+           ON a.principal=e.principal AND a.admission_id=e.admission_id AND a.run_id=e.run_id
+         CROSS JOIN account_observation o INDEXED BY account_observation_by_admission
+           ON o.principal=a.principal AND o.admission_id=a.admission_id
+         WHERE a.state IN {CLOSE_STATES} AND a.started_at IS NOT NULL
+           AND o.admission_id IS NOT NULL AND o.kind='credential_refused' AND o.bound=1
+           AND e.credential_id=COALESCE(json_extract({report},'$.credential_id'), a.credential_id)"
+    )
+}
 
 fn load_billing_refusals(
     conn: &Connection,
@@ -232,7 +261,8 @@ fn load_billing_refusals(
             )
         })
         .collect();
-    let rows = collect(conn, BILLING_REFUSALS_SQL, [], |row| {
+    // The marker load already validated the questions used by the closed-source query.
+    let parse = |row: &rusqlite::Row<'_>| {
         let body: String = row.get(5)?;
         let Ok(body) = serde_json::from_str::<Value>(&body) else {
             return Ok(None);
@@ -266,7 +296,11 @@ fn load_billing_refusals(
             run_id,
             credential_id,
         }))
-    })?;
+    };
+    let mut rows = collect(conn, BILLING_REFUSALS_SQL, [], parse)?;
+    if markers.iter().any(|row| !row.marker.block_written) {
+        rows.extend(collect(conn, &closed_billing_refusals_sql(), [], parse)?);
+    }
     Ok(rows.into_iter().flatten().collect())
 }
 

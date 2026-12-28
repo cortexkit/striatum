@@ -835,6 +835,15 @@ fn run_evidence_observation_loads_use_keyed_indexes() {
         }
         let billing = plan(BILLING_REFUSALS_SQL)?;
         assert!(billing.iter().any(|step| step.contains("SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)")), "{billing:?}");
+        let closed = plan(&closed_billing_refusals_sql())?;
+        for seek in [
+            "SCAN account_admission USING COVERING INDEX account_admission_started_by_run",
+            "SEARCH m USING INDEX account_continue_billing_by_run (principal=? AND run_id=?)",
+            "SEARCH a USING INDEX sqlite_autoindex_account_admission_1 (principal=? AND admission_id=?)",
+            "SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)",
+        ] {
+            assert!(closed.iter().any(|step| step.contains(seek)), "missing {seek}: {closed:?}");
+        }
         Ok(())
     }).unwrap();
 }
