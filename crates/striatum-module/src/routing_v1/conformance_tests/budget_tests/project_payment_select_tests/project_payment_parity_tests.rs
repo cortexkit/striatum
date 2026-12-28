@@ -1,0 +1,191 @@
+use super::*;
+
+const OMITTED: &str = "fixture-payment-omitted";
+const ALL: &str = "fixture-payment-all";
+const SEED: &str = "example-keyless";
+const SEED_PIN: &str = "example-keyless/free";
+const PANEL: &str = "route.select_panel";
+const SELECT: &str = "route.select";
+
+fn review_fixture(zero_key: bool) -> Arc<Harness> {
+    let harness = two_providers(zero_key);
+    let credentials = harness.credentials().lock().unwrap().clone();
+    let mut seed = crate::routing_v1::panels_tests::in_memory_fact(SEED, "free", None);
+    seed.scores.elo = 3000.0;
+    harness.install_facts(&[seed.clone()]);
+    classes::catalog_fact(&harness, &seed);
+    harness.set_credentials(credentials);
+    harness.publish_runner_serves(
+        classes::RUNNER,
+        &json!({"generation":"payment-review", "entries":[
+            {"provider":PLAN,"models":["model"]}, {"provider":KEY,"models":["model"]},
+            {"provider":SEED,"models":["free"],"login":"none"}
+        ]}),
+    );
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+        config["providers"][KEY]["pin_only"] = json!(false);
+    });
+    harness
+}
+
+async fn project_routes(harness: &Arc<Harness>) -> [Route; 2] {
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides(OMITTED);
+    daemon.set(ALL, json!({"delegated_providers":[PLAN, KEY, SEED]}));
+    [
+        harness.bind(reserved(classes::OWNER), Some(OMITTED)).await,
+        harness.bind(reserved(classes::OWNER), Some(ALL)).await,
+    ]
+}
+
+fn panel_request(routes: &[&str]) -> Value {
+    json!({"class":"audit","consumer":CONSUMER,"seed":"payment-review","available_routes":routes})
+}
+
+fn only_seat(panel: &Value) -> &Value {
+    let seats = panel["seats"].as_array().unwrap();
+    assert_eq!(seats.len(), 1, "{panel}");
+    &seats[0]["answer"]
+}
+
+async fn admit(runner: &Route, selected: &Value, id: &str) -> (FrameType, Value) {
+    let route = &selected["route"];
+    assert!(selected["decision_id"].is_string(), "{selected}");
+    runner
+        .call(
+            "route.account_for",
+            &json!({"provider":route["provider"], "model":route["model"],
+                "decision_id":selected["decision_id"], "admission_id":id,
+                "conversation_key":id, "initial_input_bytes":4096}),
+        )
+        .await
+}
+
+fn pinned(pin: &str) -> Value {
+    let mut request = demand();
+    request["pin"] = json!(pin);
+    request
+}
+
+async fn replace_with(caller: &Route, candidate: &str) -> Value {
+    let original = result(
+        caller
+            .call(PANEL, &panel_request(&[SEED_PIN, candidate]))
+            .await,
+    );
+    assert_eq!(
+        only_seat(&original)["route"]["provider"],
+        SEED,
+        "{original}"
+    );
+    result(
+        caller
+            .call(
+                PANEL,
+                &json!({
+                    "replace":{"panel_id":original["panel_id"],"slot":0}
+                }),
+            )
+            .await,
+    )
+}
+
+async fn choices(caller: &Route, candidate: &str, single: &Value) -> [(&'static str, Value); 3] {
+    let single = result(caller.call(SELECT, single).await);
+    let panel = result(caller.call(PANEL, &panel_request(&[candidate])).await);
+    let replacement = replace_with(caller, candidate).await;
+    assert!(replacement["seat"].is_object(), "{replacement}");
+    [
+        ("single", single),
+        ("panel", only_seat(&panel).clone()),
+        ("replacement", replacement["seat"]["answer"].clone()),
+    ]
+}
+
+fn credit_reading(harness: &Harness, granted: i64, purchased: Option<i64>) {
+    let remaining = |minor| json!({"minor":minor,"exponent":2,"unit":"USD"});
+    let mut bought = json!({"id":"purchased","label":"Purchased credits", "funding":"purchased","basis":"reported"});
+    if let Some(balance) = purchased {
+        bought["remaining"] = remaining(balance);
+    }
+    let reading = json!({"provider":"fixture-credit-source","apiProvider":KEY,
+    "account":"apikey-account","credentialRef":"apikey:test","source":"apikey",
+    "fetchedAt":crate::account_selection::rfc3339(classes::NOW as i64),"spend":[
+        {"id":"granted","label":"Granted balance","funding":"granted","basis":"reported",
+            "remaining":remaining(granted)}, bought
+    ]});
+    harness.set_quota_cache_for_test(crate::QuotaCache {
+        windows: vec![serde_json::from_value(reading.clone()).unwrap()],
+        refreshed_at_ms: classes::NOW,
+        available: true,
+        ..Default::default()
+    });
+    crate::account_quota::apply_provider_reply(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        "fixture-credit-source",
+        &serde_json::to_vec(
+            &json!({"result":[reading],"completeProviders":["fixture-credit-source"]}),
+        )
+        .unwrap(),
+        classes::NOW as i64,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn project_payment_parity_purchased_credit_and_unread_balances_remain_withheld() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    for (balance, message) in [
+        (Some(1300), "Only bought credit"),
+        (None, "no reading of the balances"),
+    ] {
+        let harness = review_fixture(false);
+        harness.edit_config(|config| config["purchased_credit_for"][KEY] = json!([]));
+        credit_reading(&harness, 1000, Some(1300));
+        let [ordinary, project] = project_routes(&harness).await;
+        let runner = harness.bind(reserved(classes::RUNNER), None).await;
+        let single = pinned(KEY_PIN);
+        let ordinary_choices = choices(&ordinary, KEY_PIN, &single).await;
+        let project_choices = choices(&project, KEY_PIN, &single).await;
+        for (_, answer) in ordinary_choices.iter().chain(&project_choices) {
+            assert_eq!(answer["route"]["provider"], KEY, "{answer}");
+            assert!(!limit_bit(&harness, answer));
+        }
+
+        // A decision made on the granted balance must not unlock bought credit
+        // if the grant is used up before the runner asks for an account.
+        credit_reading(&harness, 0, balance);
+        let budget = Provider::register(&harness, running_owner(), vec![]).await;
+        for (scope, caller, selected) in [
+            (OMITTED, &ordinary, ordinary_choices),
+            (ALL, &project, project_choices),
+        ] {
+            let (kind, refusal) = caller.call(SELECT, &single).await;
+            assert_eq!(kind, FrameType::Error, "{scope}: {refusal}");
+            assert_eq!(refusal["code"], "pin_unavailable", "{scope}: {refusal}");
+            assert!(
+                refusal["message"].as_str().unwrap().contains(message),
+                "{scope}: {refusal}"
+            );
+            let panel = result(caller.call(PANEL, &panel_request(&[KEY_PIN])).await);
+            assert_eq!(panel["seats"], json!([]), "{scope}: {panel}");
+            let replacement = replace_with(caller, KEY_PIN).await;
+            assert_eq!(
+                replacement["cause"], "no_candidate",
+                "{scope}: {replacement}"
+            );
+            for (shape, answer) in selected {
+                let id = format!("{scope}-{shape}-credit");
+                let (kind, refused) = admit(&runner, &answer, &id).await;
+                assert_eq!(kind, FrameType::Error, "{id}: {refused}");
+                assert_eq!(refused["code"], "account_pool_exhausted", "{id}: {refused}");
+                assert_eq!(
+                    refused["detail"]["exclusions"][0]["reason"], "bought_credit_withheld",
+                    "{id}: {refused}"
+                );
+            }
+        }
+        assert!(budget.calls.lock().unwrap().is_empty());
+    }
+}
