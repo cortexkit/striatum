@@ -5,6 +5,8 @@ use cortexkit_role_routing::{
 };
 use striatum_core::route_state_store::CredentialEntitlementFence;
 
+mod billing_refusal_tests;
+
 const RUN: &str = "fixture-billing-run";
 const PAID_KEY_ERROR: &str = "the refused credential is not a known pay-per-use key";
 
