@@ -94,14 +94,21 @@ fn subject() -> KitSubject {
 }
 
 fn reading(account: usize, used: f64, reset: u64) {
-    let now = account_selection::now_ms();
-    let reply = json!({"result":[{
-        "provider":QUOTA_SOURCE,"apiProvider":PROVIDER,"account":format!("account-{account}"),
-        "source":"vault","fetchedAt":account_selection::rfc3339(now),"usage":{
+    quota_reading(
+        account,
+        json!({
             "primary":{"usedPercent":0,"windowMinutes":300},
             "secondary":{"usedPercent":used,"windowMinutes":10080,
                 "resetsAt":account_selection::rfc3339(reset as i64)}
-        }
+        }),
+    );
+}
+
+fn quota_reading(account: usize, usage: Value) {
+    let now = account_selection::now_ms();
+    let reply = json!({"result":[{
+        "provider":QUOTA_SOURCE,"apiProvider":PROVIDER,"account":format!("account-{account}"),
+        "source":"vault","fetchedAt":account_selection::rfc3339(now),"usage":usage
     }]});
     account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
@@ -277,6 +284,45 @@ async fn a_set_back_report_no_longer_blocks_the_current_account() {
     );
     request["selection_id"] = json!("after-setback");
     held(&runner, &request, &weekly(1, weekly_reset)).await;
+}
+
+#[tokio::test]
+async fn an_elapsed_report_without_a_block_does_not_hide_the_live_window_reset() {
+    let short_reset = NOW + 7_200_000;
+    let expected = json!({"accounts":1,"resets_at_ms":short_reset,"limit_window":"five_hour"});
+    for (short_used, week_used) in [(0, 60), (100, 50), (100, 60)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let subject = subject();
+        install(&subject, 1, false).await;
+        let (runner, request) = start(&subject, None, Some(NOW + 1_000)).await;
+        let _later = crate::InjectedClock::set(NOW + 2_000);
+        quota_reading(
+            1,
+            json!({
+                "primary":{"usedPercent":short_used,"windowMinutes":300,
+                    "resetsAt":account_selection::rfc3339(short_reset as i64)},
+                "secondary":{"usedPercent":week_used,"windowMinutes":10080,
+                    "resetsAt":account_selection::rfc3339(FRIDAY as i64)}
+            }),
+        );
+        let harness = subject.harness();
+        let store = harness.store();
+        assert!(store.active_pool_fences(PROVIDER).unwrap().is_empty());
+        assert!(store.fence_rechecks().unwrap().is_empty());
+        let answer = result(runner.call("route.account_for", &request).await);
+        assert!(store.active_pool_fences(PROVIDER).unwrap().is_empty());
+        assert!(store.fence_rechecks().unwrap().is_empty());
+        eprintln!("five_hour={short_used} seven_day={week_used}: {answer}");
+        if short_used == 0 {
+            assert_eq!(answer["kind"], "offer", "{answer}");
+            assert_eq!(answer["account"], "account-1", "{answer}");
+            assert!(answer.get("pool_reset").is_none(), "{answer}");
+        } else {
+            assert_eq!(answer["kind"], "hold", "{answer}");
+            assert_eq!(answer["routing_code"], "account_pool_exhausted", "{answer}");
+            assert_eq!(answer["pool_reset"], expected, "{answer}");
+        }
+    }
 }
 
 #[tokio::test]
