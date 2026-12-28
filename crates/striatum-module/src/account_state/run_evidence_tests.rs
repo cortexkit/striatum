@@ -3,7 +3,7 @@ use crate::account_writer as writer;
 use cortexkit_test_support::ScratchDir;
 use serde_json::json;
 use striatum_core::route_state_store::CredentialRefusal;
-use striatum_store::{AccountCommandKind, BillingContinuationMarker};
+use striatum_store::{AccountCommandKind, BillingContinuationMarker, ObservationEvidence};
 
 const PRINCIPAL: &str = "runner-a";
 const RUN: &str = "run-a";
@@ -119,6 +119,212 @@ fn evidence(store: &SqliteRouteStateStore, queued: bool) -> run_evidence::RunEvi
         assert_eq!(snapshot(store).unwrap().run_evidence, loaded);
     }
     loaded
+}
+
+fn run_only_report(id: &str, credential: &str, received_at: i64) -> AccountObservationRow {
+    AccountObservationRow {
+        observation_id: id.into(),
+        principal: PRINCIPAL.into(),
+        runner: PRINCIPAL.into(),
+        event_id: id.into(),
+        kind: "credential_refused".into(),
+        admission_id: None,
+        bound: false,
+        received_at,
+        observation_json: json!({
+            "run_id": RUN,
+            "credential_id": credential,
+            "provider_code": "billing_exhausted",
+            "run_only_billing_refusal": true,
+        })
+        .to_string(),
+        effects_json: "[]".into(),
+    }
+}
+
+#[test]
+fn queued_run_only_billing_refusal_mirrors_commit_rollback_and_retention() {
+    run_only_billing_refusal_lifecycle(true);
+}
+
+#[test]
+fn direct_run_only_billing_refusal_survives_durable_reopen() {
+    run_only_billing_refusal_lifecycle(false);
+}
+
+#[test]
+fn run_has_started_reports_missing_working_state() {
+    let scratch = ScratchDir::new("module-run-without-working-state");
+    let desc =
+        striatum_store::dev_descriptor("run-only", scratch.path().join("db").to_string_lossy());
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, false, |tx| {
+        open_admission(tx, PRINCIPAL, "a1", KEY, Some(RUN))?;
+        let error = tx.run_has_started(PRINCIPAL, RUN).unwrap_err();
+        assert!(error.to_string().contains("admission state is not loaded"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn run_only_billing_refusal_lifecycle(queued: bool) {
+    const OTHER_KEY: &str = "key-b";
+    let scratch = ScratchDir::new("module-run-only-billing-refusal");
+    let desc =
+        striatum_store::dev_descriptor("run-only", scratch.path().join("db").to_string_lossy());
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, queued, |tx| {
+        open_admission(tx, PRINCIPAL, "a1", KEY, Some(RUN))?;
+        open_admission(tx, PRINCIPAL, "a2", KEY, Some(RUN))?;
+        open_admission(tx, PRINCIPAL, "reserved", KEY, None)?;
+        open_admission(tx, "runner-b", "other", KEY, Some(RUN))?;
+        for (selection, credential) in [("exclude-a", KEY), ("exclude-b", OTHER_KEY)] {
+            answer(
+                tx,
+                selection,
+                "a1",
+                credential,
+                "billing_exhausted",
+                "hold",
+                Some(false),
+            )?;
+        }
+        tx.insert_observation(&run_only_report("unmarked", KEY, NOW + 1))
+    })
+    .unwrap();
+    let seeded = evidence(&store, queued);
+    assert!(seeded.has_run_billing_marker(PRINCIPAL, RUN, KEY));
+    assert!(!seeded.has_run_billing_marker(PRINCIPAL, RUN, "unrelated-key"));
+    assert!(!seeded.has_run_billing_marker(PRINCIPAL, "another-run", KEY));
+    assert!(!seeded.has_run_billing_marker("runner-b", RUN, KEY));
+    assert!(!seeded.has_run_only_billing_refusal(PRINCIPAL, RUN, KEY));
+
+    write(&store, queued, |tx| {
+        tx.insert_observation((
+            &run_only_report("first", KEY, NOW + 2),
+            ObservationEvidence::RunOnlyBillingRefusal,
+        ))?;
+        tx.set_observation_effects("first", false, "[]")?;
+        bound_report(
+            tx,
+            "bound",
+            "a2",
+            "credential_refused",
+            json!({"provider_code": "billing_exhausted"}),
+            "[]",
+            true,
+        )
+    })
+    .unwrap();
+    if queued {
+        assert!(
+            snapshot(&store)
+                .unwrap()
+                .run_evidence
+                .has_run_only_billing_refusal(PRINCIPAL, RUN, KEY),
+            "the first marked report is missing from published run evidence"
+        );
+    }
+    drop(store);
+
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    let first = evidence(&store, queued);
+    assert!(
+        first.has_run_only_billing_refusal(PRINCIPAL, RUN, KEY),
+        "the first marked report is missing from reopened run evidence"
+    );
+    assert!(!first.has_run_only_billing_refusal(PRINCIPAL, "another-run", KEY));
+    assert!(!first.has_run_only_billing_refusal("runner-b", RUN, KEY));
+    assert!(!first.has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+
+    let rejected = write(&store, queued, move |tx| -> RouteStateResult<()> {
+        tx.insert_observation((
+            &run_only_report("second-key", OTHER_KEY, NOW + 3),
+            ObservationEvidence::RunOnlyBillingRefusal,
+        ))?;
+        if queued {
+            assert!(tx
+                .run_evidence()?
+                .has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+        }
+        Err(RouteStateStoreError::other("reject after the report"))
+    });
+    assert!(rejected
+        .unwrap_err()
+        .to_string()
+        .contains("reject after the report"));
+    assert_eq!(evidence(&store, queued), first);
+
+    let cutoff = NOW + 86_400_000;
+    write(&store, queued, move |tx| {
+        tx.insert_observation((
+            &run_only_report("second-key", OTHER_KEY, NOW + 3),
+            ObservationEvidence::RunOnlyBillingRefusal,
+        ))?;
+        assert!(tx.mark_admission_finished(PRINCIPAL, "a1", NOW + 4)?);
+        if queued {
+            assert!(tx.run_has_started(PRINCIPAL, RUN)?);
+        }
+        assert_eq!(tx.prune_account_observations(cutoff, 128)?, 1);
+        Ok(())
+    })
+    .unwrap();
+    let partially_closed = evidence(&store, queued);
+    assert!(partially_closed.has_run_only_billing_refusal(PRINCIPAL, RUN, KEY));
+    assert!(partially_closed.has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+    let mut pruned_copy = partially_closed.clone();
+    pruned_copy.remove_observation(&"first".into());
+    assert!(!pruned_copy.has_run_only_billing_refusal(PRINCIPAL, RUN, KEY));
+    assert!(pruned_copy.has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+
+    write(&store, queued, move |tx| {
+        answer(
+            tx,
+            "block-a",
+            "a1",
+            KEY,
+            "billing_exhausted",
+            "hold",
+            Some(true),
+        )?;
+        if queued {
+            assert!(!tx
+                .run_evidence()?
+                .has_run_only_billing_refusal(PRINCIPAL, RUN, KEY));
+        }
+        assert_eq!(tx.prune_account_observations(cutoff, 128)?, 1);
+        Ok(())
+    })
+    .unwrap();
+    let superseded = evidence(&store, queued);
+    assert!(superseded.has_run_billing_marker(PRINCIPAL, RUN, KEY));
+    assert!(!superseded.has_run_only_billing_refusal(PRINCIPAL, RUN, KEY));
+    assert!(superseded.has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+    assert!(superseded.has_billing_refusal(PRINCIPAL, RUN, "a2", KEY));
+    assert!(!superseded.has_billing_refusal(PRINCIPAL, RUN, "a2", OTHER_KEY));
+
+    write(&store, queued, move |tx| {
+        assert!(tx.mark_admission_finished(PRINCIPAL, "a2", NOW + 5)?);
+        if queued {
+            assert!(!tx.run_has_started(PRINCIPAL, RUN)?);
+            assert!(tx.run_has_started("runner-b", RUN)?);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let closed = evidence(&store, queued);
+    assert!(!closed.has_run_only_billing_refusal(PRINCIPAL, RUN, OTHER_KEY));
+    assert!(closed.has_run_billing_marker(PRINCIPAL, RUN, OTHER_KEY));
+    drop(store);
+
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    assert_eq!(evidence(&store, queued), closed);
+    write(&store, queued, move |tx| {
+        assert_eq!(tx.prune_account_observations(cutoff, 128)?, 2);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(evidence(&store, queued), closed);
 }
 
 #[test]

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use striatum_store::{
     AccountObservationRow, AdmissionRunEvidenceRows, BillingContinuationMarker,
-    BillingRefusalObservationRow, PrunedContinuation, TrustedSignedOutObservationRow,
+    BillingRefusalObservationRow, PrunedContinuation, RunOnlyBillingRefusalObservationRow,
+    TrustedSignedOutObservationRow,
 };
 
 type ById<T> = ShardedMap<RowKey, Arc<BTreeMap<String, T>>>;
@@ -16,6 +17,7 @@ pub(crate) struct RunEvidence {
     billing: ById<(String, BillingContinuationMarker)>,
     signed_out: ById<String>,
     refusals: ById<(String, String)>,
+    run_only_refusals: ById<String>,
     observations: ShardedMap<String, ObservationKey>,
 }
 
@@ -23,6 +25,7 @@ pub(crate) struct RunEvidence {
 enum ObservationKey {
     SignedOut(RowKey),
     Refusal(RowKey),
+    RunOnlyRefusal(RowKey),
 }
 
 fn key(principal: &str, id: &str) -> RowKey {
@@ -64,6 +67,9 @@ impl RunEvidence {
         }
         for row in rows.billing_refusals {
             evidence.record_refusal(row);
+        }
+        for row in rows.run_only_billing_refusals {
+            evidence.record_run_only_refusal(row);
         }
         evidence
     }
@@ -132,6 +138,43 @@ impl RunEvidence {
         }
     }
 
+    pub(super) fn record_run_only_observation(
+        &mut self,
+        admissions: &AdmissionState,
+        row: &AccountObservationRow,
+    ) {
+        if row.kind != "credential_refused" || row.bound || row.admission_id.is_some() {
+            return;
+        }
+        let Ok(body) = serde_json::from_str::<Value>(&row.observation_json) else {
+            return;
+        };
+        if body["provider_code"] != "billing_exhausted" || !body["admission_id"].is_null() {
+            return;
+        }
+        let (Some(run), Some(credential)) =
+            (body["run_id"].as_str(), body["credential_id"].as_str())
+        else {
+            return;
+        };
+        let principal = &row.principal;
+        // The report counts only while a matching admission is started
+        // and a marker excluded the key for the run without writing a global block.
+        if !run.is_empty()
+            && !credential.is_empty()
+            && admissions.run_has_started(principal, run)
+            && self.has_run_billing_marker(principal, run, credential)
+            && !self.billing_block_written(principal, run, None, credential)
+        {
+            self.record_run_only_refusal(RunOnlyBillingRefusalObservationRow {
+                observation_id: row.observation_id.clone(),
+                principal: principal.clone(),
+                run_id: run.into(),
+                credential_id: credential.into(),
+            });
+        }
+    }
+
     pub(super) fn record_billing(
         &mut self,
         principal: &str,
@@ -157,6 +200,18 @@ impl RunEvidence {
                 .filter(|(_, (observed_run, credential))| {
                     observed_run == run && credential == &marker.credential_id
                 })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                self.remove_observation(&id);
+            }
+            // An admission-less report is superseded by a block on any step of the run.
+            let ids: Vec<_> = self
+                .run_only_refusals
+                .get(&key(principal, run))
+                .into_iter()
+                .flat_map(|rows| rows.iter())
+                .filter(|(_, credential)| *credential == &marker.credential_id)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
@@ -201,6 +256,20 @@ impl RunEvidence {
         );
     }
 
+    fn record_run_only_refusal(&mut self, row: RunOnlyBillingRefusalObservationRow) {
+        let key = key(&row.principal, &row.run_id);
+        self.observations.insert(
+            row.observation_id.clone(),
+            ObservationKey::RunOnlyRefusal(key.clone()),
+        );
+        insert(
+            &mut self.run_only_refusals,
+            key,
+            row.observation_id,
+            row.credential_id,
+        );
+    }
+
     pub(super) fn prune_continuations(&mut self, rows: &[PrunedContinuation]) {
         for row in rows {
             remove(
@@ -215,6 +284,9 @@ impl RunEvidence {
         match self.observations.remove(id) {
             Some(ObservationKey::SignedOut(key)) => remove(&mut self.signed_out, &key, id),
             Some(ObservationKey::Refusal(key)) => remove(&mut self.refusals, &key, id),
+            Some(ObservationKey::RunOnlyRefusal(key)) => {
+                remove(&mut self.run_only_refusals, &key, id)
+            }
             None => (),
         }
     }
@@ -228,7 +300,14 @@ impl RunEvidence {
     }
 
     pub(super) fn close_run(&mut self, principal: &str, run: &str) {
-        if let Some(rows) = self.signed_out.remove(&key(principal, run)) {
+        let run = key(principal, run);
+        for rows in [
+            self.signed_out.remove(&run),
+            self.run_only_refusals.remove(&run),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for id in rows.keys() {
                 self.observations.remove(id);
             }
@@ -264,6 +343,17 @@ impl RunEvidence {
             .any(|(id, marker)| id == admission && marker.credential_id == credential)
     }
 
+    /// Both block-writing markers and markers that only exclude a key from the run count.
+    pub(crate) fn has_run_billing_marker(
+        &self,
+        principal: &str,
+        run: &str,
+        credential: &str,
+    ) -> bool {
+        self.markers(principal, run)
+            .any(|(_, marker)| marker.credential_id == credential)
+    }
+
     pub(crate) fn billing_block_written(
         &self,
         principal: &str,
@@ -288,6 +378,18 @@ impl RunEvidence {
         self.refusals
             .get(&key(principal, admission))
             .is_some_and(|rows| rows.values().any(|(r, c)| r == run && c == credential))
+    }
+
+    /// Whether a report without an admission already established the refusal for the run and key.
+    pub(crate) fn has_run_only_billing_refusal(
+        &self,
+        principal: &str,
+        run: &str,
+        credential: &str,
+    ) -> bool {
+        self.run_only_refusals
+            .get(&key(principal, run))
+            .is_some_and(|rows| rows.values().any(|c| c == credential))
     }
 
     fn markers(

@@ -9,7 +9,8 @@ use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError, S
 use striatum_store::{
     AccountAdmissionRow, AccountAffinityRow, AccountDemandRow, AccountObservationRow,
     AccountStateBridge, AccountTx, AccountWorkingState, AdmissionRunEvidenceRows,
-    AffinityRetentionBatch, ContinuationRecord, SqliteRouteStateStore, V1Recorded,
+    AffinityRetentionBatch, ContinuationRecord, ObservationEvidence, ObservationWrite,
+    SqliteRouteStateStore, V1Recorded,
 };
 
 mod admissions;
@@ -1155,6 +1156,13 @@ impl AccountCommand<'_> {
             .ok_or_else(|| RouteStateStoreError::other("run evidence is not loaded"))
     }
 
+    /// A caller must not attest run evidence without the in-memory admission state.
+    pub(crate) fn run_has_started(&self, principal: &str, run: &str) -> RouteStateResult<bool> {
+        self.admission_state()
+            .map(|state| state.run_has_started(principal, run))
+            .ok_or_else(|| RouteStateStoreError::other("admission state is not loaded"))
+    }
+
     /// The reservation admission of the original's newest used offer. The
     /// chain names it; an open reservation comes from the state and a closed
     /// one costs one keyed exception.
@@ -1184,17 +1192,26 @@ impl AccountCommand<'_> {
         self.state.as_deref_mut().map(|state| &mut state.admissions)
     }
 
-    /// Keep a report that can affect run evidence until the writer binds it.
-    pub(crate) fn insert_observation(
+    /// Mirror router-attested run-only evidence separately from reports that require binding.
+    pub(crate) fn insert_observation<'r>(
         &mut self,
-        row: &AccountObservationRow,
+        write: impl Into<ObservationWrite<'r>>,
     ) -> RouteStateResult<()> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::insert_observation");
-        self.sql.insert_observation(row)?;
-        if self.state.is_none()
-            || row.admission_id.is_none()
+        let write = write.into();
+        let (row, evidence) = write.parts();
+        self.sql.insert_observation(write)?;
+        let Some(state) = self.state.as_deref_mut() else {
+            return Ok(());
+        };
+        if evidence == ObservationEvidence::RunOnlyBillingRefusal {
+            state
+                .run_evidence
+                .record_run_only_observation(&state.admissions, row);
+        }
+        if row.admission_id.is_none()
             || !matches!(row.kind.as_str(), "signed_out" | "credential_refused")
         {
             return Ok(());

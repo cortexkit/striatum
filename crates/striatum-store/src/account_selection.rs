@@ -1392,6 +1392,13 @@ pub struct ObservationWrite<'a> {
     evidence: ObservationEvidence,
 }
 
+impl<'a> ObservationWrite<'a> {
+    /// Inspect the row and its router-established provenance without changing either.
+    pub fn parts(&self) -> (&'a AccountObservationRow, ObservationEvidence) {
+        (self.row, self.evidence)
+    }
+}
+
 impl<'a> From<&'a AccountObservationRow> for ObservationWrite<'a> {
     fn from(row: &'a AccountObservationRow) -> Self {
         Self {
