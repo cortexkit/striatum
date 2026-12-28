@@ -1654,29 +1654,84 @@ pub(super) fn decision_class(
     }
 }
 
+pub(super) type PreparedRoster = (
+    RosterBuild,
+    BTreeMap<String, i64>,
+    striatum_core::accounts::AllowedAccountClass,
+    Option<BoundTier>,
+);
+
+/// Own only the class decision, not the credential rows. Writer commands can
+/// reborrow these indices from their clone of the immutable vault snapshot.
+pub(super) struct PreparedRouteClass {
+    indices: Vec<usize>,
+    subscription: bool,
+}
+
+impl PreparedRouteClass {
+    fn capture(class: class_context::RouteClass<'_>, classes: &ClassContext) -> Self {
+        let rows = classes.credentials.listed_credentials();
+        let start = rows.as_ptr().addr();
+        Self {
+            // Class resolution returns references into this exact slice.
+            indices: class
+                .rows
+                .into_iter()
+                .map(|row| (std::ptr::from_ref(row).addr() - start) / std::mem::size_of_val(row))
+                .collect(),
+            subscription: class.subscription,
+        }
+    }
+
+    pub(super) fn reborrow<'a>(&self, classes: &'a ClassContext) -> class_context::RouteClass<'a> {
+        let rows = classes.credentials.listed_credentials();
+        class_context::RouteClass {
+            rows: self.indices.iter().map(|&index| &rows[index]).collect(),
+            subscription: self.subscription,
+        }
+    }
+}
+
+pub(super) fn prepare_roster_with_class(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    let mut original = None;
+    let prepared = prepare_roster_inner(parsed, ctx, keep_route_fenced, |class, classes| {
+        original = Some(PreparedRouteClass::capture(class, classes));
+    });
+    (prepared, original)
+}
+
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
     keep_route_fenced: bool,
-) -> Result<
-    (
-        RosterBuild,
-        BTreeMap<String, i64>,
-        striatum_core::accounts::AllowedAccountClass,
-        Option<BoundTier>,
-    ),
-    OpReply,
-> {
+) -> Result<PreparedRoster, OpReply> {
+    prepare_roster_inner(parsed, ctx, keep_route_fenced, |_, _| {})
+}
+
+fn prepare_roster_inner(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+    capture: impl FnOnce(class_context::RouteClass<'_>, &ClassContext),
+) -> Result<PreparedRoster, OpReply> {
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
-            let (roster, fenced) = classes.roster_before_login_conditions(
+            let (roster, fenced, original) = classes.build_route_roster_with_class(
                 &provider,
                 &parsed.model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                true,
             );
+            if let Some(original) = original {
+                capture(original, classes);
+            }
             route_fenced = fenced;
             roster
         }
