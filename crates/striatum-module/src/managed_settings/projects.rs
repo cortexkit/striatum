@@ -45,6 +45,15 @@ pub(crate) enum DelegatedProject {
 }
 
 impl DelegatedProject {
+    fn active_view(&self) -> Option<&Overrides> {
+        // A pending view can narrow the provider rule but does not supply
+        // runner or other routing preferences before it is confirmed.
+        match self {
+            Self::Current(view) | Self::Overlap { active: view, .. } => Some(view.as_ref()),
+            Self::Waiting | Self::Absent => None,
+        }
+    }
+
     fn rules(&self) -> Option<(&DelegatedProviders, Option<&DelegatedProviders>)> {
         match self {
             Self::Waiting => None,
@@ -358,11 +367,18 @@ impl Slot {
         if let Some(view) = &snapshot.ordinary {
             self.warn_about_view(project, view);
         }
+        // A single unknown_project reply drops the ordinary view, but
+        // delegated routing keeps using the active view until absence is confirmed.
         let delegated_changed = had_lookup
             && snapshot.delegated.rules().is_some_and(|rules| {
                 Some(rules) != previous.delegated.rules()
                     || matches!(previous.delegated, DelegatedProject::Absent)
                         && !matches!(snapshot.delegated, DelegatedProject::Absent)
+                    || previous
+                        .delegated
+                        .active_view()
+                        .zip(snapshot.delegated.active_view())
+                        .is_some_and(|(previous, view)| !previous.same_routing_preferences(view))
             });
         drop(_fetch);
         if ordinary_changed || delegated_changed || deadline_recovery {
