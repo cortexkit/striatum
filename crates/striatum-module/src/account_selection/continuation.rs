@@ -7,7 +7,6 @@ use cortexkit_role_routing::account_continue::{
 };
 use cortexkit_role_routing::errors::{Refusal, RefusalCode as RoutingRefusalCode};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
-use cortexkit_role_routing::service_tier::ServiceTier;
 use striatum_store::{DecisionFacts, V1Decision, V1Recorded};
 
 mod inputs;
@@ -49,51 +48,6 @@ fn pool_reset_hold(hold: &ContinueHold) -> bool {
         "account_pool_exhausted" | "account_pool_reserve_limited"
     ) && hold.detail.get("waiting_for").and_then(Value::as_str)
         != Some(crate::saved_resets::WAITING_FOR)
-}
-
-fn unbound_tier_logins<'a>(
-    classes: &ClassContext,
-    route: &'a RouteClass<'_>,
-    provider: &str,
-    params: &AccountForParams,
-    tier: ServiceTier,
-) -> BTreeSet<&'a str> {
-    let registry = classes.runner_registry();
-    let Some(fact) = classes.fact_for(provider, &params.model) else {
-        return BTreeSet::new();
-    };
-    let Some(runner) = registry
-        .get(&params.caller.runner)
-        .filter(|runner| registry.runs(&runner.policy, fact.route_id()))
-    else {
-        return BTreeSet::new();
-    };
-    route
-        .rows
-        .iter()
-        .filter(|row| {
-            // Test the tier after included quota returns, not the price of
-            // carrying on with credits while the current windows are blocked.
-            crate::service_tiers::level_charge(
-                &classes.credentials,
-                fact,
-                row,
-                route.subscription,
-                tier.as_str(),
-                false,
-                classes.now_ms.max(0) as u64,
-            )
-            .is_ok()
-                && crate::service_tiers::runner_supports(
-                    &classes.credentials,
-                    runner,
-                    fact,
-                    row,
-                    tier.as_str(),
-                )
-        })
-        .map(|row| row.id.as_str())
-        .collect()
 }
 
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
@@ -834,7 +788,7 @@ pub(crate) fn continue_account_with_call(
                     return hold;
                 };
                 let tier_logins = refusal_tier.filter(|tier| !tier.is_standard() && bound_tier.is_none())
-                    .map(|tier| unbound_tier_logins(classes, &route, provider, params, tier));
+                    .map(|tier| pool_reset::unbound_tier_logins(classes, &route, params, tier));
                 // Before the writer loads the blocks, use the stored block
                 // evidence in the class snapshot. Keep past-reset blocks too.
                 let fences = blocks.map(|blocks| blocks.iter().map(|(_, fence)| fence.clone()).collect::<Vec<_>>());

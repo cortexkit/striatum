@@ -53,6 +53,50 @@ struct Account {
     readings: Vec<QuotaReading>,
 }
 
+pub(super) fn unbound_tier_logins<'a>(
+    classes: &ClassContext,
+    route: &'a RouteClass<'_>,
+    params: &AccountForParams,
+    tier: ServiceTier,
+) -> BTreeSet<&'a str> {
+    let registry = classes.runner_registry();
+    let Some(fact) = classes.fact_for(&normalize(&params.provider), &params.model) else {
+        return BTreeSet::new();
+    };
+    let Some(runner) = registry
+        .get(&params.caller.runner)
+        .filter(|runner| registry.runs(&runner.policy, fact.route_id()))
+    else {
+        return BTreeSet::new();
+    };
+    route
+        .rows
+        .iter()
+        .filter(|row| {
+            // Test the tier after included quota returns, not the price of
+            // carrying on with credits while the current windows are blocked.
+            crate::service_tiers::level_charge(
+                &classes.credentials,
+                fact,
+                row,
+                route.subscription,
+                tier.as_str(),
+                false,
+                classes.now_ms.max(0) as u64,
+            )
+            .is_ok()
+                && crate::service_tiers::runner_supports(
+                    &classes.credentials,
+                    runner,
+                    fact,
+                    row,
+                    tier.as_str(),
+                )
+        })
+        .map(|row| row.id.as_str())
+        .collect()
+}
+
 /// Apply the mode's additional constraints before collecting evidence. A caller
 /// passes hard pin, bound-tier membership and sign-in restrictions here, never a
 /// preferred account or the accounts left after quota pruning.
