@@ -3,6 +3,7 @@ use crate::managed_settings::test_daemon::ID;
 use crate::routing_v1::account_classes_tests as classes;
 
 mod project_panel_payment_tests;
+mod project_review_retention_tests;
 
 const CONSUMER: &str = "prefrontal.mason";
 const PLAN: &str = "synthetic";
