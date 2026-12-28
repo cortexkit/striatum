@@ -89,3 +89,49 @@ async fn named_pool_floor_outside_the_draw_still_closes_the_account() {
         details[1]
     );
 }
+
+#[tokio::test]
+async fn capacity_quota_without_account_evidence_counts_the_blocked_login() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let until = NOW + 600_000;
+    let write = |quota| {
+        harness
+            .store()
+            .update_route_state(
+                "synthetic/model/xhigh",
+                "synthetic/model",
+                &striatum_core::RouteStateUpdate {
+                    observed_at_ms: Some(NOW as i64),
+                    cooldown_until: Some(until as f64),
+                    quota_exhausted_until: quota,
+                    unscoped_wall: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+
+    // A cooldown on the sibling variant alone is not a capacity quota wall.
+    write(None);
+    let (frame, open) = admit(&runner, "synthetic", "model", "variant-cooldown").await;
+    assert_eq!(frame, FrameType::Response, "{open}");
+    assert_eq!(open["result"]["account"]["credential_id"], "oauth:test");
+
+    write(Some(until as f64));
+    let (frame, refused) = admit(&runner, "synthetic", "model", "capacity-quota").await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "account_pool_exhausted", "{refused}");
+    assert!(
+        refused["detail"]["reset_at_ms"].as_u64().is_some(),
+        "{refused}"
+    );
+    // The route deadline can delay a retry, but does not date a provider
+    // window for this sign-in.
+    assert_eq!(
+        refused["detail"]["pool_reset"],
+        json!({"accounts":1}),
+        "{refused}"
+    );
+}
