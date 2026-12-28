@@ -11,6 +11,7 @@ use striatum_store::{DecisionFacts, V1Decision, V1Recorded};
 
 mod inputs;
 pub(crate) use inputs::Inputs;
+pub(super) mod paid_candidates;
 
 #[cfg(test)]
 mod unservable_tests;

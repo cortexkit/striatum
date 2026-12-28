@@ -2077,9 +2077,10 @@ pub(super) fn serve(
 }
 
 #[derive(Default)]
-pub(super) struct ServeDetails {
+pub(super) struct ServeDetails<'a> {
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
+    pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2094,7 +2095,7 @@ pub(super) fn serve_with_details(
     route_refusal: Option<&OpReply>,
     continuation_pin_view: Option<std::sync::Arc<AccountView>>,
     request_fingerprint: &str,
-    details: &mut ServeDetails,
+    details: &mut ServeDetails<'_>,
 ) -> RouteStateResult<OpReply> {
     if let Some(call) = &params.call {
         call.reset();
@@ -2144,6 +2145,12 @@ pub(super) fn serve_with_details(
     if let Some(reply) = route_refusal.filter(|_| !established) {
         return Ok(reply.clone());
     }
+    let paid_roster = details.paid_candidates.map(|candidates| {
+        let mut roster = roster.clone();
+        candidates.retain(&mut roster);
+        roster
+    });
+    let roster = paid_roster.as_ref().unwrap_or(roster);
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
     // the claim of the recovery test below refuses them with the pause's end.
@@ -2201,7 +2208,11 @@ pub(super) fn serve_with_details(
     inputs.continuation_pin_view = continuation_pin_view;
     inputs.last_percent.clone_from(&params.opened.last_percent);
     inputs.at_limit.clone_from(&params.opened.at_limit);
-    if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
+    if let Some(candidates) = details.paid_candidates {
+        inputs
+            .credit_expiry_by_credential
+            .clone_from(candidates.expiries());
+    } else if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
         inputs.credit_expiry_by_credential = classes.expiring_org_credits(roster);
     }
     if let Some(parent) = &params.parent_conversation_key {
@@ -2504,8 +2515,10 @@ pub(super) fn serve_with_details(
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let decision = loop {
-        let mut decision =
-            striatum_core::accounts::decide_with_context(&request, &state, now, &inputs);
+        let mut decision = details.paid_candidates.map_or_else(
+            || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
+            |candidates| candidates.decide(&request, &state, now, &inputs),
+        );
         if renewal {
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous

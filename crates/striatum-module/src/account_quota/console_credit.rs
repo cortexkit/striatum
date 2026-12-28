@@ -35,6 +35,15 @@ pub(crate) fn live_total_micros(
 }
 
 pub(crate) fn live_reading_total_micros(reading: &Value, now_ms: i64) -> Option<i64> {
+    live_reading_pools(reading, now_ms)?
+        .iter()
+        .filter_map(|pool| live_credit(pool, now_ms))
+        .try_fold(0_i64, |total, credit| {
+            total.checked_add(usd_micros(&credit.remaining)?)
+        })
+}
+
+fn live_reading_pools(reading: &Value, now_ms: i64) -> Option<&[Value]> {
     let fetched_at = reading
         .get("fetchedAt")
         .and_then(Value::as_str)
@@ -53,14 +62,51 @@ pub(crate) fn live_reading_total_micros(reading: &Value, now_ms: i64) -> Option<
     {
         return None;
     }
-    reading
-        .get("spend")?
-        .as_array()?
-        .iter()
-        .filter_map(|pool| live_credit(pool, now_ms))
-        .try_fold(0_i64, |total, credit| {
-            total.checked_add(usd_micros(&credit.remaining)?)
-        })
+    Some(reading.get("spend")?.as_array()?)
+}
+
+/// A live total of zero is not proof of exhaustion if the reading has a pool
+/// without a reported expiry. The recovery snapshot still sums expiring pools
+/// only, since it must compare the same balances before and after a refusal.
+pub(crate) fn continuation_credit(
+    reading: &Value,
+    now_ms: i64,
+) -> Option<(bool, Option<CreditExpiry>)> {
+    let pools = live_reading_pools(reading, now_ms)?;
+    let mut unexpiring_credit = false;
+    let mut unreadable_pool = false;
+    for pool in pools {
+        let expires_at = pool.get("expiresAt").filter(|value| !value.is_null());
+        if let Some(expires_at) = expires_at {
+            match expires_at.as_str().and_then(parse_rfc3339_ms) {
+                Some(at) if at <= now_ms => continue,
+                Some(_) => {}
+                None => {
+                    unreadable_pool = true;
+                    continue;
+                }
+            }
+        }
+        match pool
+            .get("remaining")
+            .and_then(|v| SpendBalance::deserialize(v).ok())
+        {
+            Some(balance) if balance.unit == "USD" => {
+                unexpiring_credit |= expires_at.is_none() && !balance.is_non_positive();
+            }
+            _ => unreadable_pool = true,
+        }
+    }
+    let total = live_reading_total_micros(reading, now_ms)?;
+    if total > 0 || unexpiring_credit {
+        let earliest = pools
+            .iter()
+            .filter_map(|pool| live_credit(pool, now_ms))
+            .min_by_key(|credit| credit.expires_at_ms);
+        Some((true, earliest))
+    } else {
+        (!unreadable_pool).then_some((false, None))
+    }
 }
 
 fn usd_micros(balance: &SpendBalance) -> Option<i64> {
