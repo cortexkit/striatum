@@ -1,0 +1,1 @@
+{"result":{"detail":{"causes":[{"code":"quota_exhausted","group":"limit","values":{"when":1800259200000}}],"limit_window":"seven_day","message":"no compatible account is available"},"kind":"hold","pool_reset":{"accounts":1,"limit_window":"seven_day","resets_at_ms":1800259200000},"routing_code":"account_pool_exhausted","until_ms":1800259200000}}
