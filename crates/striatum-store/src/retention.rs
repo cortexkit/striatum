@@ -431,8 +431,10 @@ impl SqliteRouteStateStore {
     /// replaying it, so it no longer keeps its observation.
     /// Trusted sign-in evidence also stays through the retention window after
     /// the last admission of its run closes. An independent billing refusal
-    /// stays while its admission is started unless a matching continuation
-    /// already blocked the same credential for all runs.
+    /// stays while its admission is started, or for an admission-less report,
+    /// while the matching continuation only excluded the credential for this
+    /// run and the run has a started admission. A continuation that already
+    /// blocked the credential for all runs can supersede the report.
     pub fn prune_account_observations(
         &self,
         received_before: i64,
@@ -1252,6 +1254,7 @@ impl crate::AccountTx<'_> {
         let trusted = run_evidence::trusted_signed_out();
         let keeps_evidence = run_evidence::run_keeps_evidence("o.principal", SIGNED_OUT_RUN);
         let report = run_evidence::uncovered_billing_report("a");
+        let run_only_report = crate::account_selection::run_evidence::run_only_billing_report();
         self.command_sql(|conn: &Connection| {
                 let mut statement = conn.prepare(
                     &format!("DELETE FROM account_observation WHERE rowid IN ( \
@@ -1272,6 +1275,7 @@ impl crate::AccountTx<'_> {
                              SELECT 1 FROM account_admission a \
                              WHERE a.principal=o.principal AND a.admission_id=o.admission_id \
                                AND {report})) \
+                          AND ({run_only_report}) IS NOT TRUE \
                           AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN kind='transient_backoff' \
                             AND bound=1 AND json_valid(effects_json) THEN effects_json ELSE '[]' END) e \
                             WHERE json_extract(e.value,'$.effect')='transient_backoff' \
