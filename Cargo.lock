@@ -684,9 +684,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.20"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "884e6d758e4ebb66d2efe208baeb7b85b908316ce03fb6feee1225d9e113ce67"
+checksum = "5352f5c7876a1a4cc4ef50f02c983aad8423e77bd3ed8fe07f7f039a328f7bf2"
 dependencies = [
  "serde",
  "serde_json",
@@ -707,11 +707,12 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.86"
+version = "0.10.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61fe4ea3318207a553fe28a622c3fe1448fddc43a7ddd8825b7b14a0cb3fe829"
+checksum = "7687c8cb030e45d3861cb7aeef26087c5ff598da6117e296b9e5271c18ff85e7"
 dependencies = [
  "base64 0.22.1",
+ "cortexkit-causes",
  "cortexkit-rich-ui-syntax",
  "cortexkit-role-budget",
  "cortexkit-role-tool-provider",
@@ -737,9 +738,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.15"
+version = "0.10.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55e0c40e5cc246f211c85e1d76a2ca798de2e45eb5d37ef568aa7c1a6f89bf5c"
+checksum = "c785e6c16672704977c888124230c2ae34d679362c635987c5f72644df083a65"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -749,9 +750,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing-conformance"
-version = "0.12.20"
+version = "0.12.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d1e8639e0ad84d3cba885e1e93f459d6648db7595b087e464fd149822db4c04"
+checksum = "a3546e92a047ede0bbada94a96f6e452f107be8fcd5ea0d02a1c23b5d72bf8a2"
 dependencies = [
  "async-trait",
  "cortexkit-role-routing",
@@ -775,9 +776,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.45"
+version = "0.15.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "507368d02022f01680dddbfc9d0e5d92d1d9b672877f3e3da1015ad2f0186fbf"
+checksum = "c54919d68eb5e86905391e379aaafa782b674f72039c4fc04b61c28a80f09c1c"
 dependencies = [
  "cortexkit-bus-naming 0.5.36",
  "cortexkit-role-tool-display",
