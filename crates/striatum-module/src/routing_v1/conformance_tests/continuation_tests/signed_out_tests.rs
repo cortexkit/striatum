@@ -83,6 +83,86 @@ fn signed_out_undeclared_refusal_is_byte_identical_to_unknown_window() {
 }
 
 #[tokio::test]
+async fn run_evidence_ignores_an_advisory_sign_in_marker_after_reopen() {
+    let (subject, _, runner, request) = paused().await;
+    let run = request["run_id"].as_str().unwrap();
+    let credential = request["exhausted"]["credential_id"].as_str().unwrap();
+    let mut observation = json!({
+        "event_id": "advisory-sign-in-control",
+        "kind": "signed_out",
+        "caller": {"runner": "runner-one"},
+        "admission_id": request["admission_id"],
+        "run_id": run,
+        "exhausted": {"credential_id": credential},
+    });
+    let control = result(runner.call("route.account_observe", &observation).await);
+    observation["event_id"] = json!("advisory-sign-in-with-marker");
+    observation["routing_billing"] = json!({"credential_id": credential, "block_written": true});
+    let marked = result(runner.call("route.account_observe", &observation).await);
+    assert_eq!(marked["observation"]["bound"], true);
+    assert_eq!(
+        marked["observation"]["effects"],
+        control["observation"]["effects"]
+    );
+    assert_eq!(marked["observation"]["effects"][0]["effect"], "advisory");
+
+    let harness = subject.harness();
+    let reopened = super::super::budget_tests::spend_kit_tests::reopen_checkpoint(
+        &harness,
+        "advisory-sign-in-reopen",
+    );
+    let principal = "reserved:runner-one";
+    for store in [harness.store(), reopened.store()] {
+        let state = crate::account_state::snapshot(store).unwrap();
+        assert!(state
+            .run_evidence
+            .billing_exclusions(principal, run)
+            .is_empty());
+        assert!(state
+            .run_evidence
+            .trusted_signed_out_exclusions(principal, run)
+            .is_empty());
+    }
+
+    let answer = result(
+        runner
+            .call("route.account_for", &signed_out(request.clone()))
+            .await,
+    );
+    assert_eq!(answer["kind"], "offer", "{answer}");
+    let state = crate::account_state::snapshot(harness.store()).unwrap();
+    assert_eq!(
+        state
+            .run_evidence
+            .trusted_signed_out_exclusions(principal, run),
+        [credential.to_owned()].into()
+    );
+    assert!(state
+        .run_evidence
+        .billing_exclusions(principal, run)
+        .is_empty());
+
+    for (kind, event) in [
+        ("attempt", "use-sign-in-offer"),
+        ("run_finished", "finish-sign-in-run"),
+    ] {
+        result(
+            runner
+                .call(
+                    "route.account_observe",
+                    &offer_observation(&answer, kind, event),
+                )
+                .await,
+        );
+    }
+    let closed = crate::account_state::snapshot(harness.store()).unwrap();
+    assert!(closed
+        .run_evidence
+        .trusted_signed_out_exclusions(principal, run)
+        .is_empty());
+}
+
+#[tokio::test]
 async fn signed_out_moves_and_preserves_continuation_reservations_and_resume() {
     let (subject, consumer, runner, request) = paused().await;
     let request = signed_out(request);

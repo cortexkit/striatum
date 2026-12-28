@@ -1897,6 +1897,10 @@ impl AdmissionState {
             .map(Arc::as_ref)
     }
 
+    pub(super) fn run_has_started(&self, principal: &str, run: &str) -> bool {
+        self.started_by_run.contains_key(&key(principal, run))
+    }
+
     /// `AccountTx::signed_out_credentials` over an open admission: the
     /// distinct credentials its bound `signed_out` observations name for
     /// `run_id`. An error where that SQL read fails on a row. Only an open

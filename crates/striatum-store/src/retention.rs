@@ -1236,6 +1236,16 @@ impl crate::AccountTx<'_> {
         received_before: i64,
         limit: usize,
     ) -> RouteStateResult<usize> {
+        self.prune_account_observations_returning(received_before, limit)
+            .map(|rows| rows.len())
+    }
+
+    /// Return deleted IDs so the writer can remove the same evidence from its in-memory state.
+    pub fn prune_account_observations_returning(
+        &self,
+        received_before: i64,
+        limit: usize,
+    ) -> RouteStateResult<Vec<String>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::prune_account_observations");
@@ -1243,7 +1253,7 @@ impl crate::AccountTx<'_> {
         let keeps_evidence = run_evidence::run_keeps_evidence("o.principal", SIGNED_OUT_RUN);
         let report = run_evidence::uncovered_billing_report("a");
         self.command_sql(|conn: &Connection| {
-                conn.execute(
+                let mut statement = conn.prepare(
                     &format!("DELETE FROM account_observation WHERE rowid IN ( \
                        SELECT o.rowid FROM account_observation o \
                          INDEXED BY account_observation_by_received \
@@ -1266,9 +1276,13 @@ impl crate::AccountTx<'_> {
                             AND bound=1 AND json_valid(effects_json) THEN effects_json ELSE '[]' END) e \
                             WHERE json_extract(e.value,'$.effect')='transient_backoff' \
                             AND json_extract(e.value,'$.retry_at_ms')>?1) \
-                        ORDER BY received_at LIMIT ?2)"),
+                         ORDER BY received_at LIMIT ?2) RETURNING observation_id"),
+                )?;
+                let rows = statement.query_map(
                     params![received_before, limit_param(limit)],
-                )
+                    |row| row.get(0),
+                )?;
+                rows.collect()
             })
             .map_err(err)
     }

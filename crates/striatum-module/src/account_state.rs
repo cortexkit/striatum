@@ -7,8 +7,9 @@ use std::{cell::RefCell, collections::BTreeSet};
 
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError, StoreErrorKind};
 use striatum_store::{
-    AccountAdmissionRow, AccountAffinityRow, AccountDemandRow, AccountStateBridge, AccountTx,
-    AccountWorkingState, AffinityRetentionBatch, SqliteRouteStateStore, V1Recorded,
+    AccountAdmissionRow, AccountAffinityRow, AccountDemandRow, AccountObservationRow,
+    AccountStateBridge, AccountTx, AccountWorkingState, AdmissionRunEvidenceRows,
+    AffinityRetentionBatch, ContinuationRecord, SqliteRouteStateStore, V1Recorded,
 };
 
 mod admissions;
@@ -19,6 +20,7 @@ mod inflight;
 mod operations;
 mod pin_members;
 mod reconcile;
+mod run_evidence;
 mod shared_text;
 pub(crate) use shared_text::SharedText;
 mod waiters;
@@ -43,6 +45,7 @@ pub(crate) struct AccountState {
     /// Maintained by every admission, affinity and continuation writer and
     /// read by request paths instead of those tables.
     pub(crate) admissions: AdmissionState,
+    pub(crate) run_evidence: run_evidence::RunEvidence,
     pub(crate) inflight: InflightLedger,
     /// The block tables as SQL holds them. The writer copies every row a
     /// command changes into this state, so it always equals a fresh load.
@@ -202,6 +205,13 @@ impl AccountState {
         self.admissions.expired_probe_admissions(owners, now)
     }
 
+    fn close_admission_evidence(&mut self, principal: &str, admission: &str, run: Option<&str>) {
+        self.run_evidence.close_admission(principal, admission);
+        if let Some(run) = run.filter(|run| !self.admissions.run_has_started(principal, run)) {
+            self.run_evidence.close_run(principal, run);
+        }
+    }
+
     #[cfg(test)]
     fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
         Self::load_at(tx, crate::account_selection::now_ms())
@@ -211,6 +221,8 @@ impl AccountState {
     // state. Quota readings and the vault roster are deliberately absent.
     fn load_at(tx: &AccountTx<'_>, now: i64) -> RouteStateResult<Self> {
         let mut rows = tx.load_admission_group()?;
+        let run_evidence =
+            run_evidence::RunEvidence::from_rows(AdmissionRunEvidenceRows::load(tx)?);
         let sources = std::mem::take(&mut rows.continuation_sources);
         let admissions = AdmissionState::from_rows(rows);
         let inflight = InflightLedger::from_admissions(&admissions, sources, now);
@@ -218,6 +230,7 @@ impl AccountState {
             generation: 0,
             selection_salt: tx.existing_salt()?.map(Arc::new),
             admissions,
+            run_evidence,
             inflight,
             blocks: tx.load_block_state()?,
             waiters: Waiters::default(),
@@ -543,10 +556,8 @@ pub(crate) struct AccountCommand<'a> {
     state: Option<&'a mut AccountState>,
     now_ms: i64,
     visited_accounts: RefCell<BTreeSet<(String, String)>>,
-    /// `signed_out` observations this command inserted unbound, by id, with
-    /// their (principal, admission id, body): binding one later in the same
-    /// command adds it to the state without reading the row back.
-    unbound_signed_out: std::collections::BTreeMap<String, (String, String, String)>,
+    /// Binding one of these reports adds its evidence without reading the row back.
+    unbound_evidence: std::collections::BTreeMap<String, AccountObservationRow>,
 }
 
 impl<'a> AccountCommand<'a> {
@@ -558,7 +569,7 @@ impl<'a> AccountCommand<'a> {
             sql,
             now_ms: crate::account_selection::now_ms(),
             visited_accounts: RefCell::default(),
-            unbound_signed_out: Default::default(),
+            unbound_evidence: Default::default(),
             state: state.map(|state| {
                 state
                     .as_any_mut()
@@ -1136,6 +1147,14 @@ impl AccountCommand<'_> {
         }
     }
 
+    /// If the in-memory run evidence is unavailable, the caller cannot know which keys to exclude.
+    pub(crate) fn run_evidence(&self) -> RouteStateResult<&run_evidence::RunEvidence> {
+        self.state
+            .as_deref()
+            .map(|state| &state.run_evidence)
+            .ok_or_else(|| RouteStateStoreError::other("run evidence is not loaded"))
+    }
+
     /// The reservation admission of the original's newest used offer. The
     /// chain names it; an open reservation comes from the state and a closed
     /// one costs one keyed exception.
@@ -1165,43 +1184,31 @@ impl AccountCommand<'_> {
         self.state.as_deref_mut().map(|state| &mut state.admissions)
     }
 
-    /// Store an observation. A bound `signed_out` one also joins its open
-    /// admission's sign-in exclusions in the state; an unbound one is kept
-    /// aside until [`Self::set_observation_effects`] binds it.
+    /// Keep a report that can affect run evidence until the writer binds it.
     pub(crate) fn insert_observation(
         &mut self,
-        row: &striatum_store::AccountObservationRow,
+        row: &AccountObservationRow,
     ) -> RouteStateResult<()> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::insert_observation");
         self.sql.insert_observation(row)?;
-        if row.kind != striatum_core::route_state_store::SIGNED_OUT_FENCE_CODE {
+        if self.state.is_none()
+            || row.admission_id.is_none()
+            || !matches!(row.kind.as_str(), "signed_out" | "credential_refused")
+        {
             return Ok(());
         }
-        let Some(admission) = &row.admission_id else {
-            return Ok(());
-        };
         if row.bound {
-            if let Some(state) = self.admissions() {
-                state.record_signed_out(&row.principal, admission, &row.observation_json);
-            }
-        } else if self.state.is_some() {
-            self.unbound_signed_out.insert(
-                row.observation_id.clone(),
-                (
-                    row.principal.clone(),
-                    admission.clone(),
-                    row.observation_json.clone(),
-                ),
-            );
+            self.mirror_bound_observation(row, &row.effects_json);
+        } else {
+            self.unbound_evidence
+                .insert(row.observation_id.clone(), row.clone());
         }
         Ok(())
     }
 
-    /// Record an observation's effects. Binding a `signed_out` observation
-    /// this command inserted adds it to the state as [`Self::insert_observation`]
-    /// does for one inserted bound.
+    /// Mirror evidence only after binding, using the writer's effects, not the report's claims.
     pub(crate) fn set_observation_effects(
         &mut self,
         observation_id: &str,
@@ -1214,15 +1221,28 @@ impl AccountCommand<'_> {
         self.sql
             .set_observation_effects(observation_id, bound, effects_json)?;
         if bound {
-            if let Some((principal, admission, body)) =
-                self.unbound_signed_out.remove(observation_id)
-            {
-                if let Some(state) = self.admissions() {
-                    state.record_signed_out(&principal, &admission, &body);
-                }
+            if let Some(row) = self.unbound_evidence.remove(observation_id) {
+                self.mirror_bound_observation(&row, effects_json);
             }
         }
         Ok(())
+    }
+
+    fn mirror_bound_observation(&mut self, row: &AccountObservationRow, effects_json: &str) {
+        let (Some(state), Some(admission)) = (self.state.as_deref_mut(), &row.admission_id) else {
+            return;
+        };
+        if row.kind == "signed_out" {
+            state
+                .admissions
+                .record_signed_out(&row.principal, admission, &row.observation_json);
+        }
+        state.run_evidence.record_bound_observation(
+            &state.admissions,
+            row,
+            admission,
+            effects_json,
+        );
     }
 
     /// Apply a change SQL has already made to the state.
@@ -1295,6 +1315,13 @@ impl AccountCommand<'_> {
                             "admission {} was not {from} in SQL",
                             row.admission_id
                         )));
+                    }
+                    if from == "started" && matches!(row.state.as_str(), "released" | "finished") {
+                        state.close_admission_evidence(
+                            &row.principal,
+                            &row.admission_id,
+                            row.run_id.as_deref(),
+                        );
                     }
                 }
                 admissions::Effect::LeaseEnded {
@@ -1470,13 +1497,27 @@ impl AccountCommand<'_> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::mark_admission_finished");
+        let run = self.started_run(principal, admission_id);
         let changed = self
             .sql
             .mark_admission_finished(principal, admission_id, at)?;
         self.mirror_checked(changed, "mark_admission_finished", |state| {
             state.finish(principal, admission_id, at)
         })?;
+        if let Some(state) = self.state.as_deref_mut().filter(|_| changed) {
+            state.close_admission_evidence(principal, admission_id, run.as_deref());
+        }
         Ok(changed)
+    }
+
+    fn started_run(&self, principal: &str, admission: &str) -> Option<String> {
+        let open = self
+            .admission_state()?
+            .open_admission(principal, admission)?;
+        open.row
+            .run_id
+            .clone()
+            .filter(|_| open.row.state == "started")
     }
 
     /// A later step's finish also closes earlier steps, but is not evidence
@@ -1649,11 +1690,11 @@ impl AccountCommand<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_continuation(
+    pub(crate) fn record_continuation<'r>(
         &mut self,
         principal: &str,
         selection: &str,
-        record: &V1Recorded,
+        record: impl Into<ContinuationRecord<'r>>,
         run: &str,
         admission: &str,
         previous: &str,
@@ -1662,6 +1703,11 @@ impl AccountCommand<'_> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::record_continuation");
+        let record = record.into();
+        let marker = match &record {
+            ContinuationRecord::Plain(_) => None,
+            ContinuationRecord::Billing { marker, .. } => Some(*marker),
+        };
         self.sql.record_continuation(
             principal, selection, record, run, admission, previous, offer,
         )?;
@@ -1698,6 +1744,11 @@ impl AccountCommand<'_> {
         self.mirror(|state| {
             state.record_continuation(principal, selection, run, admission, previous, offer, rowid)
         });
+        if let (Some(state), Some(marker)) = (self.state.as_deref_mut(), marker) {
+            state
+                .run_evidence
+                .record_billing(principal, run, admission, selection, marker);
+        }
         if let (Some(state), Some(source)) = (self.state.as_deref_mut(), source) {
             state.inflight.cache_source(source);
         }
@@ -1975,6 +2026,22 @@ impl AccountCommand<'_> {
         self.apply_pruned_continuations(deleted)
     }
 
+    pub(crate) fn prune_account_observations(
+        &mut self,
+        before: i64,
+        limit: usize,
+    ) -> RouteStateResult<usize> {
+        let deleted = self
+            .sql
+            .prune_account_observations_returning(before, limit)?;
+        if let Some(state) = self.state.as_deref_mut() {
+            for id in &deleted {
+                state.run_evidence.remove_observation(id);
+            }
+        }
+        Ok(deleted.len())
+    }
+
     /// The unkeyed reference form of continuation retention, applied to the
     /// module's state the same way as the keyed production path.
     #[cfg(test)]
@@ -1996,6 +2063,7 @@ impl AccountCommand<'_> {
         let sql = self.sql;
         if let Some(state) = self.state.as_deref_mut() {
             state.inflight.prune_continuations(&deleted);
+            state.run_evidence.prune_continuations(&deleted);
         }
         if let Some(state) = self.admissions() {
             for original in state.prune_continuations(&deleted) {
@@ -2174,6 +2242,8 @@ pub(crate) fn report_admission_state(store: &SqliteRouteStateStore) {
 mod admission_tests;
 #[cfg(all(test, feature = "heap-measure"))]
 mod compact_cpu_tests;
+#[cfg(test)]
+mod run_evidence_tests;
 #[cfg(test)]
 pub(crate) use admission_tests::pinned_admission_for_route;
 #[cfg(test)]

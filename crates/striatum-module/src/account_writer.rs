@@ -411,7 +411,9 @@ pub(crate) fn prune_account_observations(
     #[cfg(test)]
     let _writer_entry =
         striatum_store::writer_entry_trace::enter("module_adapter::prune_account_observations");
-    store.prune_account_observations(received_before, limit)
+    execute(store, AccountCommandKind::Maintenance, move |tx| {
+        tx.prune_account_observations(received_before, limit)
+    })
 }
 
 pub(crate) fn prune_observation_events(
