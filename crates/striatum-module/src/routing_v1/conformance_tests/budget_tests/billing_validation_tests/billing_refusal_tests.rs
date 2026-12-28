@@ -524,3 +524,64 @@ async fn closed_first_admission_with_a_false_marker_still_deduplicates_after_reo
     );
     assert!(block(&reopened.harness(), &first).is_none());
 }
+
+#[tokio::test]
+async fn retention_keeps_closed_admission_before_first_delayed_billing_report() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let harness = subject.harness();
+    let first = started_billing(&runner).await;
+    let _newer_reading = crate::InjectedClock::set(NOW + 1_000);
+    console_credit(&first, NOW + 1_000, 20);
+    committed_marker(&runner, &harness, &first, false).await;
+    second_step(&runner, &first).await;
+    let finished = answer(runner.call("route.account_observe", &json!({
+        "kind":"run_finished", "event_id":"fixture-finish-first-step", "admission_id":RUN, "run_id":RUN,
+    })).await);
+    assert_eq!(
+        effects(&finished)[0]["effect"],
+        "admission_finished",
+        "{finished}"
+    );
+
+    let later = NOW + 86_400_000;
+    let _later = crate::InjectedClock::set(later);
+    crate::account_writer::prune_account_admissions(
+        harness.store(),
+        later as i64,
+        128,
+        later as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        harness
+            .store()
+            .account_read(|tx| tx.admission(&principal(), RUN))
+            .unwrap()
+            .unwrap()
+            .state,
+        "finished"
+    );
+    assert_eq!(
+        harness
+            .store()
+            .account_read(|tx| tx.admission(&principal(), A2))
+            .unwrap()
+            .unwrap()
+            .state,
+        "started"
+    );
+    assert!(crate::account_state::snapshot(harness.store())
+        .unwrap()
+        .run_evidence
+        .has_billing_marker(&principal(), RUN, RUN, key(&first)));
+    assert!(block(&harness, &first).is_none());
+
+    let reported = billing_report(&runner, "first-report-after-prune", &first).await;
+    assert_eq!(reported[0]["effect"], "credential_refused", "{reported}");
+    let before = block(&harness, &first).unwrap();
+    let _later = crate::InjectedClock::set(later + 1_000);
+    let repeated = billing_report(&runner, "second-report-after-prune", &first).await;
+    assert_eq!(block(&harness, &first), Some(before), "{repeated}");
+    assert_eq!(repeated, json!([]));
+}
