@@ -293,6 +293,53 @@ async fn a_hard_pin_narrows_the_count_but_a_sticky_preference_does_not() {
 }
 
 #[tokio::test]
+async fn pool_reset_ignored_request_keeps_the_same_count_and_date_as_no_request() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let names = ["a", "b"];
+    let harness = roster(&names);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    assert!(harness
+        .operator_config()
+        .allocator_policy(PROVIDER)
+        .account_request_principals
+        .is_empty());
+
+    let first = runner
+        .call("route.account_for", &request("pin-origin", &["b"], false))
+        .await;
+    assert_credential(&first, "oauth:b");
+    observe(
+        &runner,
+        json!({"event_id":"pin-origin-limit", "kind":"account_limit_exhausted",
+            "admission_id":"pin-origin", "served_account_id":"b", "limit_window":"seven_day",
+            "resets_at_ms":F, "resets_at_source":"body"}),
+        false,
+    )
+    .await;
+
+    // The requested account has reached its limit, but the allocator can
+    // admit its sibling. Offering only the limited account stops admission.
+    let mut hinted = request("ignored-while-open", &names, false);
+    hinted["requested_account"] = json!({"account_id":"b"});
+    assert_credential(&runner.call("route.account_for", &hinted).await, "oauth:a");
+    let hard = request("only-b", &["b"], false);
+    let hard = refused(&runner, &hard, dated(1, F)).await;
+
+    readings(&harness, &[("a", 100.0, Some(M))]);
+    let absent = refused(&runner, &request("absent", &names, false), dated(2, M)).await;
+    hinted["admission_id"] = json!("ignored-while-full");
+    hinted["conversation_key"] = json!("ignored-while-full");
+    let ignored = runner.call("route.account_for", &hinted).await;
+    eprintln!("hard={hard}; absent={absent}; ignored={ignored:?}");
+    assert_eq!(ignored.0, FrameType::Error, "{ignored:?}");
+    assert_eq!(ignored.1["code"], absent["code"], "{ignored:?}");
+    assert_eq!(
+        ignored.1["detail"]["pool_reset"], absent["detail"]["pool_reset"],
+        "{ignored:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_grant_without_a_reading_replays_and_a_refusal_is_decided_again() {
     let _clock = crate::InjectedClock::set(NOW);
     for caller in [false, true] {
