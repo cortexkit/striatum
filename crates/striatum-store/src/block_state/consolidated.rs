@@ -16,6 +16,7 @@ use crate::fence_rechecks::{self, FenceRecheck, LoadedBlocks, ViewOrigin};
 use crate::sql_real::{SqlReal, SqlValue};
 mod dry_run;
 pub use dry_run::DryRunRepair;
+mod retained_billing;
 
 const MODEL_RETIRED_TABLE: usize = 8;
 const MODEL_RETIRED_EVENT_TABLE: usize = 9;
@@ -285,6 +286,7 @@ pub struct BlockState {
     enabled: bool,
     structured_routes: bool,
     tables: Vec<Table>,
+    retained_billing: retained_billing::RetainedBilling,
 }
 
 impl std::fmt::Debug for BlockState {
@@ -319,6 +321,13 @@ impl BlockState {
             enabled: true,
             structured_routes: true,
             tables: vec![Table::default(); TABLES.len()],
+            // Only the writer's state load needs billing history. SQL readers
+            // that build a view of standing blocks still load only held rows.
+            retained_billing: if marker == super::MAINTENANCE_READ {
+                retained_billing::RetainedBilling::load(conn)?
+            } else {
+                Default::default()
+            },
         };
         for table in 0..TABLES.len() {
             if table == 3 {
@@ -349,8 +358,19 @@ impl BlockState {
 
     pub fn apply(&mut self, rows: &BlockRows) {
         if self.enabled {
-            for (table, rowid, key, record) in &rows.0 {
-                self.tables[*table].put(*rowid, key.clone(), record.clone());
+            for change in &rows.0 {
+                if change.table == 0 {
+                    self.retained_billing.replace(
+                        change.rowid,
+                        &change.key,
+                        change.retained_billing.clone(),
+                    );
+                }
+                self.tables[change.table].put(
+                    change.rowid,
+                    change.key.clone(),
+                    change.record.clone(),
+                );
             }
         }
     }
@@ -496,6 +516,35 @@ impl BlockState {
         self.block(kind, origin_key)
             .filter(|row| row.managed && row.is_origin())
             .map(|row| (&row.block, row.cleared_at))
+    }
+
+    /// Billing evidence remains useful after a source stops carrying a live
+    /// recheck clock. A continuation must not recreate a more recent clearance.
+    pub fn billing_refusal_evidence(
+        &self,
+        kind: &str,
+        provider: &str,
+        credential: &str,
+    ) -> Option<(i64, Option<i64>, Option<&str>)> {
+        if !retained_billing::is_billing_origin(kind) {
+            return None;
+        }
+        let origin = serde_json::json!([provider, credential]).to_string();
+        if let Some(row) = self.block(kind, &origin).filter(|row| row.is_origin()) {
+            return Some((
+                row.block.evidence_at,
+                row.cleared_at,
+                row.listing_fingerprint.as_deref(),
+            ));
+        }
+        let key = serde_json::json!([kind, origin]).to_string();
+        self.retained_billing.get(&key).map(|row| {
+            (
+                row.evidence_at,
+                Some(row.cleared_at),
+                row.fingerprint.as_deref(),
+            )
+        })
     }
 
     pub fn live_clocks(&self) -> HashMap<(&str, &str), &Block> {
@@ -2090,8 +2139,17 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
     Ok((rowid, key, Some(Arc::new(record))))
 }
 
+#[derive(Clone, Debug)]
+struct BlockChange {
+    table: usize,
+    rowid: i64,
+    key: String,
+    record: Option<Arc<Record>>,
+    retained_billing: Option<retained_billing::Evidence>,
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct BlockRows(Vec<(usize, i64, String, Option<Arc<Record>>)>);
+pub struct BlockRows(Vec<BlockChange>);
 
 pub(crate) fn read_back(conn: &Connection, captured: &[(u8, i64)]) -> rusqlite::Result<BlockRows> {
     let mut rows = Vec::new();
@@ -2116,13 +2174,31 @@ pub(crate) fn read_back(conn: &Connection, captured: &[(u8, i64)]) -> rusqlite::
             super::MAINTENANCE_READ,
             "WHERE rowid=?1",
         );
-        let found = prepared?
-            .query_row([rowid], |row| decode(table, row))
+        let mut change = BlockChange {
+            table,
+            rowid,
+            key: String::new(),
+            record: None,
+            retained_billing: None,
+        };
+        prepared?
+            .query_row([rowid], |row| {
+                if table == 0 {
+                    let block = block_storage::decode(row)?;
+                    change.key =
+                        serde_json::json!([block.block.kind, block.block.origin_key]).to_string();
+                    if block.held() {
+                        change.record = Some(Arc::new(Record::Block(block)));
+                    } else {
+                        change.retained_billing = retained_billing::Evidence::from_block(&block);
+                    }
+                } else {
+                    (_, change.key, change.record) = decode(table, row)?;
+                }
+                Ok(())
+            })
             .optional()?;
-        match found {
-            Some((rowid, key, record)) => rows.push((table, rowid, key, record)),
-            None => rows.push((table, rowid, String::new(), None)),
-        }
+        rows.push(change);
     }
     Ok(BlockRows(rows))
 }

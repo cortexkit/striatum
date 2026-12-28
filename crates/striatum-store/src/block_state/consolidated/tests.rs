@@ -469,6 +469,7 @@ fn dry_run_clear_route_preserves_siblings_and_latest_report_boundary() {
             enabled: true,
             structured_routes: false,
             tables: vec![Table::default(); TABLES.len()],
+            retained_billing: Default::default(),
         };
         for (index, (kind, provider, credential, model)) in [
             ("account_route", "p", "c", "target"),
