@@ -126,6 +126,7 @@ fn decide_internal(
         operator_override: None,
         requested_account: None,
         accounts: Vec::new(),
+        kept_share_waived: false,
         free_again_at_ms: None,
     };
     let views: Vec<_> = state
@@ -1836,6 +1837,7 @@ impl<'a> Allocator<'a> {
         if self.context.finishes_work && !evals.iter().any(ColdEval::may_serve) {
             // Work that has begun should end, if need be on the kept share.
             evals = open.iter().map(|view| self.evaluate_cold(view)).collect();
+            self.explanation.kept_share_waived = true;
         }
         if evals.is_empty() {
             return refuse(

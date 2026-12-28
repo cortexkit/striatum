@@ -440,6 +440,11 @@ async fn a_move_inside_the_kept_share_can_use_the_short_reset() {
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["kind"], "hold", "{answer}");
     assert_eq!(
+        answer["result"]["routing_code"], "account_pool_reserve_limited",
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["until_ms"], NOW as i64 + 120 * MINUTE);
+    assert_eq!(
         answer["result"]["pool_reset"],
         json!({"accounts":3,"resets_at_ms":NOW as i64 + 120 * MINUTE,"limit_window":"five_hour"}),
         "{answer}"
@@ -466,6 +471,43 @@ async fn the_same_kept_share_blocks_new_work_but_not_a_move_with_short_headroom(
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["kind"], "offer", "{answer}");
     assert_eq!(answer["result"]["account"], LOGINS[1].0, "{answer}");
+}
+
+#[tokio::test]
+async fn ordinary_admission_uses_the_short_reset_only_while_the_pin_has_a_live_run() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (live, reset_at, window) in [
+        (false, 3 * DAY, "seven_day"),
+        (true, 120 * MINUTE, "five_hour"),
+    ] {
+        let (fixture, selected, _) = run_needing_another_account().await;
+        fixture.harness.edit_config(|config| {
+            config["providers"]["openai"]["accounts"]["strategy"] = json!("round_robin");
+        });
+        if !live {
+            fixture
+                .observe(json!({"kind":"run_finished","event_id":"finished",
+                    "admission_id":"run","run_id":"run"}))
+                .await;
+        }
+        let _after = publish(
+            &fixture.harness,
+            &alternatives_inside_the_share(100.0),
+            true,
+        );
+        let mut next = request("another-admission");
+        next["conversation_key"] = json!("run");
+        next["decision_id"] = selected["decision_id"].clone();
+        next["model"] = selected["route"]["model"].clone();
+        let (ty, answer) = fixture.runner.call("route.account_for", &next).await;
+        assert_eq!(ty, FrameType::Error, "live={live}: {answer}");
+        assert_eq!(answer["code"], "account_pool_reserve_limited", "{answer}");
+        assert_eq!(
+            answer["detail"]["pool_reset"],
+            json!({"accounts":3,"resets_at_ms":NOW as i64 + reset_at,"limit_window":window}),
+            "live={live}: {answer}"
+        );
+    }
 }
 
 /// The plan has quota left. That a part of it is kept is no reason to pay.

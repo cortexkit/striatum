@@ -780,7 +780,7 @@ pub(crate) fn continue_account_with_call(
             let Some(method) = committed["account"]["method"].as_str().filter(|method|*method!="unknown") else {
                 return Ok(refuse("unknown_decision", "previous authentication method is unknown"));
             };
-            let with_snapshot = |hold: ContinueHold, params: &AccountForParams, blocks: Option<&[(String, Fence)]>| {
+            let with_snapshot = |hold: ContinueHold, params: &AccountForParams, blocks: Option<&[(String, Fence)]>, keep_free_percent: Option<f64>| {
                 if !pool_reset_hold(&hold) {
                     return hold;
                 }
@@ -806,10 +806,10 @@ pub(crate) fn continue_account_with_call(
                         provider_reset: provider_reset.or(credit_reset).and_then(|at| u64::try_from(at).ok()),
                         set_back,
                     }),
-                    keep_free_percent: params.keep_free_percent(Some(classes)),
+                    keep_free_percent: keep_free_percent.unwrap_or_else(|| params.keep_free_percent(Some(classes))),
                     running_account: Some(&current.account_id),
-                    // This is the first refusal, even if a subsequent saved-reset
-                    // attempt also failed. Its quota policy had no bypasses.
+                    // A failed saved-reset attempt does not replace the first
+                    // quota refusal or its evidence.
                     at_limit: None,
                     last_percent: None,
                     apply_size: true,
@@ -842,7 +842,7 @@ pub(crate) fn continue_account_with_call(
                             if let RetryClass::RetryAt(at) = retry {
                                 hold.until_ms = Some(at);
                             }
-                            return Ok(ContinueAnswer::Hold(with_snapshot(hold, parsed.as_ref().unwrap(), None)));
+                            return Ok(ContinueAnswer::Hold(with_snapshot(hold, parsed.as_ref().unwrap(), None, None)));
                         }
                     }
                 }
@@ -955,14 +955,16 @@ pub(crate) fn continue_account_with_call(
             let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
+                let mut details = ServeDetails::default();
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,
-                    continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
+                    continuation_pin_view.clone(), &fingerprint(params), &mut details,
                 )?;
                 params.model_decision_id = select_id;
                 admission::budget_checked(result, params, &scoped, &fingerprint(params))
+                    .map(|reply| (reply, details.effective_keep_free_percent))
             };
-            let mut result = serve(tx, params, Default::default())?;
+            let (mut result, mut keep_free_percent) = serve(tx, params, Default::default())?;
             // A roster that this run's own refusal emptied has another code.
             let used_up = |reply: &OpReply| reply.code().is_some_and(|code| saved_reset::concerns(code)
                 || (all_held && matches!(code, "auth_required" | "account_selection_unavailable")));
@@ -994,9 +996,10 @@ pub(crate) fn continue_account_with_call(
                             return Ok(ContinueAnswer::Hold(hold));
                         }
                         saved_reset::Next::Retry(opened) => {
-                            let again = serve(tx, params, opened)?;
+                            let (again, again_keep_free_percent) = serve(tx, params, opened)?;
                             if !used_up(&again) {
                                 result = again;
+                                keep_free_percent = again_keep_free_percent;
                                 break;
                             }
                         }
@@ -1070,7 +1073,7 @@ pub(crate) fn continue_account_with_call(
                     }
                     let mut hold=ContinueHold::new(code,hold_detail);
                     hold.until_ms=until.map(|at|at as u64);
-                    Ok(ContinueAnswer::Hold(with_snapshot(hold, params, Some(&blocks))))
+                    Ok(ContinueAnswer::Hold(with_snapshot(hold, params, Some(&blocks), keep_free_percent)))
                 }
             }
         })()?;

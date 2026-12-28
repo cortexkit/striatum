@@ -1093,6 +1093,7 @@ pub(crate) fn account_for_parsed(
                         None,
                         None,
                         None,
+                        None,
                         |_, _| true,
                     ),
                     None => refusal,
@@ -2160,6 +2161,8 @@ pub(super) fn serve(
 pub(super) struct ServeDetails<'a> {
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
+    /// The share applied to alternatives, if the request reached allocation.
+    pub(super) effective_keep_free_percent: Option<f64>,
     // Continuation serves an inner admission but builds its own snapshot.
     reset: Option<&'a AdmissionReset>,
 }
@@ -2193,6 +2196,7 @@ impl AdmissionReset {
         fences: Option<&[Fence]>,
         pin: Option<&AccountAffinityRow>,
         running_account: Option<&str>,
+        keep_free_percent: Option<f64>,
         allows_credential: impl Fn(&str, &str) -> bool,
     ) -> OpReply {
         if !pool_refusal(&reply) {
@@ -2219,7 +2223,8 @@ impl AdmissionReset {
                 tier,
                 fences,
                 report: None,
-                keep_free_percent: params.keep_free_percent(Some(classes)),
+                keep_free_percent: keep_free_percent
+                    .unwrap_or_else(|| params.keep_free_percent(Some(classes))),
                 running_account,
                 at_limit: Some(&params.opened.at_limit),
                 last_percent: Some(&params.opened.last_percent),
@@ -2320,6 +2325,7 @@ pub(super) fn serve_with_details(
                 &policy,
                 None,
                 affinity_row.as_ref(),
+                None,
                 None,
                 |_, _| true,
             ),
@@ -2933,6 +2939,12 @@ pub(super) fn serve_with_details(
             }
         }
     };
+    let keep_free_percent = if decision.explanation.kept_share_waived {
+        0.0
+    } else {
+        inputs.keep_free_percent
+    };
+    details.effective_keep_free_percent = Some(keep_free_percent);
     let final_refusal = |reply| match &details.reset {
         Some(reset) => reset.attach(
             reply,
@@ -2945,6 +2957,7 @@ pub(super) fn serve_with_details(
                 .as_ref()
                 .filter(|_| inputs.mid_run)
                 .map(|pin| pin.account_id.as_str()),
+            Some(keep_free_percent),
             |_, credential| {
                 !state.principal_exclusions.iter().any(|exclusion| {
                     exclusion.principal == principal
