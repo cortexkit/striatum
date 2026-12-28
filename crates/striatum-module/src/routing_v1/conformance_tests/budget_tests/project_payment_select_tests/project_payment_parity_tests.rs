@@ -402,3 +402,67 @@ async fn project_payment_parity_metered_fallback_only_changes_unrestricted_admis
     }
     assert_eq!(budget.calls.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn project_payment_parity_a_pin_only_variant_does_not_bar_its_automatic_base() {
+    use striatum_core::route_state_store::{FactSource, RouteStateStore};
+
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = review_fixture(false);
+    let mut high = classes::account_fact(KEY);
+    high.auth_methods = Some(vec!["apikey".into()]);
+    high.variant = Some("high".into());
+    high.scores.elo = 2900.0;
+    harness
+        .store()
+        .upsert_fact(&high, FactSource::Override)
+        .unwrap();
+    harness.edit_config(|config| {
+        config["models"]["example-metered/model/high"]["pin_only"] = json!(true);
+    });
+    let [ordinary, project] = project_routes(&harness).await;
+    let runner = harness.bind(reserved(classes::RUNNER), None).await;
+    let budget = Provider::register(&harness, running_owner(), paid_verdicts(8)).await;
+    let mut single = demand();
+    single["available_routes"] = json!([KEY_PIN]);
+    for (scope, caller) in [(OMITTED, &ordinary), (ALL, &project)] {
+        for (shape, answer) in choices(caller, KEY_PIN, &single).await {
+            let id = format!("{scope}-{shape}-variant");
+            assert_eq!(answer["route"]["provider"], KEY, "{id}: {answer}");
+            assert!(answer["route"]["variant"].is_null(), "{id}: {answer}");
+            assert!(!limit_bit(&harness, &answer), "{id}: {answer}");
+            let account = result(admit(&runner, &answer, &id).await);
+            assert_eq!(
+                account["account"]["credential_id"], "apikey:test",
+                "{id}: {account}"
+            );
+            assert!(
+                account["budget_hold"]["hold_id"].is_string(),
+                "{id}: {account}"
+            );
+        }
+
+        let variant_pin = format!("{KEY_PIN}:high");
+        let selected = result(caller.call(SELECT, &pinned(&variant_pin)).await);
+        assert_eq!(selected["route"]["variant"], "high", "{scope}: {selected}");
+        assert!(!limit_bit(&harness, &selected), "{scope}: {selected}");
+        let account = result(admit(&runner, &selected, &format!("{scope}-pinned-variant")).await);
+        assert_eq!(
+            account["account"]["credential_id"], "apikey:test",
+            "{scope}: {account}"
+        );
+        assert!(
+            account["budget_hold"]["hold_id"].is_string(),
+            "{scope}: {account}"
+        );
+
+        let (kind, refusal) = caller.call(PANEL, &panel_request(&[&variant_pin])).await;
+        assert_eq!(kind, FrameType::Error, "{scope}: {refusal}");
+        assert_eq!(refusal["code"], "invalid_request", "{scope}: {refusal}");
+        assert_eq!(
+            refusal["detail"]["field"], "available_routes",
+            "{scope}: {refusal}"
+        );
+    }
+    assert_eq!(budget.calls.lock().unwrap().len(), 8);
+}
