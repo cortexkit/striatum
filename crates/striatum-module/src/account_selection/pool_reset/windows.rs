@@ -203,16 +203,15 @@ impl Windows {
                     name: whole.pool.clone(),
                 };
                 let name = pool_name(Some(&pool));
-                if self.0.contains_key(&key(Some(pool.clone()), name))
-                    || !applicable_pool(pool.name.clone())
-                {
+                if self.0.contains_key(&key(Some(pool.clone()), name)) {
                     continue;
                 }
                 if floors.iter().any(|floor| {
                     whole_window_fails_floor(floor, whole, reading.observed_at_ms, now)
                 }) {
-                    // This projection lacks the original reset. Do not borrow a
-                    // time from a different window of the same length.
+                    // A minimum-remaining quota floor can block an account on
+                    // a pool this model does not use. The whole-window reading
+                    // has no reset to display.
                     self.reading_window(pool, name, None, true, fresh);
                 }
             }

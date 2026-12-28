@@ -85,7 +85,7 @@ async fn named_pool_floor_outside_the_draw_still_closes_the_account() {
         details[0]
     );
     assert_eq!(
-        details[1]["pool_reset"]["accounts"], 1,
+        details[1]["pool_reset"], json!({"accounts":1}),
         "other pool: {}",
         details[1]
     );
