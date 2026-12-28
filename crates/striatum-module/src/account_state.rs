@@ -2031,6 +2031,10 @@ impl AccountCommand<'_> {
         before: i64,
         limit: usize,
     ) -> RouteStateResult<usize> {
+        #[cfg(test)]
+        let _writer_entry = striatum_store::writer_entry_trace::enter(
+            "account_command::prune_account_observations",
+        );
         let deleted = self
             .sql
             .prune_account_observations_returning(before, limit)?;

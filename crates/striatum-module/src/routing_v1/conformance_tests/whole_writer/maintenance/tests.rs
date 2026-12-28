@@ -19,9 +19,22 @@ impl World {
         self.adapter("retention/affinities", |store| {
             writer::prune_account_affinities(store, Vec::new(), before, before)
         });
-        self.adapter("retention/observations", |store| {
+        let first_entry = self.trace.entries().len();
+        let observations = self.adapter("retention/observations", |store| {
             writer::prune_account_observations(store, before, 10)
         });
+        assert!(
+            observations > 0,
+            "the historical observation was not pruned"
+        );
+        self.assert_writes_since(
+            first_entry,
+            &[
+                "module_adapter::prune_account_observations",
+                "account_command::prune_account_observations",
+                "account_tx::retention::prune_account_observations_returning",
+            ],
+        );
         self.adapter("retention/observation events", |store| {
             writer::prune_observation_events(store, before, 10)
         });
@@ -164,7 +177,19 @@ impl World {
             tx.insert_pin(&pin)?;
             tx.insert_admission(&row)?;
             assert!(tx.mark_admission_finished(&row.principal, &row.admission_id, at + 1)?);
-            Ok(())
+            let observation_id = format!("finished-{}", row.admission_id);
+            tx.insert_observation(&striatum_store::AccountObservationRow {
+                principal: row.principal.clone(),
+                runner: fixture::RUNNER_ONE.into(),
+                event_id: observation_id.clone(),
+                observation_id,
+                kind: "run_finished".into(),
+                admission_id: Some(row.admission_id.clone()),
+                bound: true,
+                observation_json: "{}".into(),
+                effects_json: "[]".into(),
+                received_at: at + 1,
+            })
         });
         let first_entry = self.trace.entries().len();
         assert_eq!(

@@ -439,7 +439,8 @@ impl SqliteRouteStateStore {
         limit: usize,
     ) -> RouteStateResult<usize> {
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.prune_account_observations(received_before, limit)
+            tx.prune_account_observations_returning(received_before, limit)
+                .map(|rows| rows.len())
         })
     }
 
@@ -1231,15 +1232,6 @@ impl crate::AccountTx<'_> {
         }).map_err(err)
     }
 
-    pub fn prune_account_observations(
-        &self,
-        received_before: i64,
-        limit: usize,
-    ) -> RouteStateResult<usize> {
-        self.prune_account_observations_returning(received_before, limit)
-            .map(|rows| rows.len())
-    }
-
     /// Return deleted IDs so the writer can remove the same evidence from its in-memory state.
     pub fn prune_account_observations_returning(
         &self,
@@ -1247,8 +1239,9 @@ impl crate::AccountTx<'_> {
         limit: usize,
     ) -> RouteStateResult<Vec<String>> {
         #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry =
-            crate::writer_entry_trace::enter("account_tx::retention::prune_account_observations");
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::retention::prune_account_observations_returning",
+        );
         let trusted = run_evidence::trusted_signed_out();
         let keeps_evidence = run_evidence::run_keeps_evidence("o.principal", SIGNED_OUT_RUN);
         let report = run_evidence::uncovered_billing_report("a");

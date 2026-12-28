@@ -72,7 +72,8 @@ fn prune_continuations(store: &SqliteRouteStateStore, keyed: bool, cutoff: i64) 
 
 fn prune_observations(store: &SqliteRouteStateStore, keyed: bool, cutoff: i64) -> usize {
     write(store, keyed, move |tx| {
-        tx.prune_account_observations(cutoff, LIMIT)
+        tx.prune_account_observations_returning(cutoff, LIMIT)
+            .map(|rows| rows.len())
     })
 }
 
