@@ -441,6 +441,137 @@ fn run_evidence_cannot_be_smuggled_or_survive_rollback() {
 }
 
 #[test]
+fn run_evidence_does_not_bind_old_reports_to_a_later_admission() {
+    let scratch = ScratchDir::new("run-evidence-unbound");
+    for mode in ["direct", "writer"] {
+        let descriptor = descriptor(&scratch, mode);
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        write(&store, mode, |tx| {
+            tx.insert_observation(&AccountObservationRow {
+                observation_id: "old-unbound".into(),
+                principal: "principal-a".into(),
+                runner: "runner-a".into(),
+                event_id: "event-old-unbound".into(),
+                kind: "credential_refused".into(),
+                admission_id: Some("later".into()),
+                bound: false,
+                observation_json: json!({"provider_code":"billing_exhausted"}).to_string(),
+                effects_json: "[]".into(),
+                received_at: 0,
+            })
+        })
+        .unwrap();
+        write(&store, mode, |tx| {
+            admission(tx, "principal-a", "later", "run-a", "started")?;
+            observe(
+                tx,
+                "bound",
+                "principal-a",
+                "later",
+                "credential_refused",
+                json!({
+                    "provider_code":"billing_exhausted"
+                }),
+                json!([]),
+            )
+        })
+        .unwrap();
+        drop(store);
+
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let rows = store.account_read(AdmissionRunEvidenceRows::load).unwrap();
+        let ids: Vec<_> = rows
+            .billing_refusals
+            .iter()
+            .map(|row| row.observation_id.as_str())
+            .collect();
+        assert_eq!(ids, ["bound"], "{mode}");
+        assert_eq!(rows.billing_refusals[0].credential_id, "key-a", "{mode}");
+    }
+}
+
+#[test]
+fn run_evidence_fails_closed_for_damaged_markers_only() {
+    let scratch = ScratchDir::new("run-evidence-damaged");
+    for mode in ["direct", "writer"] {
+        let store = SqliteRouteStateStore::open(&descriptor(&scratch, mode)).unwrap();
+        write(&store, mode, |tx| {
+            let historical = V1Recorded {
+                body_json: "{\"old_question\":".into(),
+                answer_json: "{}".into(),
+            };
+            tx.record_continuation(
+                "principal-a",
+                "legacy",
+                &historical,
+                "run-a",
+                "a",
+                "prior-decision",
+                None,
+            )
+        })
+        .unwrap();
+        assert!(store
+            .account_read(AdmissionRunEvidenceRows::load)
+            .unwrap()
+            .billing_continuations
+            .is_empty());
+
+        let stored = question("run-a", "a", "hold");
+        let question: Value = serde_json::from_str(&stored.body_json).unwrap();
+        let valid_marker = json!({"credential_id":"key-a", "block_written":true});
+        let marked = |marker: Value| {
+            let mut question = question.clone();
+            question[BILLING_MARKER_MEMBER] = marker;
+            question
+        };
+        for (case, body) in [
+            ("null", marked(Value::Null).to_string()),
+            (
+                "malformed",
+                marked(json!({"credential_id":"key-a"})).to_string(),
+            ),
+            (
+                "wrong-key",
+                marked(json!({"credential_id":"key-b", "block_written":true})).to_string(),
+            ),
+            ("wrong-run", {
+                let mut question = marked(valid_marker.clone());
+                question["run_id"] = json!("run-b");
+                question.to_string()
+            }),
+            (
+                "truncated",
+                "{\"routing_billing\":{\"credential_id\":".into(),
+            ),
+        ] {
+            write(&store, mode, move |tx| {
+                // Only a damaged store can contain these rows; the writer rejects them.
+                tx.conn.execute(
+                    "INSERT INTO account_continue (principal,selection_id,request_json,answer_json,run_id,admission_id,previous_decision_id)
+                     VALUES ('principal-a','damaged',?1,'{}','run-a','a','prior-decision')
+                     ON CONFLICT (principal,selection_id) DO UPDATE SET request_json=excluded.request_json",
+                    [&body],
+                ).map_err(err)?;
+                Ok(())
+            }).unwrap();
+            let error = store
+                .account_read(AdmissionRunEvidenceRows::load)
+                .unwrap_err();
+            assert_eq!(
+                error.kind,
+                StoreErrorKind::Damaged,
+                "{mode} {case}: {error}"
+            );
+            assert!(
+                error.text.contains("selection damaged"),
+                "{mode} {case}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn run_evidence_observation_loads_use_keyed_indexes() {
     let scratch = ScratchDir::new("run-evidence-plans");
     let store = SqliteRouteStateStore::open(&descriptor(&scratch, "plans")).unwrap();

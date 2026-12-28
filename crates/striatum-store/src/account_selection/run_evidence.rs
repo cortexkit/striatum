@@ -7,6 +7,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
 pub(super) const BILLING_MARKER_MEMBER: &str = "routing_billing";
 
@@ -82,7 +83,7 @@ impl AdmissionRunEvidenceRows {
     pub fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
         let conn = tx.conn;
         let billing_continuations = if continuations_exist(conn).map_err(err)? {
-            load_billing_continuations(conn).map_err(err)?
+            load_billing_continuations(conn)?
         } else {
             Vec::new()
         };
@@ -96,35 +97,49 @@ impl AdmissionRunEvidenceRows {
     }
 }
 
-const BILLING_CONTINUATIONS_SQL: &str = "SELECT rowid, principal, selection_id, run_id, admission_id, request_json
+// Select any marker value, including null. If the enclosing JSON is broken,
+// the writer's compact member spelling still identifies a marked row.
+const BILLING_CONTINUATIONS_SQL: &str =
+    "SELECT rowid, principal, selection_id, run_id, admission_id, request_json
      FROM account_continue
-     WHERE CASE WHEN json_valid(request_json) THEN json_type(request_json,'$.routing_billing') END = 'object'";
+     WHERE CASE WHEN json_valid(request_json)
+                THEN json_type(request_json,'$.routing_billing') IS NOT NULL
+                ELSE instr(request_json, '\"routing_billing\":') > 0 END";
 
-fn load_billing_continuations(conn: &Connection) -> rusqlite::Result<Vec<BillingContinuationRow>> {
-    let rows = collect(conn, BILLING_CONTINUATIONS_SQL, [], |row| {
-        let body: String = row.get(5)?;
-        let Ok(question) = serde_json::from_str::<Value>(&body) else {
-            return Ok(None);
+fn load_billing_continuations(conn: &Connection) -> RouteStateResult<Vec<BillingContinuationRow>> {
+    let mut statement = conn.prepare(BILLING_CONTINUATIONS_SQL).map_err(err)?;
+    let mut rows = statement.query([]).map_err(err)?;
+    let mut marked = Vec::new();
+    while let Some(row) = rows.next().map_err(err)? {
+        let rowid: i64 = row.get(0).map_err(err)?;
+        let principal: String = row.get(1).map_err(err)?;
+        let selection_id: String = row.get(2).map_err(err)?;
+        let run_id: String = row.get(3).map_err(err)?;
+        let admission_id: String = row.get(4).map_err(err)?;
+        let body: String = row.get(5).map_err(err)?;
+        let damaged = |detail| {
+            RouteStateStoreError::new(StoreErrorKind::Damaged,
+            format!("account_continue row {rowid} (principal {principal}, selection {selection_id}): {detail}"))
         };
-        let Ok(marker) = BillingContinuationMarker::deserialize(&question[BILLING_MARKER_MEMBER])
-        else {
-            return Ok(None);
-        };
-        let run_id: String = row.get(3)?;
-        let admission_id: String = row.get(4)?;
+        let question: Value = serde_json::from_str(&body)
+            .map_err(|_| damaged("unreadable question with a billing marker"))?;
+        let marker = BillingContinuationMarker::deserialize(&question[BILLING_MARKER_MEMBER])
+            .map_err(|_| damaged("malformed billing marker"))?;
         if !marker.matches_question(&question, &run_id, &admission_id) {
-            return Ok(None);
+            return Err(damaged(
+                "billing marker does not match the stored question or row",
+            ));
         }
-        Ok(Some(BillingContinuationRow {
-            rowid: row.get(0)?,
-            principal: row.get(1)?,
-            selection_id: row.get(2)?,
+        marked.push(BillingContinuationRow {
+            rowid,
+            principal,
+            selection_id,
             run_id,
             admission_id,
             marker,
-        }))
-    })?;
-    Ok(rows.into_iter().flatten().collect())
+        });
+    }
+    Ok(marked)
 }
 
 // Select rowids through the sparse signed-out index before reading the bodies.
@@ -168,13 +183,14 @@ fn load_trusted_signed_out(
 }
 
 // Only started admissions can still need uncovered reports. Drive the join
-// from those admissions so unrelated observation history is never read.
+// from those admissions so unrelated observation history is never read. Require
+// a binding so a report can't acquire a credential from a later admission.
 const BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.principal, a.admission_id, a.run_id,
            a.credential_id, o.observation_json
      FROM account_admission a CROSS JOIN account_observation o
        ON o.principal = a.principal AND o.admission_id = a.admission_id
      WHERE a.state = 'started' AND a.run_id IS NOT NULL
-       AND o.admission_id IS NOT NULL AND o.kind = 'credential_refused'";
+       AND o.admission_id IS NOT NULL AND o.kind = 'credential_refused' AND o.bound = 1";
 
 fn load_billing_refusals(
     conn: &Connection,
