@@ -127,6 +127,7 @@ async fn signed_out_no_spare_holds_without_waiting_for_its_own_fence() {
     let answer = result(runner.call("route.account_for", &signed_out(request)).await);
     assert_eq!(answer["kind"], "hold", "{answer}");
     assert_eq!(answer["routing_code"], "account_pool_exhausted", "{answer}");
+    assert!(answer.get("pool_reset").is_none(), "{answer}");
     assert!(
         answer.get("until_ms").is_none(),
         "the signed-out credential is not a wake target: {answer}"

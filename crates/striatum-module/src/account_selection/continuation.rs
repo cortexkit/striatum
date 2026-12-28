@@ -7,6 +7,7 @@ use cortexkit_role_routing::account_continue::{
 };
 use cortexkit_role_routing::errors::{Refusal, RefusalCode as RoutingRefusalCode};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
+use cortexkit_role_routing::service_tier::ServiceTier;
 use striatum_store::{DecisionFacts, V1Decision, V1Recorded};
 
 mod inputs;
@@ -40,6 +41,59 @@ struct PreviousDecision {
     facts: Option<DecisionFacts>,
     /// Somebody named the model, so the run has no other one to go to.
     model_was_named: bool,
+}
+
+fn pool_reset_hold(hold: &ContinueHold) -> bool {
+    matches!(
+        hold.routing_code.as_str(),
+        "account_pool_exhausted" | "account_pool_reserve_limited"
+    ) && hold.detail.get("waiting_for").and_then(Value::as_str)
+        != Some(crate::saved_resets::WAITING_FOR)
+}
+
+fn unbound_tier_logins<'a>(
+    classes: &ClassContext,
+    route: &'a RouteClass<'_>,
+    provider: &str,
+    params: &AccountForParams,
+    tier: ServiceTier,
+) -> BTreeSet<&'a str> {
+    let registry = classes.runner_registry();
+    let Some(fact) = classes.fact_for(provider, &params.model) else {
+        return BTreeSet::new();
+    };
+    let Some(runner) = registry
+        .get(&params.caller.runner)
+        .filter(|runner| registry.runs(&runner.policy, fact.route_id()))
+    else {
+        return BTreeSet::new();
+    };
+    route
+        .rows
+        .iter()
+        .filter(|row| {
+            // Test the tier after included quota returns, not the price of
+            // carrying on with credits while the current windows are blocked.
+            crate::service_tiers::level_charge(
+                &classes.credentials,
+                fact,
+                row,
+                route.subscription,
+                tier.as_str(),
+                false,
+                classes.now_ms.max(0) as u64,
+            )
+            .is_ok()
+                && crate::service_tiers::runner_supports(
+                    &classes.credentials,
+                    runner,
+                    fact,
+                    row,
+                    tier.as_str(),
+                )
+        })
+        .map(|row| row.id.as_str())
+        .collect()
 }
 
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
@@ -221,6 +275,31 @@ fn a_stored_credit_wait_never_projects_a_quota_reset() {
         json!([{"code":"credit_exhausted","group":"limit"}])
     );
     assert_eq!(answer["until_ms"], retry);
+}
+
+#[cfg(test)]
+#[test]
+fn a_hold_stored_without_pool_reset_replays_without_it() {
+    let request = ContinueRequest::new(
+        "run",
+        "admission",
+        "conversation",
+        "decision",
+        cortexkit_role_routing::account_continue::ExhaustedAccount::new(
+            "credential-1",
+            "account-1",
+            "seven_day",
+            1_800_000_000_000,
+        ),
+        "selection",
+    );
+    let legacy = json!({"kind":"hold","routing_code":"account_pool_exhausted",
+        "detail":"no compatible account is available","until_ms":1_800_000_060_000_u64});
+    let record = V1Recorded {
+        body_json: serde_json::to_string(&request).unwrap(),
+        answer_json: legacy.to_string(),
+    };
+    assert_eq!(standing(record, &request).unwrap(), legacy);
 }
 
 /// Whether the credential still has a block from a refusal that its reading
@@ -424,8 +503,15 @@ pub(crate) fn continue_account_with_call(
         Ok(parsed) => parsed,
         Err(_) => None,
     };
+    let mut original_class = None;
+    let mut bound_tier = None;
+    let mut refusal_tier = parsed.as_ref().and_then(|params| params.service_tier);
     let prepared = parsed.as_ref().map(|params| {
-        let (mut roster, mut fenced, class, _) = prepare_roster(params, ctx, false)?;
+        let (prepared, rows) = admission::prepare_roster_with_class(params, ctx, false);
+        original_class = rows;
+        let (mut roster, mut fenced, class, bound) = prepared?;
+        refusal_tier = bound.as_ref().map(|bound| bound.tier).or(refusal_tier);
+        bound_tier = bound;
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
                 account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
@@ -466,6 +552,7 @@ pub(crate) fn continue_account_with_call(
             if input.is_some() && chosen != params.service_tier {
                 return Err(bound_service_tier_refusal(&params));
             }
+            refusal_tier = chosen;
         }
         if route_fence_refusal(&roster, &fenced, params, ctx.now_ms, None).is_none()
             && ctx.classes.as_ref().is_some_and(|classes| {
@@ -670,21 +757,25 @@ pub(crate) fn continue_account_with_call(
             let reported_at = request.exhausted.observed_at_ms as i64;
             let reported_reset = request.exhausted.resets_at_ms.map(|at| at as i64).filter(|at| *at > reported_at);
             let same_refusal_at = reported_at.min(ctx.now_ms);
-            let reported_pool = striatum_core::accounts::PoolKey::for_report(
+            let report_pool = striatum_core::accounts::PoolKey::for_report(
                 Some(&request.exhausted.limit_window), request.exhausted.pool.as_deref(), family,
-            ).filter(|pool| pool.window_minutes.is_some());
+            );
+            let reported_pool = report_pool.clone().filter(|pool| pool.window_minutes.is_some());
             // The runner may have sent the reset in its bound observation even
             // if it does not repeat the timestamp in the continuation request.
-            let (observed_reset, same_pool_reset) = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
+            let (observed_reset, same_pool_reset, credit_reset) = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
                 load_fences(tx, provider)?.iter().filter(|fence| {
                     fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
                          && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
-                }).fold((None, None), |(latest, same_pool), fence| {
+                }).fold((None, None, None), |(latest, same_pool, credit), fence| {
                     let at = fence.reset.at_ms().filter(|at| *at > reported_at);
                     let matching = (reported_pool.is_some() && reported_pool == fence.pool).then_some(at).flatten();
-                    (latest.max(at), same_pool.max(matching))
+                    // A reported provider credit window can date a snapshot, but
+                    // is not a usage window for scheduling saved resets.
+                    let matching_credit = (request.exhausted.limit_window == "credit" && report_pool == fence.pool).then_some(at).flatten();
+                    (latest.max(at), same_pool.max(matching), credit.max(matching_credit))
                 })
-            } else { (None, None) };
+            } else { (None, None, None) };
             let own_reset = reported_reset.or(observed_reset);
             let provider_reset = reported_reset.or(same_pool_reset);
             // A later reading with the window at most half used proves that the
@@ -735,12 +826,58 @@ pub(crate) fn continue_account_with_call(
             let Some(method) = committed["account"]["method"].as_str().filter(|method|*method!="unknown") else {
                 return Ok(refuse("unknown_decision", "previous authentication method is unknown"));
             };
+            let with_snapshot = |hold: ContinueHold, params: &AccountForParams, blocks: Option<&[(String, Fence)]>| {
+                if !pool_reset_hold(&hold) {
+                    return hold;
+                }
+                let Some(route) = original_class.as_ref().map(|class| class.reborrow(classes)) else {
+                    return hold;
+                };
+                let tier_logins = refusal_tier.filter(|tier| !tier.is_standard() && bound_tier.is_none())
+                    .map(|tier| unbound_tier_logins(classes, &route, provider, params, tier));
+                // Before the writer loads the blocks, use the stored block
+                // evidence in the class snapshot. Keep past-reset blocks too.
+                let fences = blocks.map(|blocks| blocks.iter().map(|(_, fence)| fence.clone()).collect::<Vec<_>>());
+                let snapshot = pool_reset::collect(classes, pool_reset::Request {
+                    params,
+                    class: Some(&route),
+                    policy: &policy,
+                    tier: refusal_tier,
+                    fences: fences.as_deref(),
+                    report: Some(pool_reset::Report {
+                        account: &current.account_id,
+                        window: &request.exhausted.limit_window,
+                        pool: report_pool.as_ref(),
+                        observed_at_ms: same_refusal_at,
+                        provider_reset: provider_reset.or(credit_reset).and_then(|at| u64::try_from(at).ok()),
+                        set_back,
+                    }),
+                    keep_free_percent: params.keep_free_percent(Some(classes)),
+                    running_account: Some(&current.account_id),
+                    // This is the first refusal, even if a subsequent saved-reset
+                    // attempt also failed. Its quota policy had no bypasses.
+                    at_limit: None,
+                    last_percent: None,
+                    apply_size: true,
+                }, |_, credential| {
+                    classes.method(credential) == method
+                        && !signed_out.iter().any(|id| id == credential)
+                        && input.as_ref().is_none_or(|input| input.compatible(classes, credential))
+                        && bound_tier.as_ref().is_none_or(|bound| bound.supports(credential))
+                        && tier_logins.as_ref().is_none_or(|allowed| allowed.contains(credential))
+                });
+                match snapshot {
+                    Some(snapshot) => hold.with_pool_reset(snapshot),
+                    None => hold,
+                }
+            };
             let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
                 Some(Err(OpReply::Error { code, detail, .. })) if RoutingRefusalCode::parse(&code).is_known() => {
                     let mut detail = detail.unwrap_or_else(|| json!({}));
                     if let Some(fields) = detail.as_object_mut() {
                         fields.remove("causes");
+                        fields.remove("pool_reset");
                     }
                     // A permanent preparation refusal cannot offer a switch for
                     // this pause. Only a pending cause asks the runner to wake again.
@@ -751,7 +888,7 @@ pub(crate) fn continue_account_with_call(
                             if let RetryClass::RetryAt(at) = retry {
                                 hold.until_ms = Some(at);
                             }
-                            return Ok(ContinueAnswer::Hold(hold));
+                            return Ok(ContinueAnswer::Hold(with_snapshot(hold, parsed.as_ref().unwrap(), None)));
                         }
                     }
                 }
@@ -979,7 +1116,7 @@ pub(crate) fn continue_account_with_call(
                     }
                     let mut hold=ContinueHold::new(code,hold_detail);
                     hold.until_ms=until.map(|at|at as u64);
-                    Ok(ContinueAnswer::Hold(hold))
+                    Ok(ContinueAnswer::Hold(with_snapshot(hold, params, Some(&blocks))))
                 }
             }
         })()?;
