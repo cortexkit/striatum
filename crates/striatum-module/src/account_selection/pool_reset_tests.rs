@@ -422,8 +422,17 @@ fn original_class_counts_seats_not_logins_and_preserves_known_mode_restrictions(
         &fences,
         None,
         standard,
+        dated(2, M, "seven_day"),
+        |id, _| id != "blocked",
+    );
+    collected(
+        &classes,
+        &params,
+        &fences,
+        None,
+        standard,
         dated(1, F, "seven_day"),
-        |_, _| true,
+        |id, _| id == "a",
     );
     params.requested_account = None;
     params.candidates = serde_json::from_value(json!({"view_digest":"offered", "accounts":[

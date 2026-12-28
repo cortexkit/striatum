@@ -139,7 +139,9 @@ pub(super) fn collect(
     for row in rows {
         let account = classes.account_id(row);
         let credential = row.id.as_str();
-        if !tier_pair_matches(params, account, credential)
+        // A requested account can be ignored. Only the offered list and
+        // enforced restrictions narrow the eligible pairs.
+        if !params.offers_pair(account, credential)
             || !allows_pair(account, credential)
             || row.state != "active"
             || row.condition.is_some()

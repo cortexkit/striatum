@@ -281,9 +281,11 @@ async fn a_hard_pin_narrows_the_count_but_a_sticky_preference_does_not() {
             )
             .await;
             readings(&harness, &[("a", 100.0, Some(M))]);
-            let mut pinned = request("hard-pin", &names, caller);
-            pinned["requested_account"] = json!({"account_id":"b"});
+            let pinned = request("hard-pin", &["b"], caller);
             refused(&runner, &pinned, dated(1, F)).await;
+            let mut hint = request("preference", &names, caller);
+            hint["requested_account"] = json!({"account_id":"b"});
+            refused(&runner, &hint, dated(2, M)).await;
             let mut sticky = request("sticky-preference", &names, caller);
             sticky["conversation_key"] = existing["conversation_key"].clone();
             sticky["hold_wait_max_s"] = json!(0);
@@ -323,14 +325,13 @@ async fn pool_reset_ignored_request_keeps_the_same_count_and_date_as_no_request(
     hinted["requested_account"] = json!({"account_id":"b"});
     assert_credential(&runner.call("route.account_for", &hinted).await, "oauth:a");
     let hard = request("only-b", &["b"], false);
-    let hard = refused(&runner, &hard, dated(1, F)).await;
+    refused(&runner, &hard, dated(1, F)).await;
 
     readings(&harness, &[("a", 100.0, Some(M))]);
     let absent = refused(&runner, &request("absent", &names, false), dated(2, M)).await;
     hinted["admission_id"] = json!("ignored-while-full");
     hinted["conversation_key"] = json!("ignored-while-full");
     let ignored = runner.call("route.account_for", &hinted).await;
-    eprintln!("hard={hard}; absent={absent}; ignored={ignored:?}");
     assert_eq!(ignored.0, FrameType::Error, "{ignored:?}");
     assert_eq!(ignored.1["code"], absent["code"], "{ignored:?}");
     assert_eq!(
