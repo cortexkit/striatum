@@ -1,5 +1,6 @@
 use super::*;
 
+mod decision_replay_tests;
 mod fork_continue_tests;
 
 fn name_decision(params: &mut Value, legacy: bool, decision: Option<&str>) {
