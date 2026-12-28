@@ -1,4 +1,4 @@
-use super::{Inputs, RosterBuild};
+use super::{AccountCommand, Inputs, RosterBuild, RouteStateResult};
 use crate::account_selection::class_context::ContinuationBalance;
 use crate::account_selection::ClassContext;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +15,40 @@ pub(in crate::account_selection) struct PaidCandidates {
 }
 
 impl PaidCandidates {
-    #[allow(
-        dead_code,
-        reason = "the billing writer supplies the verified run exclusions"
-    )]
+    pub(super) fn for_command(
+        tx: &AccountCommand<'_>,
+        inputs: &Inputs,
+        classes: &ClassContext,
+        built: &RosterBuild,
+        mut excluded: BTreeSet<String>,
+    ) -> RouteStateResult<Self> {
+        let Some((roster, fact)) = built.roster.as_ref().zip(inputs.route_fact(classes)) else {
+            return Ok(Self::default());
+        };
+        // The prepared roster may predate a refusal written by another command
+        // in this batch. Read the current credential fences and pool-billing
+        // rechecks before choosing.
+        excluded.extend(
+            tx.admission_fence_rechecks(&fact.provider_id)?
+                .into_iter()
+                .filter(|origin| origin.kind == "pool_billing")
+                .filter_map(|origin| origin.credential_id),
+        );
+        for id in roster
+            .accounts
+            .iter()
+            .flat_map(|account| &account.credentials)
+        {
+            if tx
+                .credential_entitlement_fence(&fact.provider_id, &id.credential_id)?
+                .is_some()
+            {
+                excluded.insert(id.credential_id.clone());
+            }
+        }
+        Ok(Self::for_roster(inputs, classes, roster, &excluded))
+    }
+
     pub(in crate::account_selection) fn for_roster(
         inputs: &Inputs,
         classes: &ClassContext,
@@ -107,7 +137,6 @@ impl PaidCandidates {
             return normal();
         };
         if request.requested_account.is_some()
-            || request.preferred_existing_account.is_some()
             || state.operator_override.is_some()
             || inputs.fork_parent.is_some()
             || inputs.renewal
@@ -131,21 +160,9 @@ impl PaidCandidates {
         if !funded || !missing {
             return normal();
         }
-        // A listed pin must not look withdrawn just because its balance was
-        // unread. The refused credential was already excluded from the roster.
-        if state.affinity.as_ref().is_some_and(|pin| {
-            !self.funded.contains(&pin.credential_id)
-                && roster.accounts.iter().any(|account| {
-                    account.account_id == pin.account_id
-                        && account
-                            .credentials
-                            .iter()
-                            .any(|record| record.credential_id == pin.credential_id)
-                })
-        }) {
-            return normal();
-        }
         // The same pure allocator tests actual eligibility on the funded keys.
+        // A preference imported at admission or a stale conversational affinity
+        // is not a restriction on which paid replacement may serve the run.
         // A later allocation attempt builds the subset again from whichever
         // credentials remain after the capacity and recovery checks.
         let mut trial = state.clone();

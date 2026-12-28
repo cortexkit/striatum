@@ -1057,6 +1057,7 @@ pub(super) enum QuotaBlock {
 #[derive(Default)]
 pub(super) struct PoolRecovery {
     pub retry_at: Option<i64>,
+    pub future_reset_at: Option<i64>,
     pub blocks: Vec<QuotaBlock>,
 }
 
@@ -1109,6 +1110,10 @@ pub(super) fn pool_recovery(
             .filter(|fence| fence.applies_to(model, family, pool.as_deref(), &policy.model_pools));
         if let Some(reset) = account_reset_at(&note.exclusions, account, applicable.clone(), model)
         {
+            if reset > now {
+                recovery.future_reset_at =
+                    Some(recovery.future_reset_at.map_or(reset, |at| at.min(reset)));
+            }
             let ask = ask_again_at(reset, now, policy);
             recovery.retry_at = Some(recovery.retry_at.map_or(ask, |at| at.min(ask)));
         }

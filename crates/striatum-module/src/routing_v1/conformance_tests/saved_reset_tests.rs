@@ -5,6 +5,7 @@
 use super::*;
 use crate::saved_resets::Asked;
 
+mod billing_replacement_tests;
 mod forbidden_tests;
 mod limit_tests;
 mod run_tests;
@@ -113,6 +114,14 @@ impl Rig {
 
     /// The same beside other models. The provider of [`THIRD`] has its own.
     async fn with_models(accounts: &[&'static str], change: impl FnOnce(&mut Catalog)) -> Self {
+        Self::with_catalog(accounts, change, |_| ()).await
+    }
+
+    async fn with_catalog(
+        accounts: &[&'static str],
+        change: impl FnOnce(&mut Catalog),
+        accounts_changed: impl FnOnce(&mut Catalog),
+    ) -> Self {
         let subject = KitSubject {
             observe_blocks: Mutex::new(false),
             media: Mutex::new(Default::default()),
@@ -158,6 +167,7 @@ impl Rig {
                 row
             })
             .collect();
+        accounts_changed(&mut catalog);
         subject
             .configure_consumers(&fixture::consumers())
             .await

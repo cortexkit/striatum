@@ -8,6 +8,7 @@ use cortexkit_role_routing::account_continue::{
 };
 use cortexkit_role_routing::errors::{Refusal, RefusalCode as RoutingRefusalCode};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
+use paid_candidates::PaidCandidates;
 use striatum_store::{
     BillingContinuationMarker, ContinuationRecord, DecisionFacts, V1Decision, V1Recorded,
 };
@@ -96,6 +97,51 @@ fn preparation_answer(reply: &OpReply) -> Option<ContinueAnswer> {
             ContinueAnswer::Hold(hold)
         }
     })
+}
+
+fn billing_preparation_answer(answer: ContinueAnswer) -> ContinueAnswer {
+    match answer {
+        ContinueAnswer::Hold(hold)
+            if hold.routing_code == "account_selection_unavailable" && hold.until_ms.is_none() =>
+        {
+            ContinueAnswer::Hold(hold)
+        }
+        ContinueAnswer::Refuse(refusal) if refusal.routing_code == "account_unservable" => {
+            ContinueAnswer::Refuse(refusal)
+        }
+        // These diagnostics can describe a key outside the paid roster. Only
+        // the allocation pass, with verified exclusions, can give a wake time.
+        _ => ContinueAnswer::Hold(ContinueHold::new(
+            "account_pool_exhausted",
+            json!("no compatible account is available"),
+        )),
+    }
+}
+
+fn billing_allocation_hold(
+    mut code: String,
+    detail: Option<Value>,
+    allocator_at: Option<i64>,
+    quota_at: Option<i64>,
+    now: i64,
+) -> ContinueAnswer {
+    let allocator_at = allocator_at.or_else(|| {
+        detail
+            .as_ref()?
+            .get("transient_retry_at_ms")?
+            .as_i64()
+            .filter(|at| *at > now)
+    });
+    let until = match (allocator_at, quota_at) {
+        (Some(at), quota) if quota.is_none_or(|quota| at <= quota) => Some(at),
+        (_, quota) => {
+            code = "account_pool_exhausted".into();
+            quota
+        }
+    };
+    let mut hold = ContinueHold::new(code, json!("no compatible account is available"));
+    hold.until_ms = until.map(|at| at as u64);
+    ContinueAnswer::Hold(hold)
 }
 
 fn billing_evidence(
@@ -506,8 +552,32 @@ pub(crate) fn continue_account_with_call(
         Ok(parsed) => parsed,
         Err(_) => None,
     };
+    let paid_preparation = ctx.classes.as_ref().filter(|_| billing).map(|classes| {
+        let mut classes = classes.clone();
+        // Check the bound tier against the listing even if every key that
+        // supports it is currently blocked. A blocked key is removed before
+        // any allocation or wake-time calculation.
+        classes.replace_refusals(Vec::new());
+        classes.replace_rechecks(
+            classes
+                .rechecks
+                .iter()
+                .filter(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"))
+                .cloned()
+                .collect(),
+        );
+        Ctx {
+            classes: Some(classes),
+            store: ctx.store,
+            accounts: ctx.accounts,
+            flags: ctx.flags,
+            policy: ctx.policy,
+            now_ms: ctx.now_ms,
+        }
+    });
     let prepared = parsed.as_ref().map(|params| {
-        let (mut roster, mut fenced, class, _) = prepare_roster(params, ctx, false)?;
+        let ctx = paid_preparation.as_ref().unwrap_or(ctx);
+        let (mut roster, mut fenced, class, _) = prepare_roster(params, ctx, billing)?;
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
                 account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
@@ -529,7 +599,7 @@ pub(crate) fn continue_account_with_call(
         }
         if (params.model_decision_id.is_some() || input.is_some()) && !inputs_pending {
             let mut params = params.clone();
-            let held_until = fenced
+            let held_until = if billing { None } else { fenced
                 .values()
                 .copied()
                 .chain(ctx.classes.iter().flat_map(|classes| {
@@ -543,7 +613,7 @@ pub(crate) fn continue_account_with_call(
                         .map(|(_, until)| until)
                 }))
                 .filter(|until| *until > ctx.now_ms)
-                .min();
+                .min() };
             let chosen = prepare_service_tier(&mut params, ctx, &mut roster, class, held_until, &mut fenced, input.is_some(), OwnLogin::None)?;
             if input.is_some() && chosen != params.service_tier {
                 return Err(bound_service_tier_refusal(&params));
@@ -567,6 +637,10 @@ pub(crate) fn continue_account_with_call(
                 return Err(reply);
             }
         }
+        if billing && inputs_pending && roster.roster.as_ref().is_none_or(|r| r.accounts.is_empty()) {
+            return Err(OpReply::typed("account_selection_unavailable",
+                "routing has not observed the account inputs needed to offer a replacement", json!({})));
+        }
         Ok((roster, fenced, class))
     });
     #[cfg(test)]
@@ -578,8 +652,8 @@ pub(crate) fn continue_account_with_call(
         .unwrap_or(prepared);
     // Quota holds and sign-in fences remove credentials before allocation. Keep
     // their compatible roster for wake times, never for allocating an offer.
-    let reset_roster = match (&ctx.classes, &parsed) {
-        (Some(classes), Some(params)) => {
+    let reset_roster = match (&ctx.classes, &parsed, billing) {
+        (Some(classes), Some(params), false) => {
             let mut classes = classes.clone();
             let sign_in: BTreeSet<_> = classes
                 .refusals
@@ -772,18 +846,6 @@ pub(crate) fn continue_account_with_call(
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("account_unservable",
                     json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}))));
             }
-            if billing {
-                if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
-                if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
-                    return Ok(answer);
-                }
-                if original.get("requested_account").is_some_and(|value| !value.is_null()) {
-                    return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("pin_unavailable", json!({"reason":"caller_pinned"}))));
-                }
-                return Ok(preparation_refusal.unwrap_or_else(|| ContinueAnswer::Hold(ContinueHold::new(
-                    "account_pool_exhausted", json!("no compatible account is available"),
-                ))));
-            }
             let policy = ctx.provider_policy(provider);
             let scoped = CommandContext {
                 policy: policy.clone(),
@@ -803,7 +865,7 @@ pub(crate) fn continue_account_with_call(
             ).filter(|pool| pool.window_minutes.is_some());
             // The runner may have sent the reset in its bound observation even
             // if it does not repeat the timestamp in the continuation request.
-            let (observed_reset, same_pool_reset) = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
+            let (observed_reset, same_pool_reset) = if !billing && reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
                 load_fences(tx, provider)?.iter().filter(|fence| {
                     fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
                          && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
@@ -821,17 +883,22 @@ pub(crate) fn continue_account_with_call(
             // Where the refusal left a block that readings contradict, the block's
             // own evidence decides (`contradicted_limit_set_back`).
             let contradicted = has_contradicted_block(ctx.classes.as_ref(), provider, &previous.model, &current.credential_id);
-            let set_back = request.exhausted.limit_window != "signed_out" && !contradicted
+            let set_back = !billing && request.exhausted.limit_window != "signed_out" && !contradicted
                 && roster_facts.get(provider).and_then(|facts| facts.readings.get(&current.account_id)).is_some_and(|reading| {
                     striatum_core::accounts::pools::shows_reset(reported_pool.as_ref(), same_refusal_at, reading, ctx.now_ms, &policy)
                 });
-            let still_exhausted = !set_back && own_reset.is_none_or(|at| at > ctx.now_ms);
-            let mut signed_out = tx.signed_out_credentials(principal, &request.admission_id, &request.run_id)?;
+            let still_exhausted = !billing && !set_back && own_reset.is_none_or(|at| at > ctx.now_ms);
+            let evidence = tx.run_evidence()?;
+            let billing_excluded = evidence.billing_exclusions(principal, &request.run_id);
+            let mut signed_out = evidence.trusted_signed_out_exclusions(principal, &request.run_id);
+            if !billing {
+                signed_out.extend(tx.signed_out_credentials(principal, &request.admission_id, &request.run_id)?);
+            }
             // The stored admission authenticates this sign-in signal. It is not
             // quota exhaustion or a provider's refusal of a key for every use.
             if request.exhausted.limit_window == "signed_out" {
                 record_signed_out(tx, ctx, principal, runner, provider, request, &body_json)?;
-                signed_out.push(current.credential_id.clone());
+                signed_out.insert(current.credential_id.clone());
             } else if still_exhausted && observed_reset.is_none() {
                 // A fresh quota refusal uses the ordinary observation path. A
                 // held run reuses its original evidence, so a re-ask after the
@@ -865,21 +932,39 @@ pub(crate) fn continue_account_with_call(
             };
             let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
-                _ => return Ok(preparation_refusal.unwrap_or_else(|| ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available"))))),
+                _ => {
+                    let answer = preparation_refusal.unwrap_or_else(|| ContinueAnswer::Hold(ContinueHold::new(
+                        "account_selection_unavailable", json!("no compatible account is available"),
+                    )));
+                    return Ok(if billing { billing_preparation_answer(answer) } else { answer });
+                }
             };
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();
             let params = &mut params;
+            let excluded = |id: &str| signed_out.contains(id) || billing_excluded.contains(id);
+            let paid = if billing {
+                let mut excluded = &signed_out | &billing_excluded;
+                // The current refusal does not join the run's exclusions until its answer commits.
+                excluded.insert(current.credential_id.clone());
+                let candidates = PaidCandidates::for_command(tx, input.as_ref().unwrap(), classes, &roster, excluded)?;
+                candidates.retain(&mut roster);
+                Some(candidates)
+            } else {
+                None
+            };
             // Until the reset, the runner's refusal outranks a reading that
             // still shows headroom on the account that served the run.
             if let Some(roster) = &mut roster.roster {
                 for account in &mut roster.accounts {
-                    account.credentials.retain(|c|classes.method(&c.credential_id)==method && !signed_out.contains(&c.credential_id));
+                    account.credentials.retain(|c|classes.method(&c.credential_id)==method && !excluded(&c.credential_id));
                 }
                 roster.accounts.retain(|a| (!still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
             }
-            refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy,classes.quota_without_source())?;
+            if !billing {
+                refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy,classes.quota_without_source())?;
+            }
             let blocks = load_blocks(tx,provider)?;
             let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
             let mut fence_windows = BTreeMap::<&str, Vec<limit_window::Evidence>>::new();
@@ -890,12 +975,12 @@ pub(crate) fn continue_account_with_call(
                 // trial atomically; passing the reset does not clear evidence.
                 // Older continuations stored this same report's reset as a
                 // retry hint, so recognize it only with the original evidence.
-                let old_continuation_fence = !still_exhausted && fence.account_id == current.account_id
+                let old_continuation_fence = !billing && !still_exhausted && fence.account_id == current.account_id
                     && fence.observed_at_ms == same_refusal_at && fence.retry_hint_ms == own_reset;
                 if reset.is_some_and(|at| at <= ctx.now_ms) || old_continuation_fence {
                     continue;
                 }
-                if reset.is_none() {
+                if !billing && reset.is_none() {
                     // Without a known reset, the recheck clock is the only
                     // recovery signal. Admission checks and claims the probe
                     // against the current clocks before offering the account.
@@ -911,9 +996,10 @@ pub(crate) fn continue_account_with_call(
                 fence_windows.entry(&fence.account_id).or_default().push((reset, classes.stored_fence_window(provider, fence)));
             }
             let candidates=params.request(principal,false).candidates;
-            let compatible:Vec<_>=reset_roster.iter().filter_map(|r|r.roster.as_ref()).flat_map(|r|&r.accounts)
+            let wake_roster = if billing { Some(&roster) } else { reset_roster.as_ref() };
+            let compatible:Vec<_>=wake_roster.iter().filter_map(|r|r.roster.as_ref()).flat_map(|r|&r.accounts)
                 .flat_map(|a|a.credentials.iter().map(move|c|(a,c)))
-                .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id)) && !signed_out.contains(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
+                .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id)) && !excluded(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
             let mut all_held = !compatible.is_empty();
             let mut until: Option<i64> = None;
             let mut windows = Vec::new();
@@ -923,11 +1009,11 @@ pub(crate) fn continue_account_with_call(
                 let account_hold = account_holds.get(account.account_id.as_str());
                 let mut wake_at = [
                     own_held.then_some(own_reset).flatten(),
-                    route_fenced.get(&account.account_id).copied(),
+                    (!billing).then(|| route_fenced.get(&account.account_id).copied()).flatten(),
                     classes.quota_hold_reset(provider, &credential.credential_id),
                     account_hold.copied().flatten(),
                 ].into_iter().flatten().filter(|at| *at > ctx.now_ms).max();
-                if classes.refusals.iter().any(|fence| fence.provider_id == *provider
+                if !billing && classes.refusals.iter().any(|fence| fence.provider_id == *provider
                     && fence.credential_id == credential.credential_id
                     && fence.code == striatum_core::route_state_store::SIGNED_OUT_FENCE_CODE) {
                     for at in classes.rechecks.iter().filter(|origin| origin.kind == "credential"
@@ -971,9 +1057,12 @@ pub(crate) fn continue_account_with_call(
             let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
+                let mut details = ServeDetails::default();
+                details.paid_candidates = paid.as_ref();
+                details.continuation_exclusions = Some(&excluded);
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,
-                    continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
+                    continuation_pin_view.clone(), &fingerprint(params), &mut details,
                 )?;
                 params.model_decision_id = select_id;
                 admission::budget_checked(result, params, &scoped, &fingerprint(params))
@@ -982,7 +1071,7 @@ pub(crate) fn continue_account_with_call(
             // A roster that this run's own refusal emptied has another code.
             let used_up = |reply: &OpReply| reply.code().is_some_and(|code| saved_reset::concerns(code)
                 || (all_held && matches!(code, "auth_required" | "account_selection_unavailable")));
-            if used_up(&result) && classes.quota.saved_resets.can_help() {
+            if !billing && used_up(&result) && classes.quota.saved_resets.can_help() {
                 let bound = previous.selection.is_some();
                 let head = params.call.as_ref().is_some_and(|call| call.head_call);
                 let wanted = !bound || head
@@ -999,7 +1088,7 @@ pub(crate) fn continue_account_with_call(
                 let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
                 loop {
                     let next = saved_reset::next(classes, params, priced, &asker, |row| {
-                        classes.method(&row.id) == method && !signed_out.contains(&row.id)
+                        classes.method(&row.id) == method && !excluded(&row.id)
                             && input.as_ref().is_none_or(|input| input.compatible(classes, &row.id))
                     });
                     match next {
@@ -1052,6 +1141,9 @@ pub(crate) fn continue_account_with_call(
                         return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(code, detail)));
                     }
                     let refusal_reset = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms);
+                    if billing {
+                        return Ok(billing_allocation_hold(code, detail, refusal_reset, until, ctx.now_ms));
+                    }
                     if let Some(at) = refusal_reset {
                         until=Some(until.map_or(at,|old|old.min(at)));
                     }
@@ -1062,7 +1154,7 @@ pub(crate) fn continue_account_with_call(
                     }
                     // A roster emptied by fences or this run's refusals is a
                     // wait for usable capacity, not a request for a new login.
-                    let code = if (code == "auth_required" && !signed_out.is_empty())
+                    let code = if (code == "auth_required" && (!signed_out.is_empty() || !billing_excluded.is_empty()))
                         || (all_held && matches!(code.as_str(), "auth_required" | "account_selection_unavailable")) {
                         "account_pool_exhausted".into()
                     } else { code };

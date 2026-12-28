@@ -2081,6 +2081,7 @@ pub(super) struct ServeDetails<'a> {
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
+    pub(super) continuation_exclusions: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2182,17 +2183,19 @@ pub(super) fn serve_with_details(
         .classes
         .as_ref()
         .and_then(ClassContext::quota_without_source);
-    refresh_blocks(
-        tx,
-        provider,
-        roster
-            .roster
-            .as_ref()
-            .map_or(&[][..], |roster| &roster.accounts),
-        now,
-        &policy,
-        quota_without_source,
-    )?;
+    if details.paid_candidates.is_none() {
+        refresh_blocks(
+            tx,
+            provider,
+            roster
+                .roster
+                .as_ref()
+                .map_or(&[][..], |roster| &roster.accounts),
+            now,
+            &policy,
+            quota_without_source,
+        )?;
+    }
     // The allocation context comes first: whether an account may go on paid
     // credits decides how much of its demand history the allocator can use.
     let mut inputs = ctx
@@ -2387,15 +2390,16 @@ pub(super) fn serve_with_details(
         }
     }
     let quota_due = |account: &str, credential: &str| {
-        striatum_store::FenceRecheck::quota_group_due(
-            origins.iter().filter(|origin| {
-                targets(origin, account, credential)
-                    && origin.principal.is_none()
-                    && origin.size_class.is_none_or(|class| class == size)
-            }),
-            now,
-            params.model_decision_id.as_deref(),
-        )
+        details.paid_candidates.is_none()
+            && striatum_store::FenceRecheck::quota_group_due(
+                origins.iter().filter(|origin| {
+                    targets(origin, account, credential)
+                        && origin.principal.is_none()
+                        && origin.size_class.is_none_or(|class| class == size)
+                }),
+                now,
+                params.model_decision_id.as_deref(),
+            )
     };
     let block_fences: Vec<_> = blocks.iter().map(|(_, fence)| fence.clone()).collect();
     let binding_reading = |origin: &striatum_store::FenceRecheck, account: &str| {
@@ -2511,7 +2515,19 @@ pub(super) fn serve_with_details(
     }
     let request = params.request(principal, affinity_row.is_none());
     let mut reserved_probe = false;
-    let mut lost_probe_fences = BTreeMap::new();
+    let mut lost_probe_fences = BTreeMap::<String, i64>::new();
+    let mut note_lost_probe = |account: &str, until: i64| {
+        if details.paid_candidates.is_some() {
+            // Either key can serve a billing replacement, so keep the earlier
+            // wake time if two keys on the same account are held independently.
+            lost_probe_fences
+                .entry(account.to_owned())
+                .and_modify(|at| *at = (*at).min(until))
+                .or_insert(until);
+        } else {
+            lost_probe_fences.insert(account.to_owned(), until);
+        }
+    };
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let decision = loop {
@@ -2598,6 +2614,32 @@ pub(super) fn serve_with_details(
                     classes.origin_due(origin, &admission.account_id, &params.model)
                 })
         };
+        if details.paid_candidates.is_some() && applicable.iter().any(|origin| origin.quota) {
+            // A paid replacement can wait for an independent quota wall, but
+            // is not a recovery trial for that wall.
+            if let Some(until) = applicable
+                .iter()
+                .filter_map(|origin| {
+                    if origin.quota {
+                        origin.reset_check_at
+                    } else {
+                        (!non_quota_due(origin)).then(|| origin.due_at())
+                    }
+                })
+                .filter(|at| *at > now)
+                .max()
+            {
+                note_lost_probe(&admission.account_id, until);
+            }
+            if let Some(roster) = &mut state.roster {
+                for account in &mut roster.accounts {
+                    account
+                        .credentials
+                        .retain(|record| record.credential_id != credential);
+                }
+            }
+            continue;
+        }
         let blocking_transient_until = applicable
             .iter()
             .filter(|origin| {
@@ -2705,7 +2747,7 @@ pub(super) fn serve_with_details(
                 if let Some(classes) = &ctx.classes {
                     classes.note_probe_reserved(provider, &credential, until);
                 }
-                lost_probe_fences.insert(admission.account_id.clone(), until);
+                note_lost_probe(&admission.account_id, until);
                 lost_probe_windows.remove(&admission.account_id);
                 inputs.credential_probe_notes.remove(&credential);
                 if let Some(roster) = &mut state.roster {
@@ -2738,7 +2780,7 @@ pub(super) fn serve_with_details(
                 if let Some(parent) = &inputs.fork_parent {
                     break fork::hold_after_lost_probe(decision, parent, until, now);
                 }
-                lost_probe_fences.insert(admission.account_id.clone(), until);
+                note_lost_probe(&admission.account_id, until);
                 let quota_until = striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
                 let window = limit_window::earliest_evidence(
                     applicable
@@ -2770,14 +2812,15 @@ pub(super) fn serve_with_details(
             return Ok(reply.clone());
         }
     }
-    let prepared_refusal = if !matches!(decision.outcome, Outcome::Admit(_))
-        || matches!(
-            decision.explanation.affinity,
-            striatum_core::accounts::AffinityNote::Invalidated {
-                reason: striatum_core::accounts::InvalidationReason::IdentityWithdrawn,
-                ..
-            }
-        ) {
+    let prepared_refusal = if details.paid_candidates.is_none()
+        && (!matches!(decision.outcome, Outcome::Admit(_))
+            || matches!(
+                decision.explanation.affinity,
+                striatum_core::accounts::AffinityNote::Invalidated {
+                    reason: striatum_core::accounts::InvalidationReason::IdentityWithdrawn,
+                    ..
+                }
+            )) {
         prepared_bound_refusal(
             params,
             ctx.classes.as_ref(),
@@ -2815,9 +2858,17 @@ pub(super) fn serve_with_details(
     }
     // An account the class context left out because another selection holds
     // its probe reserved is a lost race as well.
-    if !params.keeps_login() && !matches!(decision.outcome, Outcome::Admit(_)) {
+    if details.paid_candidates.is_none()
+        && !params.keeps_login()
+        && !matches!(decision.outcome, Outcome::Admit(_))
+    {
         if let Some(classes) = &ctx.classes {
-            for (account, until) in classes.reserved_probe_accounts(provider, &params.model, params)
+            for (account, until) in
+                classes.reserved_probe_accounts_scoped(provider, &params.model, params, |id| {
+                    !details
+                        .continuation_exclusions
+                        .is_some_and(|excluded| excluded(id))
+                })
             {
                 lost_probe_fences.entry(account).or_insert(until);
             }
@@ -3110,6 +3161,9 @@ pub(super) fn serve_with_details(
             if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
                 detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
             }
+            if details.paid_candidates.is_some() {
+                detail["reset_at_ms"] = json!(hold.reset_at_ms);
+            }
             if !params.moves_a_run() {
                 use crate::causes::accounts;
                 let delay = u64::try_from(hold.reset_at_ms.saturating_sub(now)).ok();
@@ -3175,7 +3229,13 @@ pub(super) fn serve_with_details(
                 now,
                 explain_quota,
             );
-            let reset = recovery.retry_at;
+            // A billing move does not schedule another probe for a quota
+            // window that has already ended.
+            let reset = if details.paid_candidates.is_some() {
+                recovery.future_reset_at
+            } else {
+                recovery.retry_at
+            };
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {

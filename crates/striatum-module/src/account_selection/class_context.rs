@@ -2464,11 +2464,22 @@ impl ClassContext {
         model: &str,
         params: &AccountForParams,
     ) -> Vec<(String, i64)> {
+        self.reserved_probe_accounts_scoped(provider, model, params, |_| true)
+    }
+
+    pub(super) fn reserved_probe_accounts_scoped(
+        &self,
+        provider: &str,
+        model: &str,
+        params: &AccountForParams,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Vec<(String, i64)> {
         self.credentials
             .listed_credentials()
             .iter()
             .filter(|row| {
-                params.offers_pair(self.account_id(row), &row.id)
+                eligible(&row.id)
+                    && params.offers_pair(self.account_id(row), &row.id)
                     && params
                         .bound_tier
                         .as_ref()
