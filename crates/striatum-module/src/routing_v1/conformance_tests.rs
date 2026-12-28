@@ -66,6 +66,7 @@ mod new_customer_tests;
 mod pinned_platform_key_tests;
 mod plans_before_keys_tests;
 mod pool_reset_kit_tests;
+mod pool_reset_reachability_tests;
 mod pool_reset_samples_tests;
 mod project_runner_tests;
 mod quota_binding_tests;

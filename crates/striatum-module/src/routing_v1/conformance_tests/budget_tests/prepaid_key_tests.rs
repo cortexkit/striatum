@@ -350,6 +350,89 @@ async fn a_plans_full_window_leaves_the_bill_to_bought_credit() {
     }
 }
 
+#[tokio::test]
+async fn withheld_credit_plan_reset_does_not_end_a_standing_quota_fence() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let plan_reset = NOW + 120_000;
+    let fence_reset = NOW + 3_600_000;
+    let settings = json!({"purchased_credit_for":{PROVIDER:[]}});
+    let reading = |used| {
+        json!({"spend":[pool("purchased", 1_300)],
+            "usage":{"primary":{"usedPercent":used, "windowMinutes":300,
+                "resetsAt":crate::account_selection::rfc3339(plan_reset as i64)}}})
+    };
+    for standing_fence in [false, true] {
+        let harness = unread_computer(&PLAN_KEY, settings.clone());
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        publish(&harness, reading(10.0));
+        let (ty, open) = admit(&harness, "plan-before-limit", None).await;
+        assert_eq!(ty, FrameType::Response, "{open}");
+        assert_eq!(open["result"]["account"]["credential_id"], KEY);
+
+        if standing_fence {
+            // The provider independently closes a window absent from the poll.
+            let (ty, observed) = runner.call("route.account_observe", &json!({
+                "event_id":"weekly-limit", "kind":"account_limit_exhausted",
+                "admission_id":"plan-before-limit", "limit_window":"seven_day",
+                "observed_at_ms":NOW, "resets_at_ms":fence_reset, "resets_at_source":"header"
+            })).await;
+            assert_eq!(ty, FrameType::Response, "{observed}");
+            assert_eq!(
+                observed["result"]["observation"]["bound"], true,
+                "{observed}"
+            );
+            let fences = harness
+                .store()
+                .account_read(|tx| tx.active_fences(PROVIDER))
+                .unwrap();
+            assert_eq!(fences.len(), 1, "{observed}");
+        }
+
+        publish(&harness, reading(100.0));
+        let (ty, withheld) = admit(&harness, "plan-full", None).await;
+        assert_eq!(ty, FrameType::Error, "{withheld}");
+        assert_eq!(withheld["code"], "account_pool_exhausted", "{withheld}");
+        assert_eq!(
+            withheld["detail"]["exclusions"][0]["reason"], "bought_credit_withheld",
+            "{withheld}"
+        );
+        assert_eq!(withheld["detail"]["reset_at_ms"], plan_reset, "{withheld}");
+
+        let _later = crate::InjectedClock::set(plan_reset + 1);
+        let (ty, after_plan_reset) = admit(&harness, "plan-reset", None).await;
+        let display = &withheld["detail"]["pool_reset"];
+        if !standing_fence {
+            assert_eq!(ty, FrameType::Response, "{after_plan_reset}");
+            assert_eq!(after_plan_reset["result"]["account"]["credential_id"], KEY);
+            assert_eq!(
+                display,
+                &json!({"accounts":1, "limit_window":"five_hour",
+                "resets_at_ms":plan_reset}),
+                "{withheld}"
+            );
+            continue;
+        }
+        assert_eq!(ty, FrameType::Error, "{after_plan_reset}");
+        assert_eq!(
+            after_plan_reset["code"], "account_pool_exhausted",
+            "{after_plan_reset}"
+        );
+        assert_eq!(
+            after_plan_reset["detail"]["exclusions"][0]["reason"], "confirmed_fence",
+            "{after_plan_reset}"
+        );
+        let weekly = json!({"accounts":1, "limit_window":"seven_day", "resets_at_ms":fence_reset});
+        assert_eq!(
+            display, &weekly,
+            "before: {withheld}; after plan reset: {after_plan_reset}"
+        );
+        assert_eq!(
+            after_plan_reset["detail"]["pool_reset"], weekly,
+            "{after_plan_reset}"
+        );
+    }
+}
+
 fn assert_unread(case: &str, reply: &(FrameType, Value)) {
     assert_withheld(case, reply);
     let message = reply.1["message"].as_str().unwrap();
