@@ -124,10 +124,8 @@ async fn capacity_quota_without_account_evidence_counts_the_blocked_login() {
     let (frame, refused) = admit(&runner, "synthetic", "model", "capacity-quota").await;
     assert_eq!(frame, FrameType::Error, "{refused}");
     assert_eq!(refused["code"], "account_pool_exhausted", "{refused}");
-    assert!(
-        refused["detail"]["reset_at_ms"].as_u64().is_some(),
-        "{refused}"
-    );
+    assert_eq!(refused["detail"]["reset_at_ms"], until, "{refused}");
+    assert_eq!(refused["detail"]["retry_after_s"], 600, "{refused}");
     // The route deadline can delay a retry, but does not date a provider
     // window for this sign-in.
     assert_eq!(

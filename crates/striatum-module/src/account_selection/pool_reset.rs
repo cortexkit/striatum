@@ -116,6 +116,7 @@ pub(super) fn collect(
     let params = request.params;
     let provider = normalize(&params.provider);
     let model = params.model.as_str();
+    let capacity = striatum_core::CapacityId::from_parts(provider.as_str(), model);
     let fact = classes.fact_for(&provider, model)?;
     let tier_pending = request.tier.is_some_and(|tier| !tier.is_standard())
         && (crate::service_tiers::unobserved_account_input(&classes.credentials).is_some()
@@ -230,6 +231,18 @@ pub(super) fn collect(
         }
         entry.eligible = true;
         entry.windows.merge(reading_windows);
+
+        if origins.iter().any(|origin| {
+            let owns_probe = params
+                .model_decision_id
+                .as_ref()
+                .is_some_and(|id| origin.claim_owner.as_ref() == Some(id));
+            !owns_probe && origin.holds_capacity_quota(capacity, now)
+        }) {
+            // The route's retry deadline does not identify a provider window
+            // or prove when this account can use it again.
+            entry.windows.standing(None, None, None);
+        }
 
         if credit.is_some() {
             // Only the full quota windows of the plan say when this key stops
