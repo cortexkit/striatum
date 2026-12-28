@@ -352,6 +352,8 @@ fn assert_no_kit_grant(harness: &Harness, id: &str) {
         .is_none());
 }
 
+mod project_payment_continuity_tests;
+
 #[tokio::test]
 async fn project_payment_renewal_and_fork_never_draw_paid_extras_from_a_warm_login() {
     for paid_credits in [true, false] {
