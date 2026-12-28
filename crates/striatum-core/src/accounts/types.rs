@@ -217,6 +217,22 @@ impl QuotaReading {
         )
     }
 
+    /// Keep separate producer windows even when they have the same period.
+    pub fn general_window_entries(
+        &self,
+    ) -> impl Iterator<Item = (GeneralWindow, Option<&QuotaWindow>)> {
+        self.required_windows()
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let window = self
+                    .general_windows
+                    .as_ref()
+                    .and_then(|windows| windows.get(index));
+                (id, window.or_else(|| self.window(id)))
+            })
+    }
+
     pub fn window(&self, window: GeneralWindow) -> Option<&QuotaWindow> {
         if let Some(windows) = &self.general_windows {
             return windows.iter().find(|w| Self::window_id(w) == window);

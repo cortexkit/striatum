@@ -12,11 +12,14 @@ use super::decision::{
     Outcome, OverrideNote, PreviousPin, Refusal, RefusalCode, RequestedAccountIgnored,
     RequestedAccountNote, RosterNote,
 };
-use super::eligibility::{evaluate_quota, fable_freshly_exhausted, QuotaEval};
+use super::eligibility::{
+    evaluate_quota, fable_freshly_exhausted, general_window_fails_floor, inside_weekly_share,
+    whole_window_fails_floor, QuotaEval,
+};
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
 use super::pools::{block_end, PoolKey};
-use super::quota_now::{age_band, reset_over, StatedWindow};
+use super::quota_now::{age_band, reset_over};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
     ConversationAffinity, CredentialRecord, EpochMs, Fence, GeneralWindow, ModelFamily,
@@ -895,11 +898,6 @@ impl<'a> Allocator<'a> {
 
     fn reading_fails_floor(&self, view: &AccountView) -> bool {
         view.quota.as_ref().is_some_and(|reading| {
-            let over = |minutes: u32| {
-                reading
-                    .observed_at_ms
-                    .is_none_or(|at| at.saturating_add(i64::from(minutes) * 60_000) <= self.now)
-            };
             self.policy.pool_floors.iter().any(|floor| {
                 floor.key.scope.applies_to(&self.model, self.family)
                     && (reading
@@ -908,24 +906,19 @@ impl<'a> Allocator<'a> {
                         .into_iter()
                         .flatten()
                         .any(|window| {
-                            floor.key.name == window.pool
-                                && floor
-                                    .key
-                                    .window_minutes
-                                    .is_none_or(|minutes| minutes == window.window_minutes)
-                                && !over(window.window_minutes)
-                                && 100.0 - window.used_percent < floor.remaining_percent
+                            whole_window_fails_floor(
+                                floor,
+                                window,
+                                reading.observed_at_ms,
+                                self.now,
+                            )
                         })
                         || (floor.key.name.is_none()
                             && reading
                                 .required_windows()
                                 .iter()
                                 .filter_map(|id| reading.window(*id))
-                                .any(|window| {
-                                    floor.key.window_minutes == Some(window.window_minutes)
-                                        && !reset_over(window.resets_at, self.now)
-                                        && 100.0 - window.used_percent < floor.remaining_percent
-                                })))
+                                .any(|window| general_window_fails_floor(floor, window, self.now))))
             })
         })
     }
@@ -1109,19 +1102,9 @@ impl<'a> Allocator<'a> {
             && !runs_here
             && reading_counts
             && view.quota.as_ref().is_some_and(|reading| {
-                reading.window(GeneralWindow::SevenDay).is_some_and(|week| {
-                    let used = if StatedWindow::from(week).is_over(reading.observed_at_ms, self.now)
-                    {
-                        0.0
-                    } else {
-                        // The figure that the choice of the model reads.
-                        week.measured()
-                    };
-                    // Of a week that is used up nothing is left to keep: the
-                    // limit itself decides about that account.
-                    let left = 100.0 - used;
-                    left > 0.0 && left <= kept
-                })
+                reading
+                    .window(GeneralWindow::SevenDay)
+                    .is_some_and(|week| inside_weekly_share(reading, week, kept, self.now))
             })
     }
 

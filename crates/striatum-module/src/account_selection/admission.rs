@@ -767,7 +767,7 @@ impl AccountForParams {
         Ok(())
     }
 
-    fn caller_kind(&self) -> CallerKind {
+    pub(super) fn caller_kind(&self) -> CallerKind {
         if self
             .caller
             .runner
