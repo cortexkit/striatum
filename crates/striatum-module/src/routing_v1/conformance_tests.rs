@@ -2740,6 +2740,7 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "select_search_allowance",
         "select_search_ranking",
         "select_search_reports",
+        "select_search_key_reports",
         "observe_credential_refused_requires_backoff",
         "credential_refused_blocks_credential",
         "credential_refused_retry_at_ms_refused",
