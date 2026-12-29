@@ -147,6 +147,12 @@ fn continuation_retention_plans_by_range_and_rechecks_by_key() {
             );
             for plan in [&planned, &keyed] {
                 assert!(
+                    plan.iter().any(|line| line.starts_with(
+                        "SEARCH m USING INDEX account_continue_by_admission (principal=? AND admission_id=?)"
+                    )),
+                    "exclusion marker lookup did not seek by principal and admission: {plan:?}"
+                );
+                assert!(
                     !plan.iter().any(|line| (line.starts_with("SCAN")
                         && !line.starts_with("SCAN json_each"))
                         || line.contains("MATERIALIZE")
