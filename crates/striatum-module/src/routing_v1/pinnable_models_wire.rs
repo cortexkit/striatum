@@ -15,6 +15,10 @@ use super::{
     store_refusal, Caller, Deps,
 };
 
+#[cfg(test)]
+#[path = "pinnable_models_wire_tests.rs"]
+mod tests;
+
 pub(super) async fn list(
     params: &Value,
     caller: &Caller,
