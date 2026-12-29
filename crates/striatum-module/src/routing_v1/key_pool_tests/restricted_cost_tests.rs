@@ -27,6 +27,10 @@ fn late_quota_panel() -> Arc<Harness> {
         .filter(|row| row.id == COVERED || row.id == spare)
     {
         row.charge_basis = ChargeBasis::SubscriptionIncluded;
+        if row.id == spare {
+            // The synthetic reading identifies this account by its credential ID.
+            row.account_id = Some(row.id.clone());
+        }
     }
     let listing = ScopedCredentialListing {
         view: "fixture-covered-panel-pool".into(),
