@@ -13,6 +13,7 @@ use striatum_store::{AccountAffinityRow, AdmissionStateRow};
 
 #[path = "media_renewal.rs"]
 pub(super) mod renewal;
+pub(crate) use renewal::check_before_refusing as check_renewal_before_refusing;
 
 const MEMBER: &str = "_media_admission";
 pub(crate) const FROZEN_RENEWAL_TIER: &str = "_frozen_renewal_tier";

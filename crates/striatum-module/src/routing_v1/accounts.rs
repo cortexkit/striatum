@@ -1038,12 +1038,27 @@ fn account_for_inner(
         // A store failure while building the shared context is reported by
         // `account_for` as transient unavailability, which callers retry,
         // rather than as a `store_error` refusal.
+        let route_refusal = |refusal| {
+            // A vault or context failure can prevent allocation altogether.
+            // Even then, validate the expired decision against the live grant
+            // in the account writer, where pin ownership and deadlines agree.
+            decision_expires_at
+                .and_then(|deadline| {
+                    media_admission::check_renewal_before_refusing(
+                        deps.store,
+                        &authority.principal,
+                        parsed.clone(),
+                        Some(deadline),
+                    )
+                })
+                .map_or(refusal, op_refusal)
+        };
         checking("account_context");
         if flags.enabled
             && !crate::broca_credentials::wait_for_first_listing(deps.broca_credentials)
         {
-            return Err(op_refusal(crate::broca_credentials::listing_not_ready(
-                params, true,
+            return Err(route_refusal(op_refusal(
+                crate::broca_credentials::listing_not_ready(params, true),
             )));
         }
         // Sample readiness before taking the facts view. Otherwise a request
@@ -1052,7 +1067,8 @@ fn account_for_inner(
             .broca_credentials
             .lock()
             .is_ok_and(|credentials| credentials.awaiting_first_catalog());
-        let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
+        let mut ctx = account_ctx(deps, flags, &policy)
+            .map_err(|error| route_refusal(context_unavailable(error)))?;
         withhold_credit(&mut ctx, deps, &request.model, consumer.as_deref());
         if let (Some(bound), Some(classes)) = (&bound_model, &ctx.classes) {
             let provider = account_selection::normalize(&request.provider);
@@ -1062,36 +1078,39 @@ fn account_for_inner(
             }
         }
         if engine_decision || media_caller {
-            let credentials = deps.broca_credentials.lock().map_err(store_unavailable)?;
-            if credentials.withheld_groups().contains(&MEDIA_KEYS) {
-                return Err(keys_withheld(
-                    "Routing chooses no key for this engine.",
-                    &[MEDIA_KEYS],
-                ));
-            }
-            if !credentials.media_listing_ready(now_ms()) {
-                return Err(super::provider_refusal(
-                    "account_selection_unavailable",
-                    "Routing can't read the vault's list of media keys right now: the last list is stale, or reading it failed. Retry shortly.",
-                ));
-            }
-            if !credentials.listed_credentials().iter().any(|row| {
-                crate::account_selection::class_context::media_credential_serves(
-                    row,
-                    &request.provider,
-                )
-            }) {
-                return Err(super::provider_refusal(
-                    "auth_required",
-                    "No active API key in the vault's media-provider category serves this engine's provider. Add or enable one before using this engine.",
-                ));
-            }
-            drop(credentials);
+            let check_listing = || {
+                let credentials = deps.broca_credentials.lock().map_err(store_unavailable)?;
+                if credentials.withheld_groups().contains(&MEDIA_KEYS) {
+                    return Err(keys_withheld(
+                        "Routing chooses no key for this engine.",
+                        &[MEDIA_KEYS],
+                    ));
+                }
+                if !credentials.media_listing_ready(now_ms()) {
+                    return Err(super::provider_refusal(
+                        "account_selection_unavailable",
+                        "Routing can't read the vault's list of media keys right now: the last list is stale, or reading it failed. Retry shortly.",
+                    ));
+                }
+                if !credentials.listed_credentials().iter().any(|row| {
+                    crate::account_selection::class_context::media_credential_serves(
+                        row,
+                        &request.provider,
+                    )
+                }) {
+                    return Err(super::provider_refusal(
+                        "auth_required",
+                        "No active API key in the vault's media-provider category serves this engine's provider. Add or enable one before using this engine.",
+                    ));
+                }
+                Ok(())
+            };
+            check_listing().map_err(route_refusal)?;
             ctx.classes
                 .as_mut()
-                .ok_or_else(|| account_unavailable("Routing's account context isn't loaded yet, so it can't choose a media account. Retry shortly."))?
+                .ok_or_else(|| route_refusal(account_unavailable("Routing's account context isn't loaded yet, so it can't choose a media account. Retry shortly.")))?
                 .for_engine(&request.provider, &request.model)
-                .map_err(store_unavailable)?;
+                .map_err(|error| route_refusal(store_unavailable(error)))?;
         }
         if let Some(next) = examine {
             *next = saved_reset::after_refusal(parsed, &ctx);

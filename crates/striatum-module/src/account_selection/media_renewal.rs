@@ -3,24 +3,28 @@ use crate::account_selection::admission::{
     check_tier_inputs, pin_conflict, AccountForParams, PinRef,
 };
 use crate::account_selection::{
-    conversation_hash, normalize, store_error, CommandContext, Ctx, OpReply, RouteStateResult,
+    conversation_hash, normalize, store_error, CommandContext, OpReply, RouteStateResult,
 };
 use crate::account_state::AccountCommand;
 use crate::routing_v1::budget::AllocationReply;
 use cortexkit_role_routing::errors::{AccountUnservableReason, Refusal};
 use striatum_store::AccountAffinityRow;
 
-pub(in crate::account_selection) fn check_before_refusing(
-    ctx: &Ctx<'_>,
+pub(crate) fn check_before_refusing(
+    store: &striatum_store::SqliteRouteStateStore,
     principal: &str,
     params: AccountForParams,
+    only_after_expiry: Option<i64>,
 ) -> Option<OpReply> {
     let principal = principal.to_owned();
     let provider = normalize(&params.provider);
     crate::account_writer::execute(
-        ctx.store,
+        store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
+            if only_after_expiry.is_some_and(|deadline| tx.now_ms() < deadline) {
+                return Ok(None);
+            }
             // Without a salt the writer has not allocated a conversation yet.
             let hash = tx
                 .selection_salt()

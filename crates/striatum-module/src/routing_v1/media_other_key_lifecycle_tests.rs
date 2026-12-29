@@ -383,6 +383,65 @@ async fn media_renewal_checks_the_decision_against_the_exact_live_pin() {
     .await;
 }
 
+#[tokio::test]
+async fn expired_media_decision_is_checked_even_when_the_media_listing_is_unusable() {
+    use super::other_key_original::refused;
+
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    let different = selected(&route, &request()).await;
+    assert_ne!(different["decision_id"], a["decision_id"]);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "grant-before-vault-refusal");
+        grant(&h, &route, &b, SECOND).await;
+
+        let h = reopen(&h);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let original = stored(&h, &a);
+        let grant = stored(&h, &b);
+        let binding = serving(&h, &a);
+        let baseline = active_affinity(&h, &grant);
+        for (credentials, code) in [
+            (media_credentials(vec![]), "auth_required"),
+            (
+                media_credentials(vec![key(FIRST)]),
+                "account_selection_unavailable",
+            ),
+        ] {
+            let mut credentials = credentials;
+            if code == "account_selection_unavailable" {
+                credentials
+                    .apply_listing(&super::listing(vec![key(FIRST)], true), START - 86_400_000);
+            }
+            credentials.engine_clock_offset_ms = 600001;
+            h.set_credentials(credentials);
+
+            let own = renew_request(&b, &grant, "expired-own-renewal");
+            let mut foreign = renew_request(&b, &grant, "expired-different-renewal");
+            foreign["decision_id"] = different["decision_id"].clone();
+            let on_original = renew_request(&a, &original, "expired-original-renewal");
+            refused(&route, &foreign, "unknown_decision").await;
+            refused(&route, &on_original, "unknown_decision").await;
+            refused(&route, &own, code).await;
+            for r in [&own, &foreign, &on_original] {
+                assert!(h
+                    .store()
+                    .v1_admission(PRINCIPAL, r["admission_id"].as_str().unwrap())
+                    .unwrap()
+                    .is_none());
+            }
+            assert_eq!(stored(&h, &a), original);
+            assert_eq!(stored(&h, &b), grant);
+            assert_eq!(serving(&h, &a), binding);
+            assert_eq!(active_affinity(&h, &grant), baseline);
+        }
+    })
+    .await;
+}
+
 fn report(row: &Value, kind: &str, event: &str) -> Value {
     json!({"kind":kind,"event_id":event,"admission_id":row["admission_id"]})
 }
@@ -932,6 +991,11 @@ pub(in crate::routing_v1) async fn writer_witness() {
         )
         .await;
         parent(&h, &stored(&h, &c), Some(&stored(&h, &c).account_id), true);
+        let mut credentials = media_credentials(vec![]);
+        credentials.engine_clock_offset_ms = 600001;
+        h.set_credentials(credentials);
+        let absent_grant = renew_request(&d, &stored(&h, &d), "lapsed-writer-renewal");
+        super::other_key_original::refused(&route, &absent_grant, "unknown_decision").await;
     })
     .await;
 }

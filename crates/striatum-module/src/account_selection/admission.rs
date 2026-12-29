@@ -1105,9 +1105,9 @@ pub(crate) fn account_for_parsed(
                     // media pin still has to pass the writer's authorization
                     // before a credential or tier refusal can describe it.
                     if let Some(params) = media_renewal {
-                        if let Some(reply) =
-                            media_admission::renewal::check_before_refusing(ctx, principal, params)
-                        {
+                        if let Some(reply) = media_admission::check_renewal_before_refusing(
+                            ctx.store, principal, params, None,
+                        ) {
                             return reply;
                         }
                     }
