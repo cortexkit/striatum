@@ -18,6 +18,8 @@ struct Verdicts {
     silent: bool,
     delay: Option<i64>,
     questions: Vec<SpendingQuestion>,
+    last_allowed_hold: Option<Value>,
+    expected_extension: Option<Value>,
 }
 
 impl Verdicts {
@@ -41,12 +43,16 @@ impl Verdicts {
         if let Some(delay) = self.delay.filter(|_| accepts_wait) {
             return Some(first_wait_tests::wait(json!(delay)));
         }
+        if let Some(hold) = self.expected_extension.take() {
+            assert_eq!(ask.get("hold_id"), Some(&hold), "{call}");
+        }
         let mut held = allow();
         held["limits"] = json!("set");
         held["hold_id"] = ask
             .get("hold_id")
             .cloned()
             .unwrap_or_else(|| json!(format!("{HOLD}/{}", ask["request_id"].as_str().unwrap())));
+        self.last_allowed_hold = held.get("hold_id").cloned();
         Some(held)
     }
 }
@@ -113,7 +119,13 @@ impl Fixture {
         if self.owner.lock().await.is_none() {
             return false;
         }
-        self.verdicts.lock().unwrap().silent = away;
+        let mut verdicts = self.verdicts.lock().unwrap();
+        if verdicts.silent && !away {
+            // The outage continuation already has a hold. Its recovery must
+            // extend that hold rather than place another one.
+            verdicts.expected_extension = verdicts.last_allowed_hold.clone();
+        }
+        verdicts.silent = away;
         true
     }
 

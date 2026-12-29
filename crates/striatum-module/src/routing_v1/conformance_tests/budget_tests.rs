@@ -272,11 +272,6 @@ impl Provider {
                                                 capabilities.expect("verdict handler needs binding tracking"),
                                             ),
                                             Reply::Now(value) => Some(value),
-                                            Reply::Extend { hold, answer } => {
-                                                let calls = captured.lock().unwrap();
-                                                assert_eq!(calls.last().unwrap()["params"]["hold_id"], hold);
-                                                Some(answer)
-                                            }
                                             Reply::Lookup { previous, hit, miss } => {
                                                 let calls = captured.lock().unwrap();
                                                 let id = |call: &Value| call["params"]["request_id"].clone();
@@ -381,10 +376,6 @@ impl Provider {
 enum Reply {
     Now(Value),
     Verdicts(VerdictHandler),
-    Extend {
-        hold: &'static str,
-        answer: Value,
-    },
     Lookup {
         previous: usize,
         hit: Value,
