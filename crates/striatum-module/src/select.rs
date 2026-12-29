@@ -596,14 +596,14 @@ pub(super) async fn handle_legacy_request(
     }
 
     if account_selection::handles(&envelope.method) {
-        let mut reply = answer_account_request(
+        let mut reply = Box::pin(answer_account_request(
             &envelope.method,
             &frame.body,
             request,
             caller,
             deps,
             decision,
-        )
+        ))
         .await;
         // A seat key stays inside routing; send the vault's own account id.
         if let Ok(credentials) = broca_credentials.lock() {
@@ -810,11 +810,10 @@ async fn answer_account_request(
                     settings: &settings,
                     choice: choice.as_ref(),
                 };
-                budget
-                    .admit(question, reached.take(), |settings, pass| {
-                        answer(settings, Some(pass))
-                    })
-                    .await
+                Box::pin(budget.admit(question, reached.take(), |settings, pass| {
+                    answer(settings, Some(pass))
+                }))
+                .await
             }
             None => Attempt::Answered(answer(&settings, None)),
         };

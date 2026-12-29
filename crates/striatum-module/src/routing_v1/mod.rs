@@ -897,7 +897,10 @@ async fn answer_inner(
         ops::ROUTE_ENGINE_EVAL => engines::evaluate(params, caller, deps),
         ops::ROUTE_REPORT => report::report(params, caller, deps).map(|(answer, _)| answer),
         ops::ROUTE_ACCOUNT_FOR => {
-            accounts::account_for_with_budget(params, caller, deps, decision).await
+            Box::pin(accounts::account_for_with_budget(
+                params, caller, deps, decision,
+            ))
+            .await
         }
         ops::ROUTE_ACCOUNT_OBSERVE => accounts::account_observe(params, caller, deps).await,
         ops::ROUTE_SELECT_PANEL => panels::select_panel(params, caller, deps).await,

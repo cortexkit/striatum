@@ -418,8 +418,15 @@ pub(super) async fn account_for_with_budget(
     let mut current = deps.under(deps.settings.clone());
     let mut reached = None;
     loop {
-        let attempt =
-            account_for_under(&params, caller, &current, decision, reached.take(), choice).await;
+        let attempt = Box::pin(account_for_under(
+            &params,
+            caller,
+            &current,
+            decision,
+            reached.take(),
+            choice,
+        ))
+        .await;
         match attempt {
             Attempt::Answered(answer) => return answer,
             Attempt::SettingsChanged { settings, verdict } => {
@@ -587,46 +594,44 @@ async fn account_for_under(
                     });
                 parse_continue_request(params, &describe).ok()
             });
-            return budget
-                .admit(
-                    Question {
-                        renewal: params["mode"] == "renew",
-                        connected: *connected,
-                        store: deps.store,
-                        surface,
-                        original,
-                        selection: selection_id,
-                        on_pin: continuation
-                            || matches!(params["mode"].as_str(), Some("renew" | "reassign")),
-                        continuation_question: continuation_question.as_ref(),
+            return Box::pin(budget.admit(
+                Question {
+                    renewal: params["mode"] == "renew",
+                    connected: *connected,
+                    store: deps.store,
+                    surface,
+                    original,
+                    selection: selection_id,
+                    on_pin: continuation
+                        || matches!(params["mode"].as_str(), Some("renew" | "reassign")),
+                    continuation_question: continuation_question.as_ref(),
+                    params,
+                    caller,
+                    card: requested_card(params).or_else(|| purchased_credit_card(deps, selection)),
+                    settings: &deps.settings,
+                    choice: echo.as_ref(),
+                },
+                reached,
+                |settings, pass| {
+                    let current = deps.under(settings.clone());
+                    let limits = AccountLimits::new(
+                        super::operator_config(&current),
+                        scoped.clone(),
+                        caller,
+                    );
+                    account_for_pass(
                         params,
                         caller,
-                        card: requested_card(params)
-                            .or_else(|| purchased_credit_card(deps, selection)),
-                        settings: &deps.settings,
-                        choice: echo.as_ref(),
-                    },
-                    reached,
-                    |settings, pass| {
-                        let current = deps.under(settings.clone());
-                        let limits = AccountLimits::new(
-                            super::operator_config(&current),
-                            scoped.clone(),
-                            caller,
-                        );
-                        account_for_pass(
-                            params,
-                            caller,
-                            &current,
-                            Some(pass),
-                            &limits,
-                            selection,
-                            decision,
-                            choice,
-                        )
-                    },
-                )
-                .await;
+                        &current,
+                        Some(pass),
+                        &limits,
+                        selection,
+                        decision,
+                        choice,
+                    )
+                },
+            ))
+            .await;
         }
     }
     if let (Some((budget, _)), Some(reached)) = (&budget, reached) {

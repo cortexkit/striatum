@@ -206,6 +206,29 @@ async fn granted(runner: &Route, form: Form, params: &Value) -> Value {
     answer["result"].clone()
 }
 
+pub(super) async fn grant_after_recovering_unrecorded_hold() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = tracker(
+        &subject,
+        vec![
+            Reply::Now(no_hold()),
+            Reply::Now(allow()),
+            Reply::Now(allow()),
+        ],
+    )
+    .await;
+    let (_, params) = start(&runner, Continue).await;
+    assert!(recovered_hold_tests::records(&subject).is_empty());
+    granted(&runner, Continue, &params).await;
+    let questions = calls(&owner);
+    assert_eq!(questions.len(), 3, "{questions:?}");
+    looks_for_hold(&questions[1]);
+    assert_eq!(questions[2]["params"]["hold_id"], HOLD);
+    let recovered = recovered_hold_tests::records(&subject);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].hold_id.as_deref(), Some(HOLD));
+}
+
 fn login_changed((ty, answer): &(FrameType, Value)) {
     assert_eq!(*ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
