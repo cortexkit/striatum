@@ -315,6 +315,31 @@ fn verify_vector(name: &str, body: Vec<u8>) {
         body
     };
     let path = vectors().join(name);
+    let body = if name == "concurrency_full.json" {
+        // Decision IDs are opaque and depend on the order in which routing
+        // allocates IDs. Keep the published ID, but compare all other bytes.
+        let sample: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let actual: Value = serde_json::from_slice(&body).unwrap();
+        let id = actual["detail"]["decision_id"].as_str().unwrap();
+        let suffix = id
+            .strip_prefix("acd_")
+            .expect("allocator decision ID prefix");
+        assert_eq!(suffix.len(), 24, "{id}");
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{id}"
+        );
+        let sample_id = sample["detail"]["decision_id"].as_str().unwrap();
+        let raw = String::from_utf8(body).unwrap();
+        let member = format!("\"decision_id\":\"{id}\"");
+        assert_eq!(raw.matches(&member).count(), 1, "{raw}");
+        raw.replacen(&member, &format!("\"decision_id\":\"{sample_id}\""), 1)
+            .into_bytes()
+    } else {
+        body
+    };
     if updating_vectors() {
         std::fs::write(&path, &body).unwrap();
     }
