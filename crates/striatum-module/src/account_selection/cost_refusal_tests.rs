@@ -213,6 +213,7 @@ fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_return
     let paused = preview(&fixture);
     assert!(paused.returns_soon);
     assert_eq!(paused.reset_at_ms, None);
+    assert_eq!(paused.transient_retry_at_ms, Some(NOW + 30_000));
 
     fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 100));
     let exhausted = preview(&fixture);

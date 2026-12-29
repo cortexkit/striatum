@@ -221,7 +221,7 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
     const PAUSE_END: u64 = NOW + 30_000;
     let _clock = crate::InjectedClock::set(NOW);
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
-        let (harness, _) = key_fixture("apikey");
+        let (harness, selection) = key_fixture("apikey");
         let plan = credential("apikey", COVERED);
         let paid = credential("apikey", METERED);
         relist(&harness, "fixture-paused-plan", |rows| {
@@ -253,6 +253,11 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
         assert!(!before.quota, "{before:?}");
         assert_eq!(before.next_recheck_at, PAUSE_END as i64, "{before:?}");
         assert_eq!(before.reset_check_at, None, "{before:?}");
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let selected = refused(&caller, &restricted(&selection), "no_route").await;
+        assert_eq!(selected["reason"], "accounts_blocked", "{selected}");
+        assert_eq!(selected["reset_at_ms"], PAUSE_END, "{selected}");
+        assert!(selected.get("limit_window").is_none(), "{selected}");
         let mut paused = admission(PROVIDER, "ordinary-paused", false);
         offer_only(&mut paused, &[&plan]);
         let ordinary = runner.call("route.account_for", &paused).await;
@@ -285,6 +290,82 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
                 && restricted.1["detail"]["limit_window"].is_null(),
             "covered pause: {restricted:?}; ordinary pause: {ordinary:?}; covered probe due: {due:?}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn established_covered_chat_keeps_its_pin_during_account_wide_backoff() {
+    const PAUSE_END: u64 = NOW + 30_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        let plan = credential("apikey", COVERED);
+        let spare = credential("apikey", "fixture-plan-chat-spare");
+        relist(&harness, "fixture-chat-backoff", |rows| {
+            rows.retain(|row| row.id == plan);
+            add_covered(rows, &plan, &spare);
+        });
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[
+                (&plan, NOW, 20, Some(RESET)),
+                (&spare, NOW, 20, Some(RESET)),
+            ],
+        );
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let mut grants = Vec::new();
+        for id in ["ordinary-chat", "covered-chat"] {
+            let mut start = admission(PROVIDER, id, false);
+            offer_only(&mut start, &[&plan]);
+            let covered = id == "covered-chat";
+            if covered {
+                start = restricted(&start);
+            }
+            let grant = ask(&runner, &start).await;
+            assert_grant(&grant, &plan, covered.then_some("nothing_extra"), covered);
+            observe(&runner, id, json!({"kind":"admission_started"})).await;
+            grants.push((id, grant));
+        }
+        observe(
+            &runner,
+            "ordinary-chat",
+            json!({"kind":"transient_backoff",
+            "retry_at_ms":PAUSE_END,"served_account_id":plan}),
+        )
+        .await;
+
+        let backoff_clock = || {
+            crate::account_state::published(harness.store(), NOW as i64)
+                .unwrap()
+                .fence_rechecks()
+                .unwrap()
+                .into_iter()
+                .find(|clock| {
+                    clock.kind == "observation"
+                        && clock.account_id.as_deref() == Some(plan.as_str())
+                })
+                .expect("the bound report paused the account, not just one model")
+        };
+        let before = backoff_clock();
+        assert_eq!(before.reset_check_at, None, "{before:?}");
+        for (chat, grant) in grants {
+            let mut request = admission(PROVIDER, &format!("{chat}-next"), false);
+            request["conversation_key"] = json!(chat);
+            request["expected_pin"] = json!({
+                "id":grant["pin"]["id"],"generation":grant["pin"]["generation"],
+            });
+            offer_only(&mut request, &[&plan, &spare]);
+            let detail = deny(&runner, &request, "account_hold").await;
+            assert_eq!(detail["basis"], "transient_backoff", "{detail}");
+            assert_eq!(detail["transient_retry_at_ms"], PAUSE_END, "{detail}");
+            assert_eq!(detail["retry_after_s"], 30, "{detail}");
+            assert_eq!(detail["account"]["credential_id"], plan, "{detail}");
+            assert_eq!(detail["pin"]["id"], grant["pin"]["id"], "{detail}");
+            assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+            assert_eq!(backoff_clock(), before);
+        }
     })
     .await;
 }

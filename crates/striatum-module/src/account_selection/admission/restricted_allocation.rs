@@ -1,8 +1,9 @@
 use super::*;
-use class_context::{AllowanceBlocks, LoginAllowance};
+use class_context::{AllowanceBlocks, LoginAllowance, TransientPause};
 use striatum_core::accounts::{
     allowance::AllowanceState, decide_without_extra_cost, decide_without_extra_cost_with_timing,
-    AllocationContext, AllowedAccountClass, CostRefusal, CoveredDecision,
+    AffinityNote, AffinityOutcome, AllocationContext, AllowedAccountClass, CostRefusal,
+    CoveredDecision, Hold, HoldBasis,
 };
 use striatum_core::ModelFact;
 
@@ -43,6 +44,13 @@ pub(super) struct EligibleLogin {
     pub credential: String,
     pub account: String,
     pub kept: bool,
+}
+
+struct PausedLogin<'a> {
+    account: &'a str,
+    credential: &'a str,
+    pause: TransientPause,
+    without_pause: Decision,
 }
 
 impl Logins {
@@ -91,17 +99,17 @@ impl Logins {
 
     /// An exact, read-only placement check keeps a pause separate from a
     /// reserve, a hard filter or a grant that would use paid credits.
-    pub(super) fn transient_retries<'a>(
+    fn transient_retries<'a>(
         &'a self,
         request: &'a AccountRequest,
         state: &'a AllocatorState,
         now: i64,
         inputs: &'a AllocationContext,
-    ) -> impl Iterator<Item = (&'a str, &'a str, i64)> + 'a {
+    ) -> impl Iterator<Item = PausedLogin<'a>> + 'a {
         self.0
             .iter()
             .filter_map(move |(id, (account_id, allowance))| {
-                let retry_at = allowance.transient_retry_at_ms?;
+                let pause = allowance.transient_pause?;
                 let mut exact = state.clone();
                 let roster = exact.roster.as_mut()?;
                 roster
@@ -109,14 +117,110 @@ impl Logins {
                     .retain(|view| view.account_id == *account_id);
                 let account = roster.accounts.first_mut()?;
                 account.credentials.retain(|row| row.credential_id == *id);
+                let mut unpaused = inputs.clone();
+                unpaused.route_fenced.remove(account_id);
+                unpaused.pinned_backoff_until_ms = None;
                 let decision =
-                    decide_without_extra_cost(request, &exact, now, inputs, |account, login| {
+                    decide_without_extra_cost(request, &exact, now, &unpaused, |account, login| {
                         (account == account_id && login == id).then_some(AllowanceState::Eligible)
                     })
                     .ok()?;
                 let grant = decision.admission()?;
-                (grant.credential_id == *id).then_some((account_id.as_str(), id.as_str(), retry_at))
+                (grant.credential_id == *id).then_some(PausedLogin {
+                    account: account_id,
+                    credential: id,
+                    pause,
+                    without_pause: decision,
+                })
             })
+    }
+
+    pub(super) fn transient_retry_at(
+        &self,
+        request: &AccountRequest,
+        state: &AllocatorState,
+        now: i64,
+        inputs: &AllocationContext,
+    ) -> Option<i64> {
+        self.transient_retries(request, state, now, inputs)
+            .map(|login| login.pause.retry_at_ms)
+            .min()
+    }
+
+    pub(super) fn transient_hold(
+        &self,
+        request: &AccountRequest,
+        state: &AllocatorState,
+        now: i64,
+        inputs: &AllocationContext,
+    ) -> Option<Decision> {
+        let pin = state.affinity.as_ref()?;
+        let paused = self.transient_retries(request, state, now, inputs).find(|login| {
+            login.account == pin.account_id
+                && login.credential == pin.credential_id
+                && (login.pause.scoped || short_backoff(login.pause.retry_at_ms, now))
+                && login.without_pause.admission().is_some_and(|grant| {
+                    matches!(&grant.affinity, AffinityOutcome::Retained { pin_id, .. } if pin_id == &pin.pin_id)
+                })
+        })?;
+        let mut decision = paused.without_pause;
+        let wait = (paused.pause.retry_at_ms.saturating_sub(now) as u64).div_ceil(1_000);
+        decision.explanation.affinity = AffinityNote::Held {
+            account_id: pin.account_id.clone(),
+        };
+        decision.outcome = Outcome::Hold(Hold {
+            account_id: pin.account_id.clone(),
+            credential_id: pin.credential_id.clone(),
+            pin_id: pin.pin_id.clone(),
+            pin_generation: pin.pin_generation,
+            reset_at_ms: paused.pause.retry_at_ms,
+            base_retry_after_s: wait,
+            retry_after_s: wait,
+            basis: if paused.pause.scoped {
+                HoldBasis::ConfirmedFence
+            } else {
+                HoldBasis::TransientBackoff
+            },
+        });
+        Some(decision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn transient_refusal(
+        &self,
+        request: &AccountRequest,
+        params: &AccountForParams,
+        state: &AllocatorState,
+        now: i64,
+        inputs: &AllocationContext,
+        provider_reset: Option<i64>,
+    ) -> Option<OpReply> {
+        let mut fenced = BTreeMap::<String, i64>::new();
+        for login in self.transient_retries(request, state, now, inputs) {
+            let retry = login.pause.retry_at_ms;
+            if provider_reset.is_none_or(|at| retry < at) {
+                fenced
+                    .entry(login.account.into())
+                    .and_modify(|at| *at = (*at).min(retry))
+                    .or_insert(retry);
+            }
+        }
+        let mut roster = state.roster.clone()?;
+        // The ordinary renderer must see only logins that would serve within
+        // the plan if their backoff ended.
+        roster
+            .accounts
+            .retain(|view| fenced.contains_key(&view.account_id));
+        route_fence_refusal(
+            &RosterBuild {
+                roster: Some(roster),
+                context: Value::Null,
+            },
+            &fenced,
+            params,
+            now,
+            None,
+        )
     }
 
     pub(super) fn admissible_logins(
@@ -208,6 +312,7 @@ pub(super) fn select_refusal(refusal: CostRefusal) -> PreflightRefusal {
         code: code.into(),
         message: message.into(),
         reset_at_ms,
+        transient_retry_at_ms: None,
         returns_soon: false,
     }
 }

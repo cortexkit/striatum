@@ -96,6 +96,7 @@ pub(in crate::routing_v1) fn check_candidates(
                     code: NO_COVERAGE.into(),
                     message: "the runner can only serve this route without a login".into(),
                     reset_at_ms: None,
+                    transient_retry_at_ms: None,
                     returns_soon: false,
                 })
             } else {
@@ -178,12 +179,30 @@ fn future_reset(block: &PreflightRefusal, now: f64) -> Option<u64> {
         .filter(|at| *at as f64 > now)
 }
 
+fn future_backoff(block: &PreflightRefusal, now: f64) -> Option<u64> {
+    if !block.returns_soon {
+        return None;
+    }
+    block
+        .transient_retry_at_ms
+        .and_then(|at| u64::try_from(at).ok())
+        .filter(|at| *at as f64 > now)
+}
+
 pub(in crate::routing_v1) fn account_refusal(
     block: &PreflightRefusal,
     pin: Option<&str>,
     now: f64,
 ) -> Refusal {
     let reset = future_reset(block, now);
+    if let Some(retry) =
+        future_backoff(block, now).filter(|retry| reset.is_none_or(|at| *retry < at))
+    {
+        return match pin {
+            Some(pin) => Refusal::pin_unavailable(pin, PinUnavailableReason::Backoff, Some(retry)),
+            None => Refusal::no_route(NoRouteReason::parse("accounts_blocked"), Some(retry)),
+        };
+    }
     match (pin, block.code.as_str()) {
         (Some(pin), NO_COVERAGE) => {
             Refusal::pin_unavailable(pin, PinUnavailableReason::parse("costs_extra"), None)
@@ -212,6 +231,7 @@ pub(super) fn pool_refusal(refusal: key_pool::PoolRefusal, pin: Option<&str>, no
             code: "quota_exhausted".into(),
             message: refusal.message,
             reset_at_ms,
+            transient_retry_at_ms: None,
             returns_soon: false,
         },
         pin,
@@ -250,27 +270,17 @@ impl Selection<'_> {
             };
             (
                 precedence,
-                future_reset(block, self.now).unwrap_or(u64::MAX),
+                future_reset(block, self.now)
+                    .into_iter()
+                    .chain(future_backoff(block, self.now))
+                    .min()
+                    .unwrap_or(u64::MAX),
                 *route,
             )
         });
         blocks.into_iter().find_map(|(route, block)| {
-            self.route_except_account_block(route, block).then(|| {
-                if is_quota(&block.code) {
-                    let reset = future_reset(block, self.now)
-                        .into_iter()
-                        .chain(
-                            error
-                                .earliest_reset
-                                .map(|at| at as u64)
-                                .filter(|at| *at as f64 > self.now),
-                        )
-                        .min();
-                    Refusal::no_route(NoRouteReason::QuotaOrCooldown, reset)
-                } else {
-                    account_refusal(block, None, self.now)
-                }
-            })
+            self.route_except_account_block(route, block)
+                .then(|| account_refusal(block, None, self.now))
         })
     }
 

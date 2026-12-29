@@ -2040,6 +2040,8 @@ pub(crate) struct PreflightRefusal {
     pub code: String,
     pub message: String,
     pub reset_at_ms: Option<i64>,
+    /// An ordinary backoff deadline, not a provider quota reset.
+    pub transient_retry_at_ms: Option<i64>,
     /// Only for no-extra-cost preflight: a plan-covered login with allowance
     /// would serve but for a temporary backoff.
     pub returns_soon: bool,
@@ -2139,6 +2141,7 @@ fn preflight_account(
                 code: "account_selection_unavailable".into(),
                 message: "account allocation is disabled".into(),
                 reset_at_ms: None,
+                transient_retry_at_ms: None,
                 returns_soon: false,
             });
         }
@@ -2190,6 +2193,7 @@ fn preflight_account(
                                 .blocked_reset(provider, model, priced_per_token)
                                 .flatten()
                         }),
+                    transient_retry_at_ms: None,
                     returns_soon: false,
                 });
             }
@@ -2217,6 +2221,7 @@ fn preflight_account(
                     code: "account_selection_unavailable".into(),
                     message: error.to_string(),
                     reset_at_ms: None,
+                    transient_retry_at_ms: None,
                     returns_soon: false,
                 }
             })?,
@@ -2226,6 +2231,7 @@ fn preflight_account(
         code: "account_selection_unavailable".into(),
         message: error.to_string(),
         reset_at_ms: None,
+        transient_retry_at_ms: None,
         returns_soon: false,
     };
     // Fences come from the same published state as the demand, so one
@@ -2274,7 +2280,7 @@ fn preflight_account(
         operator_override: None,
         policy: policy.clone(),
     };
-    let mut returns_soon = false;
+    let mut transient_retry_at_ms = None;
     let mut allowance_reset_at_ms = None;
     let decision = if let Some(fact) = restricted_fact {
         let classes = ctx.classes.as_ref();
@@ -2299,13 +2305,12 @@ fn preflight_account(
             .as_ref()
             .map_or(true, |covered| covered.decision.admission().is_none())
         {
-            returns_soon = logins
-                .transient_retries(&request, &allocator_state, ctx.now_ms, &inputs)
-                .next()
-                .is_some();
+            transient_retry_at_ms =
+                logins.transient_retry_at(&request, &allocator_state, ctx.now_ms, &inputs);
         }
         let covered = decision.map_err(|refusal| PreflightRefusal {
-            returns_soon,
+            transient_retry_at_ms,
+            returns_soon: transient_retry_at_ms.is_some(),
             ..restricted_allocation::select_refusal(refusal)
         })?;
         allowance_reset_at_ms = covered.allowance_reset_at_ms;
@@ -2341,7 +2346,8 @@ fn preflight_account(
                 .into_iter()
                 .chain(allowance_reset_at_ms)
                 .min(),
-            returns_soon,
+            transient_retry_at_ms,
+            returns_soon: transient_retry_at_ms.is_some(),
         }),
         Outcome::Refuse(refusal) => {
             let code = refusal_code(refusal.code).to_string();
@@ -2373,7 +2379,8 @@ fn preflight_account(
                     message: format!("{}: {code}", make_capacity_key(provider, model)),
                     code,
                     reset_at_ms,
-                    returns_soon,
+                    transient_retry_at_ms,
+                    returns_soon: transient_retry_at_ms.is_some(),
                 });
             }
             // A retry includes jitter/margin and is not itself a provider reset.
@@ -2436,6 +2443,7 @@ fn preflight_account(
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
                 }),
+                transient_retry_at_ms: None,
                 returns_soon: false,
             })
         }
@@ -3228,6 +3236,11 @@ pub(super) fn serve_with_details(
     let mut allowance_reset_at_ms = None;
     let mut decision = loop {
         if let Some(logins) = &restricted_allocation {
+            if established && !renewal && params.fork_of.is_none() {
+                if let Some(hold) = logins.transient_hold(&request, &state, now, &inputs) {
+                    break hold;
+                }
+            }
             let decision = match logins.decide(&request, &state, now, &inputs) {
                 Ok(covered) => {
                     allowance_reset_at_ms = covered.allowance_reset_at_ms;
@@ -3236,7 +3249,26 @@ pub(super) fn serve_with_details(
                 Err(refusal) => match full_covered.take() {
                     Some(_) if gate.exhausted(&mut state) => continue,
                     Some(decision) => break decision,
-                    None => return Ok(restricted_allocation::admission_refusal(refusal, now)),
+                    None => {
+                        let provider_reset = match refusal {
+                            striatum_core::accounts::CostRefusal::Allowance { reset_at_ms } => {
+                                reset_at_ms
+                            }
+                            striatum_core::accounts::CostRefusal::NoCoverage => None,
+                        };
+                        return Ok(logins
+                            .transient_refusal(
+                                &request,
+                                params,
+                                &state,
+                                now,
+                                &inputs,
+                                provider_reset,
+                            )
+                            .unwrap_or_else(|| {
+                                restricted_allocation::admission_refusal(refusal, now)
+                            }));
+                    }
                 },
             };
             // Restricted work never claims a recovery test, including when a
@@ -4086,6 +4118,11 @@ pub(super) fn serve_with_details(
             } else {
                 recovery.retry_at
             };
+            if let Some(reply) = restricted_allocation.as_ref().and_then(|logins| {
+                logins.transient_refusal(&request, params, &state, now, &inputs, reset)
+            }) {
+                return Ok(final_refusal(reply));
+            }
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {

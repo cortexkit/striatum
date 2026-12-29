@@ -23,7 +23,13 @@ pub(in crate::account_selection) struct AllowanceBlocks<'a> {
 pub(in crate::account_selection) struct LoginAllowance {
     pub state: AllowanceState,
     /// Kept separate from quota evidence: a pause can be rechecked without a provider reset.
-    pub transient_retry_at_ms: Option<i64>,
+    pub transient_pause: Option<TransientPause>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::account_selection) struct TransientPause {
+    pub retry_at_ms: i64,
+    pub scoped: bool,
 }
 
 impl ClassContext {
@@ -143,7 +149,7 @@ impl ClassContext {
                 && striatum_core::accounts::block_end(fence, reading.as_ref(), self.now_ms, policy)
                     .is_some()
         });
-        let mut transient_retry_at_ms = None;
+        let mut transient_pause = None;
         for origin in standing.rechecks {
             // Account quota blocks are represented by the fences above.
             if origin.kind == "account"
@@ -171,7 +177,10 @@ impl ClassContext {
             if !origin.quota && matches!(origin.kind.as_str(), "observation" | "transient_route") {
                 let retry_at = origin.due_at();
                 if retry_at > self.now_ms {
-                    transient_retry_at_ms = transient_retry_at_ms.max(Some(retry_at));
+                    transient_pause = transient_pause.max(Some(TransientPause {
+                        retry_at_ms: retry_at,
+                        scoped: origin.kind == "transient_route",
+                    }));
                     continue;
                 }
             }
@@ -191,10 +200,8 @@ impl ClassContext {
         .evaluate(self.now_ms, policy);
         LoginAllowance {
             // A recheck cannot promise a provider reset when another blocker also stands.
-            state: transient_retry_at_ms
-                .map_or(state, |_| AllowanceState::Blocked { reset_at_ms: None }),
-            transient_retry_at_ms: transient_retry_at_ms
-                .filter(|_| state == AllowanceState::Eligible),
+            state: transient_pause.map_or(state, |_| AllowanceState::Blocked { reset_at_ms: None }),
+            transient_pause: transient_pause.filter(|_| state == AllowanceState::Eligible),
         }
     }
 }
