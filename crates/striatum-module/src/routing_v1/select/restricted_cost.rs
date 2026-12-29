@@ -3,7 +3,11 @@
 use super::*;
 use account_selection::admission::{self, PreflightRefusal};
 use cortexkit_role_routing::{capabilities::COST_NOTHING_EXTRA, cost::Cost};
+use std::sync::Arc;
 use striatum_store::CostRestriction;
+
+use super::super::runners::Registry;
+use crate::broca_credentials::BrocaCredentials;
 
 #[cfg(test)]
 #[path = "restricted_cost_tests.rs"]
@@ -12,6 +16,22 @@ pub(super) mod tests;
 pub(in crate::routing_v1) type Blocks = HashMap<RouteId, PreflightRefusal>;
 
 const NO_COVERAGE: &str = "none_without_extra_cost";
+pub(super) const RUNNER_UNAVAILABLE: &str = "runner_unavailable";
+
+impl RequestInputs {
+    pub(in crate::routing_v1) fn restrict_runner_registry(
+        &self,
+        cost: Option<Cost>,
+        registry: &mut Arc<Registry>,
+        credentials: &BrocaCredentials,
+        facts: &[ModelFact],
+    ) -> Option<Arc<Registry>> {
+        cost?;
+        let restricted =
+            registry.for_nothing_extra(credentials, facts, &self.catalog_targets, now_ms());
+        Some(std::mem::replace(registry, Arc::new(restricted)))
+    }
+}
 
 pub(in crate::routing_v1) fn check_group(
     params: &Value,
@@ -196,28 +216,23 @@ pub(in crate::routing_v1) fn account_refusal(
     }
 }
 
-pub(super) fn pool_refusal(refusal: key_pool::PoolRefusal, pin: Option<&str>, now: f64) -> Refusal {
-    if refusal.code != striatum_core::key_pool::EXPLICIT_PROVIDER_POOL_EXHAUSTED {
-        return provider_refusal(&refusal.code, refusal.message);
-    }
-    // The lease candidates were already narrowed to covered logins. Their
-    // reset dates are evidence, not a hint about when to try a recovery probe.
-    let reset_at_ms = refusal
-        .detail
-        .as_ref()
-        .and_then(|detail| detail["earliestResetAtMs"].as_i64());
-    account_refusal(
-        &PreflightRefusal {
-            code: "quota_exhausted".into(),
-            message: refusal.message,
-            reset_at_ms,
-        },
-        pin,
-        now,
-    )
-}
-
 impl Selection<'_> {
+    pub(super) fn restricted_pin_runner_refusal(
+        &self,
+        pin: &str,
+        code: &str,
+        answer: bool,
+    ) -> Option<Refusal> {
+        (code == RUNNER_UNAVAILABLE).then(|| {
+            let mut refusal =
+                Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, None);
+            refusal.message = format!("no runner can serve {pin} under a nothing-extra decision");
+            self.with_pin_cause(answer, refusal, || {
+                crate::causes::local_cause(&crate::causes::selection::RUNNER_UNAVAILABLE, [])
+            })
+        })
+    }
+
     pub(super) fn restricted_score_refusal(
         &self,
         cause: &choose::ScoreRefusal,
@@ -377,31 +392,5 @@ impl Selection<'_> {
         // A named or catalog-selected effort can use the base model's row.
         // Check the same source row that ordinary pin admission uses.
         work_model_pin::source_row(self.facts, route).map_or(route, ModelFact::route_id)
-    }
-
-    pub(super) fn restricted_pool_logins(
-        &self,
-        fact: &ModelFact,
-    ) -> Result<HashSet<String>, Refusal> {
-        let context = account_selection::Ctx {
-            store: self.deps.store,
-            accounts: crate::ACCOUNT_QUOTA.get(),
-            flags: self.account_flags,
-            policy: self
-                .sources
-                .operator_config
-                .allocator_policy_ref(&fact.provider_id),
-            now_ms: self
-                .classes
-                .map_or(self.now as i64, |classes| classes.now_ms),
-            classes: self.classes.cloned(),
-        };
-        let logins =
-            admission::pool_logins_without_extra_cost(&context, fact, self.priced_per_token)
-                .map_err(|block| account_refusal(&block, None, self.now))?;
-        if logins.is_empty() {
-            return Err(Refusal::no_route(NoRouteReason::QuotaOrCooldown, None));
-        }
-        Ok(logins.into_iter().collect())
     }
 }

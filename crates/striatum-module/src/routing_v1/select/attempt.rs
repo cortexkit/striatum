@@ -12,7 +12,7 @@ pub(super) struct Attempt {
     /// The tier the settings give each model, when the request names none.
     pub configured_tiers: HashMap<CapacityId, ServiceTier>,
     pub keyless_routes: HashSet<RouteId>,
-    pub other_harness_routes: HashSet<RouteId>,
+    pub unavailable_placements: HashSet<RouteId>,
     pub statically_available: HashSet<RouteId>,
     pub available: RouteSet,
     /// The available routes that an account can serve right now.
@@ -394,7 +394,7 @@ pub(super) fn prepare(
         &mut facts,
         available_fact,
         runners,
-        registry,
+        inputs.unrestricted_registry.as_ref().unwrap_or(registry),
         (!classifier)
             .then_some(requirements.context_window)
             .flatten(),
@@ -505,20 +505,31 @@ pub(super) fn prepare(
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
 
-    // A route served on a different harness can explain why the requested
-    // harness has no candidates, but cannot be selected there.
-    let other_harness_routes: HashSet<RouteId> = capable
+    // A route served only by another harness or a runner without the needed
+    // decision capability can explain a refusal, but cannot be ranked.
+    let unavailable_placements: HashSet<RouteId> = capable
         .iter()
         .filter_map(|fact| {
             let route = fact.route_id();
-            (!runners.iter().any(|runner| registry.can_run(runner, route)))
-                .then(|| route.to_owned_id())
+            if runners.iter().any(|runner| registry.can_run(runner, route)) {
+                return None;
+            }
+            if inputs
+                .unrestricted_registry
+                .as_ref()
+                .is_some_and(|ordinary| {
+                    runners.iter().any(|runner| ordinary.can_run(runner, route))
+                })
+            {
+                runner_rejections.insert_row(route, restricted_cost::RUNNER_UNAVAILABLE.into());
+            }
+            Some(route.to_owned_id())
         })
         .collect();
     let statically_available: HashSet<RouteId> = capable
         .iter()
         .map(|fact| fact.route_id())
-        .filter(|route| !other_harness_routes.contains(route as &dyn RouteLookup))
+        .filter(|route| !unavailable_placements.contains(route as &dyn RouteLookup))
         .map(|route| route.to_owned_id())
         .collect();
     let available: RouteSet = capable
@@ -534,7 +545,7 @@ pub(super) fn prepare(
     if available.is_empty()
         && runner_rejections.is_empty()
         && !eligible_catalog_empty
-        && other_harness_routes.is_empty()
+        && unavailable_placements.is_empty()
     {
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
@@ -707,7 +718,7 @@ pub(super) fn prepare(
         priced,
         configured_tiers,
         keyless_routes,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         available,
         usable,

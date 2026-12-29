@@ -40,7 +40,6 @@ pub(super) fn covered_offers(
 pub(super) struct Logins(BTreeMap<String, (String, AllowanceState)>);
 
 pub(super) struct EligibleLogin {
-    pub credential: String,
     pub account: String,
     pub kept: bool,
 }
@@ -127,7 +126,6 @@ impl Logins {
                     false
                 };
                 Some(EligibleLogin {
-                    credential: id.clone(),
                     account: grant.account_id.clone(),
                     kept,
                 })

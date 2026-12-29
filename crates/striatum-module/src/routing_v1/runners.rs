@@ -16,6 +16,7 @@ use crate::{
 
 mod admission;
 mod catalog_attestations;
+mod decision_accounts;
 mod describe_cache;
 pub(crate) mod enrollment;
 mod harness_choice;
@@ -35,6 +36,7 @@ mod watch_tests;
 pub(crate) use admission::fetch_describe;
 pub(crate) use admission::{refresh_admission_tiers, tier_view_unknown, AdmissionDescribes};
 use catalog_attestations::CatalogAttestations;
+pub(in crate::routing_v1) use decision_accounts::{pooled_api_key_route, POOL_LOGIN_METHOD};
 pub(crate) use describe_cache::DescribeCache;
 pub(crate) use harness_facts::RunnerDeclaration;
 use serves_cache::{IndexedEntry, ListStatus};
@@ -60,6 +62,8 @@ pub(crate) struct EffectiveRunner {
     pub follows_account_choice: bool,
     #[serde(skip)]
     pub routed_accounts: Vec<String>,
+    #[serde(skip)]
+    unrouted_pools: Option<std::sync::Arc<std::collections::HashSet<striatum_core::CapacityId>>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub harnesses: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -613,6 +617,7 @@ impl<'a> Reach<'a> {
             policy,
             follows_account_choice,
             routed_accounts,
+            unrouted_pools: None,
             harnesses: declaration
                 .and_then(|d| d.harnesses.clone())
                 .unwrap_or_default(),
@@ -774,6 +779,7 @@ impl Registry {
                 },
                 follows_account_choice: true,
                 routed_accounts: vec!["apikey".into()],
+                unrouted_pools: None,
                 harnesses: Vec::new(),
                 default_harness: None,
                 starts_sessions: true,
