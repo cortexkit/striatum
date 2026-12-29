@@ -1,10 +1,10 @@
 use super::super::describe::with_candidate_capabilities;
 use super::*;
 
-const PRINCIPAL: &str = "reserved:colliculus";
-const START: u64 = 1_800_000_000_000;
+pub(super) const PRINCIPAL: &str = "reserved:colliculus";
+pub(super) const START: u64 = 1_800_000_000_000;
 
-fn admission(id: &str, decision: &Value) -> Value {
+pub(super) fn admission(id: &str, decision: &Value) -> Value {
     let mut params = json!({
         "provider":"media-vendor", "model":"remote", "conversation_key":"fixture-job",
         "admission_id":id, "hold_wait_max_s":0
@@ -15,7 +15,7 @@ fn admission(id: &str, decision: &Value) -> Value {
     params
 }
 
-fn alternate(original: &Value, id: &str) -> Value {
+pub(super) fn alternate(original: &Value, id: &str) -> Value {
     let mut params = admission(id, &original["decision_id"]);
     params["conversation_key"] = original["conversation_key"].clone();
     params["other_key"] =
@@ -23,20 +23,20 @@ fn alternate(original: &Value, id: &str) -> Value {
     params
 }
 
-async fn ok(route: &Route, method: &str, params: &Value) -> Value {
+pub(super) async fn ok(route: &Route, method: &str, params: &Value) -> Value {
     let (frame, answer) = route.call(method, params).await;
     assert_eq!(frame, FrameType::Response, "{method} {params}: {answer}");
     answer["result"].clone()
 }
 
-async fn refused(route: &Route, params: &Value, code: &str) -> Value {
+pub(super) async fn refused(route: &Route, params: &Value, code: &str) -> Value {
     let (frame, answer) = route.call("route.account_for", params).await;
     assert_eq!(frame, FrameType::Error, "{params}: {answer}");
     assert_eq!(answer["code"], code, "{params}: {answer}");
     answer["detail"].clone()
 }
 
-fn stored(h: &Harness, params: &Value) -> striatum_store::AccountAdmissionRow {
+pub(super) fn stored(h: &Harness, params: &Value) -> striatum_store::AccountAdmissionRow {
     let id = params["admission_id"].as_str().unwrap();
     crate::account_state::open_preflight_admission(h.store(), PRINCIPAL, id, START as i64)
         .unwrap()
@@ -44,7 +44,7 @@ fn stored(h: &Harness, params: &Value) -> striatum_store::AccountAdmissionRow {
         .unwrap()
 }
 
-fn reopen(h: &Harness) -> Arc<Harness> {
+pub(super) fn reopen(h: &Harness) -> Arc<Harness> {
     let checkpoint = cortexkit_test_support::ScratchDir::new("media-original-reopen");
     let state = h.store_path();
     for (source, name) in [
@@ -149,7 +149,14 @@ async fn original_must_match_the_job_and_still_be_held() {
         original["pool"] = json!("fixture-pool");
         let granted = ok(&route, "route.account_for", &original).await;
         let followup = alternate(&original, "followup");
-        refused(&route, &followup, "account_selection_unavailable").await;
+        let exhausted = refused(&route, &followup, "no_other_key").await;
+        assert_eq!(exhausted["keys_exhausted"], true);
+        assert!(h.store().v1_admission(PRINCIPAL, "followup").unwrap().is_some());
+        assert_eq!(refused(&route, &followup, "no_other_key").await, exhausted);
+        let mut conflict = followup;
+        conflict["other_key"]["limited_keys"] = json!(["opaque-media", "another-key"]);
+        refused(&route, &conflict, "admission_conflict").await;
+        let followup = alternate(&original, "validation-followup");
         for (field, value) in [
             ("conversation_key", json!("different-job")),
             ("decision_id", other_pick["decision_id"].clone()),
@@ -169,7 +176,7 @@ async fn original_must_match_the_job_and_still_be_held() {
             changed["mode"] = json!(mode);
             changed["expected_pin"] = json!({"id":granted["pin"]["id"],"generation":granted["pin"]["generation"]});
             ok(&route, "route.account_for", &changed).await;
-            assert_eq!(refused(&route, &alternate(&changed, "followup"), "invalid_request").await["field"], "other_key.admission_id", "{mode}");
+            assert_eq!(refused(&route, &alternate(&changed, "validation-followup"), "invalid_request").await["field"], "other_key.admission_id", "{mode}");
         }
 
         for kind in ["admission_started", "run_finished", "released"] {
@@ -181,18 +188,18 @@ async fn original_must_match_the_job_and_still_be_held() {
             } else {
                 ok(&route, "route.account_observe", &json!({"kind":kind,"event_id":kind,"admission_id":kind,"run_id":"fixture-run"})).await;
             }
-            assert_eq!(refused(&route, &alternate(&params, "followup"), "invalid_request").await["field"], "other_key.admission_id", "{kind}");
+            assert_eq!(refused(&route, &alternate(&params, "validation-followup"), "invalid_request").await["field"], "other_key.admission_id", "{kind}");
         }
         // The reservation is still unswept. Check the boundary just after
         // the replay preflight, before handing the validation to the writer.
         let deadline = stored(&h, &original).admission_valid_until;
         let _preflight = crate::InjectedClock::set(deadline as u64 - 1);
-        crate::account_selection::admission::after_roster_prepared("v1-replay-checked:followup", move || {
+        crate::account_selection::admission::after_roster_prepared("v1-replay-checked:validation-followup", move || {
             crate::routing_clock::INJECTED_NOW_MS.with(|clock| clock.set(Some(deadline as u64)));
         });
         assert_eq!(refused(&route, &followup, "invalid_request").await["field"], "other_key.admission_id");
         assert_eq!(stored(&h, &original).state, "reserved");
-        assert!(h.store().v1_admission(PRINCIPAL, "followup").unwrap().is_none());
+        assert!(h.store().v1_admission(PRINCIPAL, "validation-followup").unwrap().is_none());
     }).await;
 }
 
@@ -260,7 +267,9 @@ async fn only_bound_provider_contact_bars_a_held_original_even_after_reopening()
                         "{report}"
                     );
                 } else {
-                    refused(route, &params, "account_selection_unavailable").await;
+                    let exhausted = refused(route, &params, "no_other_key").await;
+                    assert_eq!(exhausted["keys_exhausted"], true);
+                    assert_eq!(refused(route, &params, "no_other_key").await, exhausted);
                 }
                 assert_eq!(ok(route, "route.account_for", &original).await, answer);
             }
@@ -300,10 +309,14 @@ pub(in crate::routing_v1) async fn writer_witness() {
             assert_eq!(refused(&route, &params, "no_other_key").await, detail);
             crate::account_state::assert_published_equals_fresh_load(h.store(), id);
         }
-        let followup = alternate(&original, "followup-after-contact");
-        refused(&route, &followup, "account_selection_unavailable").await;
+        let exhausted = alternate(&original, "all-applicable-keys-limited");
+        let detail = refused(&route, &exhausted, "no_other_key").await;
+        assert_eq!(detail["keys_exhausted"], true);
+        assert!(h.store().v1_admission(PRINCIPAL, "all-applicable-keys-limited").unwrap().is_some());
         let report = json!({"kind":"attempt","event_id":"fixture-witness-event","admission_id":"own-original","run_id":"fixture-run"});
         assert_eq!(ok(&route, "route.account_observe", &report).await["observation"]["bound"], true);
+        assert_eq!(refused(&route, &exhausted, "no_other_key").await, detail);
+        let followup = alternate(&original, "followup-after-contact");
         assert_eq!(refused(&route, &followup, "invalid_request").await["field"], "other_key.admission_id");
         crate::account_state::assert_published_equals_fresh_load(h.store(), "after a media contact write");
     }).await;

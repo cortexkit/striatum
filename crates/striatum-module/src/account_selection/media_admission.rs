@@ -1,12 +1,20 @@
 use super::admission::{request_pool, AccountForParams, AccountRefParams, CandidateParams};
-use super::{conversation_hash, RouteStateResult, RouteStateStoreError};
+use super::{
+    class_context::media_credential_serves, conversation_hash, normalize, CommandContext, Ctx,
+    OpReply, RouteStateResult, RouteStateStoreError,
+};
 use crate::account_state::AccountCommand;
 use cortexkit_role_routing::account::AccountForRequest;
 use cortexkit_role_routing::service_tier::ServiceTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 const MEMBER: &str = "_media_admission";
+
+#[cfg(test)]
+#[path = "media_admission_tests.rs"]
+mod tests;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +30,8 @@ pub(crate) struct Request {
     provider: String,
     engine: String,
     effective_tier: ServiceTier,
+    #[serde(skip)]
+    restriction: Option<Restriction>,
 }
 
 impl Request {
@@ -40,14 +50,67 @@ impl Request {
                 .service_tier
                 .or_else(|| decision_tier.and_then(ServiceTier::parse))
                 .unwrap_or(ServiceTier::Standard),
+            restriction: None,
         }
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Restriction {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Restriction {
     candidates: Option<Vec<CandidateParams>>,
     requested_account: Option<AccountRefParams>,
+}
+
+impl Restriction {
+    fn from_params(params: &AccountForParams) -> Self {
+        Self {
+            candidates: params.offered().map(|view| view.accounts.clone()),
+            requested_account: params.requested_account.clone(),
+        }
+    }
+
+    fn intersect(mut self, new: Self) -> Self {
+        self.candidates = match (self.candidates, new.candidates) {
+            (Some(mut old), Some(new)) => {
+                old.retain(|pair| new.contains(pair));
+                Some(old)
+            }
+            (old, new) => old.or(new),
+        };
+        self.requested_account = match (self.requested_account, new.requested_account) {
+            (Some(old), Some(new)) => {
+                let conflicts = |old: Option<&str>, new: Option<&str>| matches!((old, new), (Some(old), Some(new)) if old != new);
+                if conflicts(old.account_id.as_deref(), new.account_id.as_deref())
+                    || conflicts(old.credential_id.as_deref(), new.credential_id.as_deref())
+                {
+                    self.candidates = Some(Vec::new());
+                }
+                Some(AccountRefParams {
+                    account_id: old.account_id.or(new.account_id),
+                    credential_id: old.credential_id.or(new.credential_id),
+                })
+            }
+            (old, new) => old.or(new),
+        };
+        self
+    }
+
+    pub(super) fn allows(&self, account: &str, credential: &str) -> bool {
+        self.candidates.as_ref().is_none_or(|pairs| {
+            pairs
+                .iter()
+                .any(|pair| pair.account_id == account && pair.credential_id == credential)
+        }) && self.requested_account.as_ref().is_none_or(|requested| {
+            requested
+                .account_id
+                .as_deref()
+                .is_none_or(|id| id == account)
+                && requested
+                    .credential_id
+                    .as_deref()
+                    .is_none_or(|id| id == credential)
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -67,7 +130,7 @@ pub(super) fn stored_reply(
     provider: &str,
     admission: &striatum_core::accounts::Admission,
 ) -> String {
-    let Some(request) = params.media.clone() else {
+    let Some(mut request) = params.media.clone() else {
         return reply.to_string();
     };
     let restriction = if params.fork_of.is_some() {
@@ -80,10 +143,10 @@ pub(super) fn stored_reply(
             }),
         }
     } else {
-        Restriction {
-            candidates: params.offered().map(|view| view.accounts.clone()),
-            requested_account: params.requested_account.clone(),
-        }
+        request
+            .restriction
+            .take()
+            .unwrap_or_else(|| Restriction::from_params(params))
     };
     let mut reply = reply.clone();
     reply[MEMBER] = json!(Metadata {
@@ -126,10 +189,32 @@ fn invalid_metadata(error: serde_json::Error) -> RouteStateStoreError {
 }
 
 pub(crate) enum Original {
-    Held,
+    Held(HeldOriginal),
     Missing,
     Invalid,
     CredentialNotLimited,
+}
+
+pub(crate) struct HeldOriginal {
+    metadata: Metadata,
+    pub(super) conversation_hash: String,
+}
+
+impl HeldOriginal {
+    pub(super) fn constrain(self, params: &mut AccountForParams) -> Restriction {
+        let restriction = self
+            .metadata
+            .restriction
+            .intersect(Restriction::from_params(params));
+        let media = params.media.as_mut().expect("validated media request");
+        // A later search can still repeat the tier originally requested, even
+        // if this step asked for the tier the allocator chose instead.
+        media.effective_tier = self.metadata.request.effective_tier;
+        media.restriction = Some(restriction.clone());
+        params.service_tier_chosen = Some(self.metadata.chosen_tier);
+        params.pool = self.metadata.pool;
+        restriction
+    }
 }
 
 pub(crate) fn original(
@@ -177,5 +262,151 @@ pub(crate) fn original(
     if !limited_keys.contains(&row.credential_id) {
         return Ok(Original::CredentialNotLimited);
     }
-    Ok(Original::Held)
+    Ok(Original::Held(HeldOriginal {
+        metadata: media,
+        conversation_hash: row.conversation_hash,
+    }))
+}
+
+pub(crate) struct SearchContext(CommandContext);
+
+pub(crate) enum Search {
+    Available,
+    Empty { keys_exhausted: bool },
+    Unavailable(OpReply),
+}
+
+impl SearchContext {
+    pub(crate) fn new(mut ctx: Ctx<'_>, params: &AccountForParams) -> Self {
+        if let Some(classes) = &mut ctx.classes {
+            classes.probe_owner = params.model_decision_id.clone();
+        }
+        Self(ctx.command_context())
+    }
+
+    pub(crate) fn search(
+        &mut self,
+        tx: &mut AccountCommand<'_>,
+        principal: &str,
+        mut params: AccountForParams,
+        original: HeldOriginal,
+        limited_keys: &[String],
+    ) -> RouteStateResult<Search> {
+        let ctx = &mut self.0;
+        ctx.now_ms = tx.now_ms();
+        let hash = original.conversation_hash.clone();
+        let classes = ctx
+            .classes
+            .as_ref()
+            .expect("media search has a listing context");
+        super::admission::resolve_candidate_accounts(&mut params, classes);
+        let restriction = original.constrain(&mut params);
+        let tier = params
+            .service_tier_chosen
+            .expect("the original has a chosen tier");
+        let provider = normalize(&params.provider);
+        let fact = classes
+            .engine_fact
+            .as_deref()
+            .expect("media search has an engine");
+        if let Err(reply) = super::admission::check_tier_inputs(
+            &params,
+            Some(classes),
+            ctx.now_ms,
+            Some(tier.as_str()),
+        ) {
+            return Ok(Search::Unavailable(reply));
+        }
+        let registry = (!tier.is_standard()).then(|| classes.runner_registry());
+        // The applicable set is independent of temporary blocks and caps. A
+        // key that failed either check was never ruled out by the caller.
+        let applicable: BTreeSet<_> = classes
+            .credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| {
+                media_credential_serves(row, &fact.provider_id)
+                    && !classes.withheld_credit.contains_key(&row.id)
+                    && restriction.allows(classes.account_id(row), &row.id)
+                    && (tier.is_standard()
+                        || registry
+                            .as_ref()
+                            .and_then(|registry| registry.get(&params.caller.runner))
+                            .is_some_and(|runner| {
+                                crate::service_tiers::level_charge(
+                                    &classes.credentials,
+                                    fact,
+                                    row,
+                                    false,
+                                    tier.as_str(),
+                                    false,
+                                    classes.now_ms.max(0) as u64,
+                                )
+                                .is_ok()
+                                    && crate::service_tiers::runner_supports(
+                                        &classes.credentials,
+                                        runner,
+                                        fact,
+                                        row,
+                                        tier.as_str(),
+                                    )
+                            }))
+            })
+            .map(|row| row.id.as_str())
+            .collect();
+        let alternatives: BTreeSet<_> = applicable
+            .iter()
+            .copied()
+            .filter(|id| !limited_keys.iter().any(|limited| limited == id))
+            .collect();
+        if alternatives.is_empty() {
+            return Ok(Search::Empty {
+                keys_exhausted: !applicable.is_empty(),
+            });
+        }
+        let (mut roster, route_fenced, _) = classes.build_route_roster_with_class(
+            &provider,
+            &params.model,
+            true,
+            true,
+            super::class_context::RosterPayment::Ordinary,
+        );
+        if let Some(roster) = &mut roster.roster {
+            for account in &mut roster.accounts {
+                account
+                    .credentials
+                    .retain(|credential| alternatives.contains(credential.credential_id.as_str()));
+            }
+            roster
+                .accounts
+                .retain(|account| !account.credentials.is_empty());
+        }
+        classes.restrict_size(
+            &mut roster,
+            &provider,
+            &params.model,
+            params
+                .request_input_tokens
+                .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+        );
+        classes.filter_login_conditions(&mut roster, |_, _| true);
+        Ok(
+            match super::admission::search_other_key(
+                tx,
+                ctx,
+                principal,
+                &params,
+                &provider,
+                &roster,
+                &route_fenced,
+                &hash,
+            )? {
+                Ok(Some(_)) => Search::Available,
+                Ok(None) => Search::Empty {
+                    keys_exhausted: false,
+                },
+                Err(error) => Search::Unavailable(error),
+            },
+        )
+    }
 }

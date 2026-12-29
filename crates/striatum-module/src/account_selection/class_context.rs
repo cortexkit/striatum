@@ -1450,6 +1450,51 @@ impl ClassContext {
                 None,
             );
         }
+        Self::read_context(
+            store,
+            credentials,
+            config,
+            accounts,
+            catalog_snapshot,
+            now_ms,
+            sweep,
+            None,
+        )
+    }
+
+    pub(crate) fn load_for_media_search(
+        store: &SqliteRouteStateStore,
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
+        accounts: Option<&SharedAccountQuota>,
+        snapshot: crate::broca_credentials::BrocaCredentials,
+        now_ms: i64,
+    ) -> Result<Self, StoreFailure> {
+        let catalog = store.get_selection_catalog()?;
+        let preview = dry_run::Sweep::capture_preview(store)?;
+        Self::read_context(
+            store,
+            credentials,
+            config,
+            accounts,
+            &catalog,
+            now_ms,
+            Some(&preview),
+            Some(snapshot),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_context(
+        store: &SqliteRouteStateStore,
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
+        accounts: Option<&SharedAccountQuota>,
+        catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
+        now_ms: i64,
+        sweep: Option<&dry_run::Sweep>,
+        snapshot: Option<crate::broca_credentials::BrocaCredentials>,
+    ) -> Result<Self, StoreFailure> {
         let shared_answers = sweep.and_then(|sweep| sweep.shared.clone());
         let now_ms = shared_answers
             .as_ref()
@@ -1463,12 +1508,16 @@ impl ClassContext {
         if let Some(sweep) = sweep {
             sweep.expire(now_ms);
         }
-        let refusals = match sweep {
-            Some(sweep) => sweep.listing(credentials, now_ms)?,
-            None => crate::credential_fences::live_with_eligibility(store, credentials, true)?,
+        let refusals = match (sweep, &snapshot) {
+            (Some(sweep), Some(snapshot)) => sweep.listing_snapshot(snapshot, now_ms)?,
+            (Some(sweep), None) => sweep.listing(credentials, now_ms)?,
+            (None, _) => crate::credential_fences::live_with_eligibility(store, credentials, true)?,
         };
         let probe_scope = std::sync::Arc::downgrade(credentials);
-        let credentials = credentials.lock()?.snapshot();
+        let credentials = match snapshot {
+            Some(snapshot) => snapshot,
+            None => credentials.lock()?.snapshot(),
+        };
         let eligibility = dry_run::published(store, sweep, now_ms)
             .and_then(|blocks| blocks.account_eligibility())?;
         let mut size_refusals = dry_run::published(store, sweep, now_ms)

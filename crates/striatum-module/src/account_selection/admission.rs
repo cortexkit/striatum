@@ -455,7 +455,7 @@ struct PinRef {
     generation: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct CandidateParams {
     pub(super) account_id: String,
     pub(super) credential_id: String,
@@ -900,6 +900,30 @@ fn fork_invalid() -> OpReply {
     )
 }
 
+pub(super) fn resolve_candidate_accounts(parsed: &mut AccountForParams, classes: &ClassContext) {
+    let seats = &classes.credentials.seat_accounts;
+    for candidate in parsed
+        .candidates
+        .iter_mut()
+        .flat_map(|candidates| &mut candidates.accounts)
+    {
+        if let Some(account) = classes
+            .quota
+            .carried_account(&candidate.credential_id, &candidate.account_id)
+        {
+            candidate.account_id = account.to_owned();
+        }
+        candidate.account_id =
+            seats.incoming_one(&candidate.account_id, Some(&candidate.credential_id));
+    }
+    if let Some(requested) = &mut parsed.requested_account {
+        if let Some(account) = &requested.account_id {
+            requested.account_id =
+                Some(seats.incoming_one(account, requested.credential_id.as_deref()));
+        }
+    }
+}
+
 pub(super) fn account_for(
     params: &Value,
     principal: &str,
@@ -1006,34 +1030,10 @@ pub(crate) fn account_for_parsed(
     parsed.use_catalog_spelling(ctx.classes.as_ref());
     // A caller can retry with the old spelling after its credential has
     // refreshed. Keep its original fingerprint for exact replays.
-    if let (Some(classes), Some(candidates)) = (&ctx.classes, &mut parsed.candidates) {
-        for candidate in &mut candidates.accounts {
-            if let Some(account) = classes
-                .quota
-                .carried_account(&candidate.credential_id, &candidate.account_id)
-            {
-                candidate.account_id = account.to_owned();
-            }
-        }
-    }
     // Runners name a seat by the vault's workspace id and the seat's
     // credential. Each pair names routing's seat key for that sign-in.
     if let Some(classes) = &ctx.classes {
-        let seats = &classes.credentials.seat_accounts;
-        for candidate in parsed
-            .candidates
-            .iter_mut()
-            .flat_map(|candidates| &mut candidates.accounts)
-        {
-            candidate.account_id =
-                seats.incoming_one(&candidate.account_id, Some(&candidate.credential_id));
-        }
-        if let Some(requested) = &mut parsed.requested_account {
-            if let Some(account) = &requested.account_id {
-                requested.account_id =
-                    Some(seats.incoming_one(account, requested.credential_id.as_deref()));
-            }
-        }
+        resolve_candidate_accounts(&mut parsed, classes);
     }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
@@ -1208,13 +1208,22 @@ pub(super) fn refuse_unread_tier_inputs(
     ctx: &Ctx<'_>,
     tier: Option<&str>,
 ) -> Result<(), OpReply> {
+    check_tier_inputs(parsed, ctx.classes.as_ref(), ctx.now_ms, tier)
+}
+
+pub(super) fn check_tier_inputs(
+    parsed: &AccountForParams,
+    classes: Option<&ClassContext>,
+    now_ms: i64,
+    tier: Option<&str>,
+) -> Result<(), OpReply> {
     let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
-        ctx.classes.as_ref().and_then(|classes| {
+        classes.and_then(|classes| {
             crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
                 crate::routing_v1::runners::tier_view_unknown(
                     &classes.credentials,
                     &parsed.caller.runner,
-                    ctx.now_ms,
+                    now_ms,
                 )
                 .then_some("routing just started and hasn't read the runner's service tiers yet")
             })
@@ -2341,6 +2350,79 @@ pub(super) fn serve_with_details(
     request_fingerprint: &str,
     details: &mut ServeDetails<'_>,
 ) -> RouteStateResult<OpReply> {
+    match evaluate_admission(
+        tx,
+        ctx,
+        principal,
+        params,
+        provider,
+        roster,
+        route_fenced,
+        route_refusal,
+        continuation_pin_view,
+        request_fingerprint,
+        details,
+        None,
+    )? {
+        Evaluation::Reply(reply) => Ok(reply),
+        Evaluation::Search(_) => unreachable!("ordinary admission commits its selection"),
+    }
+}
+
+enum Evaluation {
+    Reply(OpReply),
+    Search(Option<Decision>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_other_key(
+    tx: &mut crate::account_state::AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    params: &AccountForParams,
+    provider: &str,
+    roster: &RosterBuild,
+    route_fenced: &BTreeMap<String, i64>,
+    conversation_hash: &str,
+) -> RouteStateResult<Result<Option<Decision>, OpReply>> {
+    Ok(
+        match evaluate_admission(
+            tx,
+            ctx,
+            principal,
+            params,
+            provider,
+            roster,
+            Some(route_fenced),
+            None,
+            None,
+            "",
+            &mut ServeDetails::default(),
+            Some(conversation_hash),
+        )? {
+            Evaluation::Search(decision) => Ok(decision),
+            Evaluation::Reply(error) => Err(error),
+        },
+    )
+}
+
+/// A media alternate-key search uses its inherited roster without consulting
+/// conversation affinity or writing the ordinary admission's effects.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_admission(
+    tx: &mut crate::account_state::AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    params: &AccountForParams,
+    provider: &str,
+    roster: &RosterBuild,
+    route_fenced: Option<&BTreeMap<String, i64>>,
+    route_refusal: Option<&OpReply>,
+    continuation_pin_view: Option<std::sync::Arc<AccountView>>,
+    request_fingerprint: &str,
+    details: &mut ServeDetails<'_>,
+    search_conversation: Option<&str>,
+) -> RouteStateResult<Evaluation> {
     if let Some(call) = &params.call {
         call.reset();
     }
@@ -2349,7 +2431,11 @@ pub(super) fn serve_with_details(
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
-    let existing = if params.admission_id_generated || route_refusal.is_some() {
+    let existing = if search_conversation.is_some() {
+        // Public replay was checked before enqueue; the replay insert decides
+        // any race, without reading another row or replaying a pin here.
+        None
+    } else if params.admission_id_generated || route_refusal.is_some() {
         tx.open_admission(principal, &params.admission_id)?
     } else {
         tx.admission(principal, &params.admission_id)?
@@ -2363,31 +2449,43 @@ pub(super) fn serve_with_details(
         );
         let (reply, replayed_move) = replay(tx, principal, existing, same_request, now)?;
         details.replayed_move = replayed_move;
-        return Ok(reply);
+        return Ok(Evaluation::Reply(reply));
     }
     if !params.extends_running_work() && tx.model_is_retired(provider, &params.model)? {
         // A report may have committed between request preparation and this admit.
-        return Ok(retired_model_refusal(provider, &params.model));
+        if search_conversation.is_some() {
+            return Ok(Evaluation::Search(None));
+        }
+        return Ok(Evaluation::Reply(retired_model_refusal(
+            provider,
+            &params.model,
+        )));
     }
-    let salt = tx.salt(now, fresh_salt)?;
-    let hash = conversation_hash(&salt, principal, &params.conversation_key);
-    let affinity_row = tx.affinity(principal, &hash, provider)?;
+    let (salt, hash, affinity_row) = match search_conversation {
+        Some(hash) => (None, hash.to_owned(), None),
+        None => {
+            let salt = tx.salt(now, fresh_salt)?;
+            let hash = conversation_hash(&salt, principal, &params.conversation_key);
+            let affinity = tx.affinity(principal, &hash, provider)?;
+            (Some(salt), hash, affinity)
+        }
+    };
     let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
     if params.fork_of.is_some() && fork_parent.is_none() {
-        return Ok(fork_invalid());
+        return Ok(Evaluation::Reply(fork_invalid()));
     }
     if let Some(refusal) = fork_parent
         .as_ref()
         .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
     {
-        return Ok(refusal);
+        return Ok(Evaluation::Reply(refusal));
     }
     let established = match affinity_row.as_ref() {
         Some(affinity) => tx.pin_has_started(affinity)?,
         None => false,
     };
     if let Some(reply) = route_refusal.filter(|_| !established) {
-        return Ok(match &details.reset {
+        return Ok(Evaluation::Reply(match &details.reset {
             Some(reset) => reset.attach(
                 reply.clone(),
                 params,
@@ -2400,7 +2498,7 @@ pub(super) fn serve_with_details(
                 |_, _| true,
             ),
             None => reply.clone(),
-        });
+        }));
     }
     let paid_roster = details.paid_candidates.map(|candidates| {
         let mut roster = roster.clone();
@@ -2431,7 +2529,10 @@ pub(super) fn serve_with_details(
         if params.mode != RequestMode::Admit
             && current != Some((expected.id.as_str(), expected.generation))
         {
-            return Ok(pin_conflict(affinity_row.as_ref(), expected));
+            return Ok(Evaluation::Reply(pin_conflict(
+                affinity_row.as_ref(),
+                expected,
+            )));
         }
     }
     let renewal = params.extends_running_work();
@@ -2440,13 +2541,13 @@ pub(super) fn serve_with_details(
         .filter(|_| renewal)
         .and_then(|pin| fork::unqualified_refusal(params, &pin.credential_id))
     {
-        return Ok(refusal);
+        return Ok(Evaluation::Reply(refusal));
     }
     let quota_without_source = ctx
         .classes
         .as_ref()
         .and_then(ClassContext::quota_without_source);
-    if details.paid_candidates.is_none() {
+    if details.paid_candidates.is_none() && search_conversation.is_none() {
         refresh_blocks(
             tx,
             provider,
@@ -2481,11 +2582,25 @@ pub(super) fn serve_with_details(
     } else if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
         inputs.credit_expiry_by_credential = classes.expiring_org_credits(roster);
     }
-    if let Some(parent) = &params.parent_conversation_key {
-        let hash = conversation_hash(&salt, principal, parent);
+    if let (Some(parent), Some(salt)) = (&params.parent_conversation_key, &salt) {
+        let hash = conversation_hash(salt, principal, parent);
         inputs.parent_account_id = tx.parent_used_account(principal, &hash, provider, now)?;
     }
-    let blocks = load_blocks(tx, provider)?;
+    let blocks = if search_conversation.is_some() {
+        block_recovery::preview_blocks(
+            tx,
+            provider,
+            roster
+                .roster
+                .as_ref()
+                .map_or(&[], |roster| roster.accounts.as_slice()),
+            now,
+            &policy,
+            quota_without_source,
+        )?
+    } else {
+        load_blocks(tx, provider)?
+    };
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
     if details.paid_candidates.is_some() {
@@ -2739,7 +2854,7 @@ pub(super) fn serve_with_details(
             );
         }
     }
-    let mut fences = load_fences(tx, provider)?;
+    let mut fences = block_fences.clone();
     fences.retain(|fence| {
         if params.keeps_login() {
             return true;
@@ -2779,7 +2894,10 @@ pub(super) fn serve_with_details(
             }
         }
     }
-    let request = params.request(principal, affinity_row.is_none());
+    let request = params.request(
+        principal,
+        search_conversation.is_none() && affinity_row.is_none(),
+    );
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::<String, i64>::new();
     let mut note_lost_probe = |account: &str, until: i64| {
@@ -2957,8 +3075,8 @@ pub(super) fn serve_with_details(
         if let Some(classes) = &ctx.classes {
             classes.mark_early_billing_probes(&mut applicable);
         }
-        let claim = || {
-            let ready = applicable.iter().all(|origin| {
+        let ready = || {
+            applicable.iter().all(|origin| {
                 if passive_capacity_quota(origin) {
                     return false;
                 }
@@ -2972,9 +3090,12 @@ pub(super) fn serve_with_details(
                         );
                 }
                 non_quota_due(origin)
-            });
+            })
+        };
+        let owner = params.model_decision_id.as_deref();
+        let claim = || {
             Ok(
-                if ready
+                if ready()
                     && tx.claim_fence_rechecks_for_authorized_admission(
                         &applicable,
                         now,
@@ -2988,7 +3109,27 @@ pub(super) fn serve_with_details(
                 },
             )
         };
-        let claimed = if let Some(classes) = &ctx.classes {
+        let claimed = if search_conversation.is_some() {
+            probe_reservations::ProbeClaim::Store(
+                if ready()
+                    && striatum_store::FenceRecheck::admission_can_claim(&applicable, now, owner)
+                    && ctx.classes.as_ref().is_none_or(|classes| {
+                        probe_reservations::blocked_until(
+                            &classes.probe_scope,
+                            provider,
+                            &credential,
+                            owner,
+                            now,
+                        )
+                        .is_none()
+                    })
+                {
+                    striatum_store::CredentialProbeClaim::Claimed
+                } else {
+                    striatum_store::CredentialProbeClaim::Blocked
+                },
+            )
+        } else if let Some(classes) = &ctx.classes {
             probe_reservations::claim(
                 &classes.probe_scope,
                 provider,
@@ -3082,6 +3223,13 @@ pub(super) fn serve_with_details(
             }
         }
     };
+    if search_conversation.is_some() {
+        // Neither the allocator's provisional answer nor the concurrency gate
+        // is allowed to create a reservation, waiter, or allocator decision.
+        return Ok(Evaluation::Search(
+            (!gate.refused() && decision.admission().is_some()).then_some(decision),
+        ));
+    }
     let keep_free_percent = if decision.explanation.kept_share_waived {
         0.0
     } else {
@@ -3124,7 +3272,7 @@ pub(super) fn serve_with_details(
     if let Some(reply) = route_refusal {
         if !matches!(&decision.outcome, Outcome::Hold(hold) if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff)
         {
-            return Ok(final_refusal(reply.clone()));
+            return Ok(Evaluation::Reply(final_refusal(reply.clone())));
         }
     }
     let prepared_refusal = if details.paid_candidates.is_none()
@@ -3187,9 +3335,11 @@ pub(super) fn serve_with_details(
         );
     }
     if gate.refused() {
-        return gate.refuse(
-            tx, ctx, params, principal, &hash, provider, &decision, roster,
-        );
+        return gate
+            .refuse(
+                tx, ctx, params, principal, &hash, provider, &decision, roster,
+            )
+            .map(Evaluation::Reply);
     }
     let in_retry_scope = |id: &str| {
         details
@@ -3250,10 +3400,10 @@ pub(super) fn serve_with_details(
                 ),
                 _ => None,
             };
-            return Ok(final_refusal(because(
+            return Ok(Evaluation::Reply(final_refusal(because(
                 "route_fence",
                 limit_window::pool_reply(reply, window, provider, now),
-            )));
+            ))));
         }
     }
     if details.paid_candidates.is_none()
@@ -3275,7 +3425,7 @@ pub(super) fn serve_with_details(
             ) {
                 // A reserved probe is a lost race too: the timed rule below
                 // applies, whatever the emptied roster's own code says.
-                return Ok(final_refusal(
+                return Ok(Evaluation::Reply(final_refusal(
                     match lost_probe_fences.values().copied().min() {
                         Some(lost) => {
                             let (decision_id, exclusions, reset) = match &reply {
@@ -3303,7 +3453,7 @@ pub(super) fn serve_with_details(
                         }
                         None => reply,
                     },
-                ));
+                )));
             }
         }
     }
@@ -3468,12 +3618,12 @@ pub(super) fn serve_with_details(
             if let Some(until) =
                 prepared_until.filter(|until| hold.pin_id.is_empty() && *until < hold.reset_at_ms)
             {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             tx.insert_hold(&AccountHoldRow {
                 decision_id: decision_id.clone(),
@@ -3587,24 +3737,24 @@ pub(super) fn serve_with_details(
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
             // such as `auth_required` would make the runner stop for a login.
             if let Some(lost) = lost_probe_fences.values().copied().min() {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     reset.map_or(lost, |reset| reset.min(lost)),
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             let mut detail = json!({
                 "code": code,
@@ -3654,7 +3804,7 @@ pub(super) fn serve_with_details(
                 detail,
             )))
         }
-    }
+    }.map(Evaluation::Reply)
 }
 
 /// Whether a request with the id of `existing` asks the same as it did. A

@@ -25,6 +25,20 @@ pub(crate) struct Sweep {
 
 impl Sweep {
     pub(crate) fn capture(store: &SqliteRouteStateStore) -> RouteStateResult<Self> {
+        let sweep = Self::capture_preview(store)?;
+        #[cfg(test)]
+        if std::env::var_os("STRIATUM_SWEEP_SQL_ORACLE").is_some() {
+            return Ok(Self {
+                oracle: Some(Arc::new(
+                    store.private_account_copy_for_test(crate::account_selection::now_ms())?,
+                )),
+                ..sweep
+            });
+        }
+        Ok(sweep)
+    }
+
+    pub(super) fn capture_preview(store: &SqliteRouteStateStore) -> RouteStateResult<Self> {
         let initial = crate::account_state::snapshot(store)?;
         Ok(Self {
             state: Mutex::new(Arc::clone(&initial)),
@@ -32,13 +46,7 @@ impl Sweep {
             initial,
             assumed: AtomicBool::new(false),
             #[cfg(test)]
-            oracle: if std::env::var_os("STRIATUM_SWEEP_SQL_ORACLE").is_some() {
-                Some(Arc::new(store.private_account_copy_for_test(
-                    crate::account_selection::now_ms(),
-                )?))
-            } else {
-                None
-            },
+            oracle: None,
         })
     }
 
@@ -247,10 +255,19 @@ impl Sweep {
         now: i64,
     ) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, StoreFailure>
     {
+        let credentials = credentials.lock()?.snapshot();
+        self.listing_snapshot(&credentials, now)
+    }
+
+    pub(super) fn listing_snapshot(
+        &self,
+        credentials: &crate::broca_credentials::BrocaCredentials,
+        now: i64,
+    ) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, StoreFailure>
+    {
         use crate::broca_credentials::ListingLookup;
         let mut state = self.state.lock().unwrap();
         let state = Arc::make_mut(&mut state);
-        let credentials = credentials.lock()?;
         let mut live = Vec::new();
         let mut changes = Vec::new();
         for mut fence in state.blocks.entitlement_fences() {

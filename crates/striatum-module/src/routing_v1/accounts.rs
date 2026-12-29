@@ -626,6 +626,15 @@ fn withhold_credit(
         return;
     };
     let config = super::operator_config(deps);
+    apply_credit_policy(classes, &config, model, consumer);
+}
+
+fn apply_credit_policy(
+    classes: &mut account_selection::ClassContext,
+    config: &crate::config_overrides::LiveConfig,
+    model: &str,
+    consumer: Option<&str>,
+) {
     if !config.limits_any_purchased_credit() {
         return;
     }
@@ -988,6 +997,7 @@ fn account_for_inner(
             };
         let config = super::operator_config(deps);
         let flags = config.account_flags();
+        let policy = config.allocator_policy(&request.provider);
         if other_key {
             if !flags.enabled {
                 return Err(Refusal::new(
@@ -995,10 +1005,25 @@ fn account_for_inner(
                     "route.account_for is not served: account selection is disabled in routing policy",
                 ));
             }
-            return check_original(deps, &authority, record(request, consumer, false), parsed)
-                .map(Some);
+            let search = media_search_context(
+                deps,
+                config,
+                flags,
+                &policy,
+                &request,
+                params,
+                consumer.as_deref(),
+                &parsed,
+            );
+            return search_other_key(
+                deps,
+                &authority,
+                record(request, consumer, false),
+                parsed,
+                search,
+            )
+            .map(Some);
         }
-        let policy = config.allocator_policy(&request.provider);
         // A store failure while building the shared context is reported by
         // `account_for` as transient unavailability, which callers retry,
         // rather than as a `store_error` refusal.
@@ -1116,13 +1141,76 @@ fn account_for_inner(
     }
 }
 
-fn check_original(
+#[allow(clippy::too_many_arguments)]
+fn media_search_context(
+    deps: &Deps<'_>,
+    config: std::sync::Arc<crate::config_overrides::LiveConfig>,
+    flags: crate::config_overrides::AccountSelectionFlags,
+    policy: &striatum_core::accounts::AllocatorPolicy,
+    request: &AccountForRequest,
+    raw: &Value,
+    consumer: Option<&str>,
+    parsed: &account_selection::admission::AccountForParams,
+) -> Result<media_admission::SearchContext, Refusal> {
+    if !crate::broca_credentials::wait_for_first_listing(deps.broca_credentials) {
+        return Err(op_refusal(crate::broca_credentials::listing_not_ready(
+            raw, true,
+        )));
+    }
+    checking("account_context");
+    // The credentials and their freshness are read together. A refresh while
+    // building the context cannot certify the keys of an older listing.
+    let (listing, read_at) = {
+        let live = deps.broca_credentials.lock().map_err(store_unavailable)?;
+        (live.snapshot(), now_ms())
+    };
+    #[cfg(test)]
+    account_selection::admission::run_after_roster_hook(&format!(
+        "media-search-listing:{}",
+        request.admission_id
+    ));
+    if listing.withheld_groups().contains(&MEDIA_KEYS) {
+        return Err(keys_withheld(
+            "Routing chooses no key for this engine.",
+            &[MEDIA_KEYS],
+        ));
+    }
+    if !listing.media_listing_ready(read_at) {
+        return Err(account_unavailable("Routing can't read the vault's list of media keys right now: the last list is stale, or reading it failed. Retry shortly."));
+    }
+    let accounts = crate::ACCOUNT_QUOTA.get();
+    let mut classes = account_selection::ClassContext::load_for_media_search(
+        deps.store,
+        deps.broca_credentials,
+        config.clone(),
+        accounts,
+        listing,
+        read_at as i64,
+    )
+    .map_err(|error| context_unavailable(super::store_refusal(error)))?;
+    apply_credit_policy(&mut classes, &config, &request.model, consumer);
+    classes
+        .for_engine(&request.provider, &request.model)
+        .map_err(store_unavailable)?;
+    let ctx = account_selection::Ctx {
+        store: deps.store.as_ref(),
+        accounts,
+        flags,
+        policy,
+        now_ms: read_at as i64,
+        classes: Some(classes),
+    };
+    Ok(media_admission::SearchContext::new(ctx, parsed))
+}
+
+fn search_other_key(
     deps: &Deps<'_>,
     authority: &AccountCaller<'_>,
     record: AdmissionRecord,
     parsed: account_selection::admission::AccountForParams,
+    mut search: Result<media_admission::SearchContext, Refusal>,
 ) -> Result<Value, Refusal> {
-    use media_admission::Original;
+    use media_admission::{Original, Search};
 
     let other = record
         .request
@@ -1141,36 +1229,68 @@ fn check_original(
                 .other_key
                 .as_ref()
                 .expect("validated other_key");
-            let refusal = match media_admission::original(
+            let (message, keys_exhausted) = match media_admission::original(
                 tx,
                 &principal,
                 &original_id,
                 &other.limited_keys,
                 &parsed,
             )? {
-                Original::Held => account_unavailable("Routing can't choose another media key yet"),
-                Original::Missing => {
-                    return record.finish(
+                Original::Held(original) => {
+                    // A listing failure says nothing about whether the named
+                    // admission is an unused reservation for this job.
+                    let search = search
+                        .as_mut()
+                        .map_err(|refusal| AdmissionError::Refusal(refusal.clone()))?;
+                    match search.search(
                         tx,
-                        OpReply::typed(
-                            NO_OTHER_KEY,
-                            "Routing has no original media admission for this job",
-                            json!({}),
+                        &principal,
+                        parsed.clone(),
+                        original,
+                        &other.limited_keys,
+                    )? {
+                        Search::Available => {
+                            return Err(AdmissionError::Refusal(account_unavailable(
+                                "Routing can't choose another media key yet",
+                            )))
+                        }
+                        Search::Unavailable(reply) => {
+                            return Err(AdmissionError::Refusal(op_refusal(reply)))
+                        }
+                        Search::Empty { keys_exhausted } => (
+                            "Routing found no eligible alternate media key for this job",
+                            keys_exhausted,
                         ),
-                        tx.now_ms(),
-                        None,
-                    );
+                    }
                 }
-                Original::Invalid => Refusal::invalid_request(
-                    "other_key.admission_id",
-                    "Name an unused, held admission for this media job and decision",
+                Original::Missing => (
+                    "Routing has no original media admission for this job",
+                    false,
                 ),
-                Original::CredentialNotLimited => Refusal::invalid_request(
-                    "other_key.limited_keys",
-                    "Include the original admission's credential in limited_keys",
-                ),
+                Original::Invalid => {
+                    return Err(AdmissionError::Refusal(Refusal::invalid_request(
+                        "other_key.admission_id",
+                        "Name an unused, held admission for this media job and decision",
+                    )))
+                }
+                Original::CredentialNotLimited => {
+                    return Err(AdmissionError::Refusal(Refusal::invalid_request(
+                        "other_key.limited_keys",
+                        "Include the original admission's credential in limited_keys",
+                    )))
+                }
             };
-            Err(AdmissionError::Refusal(refusal))
+            let detail = if keys_exhausted {
+                json!({"keys_exhausted":true})
+            } else {
+                json!({})
+            };
+            record.finish(
+                tx,
+                OpReply::typed(NO_OTHER_KEY, message, detail),
+                tx.now_ms(),
+                None,
+            )
         },
     );
     match reply {
