@@ -2182,6 +2182,27 @@
       ],
       "x-ck-level": "advanced"
     },
+    "delegated_providers": {
+      "description": "Limit delegated work to these providers for this project; an empty list blocks all providers.",
+      "items": {
+        "description": "Exact serving provider ID, with no slash or whitespace.",
+        "pattern": "^[^/\\s]+$",
+        "type": "string",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "project"
+        ],
+        "x-ck-required": false
+      },
+      "title": "Providers for delegated work",
+      "type": "array",
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "project"
+      ],
+      "x-ck-level": "advanced",
+      "x-ck-required": false
+    },
     "demand_exponent": {
       "default": 0.35,
       "description": "Set how quickly the reasoning quality target rises as a request asks for more.",

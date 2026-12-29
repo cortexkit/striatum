@@ -1,7 +1,7 @@
 //! Routing's settings hooks and the channel-0 session that drives them.
 
 mod problem;
-mod projects;
+pub(crate) mod projects;
 mod session;
 #[cfg(test)]
 #[path = "managed_settings/test_daemon/tests.rs"]

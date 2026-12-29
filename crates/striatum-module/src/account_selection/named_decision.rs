@@ -103,7 +103,13 @@ impl RequestDecision {
                 .bound_decision(id)
                 .and_then(|bound| match bound {
                     Some(decision) => Ok(Some(NamedDecision::from(decision))),
-                    None => Ok(store.unbound_decision(id)?.map(NamedDecision::from)),
+                    // Retention can remove the binding before its ledger row.
+                    // A current selection cannot gain legacy spending authority
+                    // when the binding that carried its limits is gone.
+                    None => Ok(store
+                        .unbound_decision(id)?
+                        .filter(|decision| !decision.recorded_with_binding)
+                        .map(NamedDecision::from)),
                 })
                 .map(|decision| decision.map(std::sync::Arc::new)),
         )
@@ -129,6 +135,11 @@ impl RequestDecision {
     pub(super) fn model_was_named(&self) -> bool {
         self.if_read()
             .is_some_and(|decision| decision.facts().chosen_by.is_named())
+    }
+
+    pub(super) fn project_nonpayable(&self) -> bool {
+        self.if_read()
+            .is_some_and(|decision| decision.facts().project_nonpayable)
     }
 }
 

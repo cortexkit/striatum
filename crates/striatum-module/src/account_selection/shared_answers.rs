@@ -438,6 +438,8 @@ impl ClassContext {
             probe_scope,
             probe_owner,
             holds_due_probes: _, // Each sweep fixes its policy before sharing answers.
+            selection_nonpayable: _,
+            nonpayable_routes: _,
         } = self;
         AnswerInputs {
             credentials: credentials.snapshot(),

@@ -1,6 +1,7 @@
 //! Request-local preparation and side-effect-free exact pin trials.
 
 use super::*;
+use crate::managed_settings::projects::DelegatedProject;
 #[cfg(test)]
 use crate::routing_v1::pin_search_trace::{count, Event};
 use cortexkit_role_routing::service_tier::ServiceTier;
@@ -19,6 +20,7 @@ pub(in crate::routing_v1) struct PreparedPinTrials<'a> {
     credentials: crate::SharedBrocaCredentials,
     quota: crate::SharedQuotaCache,
     project_layers: &'a crate::tier_settings::Layers,
+    providers: project::Providers<'a>,
     profiles: Arc<crate::task_profile_refresh::ProfileSnapshot>,
     shared: RequestInputs,
     demand: AdmittedDemand,
@@ -27,6 +29,7 @@ pub(in crate::routing_v1) struct PreparedPinTrials<'a> {
     resets: crate::saved_resets::SavedResetSnapshot,
     pools: BTreeMap<String, CapturedPool>,
     attempts: HashMap<AttemptKey, Result<PreparedAttempt, Refusal>>,
+    catalog_rows: HashMap<CapacityId, Vec<usize>>,
 }
 
 struct CapturedPool {
@@ -34,10 +37,21 @@ struct CapturedPool {
     keys: Result<Vec<striatum_core::key_pool::PoolKey>, key_pool::PoolRefusal>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct AttemptKey {
     tier: Option<&'static str>,
     credit_provider: Option<String>,
+    view: View,
+    nonpayable: bool,
+    compare: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum View {
+    Unrestricted,
+    Project,
+    Active,
+    Pending,
 }
 
 struct PreparedAttempt {
@@ -72,6 +86,11 @@ pub(in crate::routing_v1) struct BlockedPin {
     pub billing: Option<RouteBilling>,
 }
 
+struct AdmittedPin {
+    usable: UsablePin,
+    compared: Option<run::Compared>,
+}
+
 pub(in crate::routing_v1) fn admit_consumer(
     consumers: &super::super::consumers::Registry,
     consumer: &str,
@@ -97,17 +116,29 @@ pub(in crate::routing_v1) fn admit_consumer(
 impl<'a> PreparedPinTrials<'a> {
     /// The caller resolves project layers from the authenticated route's project,
     /// not from a project named in the search request.
+    #[cfg(test)]
     pub(in crate::routing_v1) async fn prepare(
         consumer: &str,
         caller: &'a Caller,
         deps: &'a Deps<'a>,
         project_layers: &'a crate::tier_settings::Layers,
     ) -> Result<Self, Refusal> {
+        Self::prepare_project(consumer, caller, deps, project_layers, None).await
+    }
+
+    pub(in crate::routing_v1) async fn prepare_project(
+        consumer: &str,
+        caller: &'a Caller,
+        deps: &'a Deps<'a>,
+        project_layers: &'a crate::tier_settings::Layers,
+        project: Option<&'a DelegatedProject>,
+    ) -> Result<Self, Refusal> {
         Self::prepare_with_pool_reader(
             consumer,
             caller,
             deps,
             project_layers,
+            project,
             |pool, target, now, blocks| deps.store.read_pool_key_view(pool, target, now, blocks),
         )
         .await
@@ -118,6 +149,7 @@ impl<'a> PreparedPinTrials<'a> {
         caller: &'a Caller,
         deps: &'a Deps<'a>,
         project_layers: &'a crate::tier_settings::Layers,
+        project: Option<&'a DelegatedProject>,
         mut read_pool: impl FnMut(
             &str,
             &str,
@@ -134,7 +166,11 @@ impl<'a> PreparedPinTrials<'a> {
             let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
             crate::catalog_trust::check_on_record("route.select", &params, &credentials)?;
         }
-        check_billing(deps).await?;
+        if matches!(project, Some(DelegatedProject::Waiting)) {
+            return Err(project::waiting());
+        }
+        let providers = project::policies(project);
+        readiness::await_billing(deps).await?;
         let now = now_ms();
         let credentials = deps
             .broca_credentials
@@ -182,12 +218,24 @@ impl<'a> PreparedPinTrials<'a> {
             .operator_config
             .honours_pin_origin(&caller.principal)
             .then_some(PinOrigin::User);
+        let mut catalog_rows: HashMap<_, Vec<_>> = HashMap::new();
+        if !providers.unrestricted() {
+            #[cfg(test)]
+            count(Event::FullFactPass);
+            for (index, fact) in shared.facts.iter().enumerate() {
+                catalog_rows
+                    .entry(fact.route_id().capacity().to_owned_id())
+                    .or_default()
+                    .push(index);
+            }
+        }
         let mut trials = Self {
             caller,
             live_deps: deps,
             credentials,
             quota,
             project_layers,
+            providers,
             profiles: crate::task_profile_refresh::cache().snapshot(),
             shared,
             demand,
@@ -196,8 +244,16 @@ impl<'a> PreparedPinTrials<'a> {
             resets,
             pools: Default::default(),
             attempts: Default::default(),
+            catalog_rows,
         };
-        let base = trials.prepare_attempt(None, None)?;
+        let key = AttemptKey {
+            tier: None,
+            credit_provider: None,
+            view: View::Unrestricted,
+            nonpayable: false,
+            compare: false,
+        };
+        let base = trials.prepare_attempt(None, &key)?;
         let blocks = &base.private.blocks;
         for (pool, target) in &trials.shared.catalog_targets {
             #[cfg(test)]
@@ -213,13 +269,7 @@ impl<'a> PreparedPinTrials<'a> {
                 .pools
                 .insert(pool.clone(), CapturedPool { view, keys });
         }
-        trials.attempts.insert(
-            AttemptKey {
-                tier: None,
-                credit_provider: None,
-            },
-            Ok(base),
-        );
+        trials.attempts.insert(key, Ok(base));
         Ok(trials)
     }
 
@@ -236,6 +286,9 @@ impl<'a> PreparedPinTrials<'a> {
         &self.attempts[&AttemptKey {
             tier: None,
             credit_provider: None,
+            view: View::Unrestricted,
+            nonpayable: false,
+            compare: false,
         }]
             .as_ref()
             .expect("base preparation succeeded")
@@ -257,27 +310,86 @@ impl<'a> PreparedPinTrials<'a> {
         self.shared.fusiform_catalog.as_deref()
     }
 
+    fn providers_for(&self, view: View) -> project::Providers<'a> {
+        match view {
+            View::Unrestricted => Default::default(),
+            View::Project => self.providers,
+            View::Active => self.providers.overlap().expect("overlap view")[0],
+            View::Pending => self.providers.overlap().expect("overlap view")[1],
+        }
+    }
+
+    fn check_project_pin(&self, pin: &str, requested: RouteId<&str>) -> Result<(), Refusal> {
+        let capacity = requested.capacity();
+        let provider = capacity.provider();
+        if !self.shared.operator_config.route_allowed(
+            &self.demand.request.consumer,
+            &capacity.legacy_capacity_key(),
+            true,
+        ) {
+            return Err(Refusal::pin_unavailable(
+                pin,
+                PinUnavailableReason::Excluded,
+                None,
+            ));
+        }
+        let source = |route: RouteId<&str>| {
+            let rows = self
+                .catalog_rows
+                .get(route.capacity() as &dyn CapacityLookup)?;
+            work_model_pin::source_row(rows.iter().map(|&index| &self.shared.facts[index]), route)
+        };
+        let alias =
+            striatum_core::score_alias::alias_target(&self.shared.catalog_targets, provider);
+        project::check_pin_catalog_row(
+            pin,
+            requested,
+            source(requested).or_else(|| {
+                source(RouteId::from_parts(
+                    alias?,
+                    capacity.model(),
+                    requested.variant(),
+                ))
+            }),
+            || true, // Inventory only names providers with catalog rows.
+            self.shared.catalog_snapshot.reasoning.as_deref(),
+            &self.shared.catalog_targets,
+        )?;
+        self.providers.check_pin(pin, provider)
+    }
+
     fn prepare_attempt(
         &self,
         tier: Option<ServiceTier>,
-        credit_provider: Option<&str>,
+        key: &AttemptKey,
     ) -> Result<PreparedAttempt, Refusal> {
         #[cfg(test)]
         count(Event::Preparation);
         let deps = self.deps();
         // Repairs are private to this preparation. Every tier starts at the same capture.
         let sweep = self.accounts.fork_with_fresh_answers();
+        let consumers = self.shared.consumers();
+        let prepared = selection_setup::prepare_demand(
+            self.caller,
+            &self.shared,
+            self.project_layers,
+            &consumers,
+            self.demand.clone(),
+            false,
+            true,
+        )?;
         let mut inputs = prepare_admitted_selection(
             self.caller,
             &deps,
             &self.shared,
-            self.project_layers,
             None,
             None,
-            &self.shared.consumers(),
-            self.demand.clone(),
-            Some((&sweep, credit_provider)),
+            &consumers,
+            prepared,
+            Some((&sweep, key.credit_provider.as_deref())),
+            false,
         )?;
+        let run = Run::pin_trial(self.providers_for(key.view), key.nonpayable, key.compare);
         let attempt = attempt::prepare(
             &Value::Null,
             self.caller,
@@ -286,7 +398,7 @@ impl<'a> PreparedPinTrials<'a> {
             OwnLogin::None,
             &mut TierTrace::default(),
             self.project_layers,
-            None,
+            run,
             &self.shared,
             &mut inputs,
             &Default::default(),
@@ -301,9 +413,10 @@ impl<'a> PreparedPinTrials<'a> {
             inputs.now as i64,
             Some(&private),
             |fact| {
-                !attempt
-                    .keyless_routes
-                    .contains(&fact.route_id() as &dyn RouteLookup)
+                run.providers.permits(&fact.provider_id)
+                    && !attempt
+                        .keyless_routes
+                        .contains(&fact.route_id() as &dyn RouteLookup)
             },
         )
         .map_err(store_refusal)?;
@@ -364,36 +477,12 @@ impl<'a> PreparedPinTrials<'a> {
             (None, Some(_)) => Event::EffortTrial,
             (None, None) => Event::BaseTrial,
         });
-        let provider = requested.capacity().provider();
-        let key = AttemptKey {
-            tier: tier.map(|tier| tier.as_str()),
-            credit_provider: self
-                .shared
-                .operator_config
-                .purchased_credit_for(provider, &self.demand.request.consumer)
-                .then(|| provider.to_owned()),
+        let result = if self.providers.unrestricted() {
+            self.trial_mode(requested, tier, View::Unrestricted, false, false)?
+                .map(|choice| choice.usable)
+        } else {
+            self.trial_project(requested, tier)?
         };
-        if !self.attempts.contains_key(&key) {
-            let prepared = self.prepare_attempt(tier, key.credit_provider.as_deref());
-            self.attempts.insert(
-                AttemptKey {
-                    tier: key.tier,
-                    credit_provider: key.credit_provider.clone(),
-                },
-                prepared,
-            );
-        }
-        let prepared = match &self.attempts[&key] {
-            Ok(prepared) => prepared,
-            Err(error) if tier.is_some() && error.code == RefusalCode::NoRoute => {
-                return Ok(Err(BlockedPin {
-                    refusal: error.clone(),
-                    billing: None,
-                }));
-            }
-            Err(error) => return Err(error.clone()),
-        };
-        let result = self.trial_prepared(prepared, requested, tier);
         if result
             .as_ref()
             .is_ok_and(|choice| choice.route.as_view().capacity() != requested.capacity())
@@ -410,12 +499,142 @@ impl<'a> PreparedPinTrials<'a> {
         Ok(result)
     }
 
+    fn trial_project(
+        &mut self,
+        requested: RouteId<&str>,
+        tier: Option<ServiceTier>,
+    ) -> Result<Result<UsablePin, BlockedPin>, Refusal> {
+        let pin = requested.legacy_pin();
+        if let Err(refusal) = self.check_project_pin(&pin, requested) {
+            return Ok(Err(BlockedPin {
+                refusal,
+                billing: None,
+            }));
+        }
+        let baseline = self.trial_mode(requested, tier, View::Unrestricted, false, true)?;
+        let billing = baseline
+            .as_ref()
+            .map_or_else(|blocked| blocked.billing, |pick| Some(pick.usable.billing));
+        let baseline = baseline
+            .map(|pick| pick.compared.expect("comparison evidence"))
+            .map_err(|blocked| blocked.refusal);
+        // A plain pin has neither an automatic fallback nor a second named
+        // route that could inherit the first route's payment permission.
+        let nonpayable = project::must_not_pay(&baseline);
+        let choice = self.trial_mode(requested, tier, View::Project, nonpayable, true)?;
+        let mut overlap = None;
+        let mut without_payment_limit = None;
+        let restriction = loop {
+            match project::review_restriction(
+                self.providers,
+                &baseline,
+                choice
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|blocked| &blocked.refusal),
+                nonpayable,
+                Some(&pin),
+                overlap,
+                without_payment_limit
+                    .as_ref()
+                    .map(Result::as_ref)
+                    .map(|result| result.map(|_| ())),
+            ) {
+                project::Review::CheckOverlap => {
+                    let mut admits = false;
+                    for view in [View::Active, View::Pending] {
+                        let providers = self.providers_for(view);
+                        if providers.unusable() {
+                            continue;
+                        }
+                        if self
+                            .trial_mode(
+                                requested,
+                                tier,
+                                view,
+                                nonpayable && !providers.unrestricted(),
+                                true,
+                            )?
+                            .is_ok()
+                        {
+                            admits = true;
+                            break;
+                        }
+                    }
+                    overlap = Some(admits);
+                }
+                project::Review::CheckPayment => {
+                    without_payment_limit = Some(
+                        self.trial_mode(requested, tier, View::Project, false, true)?
+                            .map(|_| ())
+                            .map_err(|blocked| blocked.refusal),
+                    );
+                }
+                project::Review::Refuse(refusal) => {
+                    return Ok(Err(BlockedPin { refusal, billing }))
+                }
+                project::Review::Finish(restriction) => break restriction,
+            }
+        };
+        let live_equivalent = self.trial_mode(requested, tier, View::Project, nonpayable, false)?;
+        Ok(match live_equivalent {
+            Ok(choice) => Ok(choice.usable),
+            Err(blocked) => {
+                project::finish_restriction(Err(blocked.refusal), restriction).map_err(|refusal| {
+                    BlockedPin {
+                        refusal,
+                        billing: blocked.billing.or(billing),
+                    }
+                })
+            }
+        })
+    }
+
+    fn trial_mode(
+        &mut self,
+        requested: RouteId<&str>,
+        tier: Option<ServiceTier>,
+        view: View,
+        nonpayable: bool,
+        compare: bool,
+    ) -> Result<Result<AdmittedPin, BlockedPin>, Refusal> {
+        let provider = requested.capacity().provider();
+        let key = AttemptKey {
+            tier: tier.map(|tier| tier.as_str()),
+            credit_provider: self
+                .shared
+                .operator_config
+                .purchased_credit_for(provider, &self.demand.request.consumer)
+                .then(|| provider.to_owned()),
+            view,
+            nonpayable,
+            compare,
+        };
+        if !self.attempts.contains_key(&key) {
+            let prepared = self.prepare_attempt(tier, &key);
+            self.attempts.insert(key.clone(), prepared);
+        }
+        let prepared = match &self.attempts[&key] {
+            Ok(prepared) => prepared,
+            Err(error) if tier.is_some() && error.code == RefusalCode::NoRoute => {
+                return Ok(Err(BlockedPin {
+                    refusal: error.clone(),
+                    billing: None,
+                }));
+            }
+            Err(error) => return Err(error.clone()),
+        };
+        let run = Run::pin_trial(self.providers_for(view), nonpayable, compare);
+        Ok(self.trial_prepared(prepared, requested, tier, run))
+    }
+
     fn trial_prepared(
         &self,
         prepared: &PreparedAttempt,
         requested: RouteId<&str>,
         tier: Option<ServiceTier>,
-    ) -> Result<UsablePin, BlockedPin> {
+        run: Run<'_, '_>,
+    ) -> Result<AdmittedPin, BlockedPin> {
         let PreparedAttempt {
             inputs,
             attempt,
@@ -504,6 +723,12 @@ impl<'a> PreparedPinTrials<'a> {
             .map(|&index| &inputs.facts[index]);
         let runs = |runner: &RunnerPolicy, route: RouteId<&str>| {
             at_tier.runs_using(runner, route, || tier_fact)
+                && run.can_run(
+                    &inputs.registry,
+                    runner,
+                    route,
+                    self.shared.live_config.account_flags().enabled,
+                )
         };
         let caps = std::cell::Cell::new(capacity.has_limits_in_effect());
         let profiles = self.profiles.clone();
@@ -519,6 +744,7 @@ impl<'a> PreparedPinTrials<'a> {
             &self.shared,
             inputs,
             attempt,
+            run,
             &sources,
             &runs,
             &unpriceable,
@@ -551,6 +777,8 @@ impl<'a> PreparedPinTrials<'a> {
                 exempt,
                 true,
                 recovery.as_ref(),
+                // The indexed catalog preflight already checked this project pin.
+                || Ok(()),
             )
         };
         let mut choice = decide();
@@ -564,7 +792,7 @@ impl<'a> PreparedPinTrials<'a> {
             mut selected,
             account_held,
         } = choice.map_err(|error| {
-            let refusal = if tier.is_none() {
+            let refusal = if tier.is_none() && !run.is_comparison() {
                 selection
                     .waiting_on_saved_reset(
                         &error.refusal,
@@ -607,7 +835,9 @@ impl<'a> PreparedPinTrials<'a> {
             .iter()
             .copied()
             .min_by_key(|fact| fact.variant.as_deref() != route.variant());
-        if pool_applies(keyless, &self.shared.catalog_targets, answer_fact, provider)
+        if !run.is_comparison()
+            && !run.blocks_payment(selected.route_id.as_view())
+            && pool_applies(keyless, &self.shared.catalog_targets, answer_fact, provider)
             && !runner_admits_keys(&inputs.registry, runner)
         {
             let allowed = allowed_pool_keys(
@@ -641,11 +871,30 @@ impl<'a> PreparedPinTrials<'a> {
                 .get(selected.route_id.capacity())
                 .copied()
         });
-        Ok(UsablePin {
-            route,
-            billing,
-            tier,
-            account_held,
+        let compared = run.is_comparison().then(|| run::Compared {
+            payment: project::payment(
+                keyless,
+                inputs
+                    .registry
+                    .get(runner)
+                    .is_some_and(|runner| runner.follows_account_choice),
+                &selected,
+                fact,
+                attempt.priced.classes.as_ref(),
+                inputs.priced_per_token,
+                selection.conversation_key,
+            ),
+            route: selected.route_id,
+            basis: Basis::RequestPin,
+        });
+        Ok(AdmittedPin {
+            usable: UsablePin {
+                route,
+                billing,
+                tier,
+                account_held,
+            },
+            compared,
         })
     }
 }

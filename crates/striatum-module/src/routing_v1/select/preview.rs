@@ -25,6 +25,54 @@ use crate::routing_v1::task_preview::{
 /// How many routes after the pick an answer names.
 const FOLLOWING: usize = 4;
 
+pub(in crate::routing_v1) async fn evaluate(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    view: &Evaluation<'_>,
+    profile_lookup: &ProfileLookup,
+) -> Result<Value, Refusal> {
+    let shared = RequestInputs::read(deps, Some(view))?;
+    let (layers, _) = crate::routing_v1::scoped_settings(
+        None,
+        caller,
+        deps,
+        &shared.operator_config,
+        Some(&shared.project_views),
+    )
+    .await?;
+    let mut inputs = prepare_selection(
+        params,
+        caller,
+        deps,
+        &shared,
+        &layers,
+        Some(view),
+        None,
+        None,
+        false,
+    )
+    .await?;
+    let mut preview_layers = crate::tier_settings::Layers::default();
+    preview_layers.model_limits = layers.model_limits;
+    select_at_tier(
+        params,
+        caller,
+        deps,
+        profile_lookup,
+        None,
+        OwnLogin::None,
+        &mut TierTrace::default(),
+        &preview_layers,
+        false,
+        Run::preview(view),
+        &shared,
+        &mut inputs,
+    )
+    .await
+    .map(Answer::wire)
+}
+
 /// The demands one evaluation answers, and where it leaves the answer.
 pub(in crate::routing_v1) struct TaskQuery<'a> {
     points: &'a [DemandPoint],

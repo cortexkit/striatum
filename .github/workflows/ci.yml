@@ -65,12 +65,12 @@ jobs:
 
       - uses: taiki-e/install-action@cargo-nextest
 
-      # The commit is the first one of the oldest service version that a release
-      # accepts (STRIATUM_REQUIRES_CORE in release.yml), so raise both together.
+      # Use the release commit of the oldest supported service version
+      # (STRIATUM_REQUIRES_CORE in release.yml). Raise both together.
       # A fixed commit also keeps another repository's work from failing this run.
       - name: Run routing under the real service
         env:
-          SUBCONSCIOUS_REF: 8b59be09e2be42b68c2ca647dc3681c071903d05
+          SUBCONSCIOUS_REF: 72dcaa1c6122229f7f5c8b313ed4e40b3658a85c
         run: bash scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
 
   windows-test:

@@ -71,7 +71,11 @@ impl Inputs {
                 .fact_for(&normalize(&params.provider), &params.model)
                 .map(|fact| {
                     classes
-                        .class(fact, class == AllowedAccountClass::PricedPerTokenOnly)
+                        .request_class(
+                            fact,
+                            class == AllowedAccountClass::PricedPerTokenOnly,
+                            params.decision.project_nonpayable(),
+                        )
                         .subscription
                 })
         });

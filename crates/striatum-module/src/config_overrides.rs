@@ -1719,6 +1719,10 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Consumers")]
     consumers: BTreeMap<String, ConsumerPolicy>,
+    /// Limit delegated work to these providers for this project; an empty list blocks all providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Providers for delegated work")]
+    delegated_providers: Option<Vec<String>>,
     /// Modules that can run models, in order of preference.
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
@@ -1789,6 +1793,7 @@ impl Default for RoutingConfigFile {
             model_limits: Default::default(),
             providers: Default::default(),
             consumers: Default::default(),
+            delegated_providers: None,
             runners: Default::default(),
             pin_origin_callers: default_pin_origin_callers(),
             head_agents: default_head_agents(),

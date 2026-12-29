@@ -12,7 +12,7 @@ use super::{
     provider_refusal,
     row_details::{self, Row},
     select::pin_trials::{admit_consumer, BlockedPin, UsablePin},
-    source_inventory::{stamped_layers, Candidate, SourceInventory},
+    source_inventory::{stamped_settings, Candidate, SourceInventory},
     Caller, Deps,
 };
 
@@ -52,21 +52,24 @@ pub(super) async fn search(
     let limit = page_limit(request.limit)?;
     // Neither a caller who cannot select for the consumer nor a malformed
     // request should cause a project settings lookup.
+    let config = super::operator_config(deps);
     admit_consumer(
-        &super::consumers::effective(&super::operator_config(deps)),
+        &super::consumers::effective(&config),
         request.consumer,
         caller,
     )?;
     let cursor = request.cursor.map(Cursor::decode).transpose()?;
-    let project_layers = stamped_layers(caller, deps).await?;
+    let (layers, project) = stamped_settings(request.consumer, caller, deps, &config).await?;
     let mut source =
-        SourceInventory::prepare(request.consumer, caller, deps, &project_layers).await?;
+        SourceInventory::prepare_project(request.consumer, caller, deps, &layers, project.as_ref())
+            .await?;
     let binding = Binding::new(
         source.catalog_version(),
         request.consumer,
         caller.stamped_project(),
         &query,
-    );
+    )
+    .with_restriction(super::select::project::policies(project.as_ref()));
     let window = page_window(
         source.take_candidates(),
         &query,
@@ -263,6 +266,31 @@ impl Binding {
             catalog_version: catalog_version.to_owned(),
             request: hash.finalize().into(),
         }
+    }
+
+    fn with_restriction(mut self, providers: super::select::project::Providers<'_>) -> Self {
+        use crate::project_settings::DelegatedProviders;
+        if providers.unrestricted() {
+            return self;
+        }
+        let mut hash = Sha256::new();
+        hash.update(self.request);
+        for rule in providers.rules() {
+            match rule {
+                None => hash.update([0]),
+                Some(DelegatedProviders::Omitted) => hash.update([1]),
+                Some(DelegatedProviders::Unusable) => hash.update([2]),
+                Some(DelegatedProviders::Allow(ids)) => {
+                    hash.update([3]);
+                    hash.update((ids.len() as u64).to_le_bytes());
+                    for id in ids {
+                        frame(&mut hash, id);
+                    }
+                }
+            }
+        }
+        self.request = hash.finalize().into();
+        self
     }
 }
 

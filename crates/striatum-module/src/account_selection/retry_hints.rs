@@ -149,10 +149,15 @@ impl ClassContext {
         admission: Option<&AccountForParams>,
     ) -> Option<i64> {
         let fact = self.fact_for(provider, model)?;
-        self.class(fact, priced)
+        let project_nonpayable =
+            admission.is_some_and(|params| params.decision.project_nonpayable());
+        self.request_class(fact, priced, project_nonpayable)
             .rows
             .into_iter()
             .filter_map(|row| {
+                if project_nonpayable && self.payable_bought_credit(row, fact).is_some() {
+                    return None;
+                }
                 let account = self.account_id(row);
                 if admission.is_some_and(|params| {
                     !params.offers_pair(account, &row.id)

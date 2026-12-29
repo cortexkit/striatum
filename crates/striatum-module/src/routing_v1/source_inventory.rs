@@ -13,21 +13,41 @@ use striatum_store::PublishedEfforts;
 
 use super::select::{
     pin_trials::{BlockedPin, PreparedPinTrials, UsablePin},
-    speed_twin_pin,
+    project, speed_twin_pin,
 };
 use super::{operator_config, provider_refusal, scoped_settings, Caller, Deps};
+use crate::managed_settings::projects::DelegatedProject;
 use crate::{fusiform_catalog::CatalogSnapshot, tier_settings::Layers};
 
 #[cfg(test)]
 #[path = "source_inventory_tests.rs"]
 mod tests;
 
-/// Resolve the same tier and runner settings as a select with no settings
-/// parameter, using only the project the daemon attached to the caller's route.
+#[cfg(test)]
 pub(super) async fn stamped_layers(caller: &Caller, deps: &Deps<'_>) -> Result<Layers, Refusal> {
     let config = operator_config(deps);
     let (layers, _) = scoped_settings(None, caller, deps, &config, None).await?;
     Ok(layers)
+}
+
+/// A search reads the same stamped project view as a plain LLM select.
+pub(super) async fn stamped_settings(
+    consumer: &str,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    config: &crate::config_overrides::LiveConfig,
+) -> Result<(Layers, Option<DelegatedProject>), Refusal> {
+    if let Some(stamp) = caller
+        .stamped_project()
+        .filter(|_| project::single_is_delegated(consumer))
+    {
+        let once = crate::managed_settings::RequestViews::default();
+        let (layers, _, project) = project::lookup(None, stamp, deps, config, &once).await?;
+        Ok((layers, Some(project)))
+    } else {
+        let (layers, _) = scoped_settings(None, caller, deps, config, None).await?;
+        Ok((layers, None))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +65,7 @@ pub(super) struct SourceInventory<'a> {
 }
 
 impl<'a> SourceInventory<'a> {
+    #[cfg(test)]
     pub(super) async fn prepare(
         consumer: &str,
         caller: &'a Caller,
@@ -52,6 +73,18 @@ impl<'a> SourceInventory<'a> {
         project_layers: &'a Layers,
     ) -> Result<Self, Refusal> {
         Self::from_trials(PreparedPinTrials::prepare(consumer, caller, deps, project_layers).await?)
+    }
+
+    pub(super) async fn prepare_project(
+        consumer: &str,
+        caller: &'a Caller,
+        deps: &'a Deps<'a>,
+        layers: &'a Layers,
+        project: Option<&'a DelegatedProject>,
+    ) -> Result<Self, Refusal> {
+        Self::from_trials(
+            PreparedPinTrials::prepare_project(consumer, caller, deps, layers, project).await?,
+        )
     }
 
     #[cfg(test)]
@@ -73,6 +106,7 @@ impl<'a> SourceInventory<'a> {
                 caller,
                 deps,
                 project_layers,
+                None,
                 read_pool,
             )
             .await?,

@@ -93,6 +93,7 @@ const FIXTURES: &[&str] = &[
     "media_entry_keeps_legacy_engine_wire_cost_and_no_engine_refusal",
     "bound_model_retired_report_stops_placing_the_route",
     "settings_ladder_unpublished_variant_refuses_like_an_explicit_pin",
+    "project_provider_frames_match_the_desktop_samples",
     // Account failures, open and scalar continuations, and replays.
     "long_account_advice_is_complete_even_without_opt_in",
     "conflicts_keep_the_legacy_error_and_admission_replays",

@@ -190,6 +190,8 @@ fn selection_causes_have_canonical_bytes() {
         ("engine_unavailable", "other"),
         ("task_missing", "not_found"),
         ("task_not_allowed", "permission"),
+        ("project_provider_not_allowed", "settings"),
+        ("project_provider_rule_unusable", "settings"),
     ];
     assert_eq!(facts::DEFINITIONS.len(), codes.len());
     for (code, group) in codes {
@@ -205,6 +207,16 @@ fn selection_causes_have_canonical_bytes() {
             format!(r#"{{"code":"{code}","group":"{group}"}}"#)
         );
     }
+    let denied = facts::for_provider(
+        &facts::PROJECT_PROVIDER_NOT_ALLOWED,
+        Some("example:gateway"),
+    )
+    .unwrap();
+    registered_list().allows(&denied).unwrap();
+    assert_eq!(
+        serde_json::to_string(&denied).unwrap(),
+        r#"{"code":"project_provider_not_allowed","group":"settings","values":{"provider":{"id":"example:gateway"}}}"#
+    );
     for (reset, body) in [
         (
             9_007_199_254_740_991,

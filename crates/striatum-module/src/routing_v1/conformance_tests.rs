@@ -65,6 +65,7 @@ mod media_conformance;
 mod new_customer_tests;
 mod pinned_platform_key_tests;
 mod plans_before_keys_tests;
+mod project_provider_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;

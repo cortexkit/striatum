@@ -615,6 +615,8 @@ async fn request_and_project_pins_beat_a_continuing_conversation_on_the_live_han
     let route = harness
         .bind(reserved("example-consumer"), Some("order-project"))
         .await;
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides("order-project");
     let mut request = select("prefrontal.mason");
     request["affinity"] = json!("pin-precedence");
     request["pin"] = json!(DEAR);
@@ -623,6 +625,9 @@ async fn request_and_project_pins_beat_a_continuing_conversation_on_the_live_han
     harness.edit_config(|config| {
         config["consumers"]["prefrontal.mason"]["projects"]["order-project"] = json!({"pin": PIN});
     });
+    // Each edit installs a new settings file, with its own project view.
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides("order-project");
     request.as_object_mut().unwrap().remove("pin");
     assert_eq!(route_of(&route.call("route.select", &request).await), PIN);
 
@@ -792,6 +797,8 @@ async fn runner_choice_is_the_consumer_or_the_first_array_entry() {
     let route = harness
         .bind(reserved("example-consumer"), Some("project-1"))
         .await;
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides("project-1");
     let reply = route
         .call("route.select", &select("prefrontal.mason"))
         .await;
@@ -800,6 +807,8 @@ async fn runner_choice_is_the_consumer_or_the_first_array_entry() {
     harness.edit_config(|config| {
         config["consumers"]["prefrontal.mason"]["runner"] = json!("alpha-runner");
     });
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides("project-1");
     let named = route
         .call("route.select", &select("prefrontal.mason"))
         .await;

@@ -2,6 +2,27 @@
 
 use super::*;
 
+pub(super) async fn await_billing(deps: &Deps<'_>) -> Result<(), Refusal> {
+    use crate::broca_credentials::BillingReadiness;
+    let billing =
+        crate::broca_credentials::billing_readiness(deps.broca_credentials, BILLING_WAIT).await;
+    if billing == BillingReadiness::Loaded {
+        return Ok(());
+    }
+    let mut refusal = ask_again((
+        "routing pricing is awaiting its first billing-plane load; retry shortly",
+        1000,
+    ));
+    if billing == BillingReadiness::Pending {
+        use crate::causes::{self, common};
+        causes::attach_to_fields(
+            &mut refusal.detail,
+            common::single(&common::PRICES_PENDING).as_ref(),
+        );
+    }
+    Err(refusal)
+}
+
 /// The answer for a choice that found nothing, when routing hasn't read the
 /// logins or the runners yet. Such a refusal without a time is final for the
 /// caller, who would give up work that can run a moment later. `None` when the

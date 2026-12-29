@@ -75,6 +75,15 @@ impl Selection<'_> {
             keep_free_exempt,
             answer,
             None,
+            || {
+                project::check_pin_catalog(
+                    pin,
+                    requested,
+                    self.facts,
+                    self.reasoning_catalog().as_deref(),
+                    self.sources.catalog_targets,
+                )
+            },
         )
         .map(|choice| choice.selected)
         .map_err(|error| error.refusal)
@@ -91,6 +100,7 @@ impl Selection<'_> {
         keep_free_exempt: bool,
         answer: bool,
         recovery_view: Option<&account_selection::recovery_view::RecoveryView>,
+        check_catalog: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<PinChoice, PinRefusal> {
         use crate::causes::selection as facts;
 
@@ -116,6 +126,10 @@ impl Selection<'_> {
             )
         {
             return Err(Refusal::pin_unavailable(pin, PinUnavailableReason::Excluded, None).into());
+        }
+        if !self.providers.permits(capacity.provider()) {
+            check_catalog()?;
+            return Err(project::denied(Some(pin), Some(capacity.provider())).into());
         }
         let pin_id = work_model_pin::resolve_route_keys(requested, rows.iter().copied());
         if let Some(refused) = self.unpriceable.get(&pin_id as &dyn RouteLookup) {
@@ -356,7 +370,9 @@ impl Selection<'_> {
         recovery_view: Option<&account_selection::recovery_view::RecoveryView>,
         overlay: impl FnOnce() -> ModelRouteStateSnapshot,
     ) -> Option<AccountBlock> {
-        if !available.contains(pin_id) && !self.runtime_unavailable.contains(pin_id) {
+        if !self.providers.permits(pin_id.capacity().provider())
+            || (!available.contains(pin_id) && !self.runtime_unavailable.contains(pin_id))
+        {
             return None;
         }
         let mut fact = rows

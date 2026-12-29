@@ -66,6 +66,7 @@ mod eligible_routes;
 mod eligible_routes_tests;
 pub(super) mod keyless;
 mod paid_choice;
+pub(super) mod panel;
 mod pin;
 pub(super) mod pin_trials;
 pub(super) mod prepared;
@@ -74,10 +75,12 @@ mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
 mod priced_routes;
+pub(super) mod project;
 pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
 pub(super) mod route_keys;
+mod run;
 mod saved_reset;
 mod selection_setup;
 #[cfg(test)]
@@ -86,6 +89,7 @@ mod selection_tests;
 pub(super) mod speed_twin_pin;
 mod tier_catalog;
 mod tier_fallback;
+use run::{Answer, Run};
 use tier_fallback::{select_with_tier_fallback, PlanCapacity, TierTrace};
 #[cfg(test)]
 mod tool_need_tests;
@@ -239,6 +243,7 @@ pub(super) async fn select(
     select_kind(params, caller, deps).await
 }
 
+#[cfg(test)]
 pub(super) async fn panel_seat(
     params: &Value,
     panel_pin: RouteId<&str>,
@@ -310,79 +315,7 @@ pub(super) struct Evaluation<'a> {
     pub task: Option<&'a preview::TaskQuery<'a>>,
 }
 
-pub(super) async fn evaluate(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    view: &Evaluation<'_>,
-    profile_lookup: &ProfileLookup,
-) -> Result<Value, Refusal> {
-    let shared = RequestInputs::read(deps, Some(view))?;
-    evaluate_with_inputs(params, caller, deps, view, profile_lookup, &shared, None).await
-}
-
-pub(super) async fn evaluate_with_inputs(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-    view: &Evaluation<'_>,
-    profile_lookup: &ProfileLookup,
-    shared: &RequestInputs,
-    panel_pin: Option<RouteId<&str>>,
-) -> Result<Value, Refusal> {
-    let request = if panel_pin.is_some() {
-        let consumers = shared.consumers();
-        Some(parse_admitted_request(params, caller, &consumers, true)?)
-    } else {
-        None
-    };
-    let (layers, status) = super::scoped_settings(
-        request
-            .as_ref()
-            .and_then(|request| request.settings.as_ref()),
-        caller,
-        deps,
-        &shared.operator_config,
-        Some(&shared.project_views),
-    )
-    .await?;
-    let mut inputs =
-        prepare_selection(params, caller, deps, shared, &layers, Some(view), panel_pin).await?;
-    if panel_pin.is_some() {
-        let request = inputs.request.clone();
-        return select_with_tier_fallback(
-            params,
-            caller,
-            deps,
-            profile_lookup,
-            &request,
-            &layers,
-            status,
-            true,
-            shared,
-            &mut inputs,
-            Some(view),
-        )
-        .await;
-    }
-    let mut preview_layers = crate::tier_settings::Layers::default();
-    preview_layers.model_limits = layers.model_limits;
-    select_at_tier(
-        params,
-        caller,
-        deps,
-        profile_lookup,
-        None,
-        OwnLogin::None,
-        &mut TierTrace::default(),
-        &preview_layers,
-        false,
-        Some(view),
-        shared,
-        &mut inputs,
-    )
-    .await
-}
+pub(super) use preview::evaluate;
 
 #[cfg(test)]
 pub(super) async fn select_with_profile_lookup(
@@ -442,21 +375,45 @@ async fn select_with_profile_lookup_kind(
             crate::causes::selection::task_admission(refusal)
         }
     })?;
-    let (project_layers, project_settings) = super::scoped_settings(
-        request.settings.as_ref(),
-        caller,
-        deps,
-        &config,
-        shared.map(|inputs| &inputs.project_views),
-    )
-    .await?;
+    let stamp = (!panel_seat && project::single_is_delegated(&request.consumer))
+        .then(|| caller.stamped_project())
+        .flatten();
+    let (project_layers, project_settings, delegated) = if let Some(stamp) = stamp {
+        validate_request_members(params)?;
+        consumers
+            .admit(&request.consumer, caller)
+            .map_err(crate::causes::selection::task_admission)?;
+        if let Some(settings) = &request.settings {
+            settings.check_project_stamp(Some(stamp))?;
+        }
+        let once = crate::managed_settings::RequestViews::default();
+        let (layers, status, project) = project::lookup(
+            request.settings.as_ref(),
+            stamp,
+            deps,
+            &config,
+            shared.map_or(&once, |shared| &shared.project_views),
+        )
+        .await?;
+        (layers, status, Some(project))
+    } else {
+        let (layers, status) = super::scoped_settings(
+            request.settings.as_ref(),
+            caller,
+            deps,
+            &config,
+            shared.map(|inputs| &inputs.project_views),
+        )
+        .await?;
+        (layers, status, None)
+    };
     let mut effective_request = request.clone();
     let mut result = async {
         let owned;
         let shared = match shared {
             Some(shared) => shared,
             None => {
-                owned = RequestInputs::read(deps, None)?;
+                owned = RequestInputs::read_with_config(deps, config.clone(), config.clone())?;
                 &owned
             }
         };
@@ -468,10 +425,12 @@ async fn select_with_profile_lookup_kind(
             &project_layers,
             None,
             panel_pin,
+            delegated.as_ref(),
+            false,
         )
         .await?;
         effective_request = inputs.request.clone();
-        select_with_tier_fallback(
+        project::choose(
             params,
             caller,
             deps,
@@ -482,7 +441,7 @@ async fn select_with_profile_lookup_kind(
             panel_seat,
             shared,
             &mut inputs,
-            None,
+            delegated.as_ref(),
         )
         .await
     }
@@ -490,7 +449,10 @@ async fn select_with_profile_lookup_kind(
     if !panel_seat {
         // A panel decides this for all its seats together.
         if let Err(refusal) = &mut result {
-            if let Some(not_ready) = readiness::not_ready_instead(refusal, deps) {
+            if let Some(not_ready) = (!project::is_project_refusal(refusal))
+                .then(|| readiness::not_ready_instead(refusal, deps))
+                .flatten()
+            {
                 *refusal = not_ready;
             }
         }
@@ -893,9 +855,9 @@ fn parse_admitted_request(
         if let Some(consumer) = params.get("consumer").and_then(Value::as_str) {
             let mut defaults = consumers.defaults_for(consumer);
             if defaults.iq.is_some() {
-                // A declaration relaxes required IQ only for its admitted callers.
-                // Requests without a declared IQ default keep using
-                // parse_select_request_serving, so their refusals are unchanged.
+                // Only callers admitted for the consumer can use its declared
+                // difficulty default. Requests without one keep the normal
+                // parser and its validation.
                 if !evaluation {
                     consumers.admit(consumer, caller)?;
                 }
@@ -1002,6 +964,8 @@ async fn prepare_selection(
     project_layers: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
     panel_pin: Option<RouteId<&str>>,
+    delegated: Option<&crate::managed_settings::projects::DelegatedProject>,
+    ignore_named_credit: bool,
 ) -> Result<SelectionInputs, Refusal> {
     let live_reply = panel_pin.is_none() && evaluation.is_none();
     let consumers = shared.consumers();
@@ -1013,43 +977,39 @@ async fn prepare_selection(
                 refusal
             }
         })?;
-    check_billing(deps).await?;
+    if delegated.is_none() {
+        readiness::await_billing(deps).await?;
+    }
+    let prepared = selection_setup::prepare_demand(
+        caller,
+        shared,
+        project_layers,
+        &consumers,
+        demand,
+        panel_pin.is_some(),
+        false,
+    )?;
+    if let Some(project) = delegated {
+        project::check_view(
+            project,
+            &prepared.request,
+            prepared.slot_pin.as_deref(),
+            prepared.project_pin.as_deref(),
+            shared,
+        )?;
+        readiness::await_billing(deps).await?;
+    }
     prepare_admitted_selection(
         caller,
         deps,
         shared,
-        project_layers,
         evaluation,
         panel_pin,
         &consumers,
-        demand,
+        prepared,
         None,
+        ignore_named_credit,
     )
-}
-
-async fn check_billing(deps: &Deps<'_>) -> Result<(), Refusal> {
-    use crate::broca_credentials::BillingReadiness;
-    let billing =
-        crate::broca_credentials::billing_readiness(deps.broca_credentials, BILLING_WAIT).await;
-    if billing != BillingReadiness::Loaded {
-        // Like every other `routing_not_ready` answer: nothing was chosen or
-        // admitted, so the caller may simply ask again in a moment.
-        let mut refusal = provider_refusal(
-            "routing_not_ready",
-            "routing pricing is awaiting its first billing-plane load; retry shortly",
-        );
-        refusal.detail.insert("retryable".into(), json!(true));
-        refusal.detail.insert("retry_after_ms".into(), json!(1000));
-        if billing == BillingReadiness::Pending {
-            use crate::causes::{self, common};
-            causes::attach_to_fields(
-                &mut refusal.detail,
-                common::single(&common::PRICES_PENDING).as_ref(),
-            );
-        }
-        return Err(refusal);
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1057,118 +1017,30 @@ fn prepare_admitted_selection(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &RequestInputs,
-    project_layers: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
     panel_pin: Option<RouteId<&str>>,
     consumers: &super::consumers::Registry,
     demand: AdmittedDemand,
+    prepared: selection_setup::PreparedDemand,
     pin_trial: Option<(&account_selection::Sweep, Option<&str>)>,
+    ignore_named_credit: bool,
 ) -> Result<SelectionInputs, Refusal> {
     let live_reply = panel_pin.is_none() && evaluation.is_none();
     let operator_config = &shared.operator_config;
-    let AdmittedDemand {
-        mut request,
+    let selection_setup::PreparedDemand {
+        request,
         workload,
-        ladder,
-        placement: declared_placement,
-    } = demand;
+        declared_placement,
+        mut consumer_policy,
+        project_candidates,
+        consumer_pinned,
+        fallback_pin,
+        slot_pin,
+        project_pin,
+        twin_pin_tier,
+    } = prepared;
     let consumer = request.consumer.clone();
-    // Payment class comes only from the resolved consumer policy, not from the
-    // consumer's name.
     let legacy_consumer = select_policy::Consumer::from_id(&consumer);
-    // Keep the declared ladder separate from settings policy looked up by
-    // consumer name: a settings child belonging to another owner must not
-    // inherit it.
-    let mut consumer_policy = operator_config.consumer_policy(
-        &consumer,
-        &crate::config_policy::ConsumerPolicy {
-            iq: Some(f64::from(request.requirements.iq)),
-            eq: request.requirements.eq.map(f64::from),
-            mode: ladder
-                .as_ref()
-                .map(|_| crate::config_policy::ConsumerMode::Ladder),
-            ladder,
-            ladder_source: Some(crate::config_policy::ConsumerLadderSource::Declaration),
-            ..Default::default()
-        },
-        &consumers.policies,
-    );
-    let project_candidates = project_layers.runner_candidates(
-        &consumer,
-        operator_config,
-        consumer_policy.runners.as_deref(),
-    );
-    // An operator's consumer pin is a hard selection, not a one-route ladder:
-    // it bypasses automatic pin-only fences but still uses all pin admission
-    // and account checks. Never let a caller's fallback preference replace it.
-    let mut operator_pin = consumer_policy.pin.as_ref().map(|pin| {
-        pin.variant.as_ref().map_or_else(
-            || pin.model.clone(),
-            |variant| {
-                CapacityId::from_legacy_key(&pin.model).map_or_else(
-                    || format!("{}:{variant}", pin.model),
-                    |capacity| RouteId::with_capacity(capacity, Some(variant)).legacy_pin(),
-                )
-            },
-        )
-    });
-    let consumer_pinned = pin_trial.is_none()
-        && request.pin.is_none()
-        && request.pin_slot.is_none()
-        && operator_pin.is_some();
-    if consumer_pinned {
-        request.pin = operator_pin.take();
-        request.pin_fallback = None;
-    }
-    // A caller's pin that falls back leaves a request without a pin, and the
-    // operator's pin decides those.
-    let mut fallback_pin =
-        operator_pin.filter(|_| request.pin_fallback == Some(PinFallback::Route));
-    speed_twin_pin::resolve_fallback(
-        &request,
-        &mut fallback_pin,
-        &shared.facts,
-        &shared.catalog_targets,
-    )?;
-    let mut slot_pin = request
-        .pin_slot
-        .as_deref()
-        .and_then(|slot| operator_config.select_slot_pin(slot));
-    let mut project_pin = request
-        .settings
-        .as_ref()
-        .is_none_or(|settings| settings.project_id.is_some())
-        .then(|| {
-            caller
-                .scope
-                .as_ref()?
-                .project_id
-                .as_deref()
-                .and_then(|project| operator_config.project_pin(project, &consumer))
-                .map(str::to_owned)
-        })
-        .flatten();
-    // A project-level speed-twin pin sets the tier only without a request,
-    // slot, or consumer pin. Trying a project pin as a fallback does not
-    // change the service tier used to admit the higher-priority pin.
-    let settings_pin = if request.pin.is_none() && request.pin_slot.is_none() {
-        &mut project_pin
-    } else {
-        &mut slot_pin
-    };
-    // Panel ranking uses the serving model after faster catalog entries have
-    // been folded into its service levels. The pin text may name such an entry
-    // even when the panel actually picked a different model and effort.
-    let twin_pin_tier = if panel_pin.is_some() || pin_trial.is_some() {
-        None
-    } else {
-        speed_twin_pin::resolve(
-            &mut request,
-            settings_pin,
-            &shared.facts,
-            &shared.catalog_targets,
-        )?
-    };
     let priced_per_token = select_policy::priced_per_token(&consumer_policy, legacy_consumer);
     // The settings can list the tasks that may spend a provider's bought credit.
     // The list is for requests that name one of its models, never for others.
@@ -1186,8 +1058,9 @@ fn prepare_admitted_selection(
         .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
     let purchased_credit_provider = pin_trial
         .map_or(purchased_credit_provider, |(_, provider)| provider)
+        .filter(|_| !ignore_named_credit)
         .map(str::to_owned);
-    let mut start = shared.priced(
+    let start = shared.priced(
         deps,
         pin_trial
             .map(|(accounts, _)| accounts)
@@ -1403,19 +1276,6 @@ fn prepare_admitted_selection(
             &crate::causes::selection::RUNNER_UNAVAILABLE,
         ));
     }
-    if let Some(classes) = start
-        .priced
-        .classes
-        .as_mut()
-        .filter(|_| evaluation.is_none() && pin_trial.is_none())
-    {
-        let keyless_models = keyless::models_without_logins(&facts, &registry, &runners);
-        classes
-            .reserve_selection_probes_where(deps.store, deps.broca_credentials, |fact| {
-                !keyless_models.contains(&(fact.provider_id.as_str(), fact.model_id.as_str()))
-            })
-            .map_err(store_refusal)?;
-    }
     #[cfg(test)]
     count_input_build(&shared.operator_config, 1);
     Ok(SelectionInputs {
@@ -1444,7 +1304,7 @@ fn prepare_admitted_selection(
 }
 
 enum SelectionAttempt {
-    Selected(Value),
+    Selected(Answer),
     ProbeLost(i64),
     /// A capped request can't take this route at its final price.
     PriceRefused(RouteId, price_answer::PriceRefusal),
@@ -1462,10 +1322,10 @@ async fn select_at_tier(
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
     panel_seat: bool,
-    evaluation: Option<&Evaluation<'_>>,
+    run: Run<'_, '_>,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
-) -> Result<Value, Refusal> {
+) -> Result<Answer, Refusal> {
     // A lost binding means another decision already owns this credential's
     // recovery probe. The retry records that owner's probe as held until its
     // deadline, and a held probe makes the credential ineligible for the rest
@@ -1489,7 +1349,7 @@ async fn select_at_tier(
             tier_trace,
             tier_settings,
             panel_seat,
-            evaluation,
+            run,
             shared,
             inputs,
             &unpriceable,
@@ -1543,11 +1403,13 @@ async fn select_at_tier_attempt(
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
     panel_seat: bool,
-    evaluation: Option<&Evaluation<'_>>,
+    run: Run<'_, '_>,
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
     unpriceable: &price_answer::Unpriceable,
 ) -> Result<SelectionAttempt, Refusal> {
+    let evaluation = run.evaluation();
+    let providers = run.providers;
     #[cfg(test)]
     count_input_build(&shared.operator_config, 2);
     tier_trace.rejections.clear();
@@ -1560,8 +1422,12 @@ async fn select_at_tier_attempt(
         operator_config_path: deps.settings.path(),
         catalog_targets,
     };
-    let shares_attempt =
-        panel_seat && evaluation.is_some() && service_tier.is_none() && unpriceable.is_empty();
+    let shares_attempt = panel_seat
+        && evaluation.is_some()
+        && !run.panel_payment.tracked()
+        && providers.unrestricted()
+        && service_tier.is_none()
+        && unpriceable.is_empty();
     let common = inputs.common.clone().filter(|_| shares_attempt);
     let mut prepare = || {
         #[cfg(test)]
@@ -1576,7 +1442,7 @@ async fn select_at_tier_attempt(
             own_login,
             tier_trace,
             tier_settings,
-            evaluation,
+            run,
             shared,
             inputs,
             unpriceable,
@@ -1618,7 +1484,10 @@ async fn select_at_tier_attempt(
         service_tier,
         configured_tiers,
     );
-    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| at_tier.runs(runner, route);
+    let runs = |runner: &RunnerPolicy, route: RouteId<&str>| {
+        at_tier.runs(runner, route)
+            && run.can_run(registry, runner, route, live_config.account_flags().enabled)
+    };
 
     let demand_for = attempt::demand_policy(request, operator_config);
     let (demand, asked, required_capabilities) =
@@ -1732,9 +1601,10 @@ async fn select_at_tier_attempt(
         facts,
         priced_per_token,
         now as i64,
-        evaluation.map(|view| view.accounts.initial.as_ref()),
+        run.account_snapshot(),
         |fact| {
-            !keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)
+            providers.permits(&fact.provider_id)
+                && !keyless_routes.contains(&fact.route_id() as &dyn RouteLookup)
                 && crate::select_concurrency::considered(
                     fact,
                     available,
@@ -1760,6 +1630,7 @@ async fn select_at_tier_attempt(
     };
     let continuing = previous
         .as_ref()
+        .filter(|previous| providers.permits(&previous.provider))
         .filter(|previous| {
             request.eligible_routes.as_ref().is_none_or(|routes| {
                 routes.contains(&RouteRef {
@@ -1783,6 +1654,7 @@ async fn select_at_tier_attempt(
         shared,
         inputs,
         &attempt,
+        run,
         &sources,
         runs,
         unpriceable,
@@ -1802,12 +1674,15 @@ async fn select_at_tier_attempt(
     selection.continuing = continuing;
     selection.private_accounts = evaluation
         .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
-        .map(|view| view.accounts.state());
+        .map(|view| view.accounts.state())
+        .or_else(|| run.compared_accounts());
     selection.live_reply = !panel_seat && evaluation.is_none();
     selection.panel_seat = panel_seat;
-    selection.opened =
-        (evaluation.is_none() && !panel_seat && (service_tier.is_none() || inputs.judges_used_up))
-            .then_some(&inputs.opened);
+    selection.opened = (run.is_live()
+        && run.named_payment.is_none()
+        && !panel_seat
+        && (service_tier.is_none() || inputs.judges_used_up))
+        .then_some(&inputs.opened);
     selection.recovery_available = recovery_available;
     selection.hold_ok = params
         .get("hold_ok")
@@ -1830,7 +1705,7 @@ async fn select_at_tier_attempt(
                 prepared: Default::default(),
             });
         query.answer(selection, demand_for, decisions);
-        return Ok(SelectionAttempt::Selected(Value::Null));
+        return Ok(SelectionAttempt::Selected(Answer::Wire(Value::Null)));
     }
 
     // route.select_panel pins each member to an already ranked route; it never
@@ -1856,7 +1731,7 @@ async fn select_at_tier_attempt(
 
     let decided = selection.decide(
         // The refusal of the last service level is recorded already.
-        (evaluation.is_none() && !inputs.judges_used_up).then_some(&priced.provenance),
+        (run.is_live() && !inputs.judges_used_up).then_some(&priced.provenance),
         tier_trace.holds_metered(),
     );
     if let Some(view) = evaluation.filter(|_| {
@@ -1900,6 +1775,12 @@ async fn select_at_tier_attempt(
     let (catalog_choice, selected_fact) =
         selection.catalog_choice(&selected, basis, explicit_variant.as_deref());
     catalog_choice.apply_selection(&mut selected);
+    if run
+        .named_payment
+        .is_some_and(|(pin, named_by)| selected.route_id != *pin || basis != named_by)
+    {
+        return Err(project::charge_denied(None, None));
+    }
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
     let chosen_tier =
         service_tier.or_else(|| configured_tiers.get(selected.route_id.capacity()).copied());
@@ -1923,7 +1804,7 @@ async fn select_at_tier_attempt(
                 Err(refused) => {
                     // Do not record or bind a decision the caller cannot send. Put
                     // back the account view taken for this attempt before retrying.
-                    if service_tier.is_none() {
+                    if service_tier.is_none() && run.is_live() {
                         inputs.priced.classes = attempt::take_classes(&mut attempt);
                     }
                     return Ok(SelectionAttempt::PriceRefused(selected.route_id, refused));
@@ -1948,6 +1829,38 @@ async fn select_at_tier_attempt(
         return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
     }
 
+    let mut panel_payable = false;
+    if run.is_comparison() || run.panel_payment.tracked() {
+        let payment = project::payment(
+            keyless,
+            registry
+                .get(runner)
+                .is_some_and(|runner| runner.follows_account_choice),
+            &selected,
+            selected_fact,
+            priced.classes.as_ref(),
+            priced_per_token,
+            selection.conversation_key,
+        );
+        if run.is_comparison() {
+            return Ok(SelectionAttempt::Selected(Answer::Compared(
+                run::Compared {
+                    route: selected.route_id,
+                    basis,
+                    payment,
+                },
+            )));
+        }
+        panel_payable = panel::seat_payment(
+            run,
+            payment,
+            keyless,
+            registry
+                .get(runner)
+                .is_some_and(|runner| runner.follows_account_choice),
+            live_config.account_flags().enabled,
+        )?;
+    }
     if evaluation.is_some() {
         let mut preview = json!({
             "route": selected.route_id.legacy_route_key(),
@@ -2020,9 +1933,13 @@ async fn select_at_tier_attempt(
             selection.project_settings = tier_trace.project_settings.clone();
             preview["selection"] = serde_json::to_value(selection).map_err(store_refusal)?;
         }
-        return Ok(SelectionAttempt::Selected(preview));
+        return Ok(SelectionAttempt::Selected(
+            run.panel_payment.answer(preview, panel_payable),
+        ));
     }
 
+    let project_nonpayable = run.blocks_payment(selected.route_id.as_view())
+        || (run.panel_payment.restricted() && !panel_payable);
     // Record the decision in the ledger every selection writes, then bind it.
     let mut decision = crate::decision_input_for(
         &consumer,
@@ -2098,7 +2015,20 @@ async fn select_at_tier_attempt(
     }
     let decision_id = striatum_store::new_decision_id();
     decision.decision_id = Some(decision_id.clone());
-    let probe_identity = if let Some(classes) = priced.classes.as_ref().filter(|_| !keyless) {
+    let panel_guard =
+        (run.panel_payment.restricted() && project_nonpayable && !run.limits_payment())
+            .then(|| {
+                priced.classes.clone().map(|mut classes| {
+                    classes.select_without_payment();
+                    classes
+                })
+            })
+            .flatten();
+    let probe_identity = if let Some(classes) = panel_guard
+        .as_ref()
+        .or(priced.classes.as_ref())
+        .filter(|_| !keyless)
+    {
         match classes
             .bind_selected_route_probe(
                 deps.store,
@@ -2136,10 +2066,14 @@ async fn select_at_tier_attempt(
         principal: caller.principal.clone(),
         consumer: consumer.clone(),
         allowed_account_class: decision.allowed_account_class,
-        project_id: caller
-            .scope
-            .as_ref()
-            .and_then(|scope| scope.project_id.clone()),
+        project_id: if panel_seat {
+            caller.stamped_project().map(str::to_owned)
+        } else {
+            caller
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.project_id.clone())
+        },
         provider: route.provider.clone(),
         model: route.model.clone(),
         variant: route.variant.clone(),
@@ -2178,7 +2112,7 @@ async fn select_at_tier_attempt(
         // The account admission owns the lease of a runner that admits keys
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
-        if !pin_trials::runner_admits_keys(registry, runner) {
+        if !pin_trials::runner_admits_keys(registry, runner) && !project_nonpayable {
             let allowed_credentials = pin_trials::allowed_pool_keys(
                 priced.classes.as_ref(),
                 selected_fact,
@@ -2264,6 +2198,7 @@ async fn select_at_tier_attempt(
         }),
         login_not_required: keyless,
         respects_keep_free,
+        project_nonpayable,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()
@@ -2335,7 +2270,9 @@ async fn select_at_tier_attempt(
         },
     )
     .map_err(store_refusal)?;
-    Ok(SelectionAttempt::Selected(value))
+    Ok(SelectionAttempt::Selected(
+        run.panel_payment.answer(value, panel_payable),
+    ))
 }
 
 /// The consumer whose tier settings apply to a request.
@@ -2385,6 +2322,9 @@ enum MarksLifted {
 
 /// Everything one select's automatic and pinned attempts share.
 struct Selection<'a> {
+    providers: project::Providers<'a>,
+    pins: run::Pins,
+    scale_only: &'a RouteSet,
     request: &'a SelectRequest,
     panel_pin: Option<RouteId<&'a str>>,
     consumer_policy: &'a crate::config_policy::ConsumerPolicy,
@@ -2697,12 +2637,16 @@ impl<'a> Selection<'a> {
     ) {
         // Pay-per-use routes that an attempt leaves out still set the bar, or a
         // plan's model could pass for good enough only because they are gone.
-        if self.runtime_unavailable.is_empty() && !self.without_paid.get() {
+        if self.runtime_unavailable.is_empty()
+            && self.scale_only.is_empty()
+            && !self.without_paid.get()
+        {
             return;
         }
         let route = fact.route_id();
         let key = route.legacy_route_key();
         if !self.runtime_unavailable.contains_exact(route)
+            && !self.scale_only.contains_exact(route)
             && !(self.without_paid.get()
                 && self.available.contains_exact(route)
                 && self.rejections.exact_reason(route).is_none())
@@ -3202,6 +3146,9 @@ impl<'a> Selection<'a> {
 
     /// The runner for a chosen route, and whether it needs no login for it.
     fn runner(&self, route: RouteId<&str>) -> Option<(&'a RunnerPolicy, bool)> {
+        if !self.providers.permits(route.capacity().provider()) {
+            return None;
+        }
         let runner = select_policy::choose_runner(
             self.runners,
             self.consumer_policy.runner.as_deref(),

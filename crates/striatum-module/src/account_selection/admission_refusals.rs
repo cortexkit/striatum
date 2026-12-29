@@ -1,6 +1,7 @@
 //! Service-tier validation and admission refusals.
 //! The explanations and retry hints use the same roster evidence for preflight and admission.
 
+use super::class_context::BoughtCredit;
 use super::*;
 
 pub(super) fn tier_candidate_matches(
@@ -107,9 +108,10 @@ fn disjoint_candidates_refusal_scoped(
         .flat_map(|fact| {
             classes.eligible_rows(
                 classes
-                    .class(
+                    .request_class(
                         fact,
                         class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                        params.decision.project_nonpayable(),
                     )
                     .rows,
                 fact,
@@ -551,6 +553,102 @@ pub(super) fn lost_probe_refusal(
     )
 }
 
+fn bought_credit_exclusion(account: &str, credential: &str, credit: BoughtCredit) -> Value {
+    let mut row = json!({"account_id":account, "credential_id":credential,
+        "reason":"bought_credit_withheld", "reset_at_ms":credit.plan_pays_again_at});
+    if credit.unread {
+        row["quota"] = json!("unknown");
+    }
+    row
+}
+
+fn project_credit_evidence(mut credit: BoughtCredit, now: i64) -> BoughtCredit {
+    credit.plan_pays_again_at = credit
+        .plan_pays_again_at
+        .filter(|reset| !credit.unread && *reset > now);
+    credit
+}
+
+fn project_credit_retry(reset: i64, now: i64) -> i64 {
+    // Keep the provider's actual reset on each exclusion. Only the time
+    // routing asks the caller to check again is subject to the quota interval.
+    reset.min(now.saturating_add(striatum_core::fence_lifetimes::QUOTA_FENCE_RECHECK_MS))
+}
+
+fn pool_exhausted_detail(until: Option<i64>, exclusions: &[Value], now: i64) -> Value {
+    let retry = until
+        .filter(|at| *at > now)
+        .map(|at| at.abs_diff(now).div_ceil(1000));
+    json!({"code":"account_pool_exhausted", "retry_after_s":retry,
+        "decision_id":null, "exclusions":exclusions})
+}
+
+fn project_credit_reply(
+    exclusions: &[Value],
+    unread: bool,
+    reset: Option<i64>,
+    now: i64,
+) -> OpReply {
+    checking("bought_credit_withheld");
+    let until = reset.map(|reset| project_credit_retry(reset, now));
+    let mut detail = pool_exhausted_detail(until, exclusions, now);
+    if let Some(until) = until {
+        detail["reset_at_ms"] = json!(until);
+    }
+    let message = if unread {
+        "Usage Limits has no confirmed reading of the key's included balance. This project's routing decision does not permit bought credit."
+    } else {
+        "Bought credit would pay for the next request, but this project's routing decision does not permit it."
+    };
+    OpReply::typed("account_pool_exhausted", message, detail)
+}
+
+pub(super) fn project_credit_refusal<'a>(
+    logins: impl IntoIterator<Item = (&'a str, &'a str, BoughtCredit)>,
+    now: i64,
+) -> OpReply {
+    let mut unread = true;
+    let mut reset = None;
+    let exclusions = logins
+        .into_iter()
+        .map(|(account, credential, credit)| {
+            let credit = project_credit_evidence(credit, now);
+            unread &= credit.unread;
+            reset = reset.into_iter().chain(credit.plan_pays_again_at).min();
+            bought_credit_exclusion(account, credential, credit)
+        })
+        .collect::<Vec<_>>();
+    project_credit_reply(&exclusions, unread, reset, now)
+}
+
+pub(super) fn project_credit_roster_refusal(
+    classes: &ClassContext,
+    provider: &str,
+    params: &AccountForParams,
+    priced: bool,
+    bound: Option<&BoundTier>,
+    now: i64,
+) -> Option<OpReply> {
+    let fact = classes.fact_for(provider, &params.model)?;
+    let offered: Vec<_> = classes
+        .request_class(fact, priced, true)
+        .rows
+        .into_iter()
+        .filter_map(|row| {
+            let account = classes.account_id(row);
+            (params.offers_pair(account, &row.id)
+                && bound.is_none_or(|bound| bound.supports(&row.id)))
+            .then_some((account, row))
+        })
+        .map(|(account, row)| {
+            classes
+                .payable_bought_credit(row, fact)
+                .map(|credit| (account, row.id.as_str(), credit))
+        })
+        .collect::<Option<_>>()?;
+    (!offered.is_empty()).then(|| project_credit_refusal(offered, now))
+}
+
 /// The contract code for an empty eligible roster with class-aware routing.
 /// A route fence that closed every usable account is already answered as
 /// `account_pool_exhausted` by `route_fence_refusal`. What remains is split
@@ -615,24 +713,9 @@ fn empty_roster_refusal_scoped(
         ))
     };
     let exhausted = |until: Option<i64>, exclusions: &[Value], window: Option<&str>| {
-        let (retry_after_s, reset_at_ms) = match until.filter(|until| *until > now) {
-            Some(until) => (
-                Some(
-                    u64::try_from(until.saturating_sub(now))
-                        .unwrap_or(0)
-                        .div_ceil(1000),
-                ),
-                Some(until),
-            ),
-            None => (None, None),
-        };
-        let mut detail = json!({
-            "code": "account_pool_exhausted",
-            "retry_after_s": retry_after_s,
-            "decision_id": null,
-            "exclusions": exclusions,
-            "reset_at_ms": reset_at_ms,
-        });
+        let until = until.filter(|until| *until > now);
+        let mut detail = pool_exhausted_detail(until, exclusions, now);
+        detail["reset_at_ms"] = json!(until);
         if let Some(window) = window {
             detail["limit_window"] = json!(window);
         }
@@ -672,7 +755,8 @@ fn empty_roster_refusal_scoped(
         Some(reply)
     };
     let fact = classes.fact_for(provider, model);
-    let route_class = fact.map(|fact| classes.class(fact, priced));
+    let project_nonpayable = params.is_some_and(|params| params.decision.project_nonpayable());
+    let route_class = fact.map(|fact| classes.request_class(fact, priced, project_nonpayable));
     let paid_rows = if params.is_some_and(|params| params.model_decision_id.is_none())
         && route_class.as_ref().is_some_and(|class| class.subscription)
     {
@@ -820,15 +904,22 @@ fn empty_roster_refusal_scoped(
     let mut windows = Vec::new();
     let mut credential_causes = Vec::new();
     for row in &rows {
-        if let Some(credit) = classes.withheld_credit.get(&row.id) {
+        let credit = fact
+            .filter(|_| project_nonpayable)
+            .and_then(|fact| classes.payable_bought_credit(row, fact))
+            .or_else(|| classes.withheld_credit.get(&row.id).copied());
+        if let Some(credit) = credit {
+            let credit = if project_nonpayable {
+                project_credit_evidence(credit, now)
+            } else {
+                credit
+            };
+            exclusions.push(bought_credit_exclusion(
+                classes.account_id(row),
+                &row.id,
+                credit,
+            ));
             withheld_credit.push(credit);
-            let mut exclusion = json!({"account_id":classes.account_id(row),
-                "credential_id":row.id, "reason":"bought_credit_withheld",
-                "reset_at_ms":credit.plan_pays_again_at});
-            if credit.unread {
-                exclusion["quota"] = json!("unknown");
-            }
-            exclusions.push(exclusion);
             continue;
         }
         if let Some(until) = classes.probe_hold_retry(provider, model, row) {
@@ -972,9 +1063,19 @@ fn empty_roster_refusal_scoped(
         checking("credential_or_quota_block");
         // Retry when the first known hold ends; accounts with unknown
         // resets remain excluded while another account can recover.
+        let credit_reset = project_nonpayable
+            .then(|| {
+                withheld_credit
+                    .iter()
+                    .filter_map(|credit| credit.plan_pays_again_at)
+                    .min()
+            })
+            .flatten();
         let earliest = row_resets.into_iter().flatten().min();
-        let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
-        let mut reply = exhausted(earliest, &exclusions, window);
+        let credit_retry = credit_reset.map(|reset| project_credit_retry(reset, now));
+        let retry = earliest.into_iter().chain(credit_retry).min();
+        let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == retry));
+        let mut reply = exhausted(retry, &exclusions, window);
         if let Some(OpReply::Error {
             detail: Some(detail),
             ..
@@ -1001,12 +1102,15 @@ fn empty_roster_refusal_scoped(
     if !withheld_credit.is_empty() {
         checking("bought_credit_withheld");
         let unread = withheld_credit.iter().all(|credit| credit.unread);
-        let sentence = crate::routing_v1::withheld_credit_sentence(provider, unread);
         // A full window of the key's plan opens again by itself.
         let again = withheld_credit
             .iter()
             .filter_map(|credit| credit.plan_pays_again_at)
             .min();
+        if project_nonpayable {
+            return Some(project_credit_reply(&exclusions, unread, again, now));
+        }
+        let sentence = crate::routing_v1::withheld_credit_sentence(provider, unread);
         let mut refusal = match again {
             Some(_) => exhausted(again, &exclusions, None)?,
             None => untimed("account_pool_exhausted", String::new(), &exclusions)?,

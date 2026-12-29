@@ -76,6 +76,8 @@ pub(crate) mod pin_search_trace;
 mod pinnable_models;
 mod pinnable_models_wire;
 #[cfg(test)]
+mod project_providers_samples_tests;
+#[cfg(test)]
 mod readiness_tests;
 mod reads;
 pub(crate) mod report;
@@ -438,7 +440,6 @@ async fn scoped_settings(
     ),
     Refusal,
 > {
-    use cortexkit_role_routing::select::ProjectSettings;
     let stamped_project = caller.stamped_project();
     if let Some(settings) = settings {
         settings.check_project_stamp(stamped_project)?;
@@ -453,6 +454,29 @@ async fn scoped_settings(
         Some(views) => views.get(deps.settings.path(), project).await,
         None => crate::managed_settings::project_view(deps.settings.path(), project).await,
     };
+    scoped_layers(
+        view.as_deref(),
+        stamped_project,
+        requested_project,
+        deps,
+        config,
+    )
+}
+
+fn scoped_layers(
+    view: Option<&crate::project_settings::Overrides>,
+    stamped_project: Option<&str>,
+    requested_project: Option<&str>,
+    deps: &Deps<'_>,
+    config: &crate::config_overrides::LiveConfig,
+) -> Result<
+    (
+        crate::tier_settings::Layers,
+        Option<cortexkit_role_routing::select::ProjectSettings>,
+    ),
+    Refusal,
+> {
+    use cortexkit_role_routing::select::ProjectSettings;
     let Some(view) = view else {
         return Ok((
             crate::tier_settings::Layers::default(),

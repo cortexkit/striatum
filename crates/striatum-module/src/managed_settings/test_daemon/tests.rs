@@ -29,6 +29,7 @@ struct State {
     declaration: Option<ConfigDeclareRequest>,
     global: Option<ConfigView>,
     projects: BTreeMap<String, Reply>,
+    recorded_gets: BTreeMap<String, Vec<ConfigExchange>>,
     gets: BTreeMap<String, usize>,
     project_get_limit: Option<usize>,
     peak_project_gets: usize,
@@ -38,6 +39,7 @@ struct State {
     report_bytes: Vec<Vec<u8>>,
     report_attempts: usize,
     report_refusal: Option<String>,
+    drop_report_reply: bool,
     global_gets: usize,
     global_refusals: usize,
     describes: usize,
@@ -53,6 +55,13 @@ enum Reply {
     Delayed,
     Refused,
     Captured(FrameType, &'static [u8]),
+}
+
+/// A request and its reply as framed by the simulated Settings service.
+pub(crate) struct ConfigExchange {
+    pub request: Vec<u8>,
+    pub reply_kind: FrameType,
+    pub reply: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -207,6 +216,13 @@ impl Daemon {
                                     Some(Reply::Captured(kind, bytes)) => raw_frame(*kind, request.header.corr, bytes.to_vec()),
                                     None => response(&request, FrameType::Error, crate::ErrorBody::new("unknown_project", "no such project")),
                                 };
+                                if let Some(recorded) = state.recorded_gets.get_mut(&project) {
+                                    recorded.push(ConfigExchange {
+                                        request: request.body.to_vec(),
+                                        reply_kind: frame.header.ty,
+                                        reply: frame.body.to_vec(),
+                                    });
+                                }
                                 if state.project_get_limit.is_some() {
                                     // Keep replies outstanding while the connection accepts more calls.
                                     project_replies.spawn(async move {
@@ -227,6 +243,9 @@ impl Daemon {
                                 } else {
                                 state.reports.push(serde_json::from_value(value).unwrap());
                                 state.report_bytes.push(request.body.to_vec());
+                                if state.drop_report_reply {
+                                    continue;
+                                }
                                 response(&request, kind, ConfigAppliedReply::new())
                                 }
                             }
@@ -317,6 +336,24 @@ impl Daemon {
         self.state.lock().unwrap().project_get_limit = Some(max_in_flight);
     }
 
+    pub(crate) fn record_project_gets(&self, project: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded_gets
+            .entry(project.into())
+            .or_default();
+    }
+
+    pub(crate) fn take_project_gets(&self, project: &str) -> Vec<ConfigExchange> {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded_gets
+            .remove(project)
+            .expect("project get recording enabled")
+    }
+
     pub(crate) fn peak_project_gets(&self) -> usize {
         self.state.lock().unwrap().peak_project_gets
     }
@@ -375,6 +412,14 @@ impl Daemon {
 
     pub(crate) fn report_attempts(&self) -> usize {
         self.state.lock().unwrap().report_attempts
+    }
+
+    pub(crate) fn drop_report_replies(&self, drop: bool) {
+        self.state.lock().unwrap().drop_report_reply = drop;
+    }
+
+    pub(crate) fn remove_project(&self, project: &str) {
+        self.state.lock().unwrap().projects.remove(project);
     }
 
     /// Send a global change notice without waiting for routing to fetch.
