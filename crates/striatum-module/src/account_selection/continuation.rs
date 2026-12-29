@@ -610,7 +610,11 @@ pub(crate) fn continue_account_with_call(
     let mut refusal_tier = parsed.as_ref().and_then(|params| params.service_tier);
     let prepared = parsed.as_ref().map(|params| {
         let ctx = paid_preparation.as_ref().unwrap_or(ctx);
-        let (prepared, rows) = if billing { (prepare_billing_roster(params, ctx), None) } else { admission::prepare_roster_with_class(params, ctx, false) };
+        let (prepared, rows) = if billing {
+            (prepare_billing_roster(params, ctx), None)
+        } else {
+            admission::prepare_quota_continuation_roster(params, ctx)
+        };
         original_class = rows;
         let (mut roster, mut fenced, class, bound) = prepared?;
         refusal_tier = bound.as_ref().map(|bound| bound.tier).or(refusal_tier);
@@ -737,7 +741,8 @@ pub(crate) fn continue_account_with_call(
                 now_ms: ctx.now_ms,
                 classes: Some(classes),
             };
-            prepare_roster(params, &reset_ctx, false)
+            admission::prepare_quota_continuation_roster(params, &reset_ctx)
+                .0
                 .ok()
                 .map(|(roster, _, _, _)| roster)
         }

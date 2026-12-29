@@ -117,6 +117,12 @@ impl Inputs {
         }))
     }
 
+    pub(in crate::account_selection) fn payment_class(
+        &self,
+    ) -> Option<(bool, AllowedAccountClass)> {
+        Some((self.subscription?, self.allowed_account_class))
+    }
+
     pub(super) fn route_fact<'a>(
         &self,
         classes: &'a ClassContext,

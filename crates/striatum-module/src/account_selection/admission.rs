@@ -1755,16 +1755,30 @@ pub(super) fn prepare_roster_with_class(
     ctx: &Ctx<'_>,
     keep_route_fenced: bool,
 ) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    prepare_roster_capturing_class(parsed, ctx, keep_route_fenced, RosterPayment::Ordinary)
+}
+
+pub(super) fn prepare_quota_continuation_roster(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    let payment = parsed
+        .continuation_input
+        .as_ref()
+        .map_or(RosterPayment::Ordinary, RosterPayment::QuotaContinuation);
+    prepare_roster_capturing_class(parsed, ctx, false, payment)
+}
+
+fn prepare_roster_capturing_class(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+    payment: RosterPayment<'_>,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
     let mut original = None;
-    let prepared = prepare_roster_for_payment(
-        parsed,
-        ctx,
-        keep_route_fenced,
-        RosterPayment::Ordinary,
-        |class| {
-            original = Some(class);
-        },
-    );
+    let prepared = prepare_roster_for_payment(parsed, ctx, keep_route_fenced, payment, |class| {
+        original = Some(class);
+    });
     (prepared, original)
 }
 pub(super) fn prepare_roster(
@@ -1798,7 +1812,7 @@ fn prepare_roster_for_payment(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
     keep_route_fenced: bool,
-    payment: RosterPayment,
+    payment: RosterPayment<'_>,
     capture: impl FnOnce(PreparedRouteClass),
 ) -> Result<PreparedRoster, OpReply> {
     let provider = normalize(&parsed.provider);

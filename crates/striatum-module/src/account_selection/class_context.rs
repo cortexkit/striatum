@@ -15,8 +15,9 @@ pub(crate) use bought_credit::BoughtCredit;
 pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
 
-pub(super) enum RosterPayment {
+pub(super) enum RosterPayment<'a> {
     Ordinary,
+    QuotaContinuation(&'a continuation::Inputs),
     BillingContinuation,
 }
 
@@ -3079,9 +3080,48 @@ impl ClassContext {
         provider: &str,
         model: &str,
         priced_per_token: bool,
-        payment: RosterPayment,
+        payment: RosterPayment<'_>,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.build_route_roster(provider, model, priced_per_token, true, payment)
+    }
+
+    fn indexed_quota_continuation_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+        input: &continuation::Inputs,
+    ) -> Option<IndexedRouteClass> {
+        use striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+
+        // A newly usable plan can change the class for new work, not for an
+        // admitted run. Keep the saved class out of the ordinary class cache.
+        let (subscription, stored_class) = input.payment_class()?;
+        let metered_only = priced_per_token || stored_class == PricedPerTokenOnly;
+        let rows = self.credentials.listed_credentials();
+        let indices = self
+            .serving_index
+            .fact(
+                &self.config,
+                &self.credentials,
+                fact,
+                &self.catalog.auth,
+                &self.catalog.targets,
+            )
+            .selection
+            .iter()
+            .filter(|serving| {
+                serving.covered == subscription
+                    && (!priced_per_token || !serving.covered)
+                    && (!metered_only || serving.metered)
+                    && rows[serving.index].auth_method.as_deref()
+                        == Some(input.auth_method.as_str())
+            })
+            .map(|serving| serving.index)
+            .collect();
+        Some(IndexedRouteClass {
+            indices,
+            subscription,
+        })
     }
 
     fn billing_continuation_rows(
@@ -3119,7 +3159,7 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
-        payment: RosterPayment,
+        payment: RosterPayment<'_>,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         let (roster, fenced, _) = self.build_route_roster_with_class(
             provider,
@@ -3137,7 +3177,7 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
-        payment: RosterPayment,
+        payment: RosterPayment<'_>,
     ) -> (
         RosterBuild,
         BTreeMap<String, i64>,
@@ -3145,15 +3185,22 @@ impl ClassContext {
     ) {
         let fact = self.fact_for(provider, model);
         let fenced = self.route_fenced_accounts(provider, model);
-        let class = fact
-            .filter(|_| matches!(payment, RosterPayment::Ordinary))
-            .map(|fact| self.indexed_class(fact, priced_per_token));
+        let class = fact.and_then(|fact| match &payment {
+            RosterPayment::Ordinary => Some(self.indexed_class(fact, priced_per_token)),
+            RosterPayment::QuotaContinuation(input) => {
+                self.indexed_quota_continuation_class(fact, priced_per_token, input)
+            }
+            RosterPayment::BillingContinuation => None,
+        });
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
             let rows = match &class {
                 Some(original) => original.reborrow(self).rows,
-                None => self.billing_continuation_rows(fact, priced_per_token),
+                None if matches!(payment, RosterPayment::BillingContinuation) => {
+                    self.billing_continuation_rows(fact, priced_per_token)
+                }
+                None => Vec::new(),
             };
             for row in rows.into_iter().filter(|row| {
                 (include_conditioned || row.condition.is_none())
