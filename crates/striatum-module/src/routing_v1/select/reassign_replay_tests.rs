@@ -8,13 +8,10 @@ fn pin_ref(grant: &Value) -> Value {
     json!({"id":grant["pin"]["id"], "generation":grant["pin"]["generation"]})
 }
 
-fn after_exhaustion(harness: &Harness) {
+fn publish_alternate(harness: &Harness) {
     publish(
         harness,
-        &[
-            (ORIGINAL, SubscriptionIncluded, 100, Some(RESET)),
-            (ALTERNATE, SubscriptionIncluded, 15, Some(RESET)),
-        ],
+        &[(ALTERNATE, SubscriptionIncluded, 15, Some(RESET))],
     );
 }
 
@@ -23,6 +20,9 @@ async fn reassign_source(
     restricted: bool,
 ) -> (Arc<Harness>, Route, Value, Value) {
     let (harness, shape) = key_fixture("apikey");
+    harness.edit_config(|config| {
+        config["providers"][PROVIDER]["accounts"]["strategy"] = json!("round_robin");
+    });
     let runner = harness.bind(reserved(RUNNER), None).await;
     publish(
         &harness,
@@ -40,7 +40,7 @@ async fn reassign_source(
         restricted,
     );
     close(&harness, vec!["reassign-source".into()]);
-    after_exhaustion(&harness);
+    publish_alternate(&harness);
 
     let mut request = admission(PROVIDER, "reassign-move", with_caller);
     request["mode"] = json!("reassign");
@@ -197,7 +197,7 @@ async fn reassign_stale_expected_pin_is_not_fresh_admission_authority() {
                     if restarted {
                         current = reopen(&current);
                     }
-                    after_exhaustion(&current);
+                    publish_alternate(&current);
                     let runner = current.bind(reserved(RUNNER), None).await;
                     let before = durable_grants(&current);
                     for expected in [&request["expected_pin"], &wrong_generation] {
