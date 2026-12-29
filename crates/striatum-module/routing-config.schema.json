@@ -1398,6 +1398,241 @@
       "type": "object",
       "unevaluatedProperties": false
     },
+    "PersonalChatModel": {
+      "additionalProperties": false,
+      "properties": {
+        "chat_model": {
+          "const": true,
+          "description": "Use the chat's own model at this place in a summary order.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chat_model"
+      ],
+      "type": "object"
+    },
+    "PersonalModelChoice": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "const": "magic-context.summary",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/PersonalNamedModel"
+                  },
+                  {
+                    "$ref": "#/$defs/PersonalChatModel"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "const": "magic-context.dream",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "$ref": "#/$defs/PersonalNamedModel"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "pattern": "^magic-context\\.dream(?:\\.[^.\\s\\x00-\\x1f\\x7f-\\x9f]+)+$",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "$ref": "#/$defs/PersonalNamedModel"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PersonalModelHarness": {
+      "enum": [
+        "opencode2",
+        "pi"
+      ],
+      "type": "string"
+    },
+    "PersonalModelProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "choices": {
+          "items": {
+            "$ref": "#/$defs/PersonalModelChoice"
+          },
+          "type": "array"
+        },
+        "harness": {
+          "$ref": "#/$defs/PersonalModelHarness"
+        },
+        "profile_id": {
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        },
+        "projects": {
+          "description": "Orders approved here for particular projects, not loaded from a repository.",
+          "items": {
+            "$ref": "#/$defs/PersonalModelProject"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "harness",
+        "profile_id",
+        "choices"
+      ],
+      "type": "object"
+    },
+    "PersonalModelProject": {
+      "additionalProperties": false,
+      "properties": {
+        "choices": {
+          "items": {
+            "$ref": "#/$defs/PersonalProjectModelChoice"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "choices"
+      ],
+      "type": "object"
+    },
+    "PersonalNamedModel": {
+      "additionalProperties": false,
+      "properties": {
+        "effort": {
+          "description": "The app's own effort name, if specified.",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        },
+        "model": {
+          "description": "The app's provider/model name. The model ID may contain further slashes.",
+          "pattern": "^[^/\\s\\x00-\\x1f\\x7f-\\x9f]+/[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
+    "PersonalProjectModelChoice": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "const": "magic-context.summary",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/PersonalNamedModel"
+                  },
+                  {
+                    "$ref": "#/$defs/PersonalChatModel"
+                  }
+                ]
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "const": "magic-context.dream",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "$ref": "#/$defs/PersonalNamedModel"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "consumer": {
+              "pattern": "^magic-context\\.dream(?:\\.[^.\\s\\x00-\\x1f\\x7f-\\x9f]+)+$",
+              "type": "string"
+            },
+            "order": {
+              "items": {
+                "$ref": "#/$defs/PersonalNamedModel"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "consumer",
+            "order"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ProjectPolicy": {
       "additionalProperties": false,
       "properties": {
@@ -2316,6 +2551,21 @@
         "user"
       ],
       "x-ck-level": "advanced"
+    },
+    "personal_models": {
+      "description": "Models to use for Magic Context summaries and nightly work, by app profile on this computer.",
+      "items": {
+        "$ref": "#/$defs/PersonalModelProfile"
+      },
+      "title": "Personal model orders",
+      "type": "array",
+      "x-ck-apply": "live",
+      "x-ck-kind": "json",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "advanced",
+      "x-ck-required": false
     },
     "pin_origin_callers": {
       "default": [
