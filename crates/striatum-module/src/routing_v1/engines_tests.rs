@@ -18,6 +18,9 @@ mod recovery;
 #[path = "select_media_tests.rs"]
 mod media;
 
+#[path = "media_other_key_entry_tests.rs"]
+mod other_key_entry;
+
 #[path = "attributed_agent_tests.rs"]
 mod attributed_agent;
 

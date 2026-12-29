@@ -36,6 +36,8 @@ use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
 use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
+const MEDIA_OTHER_KEY: &str = "media_other_key";
+
 /// A store or serialization failure inside `route.account_for`. The contract
 /// has no `store_error` or `internal_error` for this op; a router that cannot
 /// read or render its state cannot choose right now, which is the transient
@@ -79,6 +81,7 @@ const FOR_MEMBERS: &[&str] = &[
     "warm_credential",
     "hold_wait_max_s",
     "decision_id",
+    "other_key",
     "parent_conversation_key",
     "pool",
     "hold_ok",
@@ -431,8 +434,23 @@ fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
     refusal
 }
 
-fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal> {
+fn check_other_key_group(params: &Value, capabilities: &[&str]) -> Result<(), Refusal> {
+    if params.get("other_key").is_some() && !capabilities.contains(&MEDIA_OTHER_KEY) {
+        return Err(Refusal::invalid_request(
+            "other_key",
+            "Routing does not serve the media_other_key capability",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_admission_request(
+    params: &Value,
+    capabilities: &[&str],
+) -> Result<AccountForRequest, Refusal> {
+    check_other_key_group(params, capabilities)?;
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
+    super::shapes::closed(params, "other_key", &["admission_id", "limited_keys"])?;
     super::shapes::closed(params, "expected_pin", &["id", "generation"])?;
     super::shapes::closed(
         params,
@@ -453,7 +471,25 @@ fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal>
         refusal
     })?;
     checking("account_for_parse");
-    parse_account_for_request_serving(params, &super::describe::capabilities())
+    let request = parse_account_for_request_serving(params, capabilities)?;
+    if params.get("other_key").is_some() {
+        if request.other_key.is_none() {
+            return Err(Refusal::invalid_request(
+                "other_key",
+                "Send an other_key object",
+            ));
+        }
+        if request.mode() != AccountMode::Admit
+            || params.get("fork_of").is_some()
+            || params.get("expected_pin").is_some()
+        {
+            return Err(Refusal::invalid_request(
+                "other_key",
+                "An other_key request must use admit mode without fork_of or expected_pin",
+            ));
+        }
+    }
+    Ok(request)
 }
 
 pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
@@ -462,13 +498,13 @@ pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
     if params["mode"] == "continue" {
         return false;
     }
-    if params.get("caller").is_some() {
+    if params.get("caller").is_some() && params.get("other_key").is_none() {
         return account_selection::admission::parse_account_for(params).is_ok();
     }
     if validate_fork_shape(params).is_err() {
         return false;
     }
-    parse_admission_request(params).is_ok_and(|request| {
+    parse_admission_request(params, &super::describe::capabilities()).is_ok_and(|request| {
         // Check the legacy extensions with the same decoder as admission.
         account_selection::admission::AccountForParams::from_v1(
             &request,
@@ -492,7 +528,13 @@ async fn account_for_under(
     decision: &RequestDecision,
     reached: Option<Reached>,
 ) -> Attempt<Result<Value, Refusal>> {
-    let budget = super::budget::Budget::for_connection(deps.broca_credentials);
+    // The media caller asks its own budget owner about the first key. A request
+    // naming another key must never enter routing's spending workflow.
+    let budget = if params.get("other_key").is_some() {
+        None
+    } else {
+        super::budget::Budget::for_connection(deps.broca_credentials)
+    };
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     let selection = authority
@@ -735,9 +777,19 @@ fn account_for_inner(
     selection: Option<&V1Decision>,
     named: &RequestDecision,
 ) -> Result<Value, Refusal> {
-    let authority = account_caller(caller, deps)?;
+    let capabilities = super::describe::capabilities();
+    let other_key = params.get("other_key").is_some();
+    check_other_key_group(params, &capabilities)?;
+    // Keep the existing authorization order for ordinary requests. For
+    // other_key, validate the shape before checking who can use the group.
+    let authority = if other_key {
+        None
+    } else {
+        Some(account_caller(caller, deps)?)
+    };
     validate_fork_shape(params)?;
     if params["mode"] == "continue" {
+        let authority = authority.map_or_else(|| account_caller(caller, deps), Ok)?;
         if super::consumers::is_media_provider(authority.module) {
             return Err(Refusal::invalid_request(
                 "mode",
@@ -749,8 +801,15 @@ fn account_for_inner(
         );
     }
     checking("account_for_shape");
-    let mut request = parse_admission_request(params)?;
+    let mut request = parse_admission_request(params, &capabilities)?;
+    let authority = authority.map_or_else(|| account_caller(caller, deps), Ok)?;
     let media_caller = super::consumers::is_media_provider(authority.module);
+    if other_key && (!media_caller || authority.session.is_some()) {
+        return Err(Refusal::invalid_request(
+            "other_key",
+            "Only the attested media provider can ask for another key for a media job",
+        ));
+    }
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
     {
@@ -812,14 +871,36 @@ fn account_for_inner(
                 .and_then(|decision| Some((decision.binding()?, decision.facts())));
             engine_decision = decision.is_some_and(|(_, facts)| facts.is_engine());
             let Some((decision, facts)) = decision.filter(|(decision, _)| {
+                let pair_matches = if other_key {
+                    // The declared remote pair and the engine binding both use
+                    // exact names; different declared engines can differ by case.
+                    decision.provider == request.provider && decision.model == request.model
+                } else {
+                    same_name(&decision.provider, &request.provider)
+                        && same_name(&decision.model, &request.model)
+                };
                 caller.attested_module() == Some(decision.runner_module.as_str())
-                    && same_name(&decision.provider, &request.provider)
-                    && same_name(&decision.model, &request.model)
-                    && (!engine_decision
+                    && pair_matches
+                    && (other_key
+                        || !engine_decision
                         || super::engines::now(deps) < decision.expires_at_ms as u64)
             }) else {
                 return Err(because("unknown_decision", Refusal::unknown_decision()));
             };
+            if other_key {
+                if !facts
+                    .engine_work()
+                    .is_some_and(|work| super::engines::MEDIA_KINDS.contains(&work))
+                {
+                    return Err(Refusal::invalid_request(
+                        "other_key",
+                        "An other_key request needs a media decision for this engine",
+                    ));
+                }
+                return Err(account_unavailable(
+                    "Routing can't choose another media key yet",
+                ));
+            }
             consumer = Some(decision.consumer.clone());
             bound_model = Some(decision.model.clone());
             bound_tier = facts.service_tier.as_ref().map(|bound| bound.tier.clone());
@@ -856,6 +937,11 @@ fn account_for_inner(
             if let Some(cap) = facts.hold_wait_max_s {
                 hold_wait_max_s = hold_wait_max_s.min(cap);
             }
+        } else if other_key {
+            return Err(Refusal::invalid_request(
+                "other_key",
+                "An other_key request needs the media job's decision_id",
+            ));
         } else if !media_caller
             && super::runners::unbound_route_is_keyless(
                 deps,
