@@ -74,6 +74,16 @@ pub struct BillingRefusalObservationRow {
     pub credential_id: String,
 }
 
+/// A bound report whose reserved admission does not yet have a run binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreStartBillingRefusalRow {
+    pub observation_id: String,
+    pub principal: String,
+    pub admission_id: String,
+    pub reported_run: Option<String>,
+    pub credential_id: Option<String>,
+}
+
 /// A router-confirmed billing report for a run, not bound to any admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOnlyBillingRefusalObservationRow {
@@ -96,25 +106,44 @@ pub struct AdmissionRunEvidenceRows {
     pub billing_refusals: Vec<BillingRefusalObservationRow>,
     /// Admission-less reports following a billing marker that only excluded the key for this run.
     pub run_only_billing_refusals: Vec<RunOnlyBillingRefusalObservationRow>,
+    pub pre_start_billing_refusals: Vec<PreStartBillingRefusalRow>,
 }
 
 impl AdmissionRunEvidenceRows {
     /// Read all evidence alongside the admission-group load, in the same startup transaction.
     pub fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
+        Self::load_scoped(tx, false)
+    }
+
+    /// Also load retained observations that may become visible on a later start.
+    /// Each query is driven by open admissions or a sparse evidence index.
+    pub fn load_for_mirror(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
+        Self::load_scoped(tx, true)
+    }
+
+    fn load_scoped(tx: &AccountTx<'_>, include_dormant: bool) -> RouteStateResult<Self> {
         let conn = tx.conn;
         let billing_continuations = if continuations_exist(conn).map_err(err)? {
             load_billing_continuations(conn)?
         } else {
             Vec::new()
         };
-        let trusted_signed_out = load_trusted_signed_out(conn).map_err(err)?;
-        let billing_refusals = load_billing_refusals(conn, &billing_continuations).map_err(err)?;
-        let run_only_billing_refusals = load_run_only_billing_refusals(conn).map_err(err)?;
+        let trusted_signed_out = load_trusted_signed_out(conn, include_dormant).map_err(err)?;
+        let billing_refusals =
+            load_billing_refusals(conn, &billing_continuations, include_dormant).map_err(err)?;
+        let run_only_billing_refusals =
+            load_run_only_billing_refusals(conn, include_dormant).map_err(err)?;
+        let pre_start_billing_refusals = if include_dormant {
+            load_pre_start_billing_refusals(conn).map_err(err)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             billing_continuations,
             trusted_signed_out,
             billing_refusals,
             run_only_billing_refusals,
+            pre_start_billing_refusals,
         })
     }
 }
@@ -178,22 +207,33 @@ pub(crate) const SIGNED_OUT_FENCE: &str =
       LIMIT 1) IS 1";
 
 fn trusted_signed_out_sql() -> String {
+    trust_query(&format!(
+        "AND EXISTS (SELECT 1 FROM account_admission a
+                    WHERE a.state = 'started' AND a.principal = o.principal
+                      AND a.run_id = {SIGNED_OUT_RUN})"
+    ))
+}
+
+fn trust_query(scope: &str) -> String {
     format!(
         "SELECT o.observation_id, o.principal, o.admission_id, o.observation_json
          FROM account_observation o
          WHERE o.rowid IN (SELECT rowid FROM account_observation
                            WHERE kind = 'signed_out' AND bound = 1 AND admission_id IS NOT NULL)
-           AND {SIGNED_OUT_FENCE}
-           AND EXISTS (SELECT 1 FROM account_admission a
-                       WHERE a.state = 'started' AND a.principal = o.principal
-                         AND a.run_id = {SIGNED_OUT_RUN})"
+           AND {SIGNED_OUT_FENCE} {scope}"
     )
 }
 
 fn load_trusted_signed_out(
     conn: &Connection,
+    include_dormant: bool,
 ) -> rusqlite::Result<Vec<TrustedSignedOutObservationRow>> {
-    let rows = collect(conn, &trusted_signed_out_sql(), [], |row| {
+    let sql = if include_dormant {
+        trust_query("")
+    } else {
+        trusted_signed_out_sql()
+    };
+    let rows = collect(conn, &sql, [], |row| {
         let body: String = row.get(3)?;
         let Ok(body) = serde_json::from_str::<Value>(&body) else {
             return Ok(None);
@@ -227,19 +267,33 @@ const BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.principal, a.admi
 // For closed sources, start with open runs and seek only marked admissions.
 // Distinct run and marker keys prevent duplicate replay when several admissions
 // are started or when the same exclusion was recorded on multiple selections.
+#[cfg(test)]
 fn closed_billing_refusals_sql() -> String {
+    closed_billing_refusals_query(false)
+}
+
+fn closed_billing_refusals_query(include_dormant: bool) -> String {
     let question = "CASE WHEN json_valid(m.request_json) THEN m.request_json END";
     let report = "CASE WHEN json_valid(o.observation_json) THEN o.observation_json END";
-    format!(
-        "WITH started_runs AS MATERIALIZED (
+    let (runs, markers, scope) = if include_dormant {
+        ("", "account_continue m", "")
+    } else {
+        (
+            "started_runs AS MATERIALIZED (
            SELECT DISTINCT principal, run_id FROM account_admission
            INDEXED BY account_admission_started_by_run
            WHERE state='started' AND run_id IS NOT NULL
-         ), exclusions AS MATERIALIZED (
+         ),",
+            "started_runs s CROSS JOIN account_continue m",
+            "m.principal=s.principal AND m.run_id=s.run_id AND",
+        )
+    };
+    format!(
+        "WITH {runs} exclusions AS MATERIALIZED (
            SELECT DISTINCT m.principal, m.run_id, m.admission_id,
                   json_extract({question},'$.routing_billing.credential_id') AS credential_id
-           FROM started_runs s CROSS JOIN account_continue m INDEXED BY account_continue_billing_by_run
-           WHERE m.principal=s.principal AND m.run_id=s.run_id AND {HAS_BILLING_MARKER}
+            FROM {markers} INDEXED BY account_continue_billing_by_run
+            WHERE {scope} {HAS_BILLING_MARKER}
              AND json_type({question},'$.routing_billing.block_written')='false'
          )
          SELECT o.observation_id, a.principal, a.admission_id, a.run_id, a.credential_id, o.observation_json
@@ -256,6 +310,7 @@ fn closed_billing_refusals_sql() -> String {
 fn load_billing_refusals(
     conn: &Connection,
     markers: &[BillingContinuationRow],
+    include_dormant: bool,
 ) -> rusqlite::Result<Vec<BillingRefusalObservationRow>> {
     let covered: BTreeSet<_> = markers
         .iter()
@@ -307,8 +362,51 @@ fn load_billing_refusals(
     };
     let mut rows = collect(conn, BILLING_REFUSALS_SQL, [], parse)?;
     if markers.iter().any(|row| !row.marker.block_written) {
-        rows.extend(collect(conn, &closed_billing_refusals_sql(), [], parse)?);
+        rows.extend(collect(
+            conn,
+            &closed_billing_refusals_query(include_dormant),
+            [],
+            parse,
+        )?);
     }
+    Ok(rows.into_iter().flatten().collect())
+}
+
+// Even if old observations for the same principal remain in the journal, only
+// those bound to an admission that can still start need deferred resolution.
+const PRE_START_BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.principal, a.admission_id,
+           o.observation_json
+     FROM account_admission a INDEXED BY account_admission_open
+     CROSS JOIN account_observation o INDEXED BY account_observation_by_admission
+       ON o.principal = a.principal AND o.admission_id = a.admission_id
+     WHERE a.state IN ('reserved', 'started', 'expired') AND a.state IN ('reserved', 'expired')
+       AND o.admission_id IS NOT NULL AND o.kind = 'credential_refused' AND o.bound = 1";
+
+fn load_pre_start_billing_refusals(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<PreStartBillingRefusalRow>> {
+    let rows = collect(conn, PRE_START_BILLING_REFUSALS_SQL, [], |row| {
+        let body: String = row.get(3)?;
+        let Ok(body) = serde_json::from_str::<Value>(&body) else {
+            return Ok(None);
+        };
+        if body["provider_code"] != "billing_exhausted" {
+            return Ok(None);
+        }
+        let run = &body["run_id"];
+        let credential = &body["credential_id"];
+        if !(run.is_null() || run.is_string()) || !(credential.is_null() || credential.is_string())
+        {
+            return Ok(None);
+        }
+        Ok(Some(PreStartBillingRefusalRow {
+            observation_id: row.get(0)?,
+            principal: row.get(1)?,
+            admission_id: row.get(2)?,
+            reported_run: run.as_str().map(str::to_owned),
+            credential_id: credential.as_str().map(str::to_owned),
+        }))
+    })?;
     Ok(rows.into_iter().flatten().collect())
 }
 
@@ -341,22 +439,36 @@ fn run_only_billing_marker(block_written: &str) -> String {
 /// Startup and pruning must agree on which reports can still restore a refusal.
 /// A true marker for the same run and key already records the global block.
 pub(crate) fn run_only_billing_report() -> String {
+    run_only_billing_report_scoped(false)
+}
+
+fn run_only_billing_report_scoped(include_dormant: bool) -> String {
     let false_marker = run_only_billing_marker("false");
     let true_marker = run_only_billing_marker("true");
+    let scope = if include_dormant {
+        String::new()
+    } else {
+        format!("AND EXISTS (SELECT 1 FROM account_admission a
+                    WHERE a.state='started' AND a.principal=o.principal AND a.run_id={RUN_ONLY_RUN})")
+    };
     format!(
         "{MARKED_RUN_ONLY_BILLING_REPORT}
          AND json_extract({RUN_ONLY_BODY},'$.provider_code')='billing_exhausted'
          AND COALESCE(json_type({RUN_ONLY_BODY},'$.admission_id'),'null')='null'
          AND json_type({RUN_ONLY_BODY},'$.run_id')='text' AND {RUN_ONLY_RUN}<>''
          AND json_type({RUN_ONLY_BODY},'$.credential_id')='text' AND {RUN_ONLY_KEY}<>''
-         AND EXISTS (SELECT 1 FROM account_admission a
-                     WHERE a.state='started' AND a.principal=o.principal AND a.run_id={RUN_ONLY_RUN})
+         {scope}
          AND {false_marker} AND NOT {true_marker}"
     )
 }
 
+#[cfg(test)]
 fn run_only_billing_refusals_sql() -> String {
-    let report = run_only_billing_report();
+    run_only_billing_refusals_query(false)
+}
+
+fn run_only_billing_refusals_query(include_dormant: bool) -> String {
+    let report = run_only_billing_report_scoped(include_dormant);
     format!(
         "SELECT o.observation_id, o.principal, {RUN_ONLY_RUN}, {RUN_ONLY_KEY}
          FROM account_observation o INDEXED BY account_observation_run_only_billing_refusal
@@ -366,15 +478,21 @@ fn run_only_billing_refusals_sql() -> String {
 
 fn load_run_only_billing_refusals(
     conn: &Connection,
+    include_dormant: bool,
 ) -> rusqlite::Result<Vec<RunOnlyBillingRefusalObservationRow>> {
-    collect(conn, &run_only_billing_refusals_sql(), [], |row| {
-        Ok(RunOnlyBillingRefusalObservationRow {
-            observation_id: row.get(0)?,
-            principal: row.get(1)?,
-            run_id: row.get(2)?,
-            credential_id: row.get(3)?,
-        })
-    })
+    collect(
+        conn,
+        &run_only_billing_refusals_query(include_dormant),
+        [],
+        |row| {
+            Ok(RunOnlyBillingRefusalObservationRow {
+                observation_id: row.get(0)?,
+                principal: row.get(1)?,
+                run_id: row.get(2)?,
+                credential_id: row.get(3)?,
+            })
+        },
+    )
 }
 
 #[cfg(test)]
