@@ -1208,6 +1208,7 @@ fn continue_account(
             "exhausted",
             "selection_id",
             "head_turn",
+            "card",
         ],
     )?;
     super::shapes::closed(

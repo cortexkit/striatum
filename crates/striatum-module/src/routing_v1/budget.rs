@@ -2182,7 +2182,10 @@ impl Budget {
                 (request, estimate.nanos.is_none(), estimate)
             }
         };
-        if billing && replay.is_some() {
+        // An unanswered question can still open a card, so use the current
+        // continuation's choice without changing the saved terms or request id.
+        // An open card keeps the original question.
+        if continuation && kept_generation.is_some() && replay.is_some() {
             request.card = card;
         }
 

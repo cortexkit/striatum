@@ -690,7 +690,11 @@ fn continuation_extension(run: &str, ask: &Value) -> String {
 }
 
 async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {
-    let (ty, offered) = runner.call("route.account_for", &request(id)).await;
+    start_continuation_from(runner, id, &request(id)).await
+}
+
+async fn start_continuation_from(runner: &Route, id: &str, admission: &Value) -> (Value, Value) {
+    let (ty, offered) = runner.call("route.account_for", admission).await;
     assert_eq!(ty, FrameType::Response, "{offered}");
     let original = &offered["result"];
     let (ty, started) = runner.call("route.account_observe", &json!({"kind":"admission_started","event_id":"fixture-started","admission_id":id,"run_id":id})).await;
