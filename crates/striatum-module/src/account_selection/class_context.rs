@@ -11,6 +11,7 @@ use striatum_core::{
 
 mod bought_credit;
 mod continuation_credit;
+mod coverage_identity;
 pub(crate) use bought_credit::BoughtCredit;
 pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
