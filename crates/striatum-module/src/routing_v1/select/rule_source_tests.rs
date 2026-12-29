@@ -36,7 +36,7 @@ fn change_affinity(
     .unwrap();
 }
 
-fn reopen(harness: &Harness) -> Arc<Harness> {
+pub(super) fn reopen(harness: &Harness) -> Arc<Harness> {
     let copy = cortexkit_test_support::ScratchDir::new("rule-source-restart");
     for file in ["store.db", "history.db"] {
         rusqlite::Connection::open(harness.store_path().with_file_name(file))

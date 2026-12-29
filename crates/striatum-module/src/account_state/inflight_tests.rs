@@ -73,6 +73,7 @@ fn row(id: &str, now: i64) -> AccountAdmissionRow {
         admission_valid_until: now + MINUTE,
         lease_valid_until: now + 2 * MINUTE,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: None,
         started_late: false,

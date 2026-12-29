@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "pin_generation_tests.rs"]
 mod pin_generations;
+#[path = "admission_replay_tests.rs"]
+mod replay;
 #[path = "rule_source_tests.rs"]
 mod rule_sources;
 

@@ -169,8 +169,10 @@ const LATEST_COLUMNS: &str = "principal, conversation_hash, provider, admission_
 /// outright when the index is missing or no longer fits, and routing can't start
 /// without this load. The plan tests below notice when SQLite stops using them.
 fn open_admissions_sql(scope: &str) -> String {
+    let proof =
+        admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id");
     format!(
-        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid FROM account_admission \
+        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, {proof} FROM account_admission \
          WHERE rowid IN (SELECT rowid FROM account_admission WHERE state IN {OPEN_STATES}) \
          ORDER BY rowid"
     )
@@ -314,7 +316,7 @@ impl AccountTx<'_> {
             };
             let open = collect(conn, &open_admissions_sql(scope), [], |row| {
                 Ok(AdmissionStateRow {
-                    row: admission_from_row(row)?,
+                    row: admission_with_proof(row, row.as_ref().column_count() - 1)?,
                     input_size_class: row
                         .get::<_, Option<i64>>(ADMISSION_COLUMN_COUNT)?
                         .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
@@ -572,6 +574,12 @@ pub fn keyed_exception_reads() -> u64 {
     KEYED_EXCEPTION_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn admission_with_proof(row: &Row<'_>, at: usize) -> rusqlite::Result<AccountAdmissionRow> {
+    let mut admission = admission_from_row(row)?;
+    admission.replay_cost_fact = row.get(at)?;
+    Ok(admission)
+}
+
 fn fork_parent_sql() -> String {
     format!(
         "SELECT {ADMISSION_COLUMNS}, EXISTS(SELECT 1 FROM account_continue c
@@ -640,18 +648,52 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        self.admission_by_key_with_proof(principal, admission_id, false)
+    }
+
+    pub fn admission_for_replay(
+        &self,
+        principal: &str,
+        admission_id: &str,
+    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        self.admission_by_key_with_proof(principal, admission_id, true)
+    }
+
+    fn admission_by_key_with_proof(
+        &self,
+        principal: &str,
+        admission_id: &str,
+        replay: bool,
+    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::admission_by_key",
         );
+        let proof = if replay {
+            format!(
+                ", {}",
+                admission_cost_proof_sql(
+                    "account_admission.pin_id",
+                    "account_admission.decision_id"
+                )
+            )
+        } else {
+            String::new()
+        };
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {ADMISSION_COLUMNS} FROM account_admission {KEYED_EXCEPTION} \
+                    "SELECT {ADMISSION_COLUMNS}{proof} FROM account_admission {KEYED_EXCEPTION} \
                      WHERE principal = ?1 AND admission_id = ?2"
                 ),
                 params![principal, admission_id],
-                admission_from_row,
+                |row| {
+                    if replay {
+                        admission_with_proof(row, ADMISSION_COLUMN_COUNT)
+                    } else {
+                        admission_from_row(row)
+                    }
+                },
             )
             .optional()
             .map_err(err)

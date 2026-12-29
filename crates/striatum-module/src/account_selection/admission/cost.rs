@@ -3,7 +3,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use striatum_core::{RouteStateResult, RouteStateStoreError};
-use striatum_store::CostRestriction;
+use striatum_store::{AccountAdmissionRow, CostRestriction};
 
 use super::super::new_id;
 use super::{pin_conflict, AccountAffinityRow, AccountForParams, OpReply, RequestMode};
@@ -189,7 +189,7 @@ impl AccountForParams {
 
 // Every ordinary pin starts with `pin_`; reserve a disjoint namespace while
 // keeping the allocator's usual ID and entropy inside it.
-const RESTRICTED_PIN_PREFIX: &str = "cost_nothing_extra:";
+const RESTRICTED_PIN_PREFIX: &str = AccountAdmissionRow::RESTRICTED_PIN_PREFIX;
 
 pub(super) fn mint_pin(rule: Option<CostRestriction>) -> String {
     let id = new_id("pin");
@@ -199,9 +199,7 @@ pub(super) fn mint_pin(rule: Option<CostRestriction>) -> String {
     }
 }
 
-pub(in crate::account_selection) fn pin_rule(
-    id: &str,
-) -> RouteStateResult<Option<CostRestriction>> {
+pub(crate) fn pin_rule(id: &str) -> RouteStateResult<Option<CostRestriction>> {
     let Some(suffix) = id.strip_prefix(RESTRICTED_PIN_PREFIX) else {
         return Ok(None);
     };
@@ -229,20 +227,7 @@ pub(in crate::account_selection) fn recorded_fact(
         cost_restriction: Option<CostFact>,
     }
     fn present_fact<'de, D: Deserializer<'de>>(input: D) -> Result<Option<CostFact>, D::Error> {
-        // A stored member is an object, not null or a positional tuple.
-        struct FactObject;
-        impl<'de> de::Visitor<'de> for FactObject {
-            type Value = CostFact;
-
-            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                out.write_str("a stored admission cost restriction object")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<CostFact, M::Error> {
-                CostFact::deserialize(de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        input.deserialize_map(FactObject).map(Some)
+        decode_fact(input).map(Some)
     }
     if !recorded.trim_start().starts_with('{') {
         return Err(RouteStateStoreError::other(
@@ -252,7 +237,64 @@ pub(in crate::account_selection) fn recorded_fact(
     let decoded: Recorded = serde_json::from_str(recorded).map_err(|error| {
         RouteStateStoreError::other(format!("stored account decision undecodable: {error}"))
     })?;
-    let fact = decoded.cost_restriction;
+    check_fact(decoded.cost_restriction, pin_id)
+}
+
+fn decode_fact<'de, D: Deserializer<'de>>(input: D) -> Result<CostFact, D::Error> {
+    // A stored member is an object, not null or a positional tuple.
+    struct FactObject;
+    impl<'de> de::Visitor<'de> for FactObject {
+        type Value = CostFact;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a stored admission cost restriction object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<CostFact, M::Error> {
+            CostFact::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(FactObject)
+}
+
+pub(super) fn replay_fact(
+    pin_id: &str,
+    member: Option<&str>,
+) -> RouteStateResult<Option<CostFact>> {
+    let fact = member
+        .map(|member| {
+            let mut input = serde_json::Deserializer::from_str(member);
+            let fact = decode_fact(&mut input)?;
+            input.end()?;
+            Ok::<_, serde_json::Error>(fact)
+        })
+        .transpose()
+        .map_err(|error| {
+            RouteStateStoreError::other(format!("stored cost fact undecodable: {error}"))
+        })?;
+    check_fact(fact, pin_id)
+}
+
+pub(crate) fn replay_rule(
+    pin_id: &str,
+    member: Option<&str>,
+) -> RouteStateResult<Option<CostRestriction>> {
+    Ok(replay_fact(pin_id, member)?.map(|fact| fact.rule))
+}
+
+pub(crate) fn check_decision_rule(
+    stored: Option<CostRestriction>,
+    named: Option<CostRestriction>,
+) -> RouteStateResult<()> {
+    if stored != named {
+        return Err(RouteStateStoreError::other(
+            "admission pin disagrees with the cost restriction of its named decision",
+        ));
+    }
+    Ok(())
+}
+
+fn check_fact(fact: Option<CostFact>, pin_id: &str) -> RouteStateResult<Option<CostFact>> {
     if fact.as_ref().map(|fact| fact.rule) != pin_rule(pin_id)? {
         return Err(RouteStateStoreError::other(
             "recorded admission cost restriction disagrees with its pin",

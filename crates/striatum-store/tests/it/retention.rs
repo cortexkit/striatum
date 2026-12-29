@@ -236,6 +236,7 @@ fn admission_row(
         admission_valid_until: at,
         lease_valid_until: at,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: Some(at),
         started_late: false,

@@ -8,6 +8,7 @@ use striatum_store::COST_RESTRICTION_MEMBER;
 
 pub(crate) mod cost;
 use cost::CostFact;
+mod replay_cost;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
 /// Each accepted request field is classified here:
@@ -607,6 +608,10 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
+        self.hold_wait_max_s = Some(seconds);
+    }
+
     pub(crate) fn set_named_decision(&mut self, decision: &RequestDecision) {
         self.decision = decision.clone();
         self.cost_restriction = self.explicit_cost.map(CostFact::explicit).or_else(|| {
@@ -1127,7 +1132,8 @@ pub(crate) fn account_for_parsed(
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
     // admission always replays its stored answer.
-    match crate::account_state::open_preflight_admission(
+    let replay_request = replay_cost::ReplayRequest::of(&parsed);
+    match crate::account_state::open_preflight_replay(
         ctx.store,
         principal,
         &admission_id,
@@ -1142,6 +1148,7 @@ pub(crate) fn account_for_parsed(
                 request_fingerprint,
                 finish,
                 decision_id,
+                replay_request,
             );
         }
         Ok(None) => {}
@@ -1181,6 +1188,7 @@ pub(crate) fn account_for_parsed(
                     request_fingerprint,
                     finish,
                     decision_id,
+                    replay_request,
                 ),
                 Ok(None) => {
                     // Both open and closed admissions have replayed. Only an
@@ -1212,6 +1220,7 @@ pub(crate) fn account_for_parsed(
 /// Replay `row` in a writer command. An open admission may have moved on
 /// since it was read, so the command reads it again; a closed one never
 /// changes, so its row is used as read.
+#[allow(clippy::too_many_arguments)]
 fn replay_command(
     ctx: &Ctx<'_>,
     principal: &str,
@@ -1220,6 +1229,7 @@ fn replay_command(
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
     decision_id: Option<String>,
+    replay_request: replay_cost::ReplayRequest,
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
@@ -1232,10 +1242,11 @@ fn replay_command(
             let row = if matches!(row.state.as_str(), "released" | "finished") {
                 row.clone()
             } else {
-                tx.admission(&principal, &row.admission_id)?
+                tx.admission_for_replay(&principal, &row.admission_id)?
                     .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?
             };
-            let (reply, replayed_move) = replay(tx, &principal, row, same_request, now)?;
+            let (reply, replayed_move) =
+                replay(tx, &principal, row, same_request, &replay_request, now)?;
             let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
             Ok(echo_requested_decision(
                 reply,
@@ -2643,7 +2654,7 @@ pub(super) fn serve_with_details(
     let existing = if params.admission_id_generated || route_refusal.is_some() {
         tx.open_admission(principal, &params.admission_id)?
     } else {
-        tx.admission(principal, &params.admission_id)?
+        tx.admission_for_replay(principal, &params.admission_id)?
     };
     if let Some(existing) = existing {
         let same_request = is_same_request(
@@ -2652,7 +2663,14 @@ pub(super) fn serve_with_details(
             &params.model,
             ctx.classes.as_ref(),
         );
-        let (reply, replayed_move) = replay(tx, principal, existing, same_request, now)?;
+        let (reply, replayed_move) = replay(
+            tx,
+            principal,
+            existing,
+            same_request,
+            &replay_cost::ReplayRequest::of(params),
+            now,
+        )?;
         details.replayed_move = replayed_move;
         return Ok(reply);
     }
@@ -4107,14 +4125,24 @@ fn is_same_request(
 /// A duplicate admission id with the same identity replays without charging;
 /// different identity fields are a conflict. The flag marks a replay of a
 /// used continuation rather than of the original admission.
-pub(super) fn replay(
+fn replay(
     tx: &mut crate::account_state::AccountCommand<'_>,
     principal: &str,
     existing: AccountAdmissionRow,
     same_request: bool,
+    request: &replay_cost::ReplayRequest,
     now: i64,
 ) -> RouteStateResult<(OpReply, bool)> {
-    if !same_request {
+    use replay_cost::Comparison;
+    let comparison = if same_request {
+        request.compare(tx, &existing, now)?
+    } else {
+        Comparison::Conflict
+    };
+    if let Some(refusal) = comparison.refusal() {
+        return Ok((refusal, false));
+    }
+    if matches!(comparison, Comparison::Conflict) {
         checking("admission_fingerprint");
         return Ok((
             OpReply::typed(
@@ -4133,7 +4161,7 @@ pub(super) fn replay(
             false,
         ));
     }
-    cost::pin_rule(&existing.pin_id)?;
+    let stored_rule = cost::pin_rule(&existing.pin_id)?;
     let mut state = existing.state.clone();
     if state == "reserved" && now >= existing.admission_valid_until {
         tx.mark_admission_expired(principal, &existing.admission_id)?;
@@ -4145,6 +4173,7 @@ pub(super) fn replay(
     let mut replayed_move = false;
     if existing.request_mode == "admit" && state == "started" {
         if let Some(current) = tx.latest_used_continuation(principal, &existing.admission_id)? {
+            cost::check_decision_rule(stored_rule, cost::pin_rule(&current.pin_id)?)?;
             replayed_move = true;
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
                 RouteStateStoreError::other(format!(
@@ -4152,6 +4181,9 @@ pub(super) fn replay(
                 ))
             })?;
             reply["admission"]["id"] = json!(existing.admission_id);
+            if let Some(cost) = request.explicit_cost {
+                reply["cost"] = json!(cost);
+            }
         }
     }
     reply["admission"]["state"] = json!(state);
@@ -4373,6 +4405,10 @@ fn commit_admission(
         admission_valid_until,
         lease_valid_until,
         reply_json: reply.to_string(),
+        replay_cost_fact: params
+            .cost_restriction
+            .as_ref()
+            .map(|fact| json!(fact).to_string()),
         run_id: None,
         started_at: None,
         started_late: false,

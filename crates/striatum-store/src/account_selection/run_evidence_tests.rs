@@ -63,6 +63,7 @@ fn admission(
         admission_valid_until: 2,
         lease_valid_until: 3,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: Some(run.into()),
         started_at: Some(2),
         started_late: false,

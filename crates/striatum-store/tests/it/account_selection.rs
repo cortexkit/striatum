@@ -125,6 +125,7 @@ fn admission(id: &str, pin_id: &str, decision_id: &str) -> AccountAdmissionRow {
         admission_valid_until: 61_000,
         lease_valid_until: 121_000,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: None,
         started_late: false,

@@ -2466,6 +2466,7 @@ fn admission_row(
         admission_valid_until: committed_at,
         lease_valid_until: committed_at,
         reply_json: String::new(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: Some(committed_at),
         started_late: false,

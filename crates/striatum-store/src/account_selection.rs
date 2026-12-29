@@ -1327,6 +1327,9 @@ pub struct AccountAdmissionRow<Text = String, Hash = String> {
     pub lease_valid_until: i64,
     /// The reply routing sent, replayed verbatim to a duplicate request.
     pub reply_json: String,
+    /// The cost member from the account decision, loaded only for restricted
+    /// replay. SQL NULL is absence; a JSON null or an invalid record is not.
+    pub replay_cost_fact: Option<String>,
     pub run_id: Option<String>,
     pub started_at: Option<i64>,
     pub started_late: bool,
@@ -1334,6 +1337,10 @@ pub struct AccountAdmissionRow<Text = String, Hash = String> {
     pub finished_at: Option<i64>,
     /// Routing's latest attempt time, or the start time if later.
     pub last_observed_at: Option<i64>,
+}
+
+impl AccountAdmissionRow {
+    pub const RESTRICTED_PIN_PREFIX: &str = "cost_nothing_extra:";
 }
 
 /// The demand one charged admission contributes to its account.
@@ -1550,6 +1557,24 @@ const ADMISSION_COLUMNS: &str = "principal, admission_id, request_fingerprint, r
 /// column moves them all at once instead of leaving a stale literal index.
 const ADMISSION_COLUMN_COUNT: usize = 26;
 
+/// Indexed by decision ID and skipped entirely for ordinary pins. Project
+/// only the member, retaining its JSON type for strict decoding by replay.
+pub(crate) fn admission_cost_proof_sql(pin_id: &str, decision_id: &str) -> String {
+    let prefix = AccountAdmissionRow::RESTRICTED_PIN_PREFIX;
+    let member = crate::COST_RESTRICTION_MEMBER;
+    format!(
+        "CASE WHEN substr({pin_id}, 1, {len}) = '{prefix}' THEN (
+            SELECT CASE WHEN NOT json_valid(d.decision_json) THEN ''
+                        WHEN json_type(d.decision_json) <> 'object' THEN ''
+                        WHEN (SELECT count(*) FROM json_each(d.decision_json)
+                              WHERE key = '{member}') > 1 THEN ''
+                        ELSE d.decision_json -> '$.{member}' END
+            FROM account_decision d WHERE d.decision_id = {decision_id}
+        ) END",
+        len = prefix.len(),
+    )
+}
+
 fn admission_from_row(row: &Row<'_>) -> rusqlite::Result<AccountAdmissionRow> {
     Ok(AccountAdmissionRow {
         principal: row.get(0)?,
@@ -1572,6 +1597,7 @@ fn admission_from_row(row: &Row<'_>) -> rusqlite::Result<AccountAdmissionRow> {
         admission_valid_until: row.get(17)?,
         lease_valid_until: row.get(18)?,
         reply_json: row.get(19)?,
+        replay_cost_fact: None,
         run_id: row.get(20)?,
         started_at: row.get(21)?,
         started_late: row.get::<_, i64>(22)? != 0,

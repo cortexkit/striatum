@@ -26,6 +26,7 @@ fn busy(harness: &Harness, account: &str, credential: &str) {
         admission_valid_until: now + 60_000,
         lease_valid_until: now + 120_000,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: None,
         started_late: false,

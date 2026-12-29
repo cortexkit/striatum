@@ -26,6 +26,7 @@ fn reservation(id: &str, account: &str, model: &str) -> AccountAdmissionRow {
         admission_valid_until: T + 60_000,
         lease_valid_until: T + 120_000,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: None,
         started_late: false,

@@ -23,6 +23,7 @@ fn compact_rows_leave_high_cardinality_identifiers_owned() {
         admission_valid_until: 100,
         lease_valid_until: 200,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: Some("compact-high-run".into()),
         started_at: None,
         started_late: false,

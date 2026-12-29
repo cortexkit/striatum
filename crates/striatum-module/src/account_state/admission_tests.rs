@@ -256,6 +256,7 @@ impl Admission {
             admission_valid_until: self.committed_at + self.valid_for,
             lease_valid_until: self.committed_at + self.lease_for,
             reply_json: "{}".into(),
+            replay_cost_fact: None,
             run_id: None,
             started_at: None,
             started_late: false,
