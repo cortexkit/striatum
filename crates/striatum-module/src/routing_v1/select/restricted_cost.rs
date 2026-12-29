@@ -220,10 +220,13 @@ impl Selection<'_> {
     pub(super) fn restricted_pin_runner_refusal(
         &self,
         pin: &str,
+        route: RouteId<&str>,
         code: &str,
         answer: bool,
     ) -> Option<Refusal> {
-        (code == RUNNER_UNAVAILABLE).then(|| {
+        (matches!(code, "not_available" | RUNNER_UNAVAILABLE)
+            && self.rejections.exact_reason(self.coverage_route(route)) == Some(RUNNER_UNAVAILABLE))
+        .then(|| {
             let mut refusal =
                 Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, None);
             refusal.message = format!("no runner can serve {pin} under a nothing-extra decision");
@@ -231,6 +234,16 @@ impl Selection<'_> {
                 crate::causes::local_cause(&crate::causes::selection::RUNNER_UNAVAILABLE, [])
             })
         })
+    }
+
+    pub(super) fn decision_runner_emptied_routes(&self, error: &NoRouteError) -> bool {
+        self.request.cost.is_some()
+            && self.available.is_empty()
+            && error.reason == RouteFailureReason::NoAvailableModel
+            && error.rejected.iter().any(|route| {
+                route.reason == "not_available"
+                    && route.detail.as_deref() == Some(RUNNER_UNAVAILABLE)
+            })
     }
 
     pub(super) fn restricted_score_refusal(

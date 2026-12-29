@@ -3533,7 +3533,7 @@ impl<'a> Selection<'a> {
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
-            if let Some(refusal) = self.restricted_pin_runner_refusal(pin, code, answer) {
+            if let Some(refusal) = self.restricted_pin_runner_refusal(pin, pin_id, code, answer) {
                 return refusal;
             }
             if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, code) {
