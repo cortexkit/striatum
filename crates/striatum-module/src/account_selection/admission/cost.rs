@@ -64,6 +64,17 @@ pub(in crate::account_selection) struct CostFact {
 }
 
 impl CostFact {
+    pub(in crate::account_selection) fn from_admission(
+        admission: &AccountAdmissionRow,
+    ) -> RouteStateResult<Option<Self>> {
+        Ok(pin_rule(&admission.pin_id)?.map(|rule| Self {
+            rule,
+            source: CostSource::ParentAdmission {
+                id: admission.admission_id.clone(),
+            },
+        }))
+    }
+
     pub(super) fn from_pin(pin: &AccountAffinityRow) -> RouteStateResult<Option<Self>> {
         Ok(pin_rule(&pin.pin_id)?.map(|rule| Self {
             rule,

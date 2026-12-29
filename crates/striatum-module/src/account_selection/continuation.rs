@@ -2,6 +2,7 @@
 use super::*;
 use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits, AdmissionLimits};
 use crate::storage_answers::StoreFailure;
+use admission::cost::{self, CostFact};
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
     BILLING_EXHAUSTED,
@@ -584,7 +585,23 @@ pub(crate) fn continue_account_with_call(
     let bound = previous
         .as_ref()
         .is_some_and(|previous| previous.selection.is_some());
-    let (original, input) = inputs::original(request, principal, runner, bound, ctx)?;
+    let admitted = crate::account_state::open_preflight_admission(
+        ctx.store,
+        principal,
+        &request.admission_id,
+        ctx.now_ms,
+    )
+    .map_err(unavailable)?;
+    let (original, input) =
+        inputs::original(request, principal, runner, bound, admitted.as_ref(), ctx)?;
+    let cost = admitted
+        .as_ref()
+        .map(CostFact::from_admission)
+        .transpose()
+        .map_err(unavailable)?
+        .flatten();
+    let rule = cost.as_ref().map(|fact| fact.rule);
+    let restricted = rule.is_some();
     let parsed = match original
         .as_ref()
         .filter(|body| body.is_object())
@@ -606,6 +623,7 @@ pub(crate) fn continue_account_with_call(
                 params.call = call.clone();
                 params.budget = budget.clone();
                 params.continuation_input = input.clone();
+                params.cost_restriction.clone_from(&cost);
                 // A run that moved before names its first selection here, and
                 // the request the copy that the last move made of it.
                 params.decision =
@@ -624,29 +642,33 @@ pub(crate) fn continue_account_with_call(
         Ok(parsed) => parsed,
         Err(_) => None,
     };
-    let paid_preparation = ctx.classes.as_ref().filter(|_| billing).map(|classes| {
-        let mut classes = classes.clone();
-        // Check the bound tier against the listing even if every key that
-        // supports it is currently blocked. A blocked key is removed before
-        // any allocation or wake-time calculation.
-        classes.replace_refusals(Vec::new());
-        classes.replace_rechecks(
-            classes
-                .rechecks
-                .iter()
-                .filter(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"))
-                .cloned()
-                .collect(),
-        );
-        Ctx {
-            classes: Some(classes),
-            store: ctx.store,
-            accounts: ctx.accounts,
-            flags: ctx.flags,
-            policy: ctx.policy,
-            now_ms: ctx.now_ms,
-        }
-    });
+    let paid_preparation = ctx
+        .classes
+        .as_ref()
+        .filter(|_| billing && !restricted)
+        .map(|classes| {
+            let mut classes = classes.clone();
+            // Check the bound tier against the listing even if every key that
+            // supports it is currently blocked. A blocked key is removed before
+            // any allocation or wake-time calculation.
+            classes.replace_refusals(Vec::new());
+            classes.replace_rechecks(
+                classes
+                    .rechecks
+                    .iter()
+                    .filter(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"))
+                    .cloned()
+                    .collect(),
+            );
+            Ctx {
+                classes: Some(classes),
+                store: ctx.store,
+                accounts: ctx.accounts,
+                flags: ctx.flags,
+                policy: ctx.policy,
+                now_ms: ctx.now_ms,
+            }
+        });
     let mut original_class = None;
     let mut bound_tier = None;
     let mut bound_retry_preparation = false;
@@ -654,7 +676,7 @@ pub(crate) fn continue_account_with_call(
     let mut refusal_tier = parsed.as_ref().and_then(|params| params.service_tier);
     let prepared = parsed.as_ref().map(|params| {
         let ctx = paid_preparation.as_ref().unwrap_or(ctx);
-        let (prepared, rows) = if billing {
+        let (prepared, rows) = if billing && !restricted {
             (prepare_billing_roster(params, ctx), None)
         } else {
             admission::prepare_quota_continuation_roster(params, ctx)
@@ -665,7 +687,7 @@ pub(crate) fn continue_account_with_call(
         bound_tier = bound;
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
-                account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
+                account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id, restricted));
             }
             roster.accounts.retain(|account| !account.credentials.is_empty());
         }
@@ -683,7 +705,7 @@ pub(crate) fn continue_account_with_call(
                 json!({})));
         }
         if (params.model_decision_id.is_some() || input.is_some()) && !inputs_pending {
-            if quota_continuation
+            if !restricted && quota_continuation
                 && bound_tier.as_ref().is_some_and(|bound| !bound.tier.is_standard())
                 && !roster_has_tier_candidate(&roster, params)
             {
@@ -693,7 +715,7 @@ pub(crate) fn continue_account_with_call(
                 return Ok((roster, fenced, class));
             }
             let mut params = params.clone();
-            let held_until = if billing { None } else { fenced
+            let held_until = if billing || restricted { None } else { fenced
                 .values()
                 .copied()
                 .chain(ctx.classes.iter().flat_map(|classes| {
@@ -752,7 +774,7 @@ pub(crate) fn continue_account_with_call(
     // Quota holds and sign-in fences remove credentials before allocation. Keep
     // their compatible roster for wake times, never for allocating an offer.
     let reset_roster = match (&ctx.classes, &parsed, billing) {
-        (Some(classes), Some(params), false) => {
+        (Some(classes), Some(params), false) if !restricted => {
             let mut classes = classes.clone();
             let sign_in: BTreeSet<_> = classes
                 .refusals
@@ -909,8 +931,13 @@ pub(crate) fn continue_account_with_call(
                 return Ok(refuse("unknown_decision", "previous decision does not match the run"));
             }
             if let Some(recorded) = &previous.recorded_account_decision {
-                admission::cost::validate_recorded_fact(recorded, &current.pin_id)?;
+                cost::validate_recorded_fact(recorded, &current.pin_id)?;
             }
+            // The original grant prepares the roster; a later move takes its
+            // rule from the authenticated reservation that actually served it.
+            cost::check_decision_rule(rule, cost::pin_rule(&admitted.pin_id)?)?;
+            let inherited = CostFact::from_admission(&current)?;
+            cost::check_decision_rule(rule, inherited.as_ref().map(|fact| fact.rule))?;
             if tx.continuation_has_used_successor(principal,&request.admission_id,&request.run_id,&request.previous_decision_id)? {
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));
             }
@@ -1044,7 +1071,7 @@ pub(crate) fn continue_account_with_call(
                 retry_candidates(classes, class, parsed.as_ref().unwrap(), |id| {
                     !excluded(id)
                         && classes.method(id) == method
-                        && input.as_ref().is_none_or(|input| input.compatible(classes, id))
+                        && input.as_ref().is_none_or(|input| input.compatible(classes, id, restricted))
                         && bound_tier.as_ref().is_none_or(|bound| bound.supports(id))
                 })
             });
@@ -1090,7 +1117,7 @@ pub(crate) fn continue_account_with_call(
                     classes.method(credential) == method
                         && !billing_excluded.contains(credential)
                         && !signed_out.iter().any(|id| id == credential)
-                        && input.as_ref().is_none_or(|input| input.compatible(classes, credential))
+                        && input.as_ref().is_none_or(|input| input.compatible(classes, credential, restricted))
                         && bound_tier.as_ref().is_none_or(|bound| bound.supports(credential))
                         && tier_logins.as_ref().is_none_or(|allowed| allowed.contains(credential))
                 });
@@ -1134,7 +1161,8 @@ pub(crate) fn continue_account_with_call(
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();
             let params = &mut params;
-            let paid = if billing {
+            params.cost_restriction = inherited;
+            let paid = if billing && !restricted {
                 let mut excluded = &signed_out | &billing_excluded;
                 // The current refusal does not join the run's exclusions until its answer commits.
                 excluded.insert(current.credential_id.clone());
@@ -1150,13 +1178,13 @@ pub(crate) fn continue_account_with_call(
             } else {
                 None
             };
-            // Until the reset, the runner's refusal outranks a reading that
-            // still shows headroom on the account that served the run.
+            // Restricted allocation needs the reported account in the roster
+            // to account for all its blocks and compute its return time.
             if let Some(roster) = &mut roster.roster {
                 for account in &mut roster.accounts {
                     account.credentials.retain(|c|classes.method(&c.credential_id)==method && !excluded(&c.credential_id));
                 }
-                roster.accounts.retain(|a| (!still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
+                roster.accounts.retain(|a| (restricted || !still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
             }
             if !billing {
                 refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy,classes.quota_without_source())?;
@@ -1192,10 +1220,10 @@ pub(crate) fn continue_account_with_call(
                 fence_windows.entry(&fence.account_id).or_default().push((reset, classes.stored_fence_window(provider, fence)));
             }
             let candidates=params.request(principal,false).candidates;
-            let wake_roster = if billing { Some(&roster) } else { reset_roster.as_ref() };
+            let wake_roster = if billing && !restricted { Some(&roster) } else { reset_roster.as_ref() };
             let compatible:Vec<_>=wake_roster.iter().filter_map(|r|r.roster.as_ref()).flat_map(|r|&r.accounts)
                 .flat_map(|a|a.credentials.iter().map(move|c|(a,c)))
-                .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id)) && !excluded(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
+                .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id,restricted)) && !excluded(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
             let mut all_held = !compatible.is_empty();
             let mut until: Option<i64> = None;
             let mut windows = Vec::new();
@@ -1244,7 +1272,7 @@ pub(crate) fn continue_account_with_call(
                     until = Some(until.map_or(at, |old| old.min(at)));
                 }
             }
-            if let Some(roster) = &mut roster.roster {
+            if let Some(roster) = roster.roster.as_mut().filter(|_| !restricted) {
                 roster.accounts.retain(|a| !account_holds.contains_key(a.account_id.as_str()));
             }
             // Class/service-tier restrictions were prepared using the previous decision.
@@ -1257,6 +1285,8 @@ pub(crate) fn continue_account_with_call(
                 let mut details = ServeDetails::default();
                 details.paid_candidates = paid.as_ref();
                 details.continuation_retry_scope = Some(&in_retry_scope);
+                details.continuation_wall = (restricted && still_exhausted)
+                    .then_some((current.account_id.as_str(), own_reset));
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,
                     continuation_pin_view.clone(), &fingerprint(params), &mut details,
@@ -1288,7 +1318,8 @@ pub(crate) fn continue_account_with_call(
                 loop {
                     let next = saved_reset::next(classes, params, priced, &asker, |row| {
                         classes.method(&row.id) == method && !excluded(&row.id)
-                            && input.as_ref().is_none_or(|input| input.compatible(classes, &row.id))
+                            && input.as_ref().is_none_or(|input| input.compatible(classes, &row.id, restricted))
+                            && (!restricted || bound_tier.as_ref().is_none_or(|bound| bound.supports(&row.id)))
                     });
                     match next {
                         saved_reset::Next::Refuse => break,
@@ -1308,12 +1339,23 @@ pub(crate) fn continue_account_with_call(
                     }
                 }
             }
+            // Restricted allocation already chose a time from the covered
+            // logins' evidence, without metered alternatives or probe clocks.
+            if restricted && result.code() != Some("no_eligible_account") {
+                if let Some(answer) = preparation_answer(&result) {
+                    return Ok(answer);
+                }
+            }
             match result {
                 OpReply::Result(result) => {
                     let id = result["reason"]["decision_id"].as_str().unwrap();
                     let row = tx.admission(principal,&params.admission_id)?.unwrap();
                     if let Some(facts) = &previous.facts {
-                        tx.link_continued_decision(&request.previous_decision_id,id,ctx.now_ms,row.admission_valid_until,facts)?;
+                        let mut facts = facts.clone();
+                        if restricted {
+                            facts.cost_restriction = rule;
+                        }
+                        tx.link_continued_decision(&request.previous_decision_id,id,ctx.now_ms,row.admission_valid_until,&facts)?;
                         tx.bind_model_account(id,provider,&previous.model,&row.account_id,&row.credential_id)?;
                     } else {
                         // The reservation is new, but its account decision remains

@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "restricted_continuation_tests.rs"]
+mod continuations;
 #[path = "pin_generation_tests.rs"]
 mod pin_generations;
 #[path = "admission_replay_tests.rs"]

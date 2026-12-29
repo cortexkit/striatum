@@ -2282,6 +2282,7 @@ fn preflight_account(
                 admission_id: None,
                 size_class: None,
                 at_limit_opened_at: classes.and_then(|classes| classes.opened.at_limit_opened_at),
+                continuation_wall: None,
             },
         );
         let decision = logins
@@ -2529,6 +2530,7 @@ pub(super) struct ServeDetails<'a> {
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
     pub(super) continuation_retry_scope: Option<&'a dyn Fn(&str) -> bool>,
+    pub(super) continuation_wall: Option<(&'a str, Option<i64>)>,
     pub(super) other_paid_wake: Option<i64>,
     /// The share applied to alternatives, if the request reached allocation.
     pub(super) effective_keep_free_percent: Option<f64>,
@@ -3171,6 +3173,7 @@ pub(super) fn serve_with_details(
                 admission_id: Some(&params.admission_id),
                 size_class: Some(size),
                 at_limit_opened_at: params.opened.at_limit_opened_at,
+                continuation_wall: details.continuation_wall,
             },
         )
     });

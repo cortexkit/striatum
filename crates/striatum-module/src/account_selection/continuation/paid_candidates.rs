@@ -89,7 +89,7 @@ impl PaidCandidates {
             if excluded.contains(id)
                 || blocked.contains(id.as_str())
                 || !inputs.known_pay_per_use(classes, id)
-                || !inputs.compatible(classes, id)
+                || !inputs.compatible(classes, id, false)
             {
                 continue;
             }

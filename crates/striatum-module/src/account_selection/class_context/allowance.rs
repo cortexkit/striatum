@@ -14,6 +14,9 @@ pub(in crate::account_selection) struct AllowanceBlocks<'a> {
     pub admission_id: Option<&'a str>,
     pub size_class: Option<i64>,
     pub at_limit_opened_at: Option<i64>,
+    /// Quota exhaustion reported by the authenticated runner for its account,
+    /// with a provider reset only if known.
+    pub continuation_wall: Option<(&'a str, Option<i64>)>,
 }
 
 impl ClassContext {
@@ -43,6 +46,7 @@ impl ClassContext {
                 admission_id: None,
                 size_class: None,
                 at_limit_opened_at: self.opened.at_limit_opened_at,
+                continuation_wall: None,
             },
         )
     }
@@ -97,6 +101,9 @@ impl ClassContext {
             other_blocks: &[],
         };
         let mut blocks = Vec::new();
+        if let Some((_, reset)) = standing.continuation_wall.filter(|(id, _)| *id == account) {
+            blocks.push(reset);
+        }
         let login = (provider.clone(), row.id.clone());
         let index = self.block_index();
         if row.condition.is_some()
