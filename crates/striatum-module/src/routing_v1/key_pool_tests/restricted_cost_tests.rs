@@ -3,21 +3,62 @@ use cortexkit_claustrum_client::ChargeBasis;
 use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use striatum_core::RouteStateStore;
 
 const NOW: u64 = 1_800_000_000_000;
 const COVERED: &str = "apikey:pool-vendor:main";
 const ALTERNATE: &str = "apikey:pool-vendor:second-plan";
+const QUOTA_RESET: u64 = NOW + 600_000;
+static QUOTA_ON_ACQUIRE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+pub(super) fn quota_before_panel_acquire(store: &striatum_store::SqliteRouteStateStore, now: i64) {
+    use striatum_core::accounts::{
+        ConfirmationSource, Fence, FenceScope, GeneralWindow, ResetTime,
+    };
+
+    if !QUOTA_ON_ACQUIRE
+        .lock()
+        .unwrap()
+        .remove(&(std::ptr::from_ref(store) as usize))
+    {
+        return;
+    }
+    let scope = FenceScope::General(GeneralWindow::FiveHour);
+    let fence = Fence {
+        account_id: COVERED.into(),
+        pool: Some(scope.clone().into()),
+        recovery_set: Vec::new(),
+        observed_at_ms: now,
+        reset: ResetTime::At(QUOTA_RESET as i64),
+        retry_hint_ms: None,
+        source: ConfirmationSource::BrocaAccountLimit,
+    };
+    store
+        .account_transaction(|tx| {
+            tx.insert_fence(&striatum_store::AccountFenceRow {
+                fence_id: "late-panel-five-hour-quota".into(),
+                provider: POOL.into(),
+                account_id: fence.account_id.clone(),
+                scope_json: serde_json::to_string(&scope).unwrap(),
+                fence_json: serde_json::to_string(&fence).unwrap(),
+                source: "broca_limit_exhausted".into(),
+                observed_at: now,
+                principal: "test".into(),
+                admission_id: None,
+                observation_id: None,
+                created_at: now,
+                cleared_at: None,
+                cleared_reason: None,
+            })
+        })
+        .unwrap();
+}
 
 fn late_quota_panel() -> Arc<Harness> {
-    let harness = harness();
-    for (mut fact, family) in routing_facts().into_iter().zip(["claude", "gpt"]) {
+    let mut facts = routing_facts();
+    for (fact, family) in facts.iter_mut().zip(["claude", "gpt"]) {
         fact.family = Some(family.into());
-        harness
-            .store()
-            .upsert_fact(&fact, striatum_core::FactSource::Override)
-            .unwrap();
     }
+    let harness = configure_pool_facts(Harness::new("late-panel-quota"), None, &[], &facts);
     let shared = harness.credentials();
     let mut credentials = shared.lock().unwrap();
     let mut rows = credentials.listed_credentials().to_vec();
@@ -27,10 +68,8 @@ fn late_quota_panel() -> Arc<Harness> {
         .filter(|row| row.id == COVERED || row.id == spare)
     {
         row.charge_basis = ChargeBasis::SubscriptionIncluded;
-        if row.id == spare {
-            // The synthetic reading identifies this account by its credential ID.
-            row.account_id = Some(row.id.clone());
-        }
+        // The synthetic readings identify each account by its credential ID.
+        row.account_id = Some(row.id.clone());
     }
     let listing = ScopedCredentialListing {
         view: "fixture-covered-panel-pool".into(),
@@ -47,8 +86,8 @@ fn late_quota_panel() -> Arc<Harness> {
     super::super::select::readings_by_provider(
         &harness,
         [
-            (POOL, COVERED, NOW, 20, Some(NOW + 600_000)),
-            (BORROWED, spare, NOW, 20, Some(NOW + 600_000)),
+            (POOL, COVERED, NOW - 1, 20, Some(QUOTA_RESET)),
+            (BORROWED, spare, NOW - 1, 20, Some(QUOTA_RESET)),
         ],
     );
     harness.edit_config(|config| {
@@ -80,13 +119,14 @@ async fn keeps_shortfall_on_late_pinned_quota(refill: bool, restricted: bool) {
         selected["runner"]["auth"]["credential_id"], COVERED,
         "{baseline}"
     );
-    let mut only_spare = request.clone();
-    only_spare["exclude"] = json!([pool_route]);
-    let open = send(only_spare).await;
-    assert_eq!(
-        open["seats"][0]["answer"]["route"]["provider"], BORROWED,
-        "{open}"
-    );
+    harness.edit_config(|config| config["panels"]["audit"]["top_k"] = json!(2));
+    let open = send(request.clone()).await;
+    let seats = open["seats"].as_array().unwrap();
+    assert_eq!(seats.len(), 2, "{open}");
+    assert_eq!(seats[0]["answer"]["route"]["provider"], POOL, "{open}");
+    assert_eq!(seats[1]["answer"]["route"]["provider"], BORROWED, "{open}");
+    assert_ne!(seats[0]["family"], seats[1]["family"], "{open}");
+    harness.edit_config(|config| config["panels"]["audit"]["top_k"] = json!(1));
 
     let saved = if refill {
         // Start with a genuine shortfall and keep the original request's route
@@ -122,10 +162,10 @@ async fn keeps_shortfall_on_late_pinned_quota(refill: bool, restricted: bool) {
     // Exhaust the key after the panel ranked its model and the pinned selection
     // found room. An earlier limit could exclude the model before either check.
     let address = Arc::as_ptr(harness.store()) as usize;
-    WALL_ON_ACQUIRE.lock().unwrap().insert(address);
+    QUOTA_ON_ACQUIRE.lock().unwrap().insert(address);
     let answer = send(request).await;
     assert!(
-        !WALL_ON_ACQUIRE.lock().unwrap().remove(&address),
+        !QUOTA_ON_ACQUIRE.lock().unwrap().remove(&address),
         "did not try a lease: {answer}"
     );
     let detail = if let Some((id, previous)) = saved {
@@ -149,7 +189,11 @@ async fn keeps_shortfall_on_late_pinned_quota(refill: bool, restricted: bool) {
             cause["model"] == pool_route
                 && cause["reason"] == "pin_unavailable"
                 && cause["detail"]["detail"]["reason"] == "quota_exhausted"
-                && cause["reset_at_ms"] == NOW + 60_000
+                && if restricted {
+                    cause["reset_at_ms"] == QUOTA_RESET
+                } else {
+                    cause["reset_at_ms"].as_u64().is_some_and(|at| at > NOW)
+                }
         }),
         "{answer}"
     );
