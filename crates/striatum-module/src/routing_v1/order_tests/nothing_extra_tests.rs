@@ -25,6 +25,16 @@ fn fixture() -> Arc<Harness> {
         (DEAR, true, true, 200_000),
         (OTHER, true, true, 200_000),
     ]);
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        for module in ["zeta-runner", "alpha-runner"] {
+            crate::routing_v1::conformance_tests::declare_fixture_decision_accounts(
+                &mut credentials,
+                module,
+            );
+        }
+    }
     harness.edit_config(|config| {
         config["providers"]["dear-provider"]["accounts"]["metered_fallback"] = json!(true);
     });

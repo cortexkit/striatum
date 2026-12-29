@@ -872,9 +872,6 @@ pub(super) fn before_select_lease(
     provider: &str,
     now: i64,
 ) {
-    if provider == POOL {
-        restricted_cost_tests::due_before_acquire(store, now);
-    }
     let wall = provider == POOL
         && WALL_ON_ACQUIRE
             .lock()

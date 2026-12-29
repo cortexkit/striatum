@@ -362,6 +362,7 @@ impl Harness {
             credentials
                 .runner_declarations
                 .insert(policy.module.clone(), declaration);
+            declare_fixture_decision_accounts(&mut credentials, &policy.module);
             publish_runner_serves(
                 &mut credentials,
                 &policy.module,
@@ -1050,6 +1051,15 @@ pub(super) fn publish_runner_serves(
     list: &Value,
 ) {
     let mut answer = json!({"capabilities": ["serves"], "serves": list});
+    if credentials
+        .runner_decision_accounts_only
+        .contains_key(module)
+    {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("decision_accounts_only"));
+    }
     if let Some(tiers) = credentials.runner_service_tiers.get(module) {
         answer["capabilities"]
             .as_array_mut()
@@ -1073,6 +1083,11 @@ pub(super) fn publish_runner_serves(
         credentials,
         crate::now_ms() as i64,
     ));
+}
+
+/// Synthetic fixtures may start after their verified role.describe was read.
+pub(super) fn declare_fixture_decision_accounts(credentials: &mut BrocaCredentials, module: &str) {
+    super::runners::fixture_decision_role(credentials, module, crate::now_ms() as i64);
 }
 
 /// Test runners for fixtures that own the entire small catalog of these providers.
@@ -1331,6 +1346,7 @@ fn install_catalog_inputs(
         assert_eq!(credentials.runner_declarations.len(), catalog.runners.len());
         for runner in &catalog.runners {
             if !runner.route_keys.is_empty() {
+                declare_fixture_decision_accounts(&mut credentials, &runner.module);
                 publish_runner_serves(&mut credentials, &runner.module, &fixture_serves(runner));
             }
         }

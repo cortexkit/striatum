@@ -2,6 +2,9 @@ use super::*;
 
 use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 
+use crate::routing_v1::conformance_tests::{
+    declare_fixture_decision_accounts, publish_fixture_providers,
+};
 use crate::routing_v1::describe::with_candidate_capabilities;
 
 fn covered(mut request: Value) -> Value {
@@ -109,6 +112,7 @@ async fn restricted_tiers_rank_fast_after_filtering_unknown_allowance() {
 async fn restricted_tiers_fallback_selection_binds_standard_and_grants_covered_login() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = fixture_on("unknown", [(10.0, false), (100.0, true)]).await;
+    declare_fixture_decision_accounts(&mut harness.credentials().lock().unwrap(), RUNNER);
     let owner = harness.bind(reserved("tier-owner"), None).await;
     let runner = harness.bind(reserved(RUNNER), None).await;
     with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
@@ -154,9 +158,90 @@ async fn restricted_tiers_fallback_selection_binds_standard_and_grants_covered_l
 }
 
 #[tokio::test]
+async fn restricted_tiers_cannot_borrow_fast_support_from_an_incompatible_runner() {
+    const DECISION_RUNNER: &str = "decision-tier-runner";
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture_on("pro_200", [(10.0, false), (15.0, false)]).await;
+    harness.edit_config(|config| {
+        config["runners"] = json!([
+            {"module":RUNNER,"via_vault":true}, {"module":DECISION_RUNNER,"via_vault":true},
+        ]);
+    });
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        declare_fixture_decision_accounts(&mut credentials, DECISION_RUNNER);
+        publish_fixture_providers(&mut credentials, DECISION_RUNNER, &["openai"], true);
+    }
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (kind, ordinary) = owner.call("route.select", &select_sol("fast")).await;
+        assert_eq!(kind, FrameType::Response, "{ordinary}");
+        assert_eq!(ordinary["result"]["runner"]["module"], RUNNER, "{ordinary}");
+        assert_eq!(
+            ordinary["result"]["service_tier_chosen"], "fast",
+            "{ordinary}"
+        );
+
+        let (kind, restricted) = owner
+            .call("route.select", &covered(select_sol("fast")))
+            .await;
+        assert_eq!(kind, FrameType::Response, "{restricted}");
+        assert_eq!(
+            restricted["result"]["runner"]["module"], DECISION_RUNNER,
+            "{restricted}"
+        );
+        assert_eq!(
+            restricted["result"]["service_tier_chosen"], "standard",
+            "{restricted}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restricted_tiers_recheck_allowance_at_admission_even_when_overage_is_available() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture_on("unknown", [(100.0, false), (10.0, true)]).await;
+    declare_fixture_decision_accounts(&mut harness.credentials().lock().unwrap(), RUNNER);
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (kind, ordinary) = owner.call("route.select", &select_sol("fast")).await;
+        assert_eq!(kind, FrameType::Response, "{ordinary}");
+        let (kind, restricted) = owner
+            .call("route.select", &covered(select_sol("fast")))
+            .await;
+        assert_eq!(kind, FrameType::Response, "{restricted}");
+        assert_eq!(
+            restricted["result"]["service_tier_chosen"], "fast",
+            "{restricted}"
+        );
+
+        publish_readings([Some((100.0, false)), Some((100.0, true))], false);
+        let mut request = account_request("raced-allowance", None);
+        request["decision_id"] = restricted["result"]["decision_id"].clone();
+        let (kind, refused) = runner.call("route.account_for", &request).await;
+        assert_eq!(kind, FrameType::Error, "{refused}");
+        assert_eq!(refused["code"], "account_pool_exhausted", "{refused}");
+
+        let mut control = account_request("ordinary-overage", None);
+        control["decision_id"] = ordinary["result"]["decision_id"].clone();
+        grant(
+            &runner.call("route.account_for", &control).await,
+            "fast",
+            "oauth:1",
+            true,
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn restricted_tiers_bound_fast_survives_last_percent_retry() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = fixture_on("unknown", [(10.0, false), (10.0, true)]).await;
+    declare_fixture_decision_accounts(&mut harness.credentials().lock().unwrap(), RUNNER);
     let owner = harness.bind(reserved("tier-owner"), None).await;
     let runner = harness.bind(reserved(RUNNER), None).await;
     let resets = crate::ACCOUNT_QUOTA
