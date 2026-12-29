@@ -165,6 +165,11 @@ impl State {
         self.holds
             .values()
             .any(|known| same_hold(&known.hold, hold))
+            || self
+                .unsaved_holds
+                .values()
+                .any(|known| same_hold(known, hold))
+            || self.provisional_hold(hold)
             || self.superseded_holds.contains(hold)
     }
 }

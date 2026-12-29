@@ -763,7 +763,7 @@ pub(crate) fn continue_account_with_call(
                 let saved = |row: &striatum_store::AccountAdmissionRow| {
                     crate::routing_v1::budget::saved_hold(&row.request_mode, &row.reply_json)
                 };
-                budget.note_saved_hold(|| match saved(&admitted) {
+                budget.note_saved_hold(tx, || match saved(&admitted) {
                     Ok(None) => saved(&current),
                     other => other,
                 }, None);

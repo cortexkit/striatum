@@ -33,7 +33,7 @@ impl Holds {
         self.0.iter().any(|old| same_hold(&old.hold, hold))
     }
 
-    fn remember(&mut self, run: &Key, endpoint: &transport::Endpoint, hold: BudgetHold) {
+    pub(super) fn remember(&mut self, run: &Key, endpoint: &transport::Endpoint, hold: BudgetHold) {
         let now = crate::now_ms();
         self.0.retain(|old| {
             old.hold.expires_at_ms > now && !(old.run == *run && same_hold(&old.hold, &hold))
@@ -107,18 +107,27 @@ impl Budget {
         if request.hold_id.is_some() {
             return Ok(());
         }
-        {
-            let mut state = self.0.lock().unwrap();
-            if state.disputes.covers_hold(hold.owner(), &hold.hold_id)
-                || state.release_excluded(hold.owner(), &hold.hold_id)
+        if let Some(run) = run {
+            if request.request_id != run.1
+                || self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .disputes
+                    .covers_hold(hold.owner(), &hold.hold_id)
             {
                 return Ok(());
             }
-            if let Some(run) = run {
-                if request.request_id == run.1
-                    && watch.is_none_or(|watch| watch.get().is_none())
-                    && crate::account_state::spending_run_is_open(store, &run.0, &run.1)
-                {
+            // A stale answer cannot authorize a move, but the hold the lookup
+            // found still belongs to this run at the module that answered it.
+            use crate::account_state::RecoveryWrite;
+            if matches!(
+                self.save_run_hold(store, turn, run, original, &hold, watch)
+                    .await?,
+                RecoveryWrite::Saved | RecoveryWrite::Recorded
+            ) {
+                let mut state = self.0.lock().unwrap();
+                if state.check_arriving_hold(store, run, &hold, watch).is_ok() {
                     if let Some(known) = state
                         .holds
                         .get_mut(run)
@@ -129,8 +138,15 @@ impl Budget {
                         state.superseded_holds.remember(run, endpoint, hold);
                     }
                 }
-                return Ok(());
-            } else if request.request_id != original.1 {
+            }
+            return Ok(());
+        }
+        {
+            let state = self.0.lock().unwrap();
+            if state.disputes.covers_hold(hold.owner(), &hold.hold_id)
+                || state.release_excluded(hold.owner(), &hold.hold_id)
+                || request.request_id != original.1
+            {
                 return Ok(());
             }
         }

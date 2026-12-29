@@ -11,6 +11,7 @@ mod approval_bound_tests;
 mod approval_resolution_tests;
 mod generation_tests;
 mod issuer_tests;
+mod recovered_hold_tests;
 mod scoped_move_tests;
 mod strict_placement_tests;
 mod superseded_lookup_tests;
@@ -1324,11 +1325,21 @@ async fn a_settings_change_keeps_the_answer_about_an_unchanged_move() {
 /// still except where the test moves it, so a second full wait would never end.
 #[tokio::test]
 async fn both_questions_of_a_move_share_one_wait() {
+    for saved_in_grant in [false, true] {
+        check_shared_wait(saved_in_grant).await;
+    }
+}
+
+async fn check_shared_wait(saved_in_grant: bool) {
     let (subject, runner) = setup(true, false).await;
     let (found, waiting) = tokio::sync::oneshot::channel();
     let owner = tracker(
         &subject,
-        vec![Reply::Now(allow()), Reply::Wait(waiting), Reply::Never],
+        vec![
+            Reply::Now(if saved_in_grant { allow() } else { no_hold() }),
+            Reply::Wait(waiting),
+            Reply::Never,
+        ],
     )
     .await;
     let (_, params) = start(&runner, Continue).await;
@@ -1348,11 +1359,11 @@ async fn both_questions_of_a_move_share_one_wait() {
     };
     tokio::time::pause();
     let answer = async {
-        let answer = granted(&runner, Continue, &params).await;
+        let answer = runner.call("route.account_for", &params).await;
         done.send(()).unwrap();
         answer
     };
-    let ((), _, in_time) = tokio::join!(
+    let ((), (ty, answer), in_time) = tokio::join!(
         async {
             asked(2).await;
             tokio::time::advance(Duration::from_millis(200)).await;
@@ -1366,4 +1377,22 @@ async fn both_questions_of_a_move_share_one_wait() {
     tokio::time::resume();
     assert!(in_time.unwrap(), "the second question waited longer");
     assert_eq!(calls(&owner).len(), 3);
+    let recovered = recovered_hold_tests::records(&subject);
+    if saved_in_grant {
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["kind"], "offer", "{answer}");
+        assert!(recovered.is_empty());
+    } else {
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("route-state store"),
+            "{answer}"
+        );
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].hold_id.as_deref(), Some(HOLD));
+    }
 }

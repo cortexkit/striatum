@@ -26,6 +26,7 @@ mod shared_text;
 pub(crate) use shared_text::SharedText;
 mod spending_records;
 pub(crate) use spending_records::ReleaseWrite;
+pub(crate) use spending_records::{published_run_has_other_hold_issuer, RecoveryWrite};
 mod waiters;
 
 pub(crate) use admissions::AdmissionState;
@@ -1548,6 +1549,9 @@ impl AccountCommand<'_> {
         let changed = self
             .sql
             .mark_admission_released(principal, admission_id, at)?;
+        if changed {
+            self.retain_closing_move_hold(principal, admission_id)?;
+        }
         self.mirror_checked(changed, "mark_admission_released", |state| {
             state.release(principal, admission_id, at)
         })?;
@@ -1567,6 +1571,9 @@ impl AccountCommand<'_> {
         let changed = self
             .sql
             .mark_admission_finished(principal, admission_id, at)?;
+        if changed {
+            self.retain_closing_move_hold(principal, admission_id)?;
+        }
         self.mirror_checked(changed, "mark_admission_finished", |state| {
             state.finish(principal, admission_id, at)
         })?;
@@ -2039,6 +2046,17 @@ impl AccountCommand<'_> {
         &mut self,
         deleted: Vec<striatum_store::PrunedAdmission>,
     ) -> RouteStateResult<usize> {
+        if self.state.is_some() && !deleted.is_empty() {
+            let closing: std::collections::HashSet<_> = deleted
+                .iter()
+                .map(|row| (row.principal.as_str(), row.admission_id.as_str()))
+                .collect();
+            for row in &deleted {
+                self.retain_move_hold(&row.principal, &row.admission_id, |p, id| {
+                    closing.contains(&(p, id))
+                })?;
+            }
+        }
         if let Some(state) = self.state.as_deref_mut() {
             for row in &deleted {
                 state.inflight.remove(

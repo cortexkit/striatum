@@ -77,6 +77,12 @@ async fn superseded_lookup_keeps_the_hold_for_the_original_runs_end() {
             .account_read(|tx| tx.load_spending_records())
             .unwrap();
         assert!(records.exclusions().is_empty());
+        assert_eq!(records.recovered().len(), usize::from(!ended_before_reply));
+        if !ended_before_reply {
+            let row = &records.recovered()[&(principal(), RUN.into())];
+            assert_eq!(row.issuer, BUDGET_MODULE);
+            assert_eq!(row.hold_id.as_deref(), Some(HOLD));
+        }
         assert!(calls(&new).is_empty());
     }
 }

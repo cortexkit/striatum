@@ -351,14 +351,15 @@ pub(super) struct Retry {
 impl Retry {
     pub(super) fn check(&self, run: Option<&str>) -> Option<Refusal> {
         let run = run.map(|id| (self.work.0.clone(), id.to_owned()));
-        if self
-            .budget
-            .0
-            .lock()
-            .unwrap()
-            .approvals
-            .unsaved(&self.work, run.as_ref())
-            .is_empty()
+        let state = self.budget.0.lock().unwrap();
+        if state.approvals.unsaved(&self.work, run.as_ref()).is_empty()
+            && !state
+                .unsaved_holds
+                .contains_key(run.as_ref().unwrap_or(&self.work))
+            && !state
+                .paid_recoveries
+                .get(run.as_ref().unwrap_or(&self.work))
+                .is_some_and(|paid| !paid.belongs_to(&self.work))
         {
             return None;
         }
@@ -403,6 +404,27 @@ impl GrantCheck {
             AdmissionError::Refusal(spending_owner_changed(self.wait))
         };
         let issuer = self.issuer.as_deref();
+        if let Some(run) = &self.run {
+            let current = self.budget.1.endpoint().ok();
+            let other = |issuer: &str| {
+                state.recovered_owner_differs(run, |old| old != issuer)
+                    || tx.run_has_other_hold_issuer(run, issuer)
+                    || state
+                        .holds
+                        .get(run)
+                        .is_some_and(|known| known.hold.owner() != issuer)
+            };
+            if state.unsaved_holds.contains_key(run)
+                || state
+                    .paid_recoveries
+                    .get(run)
+                    .is_some_and(|paid| !paid.belongs_to(&self.work))
+                || issuer.is_some_and(other)
+                || current.as_ref().is_some_and(|owner| other(owner.module()))
+            {
+                return Err(refusal());
+            }
+        }
         let mut known = false;
         if state
             .approvals

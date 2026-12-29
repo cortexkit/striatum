@@ -8,11 +8,13 @@ use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 const A: &str = "fixture-budget-a";
 const B: &str = "fixture-budget-b";
 
-fn provider(module: &str, state: &str) -> Value {
+pub(in crate::routing_v1::budget) fn provider(module: &str, state: &str) -> Value {
     json!({"module_id":module, "state":state, "capabilities":{"provides":[CONTRACT,LIMITS_KNOWN_CAPABILITY]}})
 }
 
-async fn silent_consumer(scratch: &ScratchDir) -> (Arc<SubcConsumer>, tokio::net::TcpStream) {
+pub(in crate::routing_v1::budget) async fn silent_consumer(
+    scratch: &ScratchDir,
+) -> (Arc<SubcConsumer>, tokio::net::TcpStream) {
     let path = scratch.path().join("connection.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = [7_u8; 32];
