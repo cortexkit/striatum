@@ -5,7 +5,7 @@ use crate::routing_v1::conformance_tests::Route;
 
 /// How much of the week two sign-ins on the same plan have used, and whether
 /// they hold credits.
-async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
+pub(in crate::routing_v1) async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
     fixture_on("pro_200", accounts).await
 }
 

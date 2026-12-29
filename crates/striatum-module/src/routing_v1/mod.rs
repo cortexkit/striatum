@@ -71,6 +71,8 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+#[cfg(test)]
+pub(crate) mod pin_search_trace;
 mod pinnable_models;
 #[cfg(test)]
 mod readiness_tests;

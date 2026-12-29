@@ -169,9 +169,15 @@ fn inventory(
     targets: &BTreeMap<String, String>,
     display: Option<&CatalogSnapshot>,
 ) -> (Vec<Candidate>, HashSet<CapacityId>) {
+    #[cfg(test)]
+    use super::pin_search_trace::{count, Event};
+    #[cfg(test)]
+    count(Event::CandidateIndex);
     // Use select's pre-preparation rows for twin relationships, and the
     // prepared rows for inventory membership and quality.
     let mut catalog: HashMap<&str, HashMap<&str, Option<&SpeedTwin>>> = HashMap::new();
+    #[cfg(test)]
+    count(Event::FullFactPass);
     for row in catalog_facts {
         let mode = catalog
             .entry(&row.provider_id)
@@ -181,6 +187,8 @@ fn inventory(
         *mode = mode.or(row.mode_of.as_ref());
     }
     let mut quality: HashMap<CapacityId<&str>, Option<f64>> = HashMap::new();
+    #[cfg(test)]
+    count(Event::FullFactPass);
     for row in prepared_facts {
         let best = quality.entry(*row.route_id().capacity()).or_default();
         let elo = row.scores.elo;

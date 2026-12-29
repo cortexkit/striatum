@@ -9,6 +9,10 @@ pub(super) struct TierCatalog<'a> {
 
 impl<'a> TierCatalog<'a> {
     pub(super) fn new(facts: &'a [ModelFact]) -> Self {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::FullFactPass,
+        );
         let mut by_capacity = HashMap::with_capacity(facts.len());
         for fact in facts {
             // A tier belongs to the base model. Keep the first fact when its

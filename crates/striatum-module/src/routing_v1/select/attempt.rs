@@ -317,6 +317,11 @@ pub(super) fn prepare(
     let legacy_consumer = select_policy::Consumer::from_id(consumer);
     let priced_per_token = inputs.priced_per_token;
     let now = inputs.now;
+    #[cfg(test)]
+    {
+        count_search(SearchEvent::FactListCopy);
+        count_search(SearchEvent::SnapshotClone);
+    }
     let mut facts = inputs.facts.to_vec();
     let mut snapshot = ModelRouteStateSnapshot::clone(&inputs.snapshot);
     let registry = &inputs.registry;
@@ -333,6 +338,10 @@ pub(super) fn prepare(
         classes: if service_tier.is_none() {
             inputs.priced.classes.take()
         } else {
+            #[cfg(test)]
+            if inputs.priced.classes.is_some() {
+                count_search(SearchEvent::ClassClone);
+            }
             inputs.priced.classes.clone()
         },
     };
@@ -700,6 +709,8 @@ pub(super) fn prepare(
         // V1 keeps account walls out of scoring so pinned and ladder requests can
         // still inspect holds. Its ledger must nevertheless record the same timed
         // account exclusions that removed routes from automatic selection.
+        #[cfg(test)]
+        count_search(SearchEvent::SnapshotClone);
         let mut account_snapshot = snapshot.clone();
         for fact in &facts {
             let route = fact_route_keys(fact);

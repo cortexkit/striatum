@@ -279,6 +279,10 @@ impl ClassContext {
     /// A copy that keeps the indexes and shared answers. Whatever changes one
     /// of their inputs also takes the index away, as for the original.
     pub(crate) fn clone_with_indexes(&self) -> Self {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ClassClone,
+        );
         Self {
             indexes: self.indexes.for_equal_context(),
             ..self.clone()
@@ -1775,6 +1779,10 @@ impl ClassContext {
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
         consider: impl Fn(&striatum_core::ModelFact) -> bool,
     ) -> Result<(), StoreFailure> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ProbeReservation,
+        );
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
             for fact in self.facts() {
@@ -1836,6 +1844,10 @@ impl ClassContext {
         priced: bool,
         decision: &str,
     ) -> RouteStateResult<ProbeBinding> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ProbeBinding,
+        );
         self.bind_route_probe(
             store,
             route.capacity().provider(),
