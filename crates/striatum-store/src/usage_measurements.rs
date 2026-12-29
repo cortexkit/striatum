@@ -2,16 +2,33 @@
 
 use super::*;
 
-/// Fetch one route's bounded observed-speed sample set through the route/time index.
-/// The batched lookup prepares this statement once and reuses it for every
-/// distinct measured route key. The window excludes rows exactly seven days old.
-pub const OBSERVED_SPEED_SAMPLES_SQL: &str = "SELECT output_tokens, duration_ms
+macro_rules! speed_sample_query {
+    ($route:literal) => {
+        concat!(
+            "SELECT output_tokens, duration_ms
      FROM model_route_speed_samples INDEXED BY model_route_speed_samples_route_tier_observed_idx
-     WHERE route_key = ?1 AND population_service_tier IS ?7 AND population_speed IS ?8
+     WHERE route_key = ",
+            $route,
+            " AND population_service_tier IS ?7 AND population_speed IS ?8
        AND observed_at > ?2 AND observed_at <= ?3
        AND output_tokens >= ?4 AND duration_ms >= ?5
      ORDER BY observed_at DESC
-     LIMIT ?6";
+     LIMIT ?6"
+        )
+    };
+}
+
+/// Fetch one route's bounded sample set through the route/time index, excluding
+/// rows exactly seven days old.
+pub const OBSERVED_SPEED_SAMPLES_SQL: &str = speed_sample_query!("?1");
+
+// SQLite runs the same bounded seek for each key, without returning one SQL
+// statement per key across the store boundary.
+const BATCHED_SPEED_SAMPLES_SQL: &str = concat!(
+    "SELECT routes.value, (SELECT json_group_array(json_array(output_tokens, duration_ms)) FROM (",
+    speed_sample_query!("routes.value"),
+    ")) FROM json_each(?1) AS routes",
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ObservedSpeedAggregate {
@@ -109,13 +126,25 @@ impl SqliteRouteStateStore {
         now: f64,
         pricing: &striatum_core::RoutePricing,
     ) -> RouteStateResult<Vec<ModelFact>> {
+        self.overlay_observed_speed_using(facts, efforts, pricing, |routes| {
+            self.get_observed_speeds(routes, now)
+        })
+    }
+
+    fn overlay_observed_speed_using(
+        &self,
+        facts: Vec<ModelFact>,
+        efforts: &BTreeMap<String, CatalogEfforts>,
+        pricing: &striatum_core::RoutePricing,
+        read_speeds: impl FnOnce(&BTreeSet<String>) -> RouteStateResult<HashMap<String, f64>>,
+    ) -> RouteStateResult<Vec<ModelFact>> {
         // Multiple catalog facts can share a model's measured default speed.
         // Deduplicating here prevents repeated seeks without consulting usage for keys.
         let observed_route_keys = facts
             .iter()
             .map(|fact| observed_route_key_for_fact(fact, efforts))
             .collect::<BTreeSet<_>>();
-        let observed_speeds = self.get_observed_speeds(&observed_route_keys, now)?;
+        let observed_speeds = read_speeds(&observed_route_keys)?;
         // A route with too few samples has NO speed, which is not the same as being
         // slow - but `scores.speed` carries 0.0 for both, and 0.0 is the worst value
         // the tie-break can hold. That tie-break decides the whole effectively-free
@@ -156,6 +185,25 @@ impl SqliteRouteStateStore {
         let snapshot = self.get_selection_catalog()?;
         let facts =
             self.overlay_observed_speed(snapshot.facts.clone(), &snapshot.efforts, now, pricing)?;
+        Ok((snapshot, facts))
+    }
+
+    /// Capture the same speed overlay with one SQL execution for the whole catalog.
+    pub fn get_facts_with_batched_observed_speed(
+        &self,
+        now: f64,
+        pricing: &striatum_core::RoutePricing,
+    ) -> RouteStateResult<(Arc<CatalogFactsSnapshot>, Vec<ModelFact>)> {
+        let snapshot = self.get_selection_catalog()?;
+        let facts = self.overlay_observed_speed_using(
+            snapshot.facts.clone(),
+            &snapshot.efforts,
+            pricing,
+            |routes| {
+                self.get_batched_speed_aggregates(routes, now)
+                    .map(speeds_from_aggregates)
+            },
+        )?;
         Ok((snapshot, facts))
     }
 
@@ -204,14 +252,8 @@ impl SqliteRouteStateStore {
                             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                         )?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    if !samples.is_empty() {
-                        aggregates.push(ObservedSpeedAggregate {
-                            route_key: route_key.clone(),
-                            sample_count: samples.len() as i64,
-                            output_tokens: samples.iter().map(|(output, _)| output).sum(),
-                            duration_ms: samples.iter().map(|(_, duration)| duration).sum(),
-                            speed: observed_speed_from_samples(&samples),
-                        });
+                    if let Some(aggregate) = speed_aggregate(route_key, &samples) {
+                        aggregates.push(aggregate);
                     }
                 }
                 Ok(aggregates)
@@ -224,15 +266,67 @@ impl SqliteRouteStateStore {
         observed_route_keys: &BTreeSet<String>,
         now: f64,
     ) -> RouteStateResult<HashMap<String, f64>> {
-        let mut speeds = HashMap::new();
-        for aggregate in self.get_observed_speed_aggregates(observed_route_keys, now)? {
-            // Absent or untrusted aggregates leave the catalog speed untouched.
-            if let Some(speed) = aggregate.speed {
-                speeds.insert(aggregate.route_key, speed);
-            }
-        }
-        Ok(speeds)
+        self.get_observed_speed_aggregates(observed_route_keys, now)
+            .map(speeds_from_aggregates)
     }
+
+    fn get_batched_speed_aggregates(
+        &self,
+        observed_route_keys: &BTreeSet<String>,
+        now: f64,
+    ) -> RouteStateResult<Vec<ObservedSpeedAggregate>> {
+        if observed_route_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = serde_json::to_string(observed_route_keys).map_err(err)?;
+        self.store
+            .with_read(|conn: &Connection| {
+                let mut statement = conn.prepare(BATCHED_SPEED_SAMPLES_SQL)?;
+                let rows = statement.query_map(
+                    params![
+                        keys,
+                        (now - OBSERVED_SPEED_WINDOW_MS).floor() as i64,
+                        now.floor() as i64,
+                        USAGE_MIN_OUTPUT_TOKENS.floor() as i64,
+                        USAGE_MIN_DURATION_MS.floor() as i64,
+                        OBSERVED_SPEED_SAMPLE_LIMIT,
+                        "standard",
+                        "standard",
+                    ],
+                    |row| {
+                        let route_key: String = row.get(0)?;
+                        let samples: Vec<(i64, i64)> =
+                            serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    1,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })?;
+                        Ok(speed_aggregate(&route_key, &samples))
+                    },
+                )?;
+                rows.filter_map(Result::transpose).collect()
+            })
+            .map_err(err)
+    }
+}
+
+fn speed_aggregate(route_key: &str, samples: &[(i64, i64)]) -> Option<ObservedSpeedAggregate> {
+    (!samples.is_empty()).then(|| ObservedSpeedAggregate {
+        route_key: route_key.to_owned(),
+        sample_count: samples.len() as i64,
+        output_tokens: samples.iter().map(|(output, _)| output).sum(),
+        duration_ms: samples.iter().map(|(_, duration)| duration).sum(),
+        speed: observed_speed_from_samples(samples),
+    })
+}
+
+fn speeds_from_aggregates(aggregates: Vec<ObservedSpeedAggregate>) -> HashMap<String, f64> {
+    aggregates
+        .into_iter()
+        .filter_map(|aggregate| aggregate.speed.map(|speed| (aggregate.route_key, speed)))
+        .collect()
 }
 
 impl SqliteRouteStateStore {
@@ -545,6 +639,116 @@ mod tests {
         assert!(!trusted.contains_key("test/insufficient"));
         assert!(!trusted.contains_key("test/zero-eligible"));
 
+        drop(store);
+        remove_observed_speed_test_store(&path);
+    }
+
+    #[test]
+    fn batched_observed_speed_preserves_the_bounded_indexed_sample_windows() {
+        let (path, store) = observed_speed_test_store("batched-speed");
+        let now = OBSERVED_SPEED_WINDOW_MS + 10_000.0;
+        let start = (now - OBSERVED_SPEED_WINDOW_MS) as i64;
+        let end = now as i64;
+        let routes = BTreeSet::from([
+            "test/quoted\"/route".into(),
+            "test/bounds".into(),
+            "test/empty".into(),
+        ]);
+        assert!(store
+            .get_batched_speed_aggregates(&BTreeSet::new(), now)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get_batched_speed_aggregates(&routes, now)
+            .unwrap()
+            .is_empty());
+        for i in 0..(OBSERVED_SPEED_SAMPLE_LIMIT + 10) {
+            insert_usage_row(
+                &store,
+                &format!("tie-{i}"),
+                "test/quoted\"/route",
+                1000 + i,
+                1000,
+                end - 1,
+            );
+        }
+        for (i, at) in [start, start + 1, end, end + 1].into_iter().enumerate() {
+            insert_usage_row(
+                &store,
+                &format!("boundary-{i}"),
+                "test/bounds",
+                1000 + i as i64,
+                1000,
+                at,
+            );
+        }
+        for (id, tier, speed) in [("tier", "fast", "standard"), ("speed", "standard", "fast")] {
+            insert_usage_row(&store, id, "test/bounds", 3000, 1000, end);
+            store.store.with_conn(|conn| conn.execute(
+                "UPDATE model_route_speed_samples SET population_service_tier=?1, population_speed=?2 WHERE id=?3",
+                params![tier, speed, id],
+            )).unwrap();
+        }
+        let expected = store.get_observed_speed_aggregates(&routes, now).unwrap();
+        let actual = store.get_batched_speed_aggregates(&routes, now).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual[0].sample_count, 2);
+        assert_eq!(actual[0].output_tokens, 2003);
+        assert_eq!(actual[1].sample_count, OBSERVED_SPEED_SAMPLE_LIMIT);
+
+        let (plan, bytecode) = store
+            .store
+            .with_read(|conn: &Connection| {
+                let args = params![
+                    "[]",
+                    start,
+                    end,
+                    100,
+                    100,
+                    OBSERVED_SPEED_SAMPLE_LIMIT,
+                    "standard",
+                    "standard"
+                ];
+                let mut query_plan =
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {BATCHED_SPEED_SAMPLES_SQL}"))?;
+                let plan = query_plan
+                    .query_map(args, |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let args = params![
+                    "[]",
+                    start,
+                    end,
+                    100,
+                    100,
+                    OBSERVED_SPEED_SAMPLE_LIMIT,
+                    "standard",
+                    "standard"
+                ];
+                let mut instructions =
+                    conn.prepare(&format!("EXPLAIN {BATCHED_SPEED_SAMPLES_SQL}"))?;
+                let bytecode = instructions
+                    .query_map(args, |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((plan, bytecode))
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("CORRELATED SCALAR SUBQUERY")),
+            "{plan:?}"
+        );
+        assert!(plan.iter().any(|step| step.contains("SEARCH model_route_speed_samples USING INDEX model_route_speed_samples_route_tier_observed_idx") && step.contains("route_key=?") && step.contains("observed_at>? AND observed_at<?")), "{plan:?}");
+        assert!(
+            plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+        assert!(
+            bytecode
+                .iter()
+                .any(|instruction| instruction == "DecrJumpZero"),
+            "sampling loop must stop after LIMIT: {bytecode:?}"
+        );
         drop(store);
         remove_observed_speed_test_store(&path);
     }

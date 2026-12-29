@@ -408,7 +408,7 @@ pub struct ProviderPolicy {
     /// Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the share, also when an agent named it.
     #[schemars(title = "Weekly quota kept free for agents (%)")]
     pub keep_free_percent: Option<f64>,
-    /// Count saved quota resets as extra weekly quota where Usage Limits uses them by itself when work would stop (`automatic`), or always (`capacity`).
+    /// Count saved resets as extra weekly quota either always or only when Usage Limits can use a reset automatically to keep work going.
     #[schemars(title = "When to count saved quota resets")]
     pub banked_resets: BankedResets,
     /// Models this provider may serve. Omit to allow every model offered by the provider.
@@ -557,10 +557,10 @@ pub struct ConsumerPolicy {
     /// Service speed to request for particular model or provider IDs.
     #[schemars(title = "Service speeds by provider or model")]
     pub service_tiers: Option<BTreeMap<String, crate::tier_settings::Tier>>,
-    /// Choose a model for each request (`demand`) or follow an ordered list of models (`ladder`).
+    /// Choose a model for each request or try models in the order listed.
     #[schemars(title = "Model selection method")]
     pub mode: Option<ConsumerMode>,
-    /// When no model meets the quality target, decline the request (`refuse`) or try the best available model (`best_effort`).
+    /// Decline the request or try the best available model when none meets the quality target.
     #[schemars(title = "When no model meets the quality target")]
     pub below_bar: Option<BelowBarPolicy>,
     /// Routing tries these models from top to bottom and uses the first available one.
@@ -573,7 +573,7 @@ pub struct ConsumerPolicy {
     /// Name of the preferred module that runs this consumer's models.
     #[schemars(title = "Preferred runner")]
     pub runner: Option<String>,
-    /// Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners. A workspace or project settings file can only narrow this list.
+    /// Replace the list of runners for this task and its subtasks. An empty list disables all runners. Workspace and project settings can only narrow the list.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Runner list override")]
     pub runners: Option<Vec<RunnerPolicy>>,

@@ -398,6 +398,10 @@ pub(crate) fn acquire_with_class(
     allowed_credentials: Option<&std::collections::HashSet<String>>,
     route: Option<striatum_core::RouteId<&str>>,
 ) -> Result<PoolGrant, PoolRefusal> {
+    #[cfg(test)]
+    crate::routing_v1::pin_search_trace::count(
+        crate::routing_v1::pin_search_trace::Event::PoolLease,
+    );
     let keys = ctx
         .credentials
         .lock()

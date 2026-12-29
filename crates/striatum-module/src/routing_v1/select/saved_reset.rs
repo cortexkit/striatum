@@ -99,6 +99,10 @@ impl Selection<'_> {
         &self,
         failure: &select_policy::OrderFailure<Refusal, NoRouteError>,
     ) -> Option<Instead> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::SavedReset,
+        );
         let (opened, classes) = (self.opened?, self.classes?);
         if !classes.quota.saved_resets.can_help() {
             return None;

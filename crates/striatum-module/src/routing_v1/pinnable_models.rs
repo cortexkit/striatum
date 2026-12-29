@@ -17,6 +17,15 @@ use super::{
 };
 
 #[cfg(test)]
+#[path = "pinnable_models_cost_tests.rs"]
+mod cost_tests;
+#[cfg(test)]
+#[path = "pinnable_models_effects_tests.rs"]
+mod effects_tests;
+#[cfg(test)]
+#[path = "pinnable_models_equivalence_tests.rs"]
+mod equivalence_tests;
+#[cfg(test)]
 #[path = "pinnable_models_tests.rs"]
 mod tests;
 
@@ -202,6 +211,8 @@ fn page_window(
         let base = base_trial(RouteId::with_capacity(candidate.id.as_view(), None))?;
         ranked.push(Ranked { candidate, base });
     }
+    #[cfg(test)]
+    super::pin_search_trace::count(super::pin_search_trace::Event::Sort);
     ranked.sort_unstable_by(Ranked::compare);
 
     let eligibility = eligibility(&ranked);
