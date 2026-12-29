@@ -25,7 +25,7 @@ artifact_dir="${CARGO_TARGET_DIR:-target}"
 build=(build --locked --release)
 case "${1:-}" in
     '') ;;
-    aarch64-apple-darwin|x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+    aarch64-apple-darwin|x86_64-apple-darwin|x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
         build+=(--target "$1")
         artifact_dir="$artifact_dir/$1"
         ;;

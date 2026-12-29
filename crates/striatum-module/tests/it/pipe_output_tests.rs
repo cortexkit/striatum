@@ -1,12 +1,14 @@
 use std::{
     fs, io,
+    path::Path,
     process::{Command, Stdio},
 };
 
-use cortexkit_test_support::{fenced_command, ScratchDir};
+use cortexkit_test_support::{fenced_command, stage_test_binary, ScratchDir};
 
 fn cli(home: &ScratchDir, args: &[&str]) -> Command {
-    let mut command = fenced_command(env!("CARGO_BIN_EXE_ck-striatum"), home.path());
+    let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
+    let mut command = fenced_command(binary, home.path());
     command.args(args);
     command
 }
