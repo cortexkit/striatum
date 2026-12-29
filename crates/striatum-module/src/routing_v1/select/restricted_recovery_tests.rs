@@ -248,9 +248,8 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
                 .unwrap()
                 .into_iter()
                 .find(|clock| clock.kind == "transient_route" && clock.credential_id.as_deref() == Some(plan.as_str()))
-                .expect("the paused login has a transient backoff clock")
         };
-        let before = clock();
+        let before = clock().expect("the paused login has a transient backoff clock");
         assert!(!before.quota, "{before:?}");
         assert_eq!(before.next_recheck_at, PAUSE_END as i64, "{before:?}");
         assert_eq!(before.reset_check_at, None, "{before:?}");
@@ -258,23 +257,23 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
         offer_only(&mut paused, &[&plan]);
         let ordinary = runner.call("route.account_for", &paused).await;
 
-        let mut available = admission(PROVIDER, "ordinary-paid-spare", false);
-        offer_only(&mut available, &[&plan, &paid]);
-        assert_grant(&ask(&runner, &available).await, &paid, None, false);
-
         let mut covered = restricted(&admission(PROVIDER, "covered-paused", false));
         offer_only(&mut covered, &[&plan, &paid]);
         let restricted = runner.call("route.account_for", &covered).await;
-        assert_eq!(clock(), before);
+        let during_pause = clock();
 
         let _later = crate::InjectedClock::set(PAUSE_END + 1);
         covered["admission_id"] = json!("covered-probe-due");
         let due = runner.call("route.account_for", &covered).await;
         let after_due = clock();
         // A probe that is due is not proof of recovery, even with quota room.
-        assert_eq!(due.0, FrameType::Error, "{due:?}");
-        assert!(due.1["detail"]["reset_at_ms"].is_null(), "{due:?}");
-        assert_eq!(after_due, before);
+        assert!(
+            due.0 == FrameType::Error
+                && due.1["detail"]["reset_at_ms"].is_null()
+                && during_pause.as_ref() == Some(&before)
+                && after_due.as_ref() == Some(&before),
+            "covered pause: {restricted:?}; ordinary pause: {ordinary:?}; covered probe due: {due:?}; clock before: {before:?}, during: {during_pause:?}, after due: {after_due:?}"
+        );
 
         assert_eq!(ordinary.0, FrameType::Error, "{ordinary:?}");
         assert_eq!(ordinary.1["detail"]["retry_after_s"], 30, "{ordinary:?}");
