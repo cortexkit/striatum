@@ -351,7 +351,7 @@ async fn replacement_rejects_any_cost_member_without_changing_the_panel() {
     .await;
 }
 
-async fn admit(harness: &Arc<Harness>, answer: &Value, id: &str) -> Route {
+async fn admit(harness: &Arc<Harness>, answer: &Value, id: &str) -> (Route, Value) {
     let runner = harness
         .bind(reserved(answer["runner"]["module"].as_str().unwrap()), None)
         .await;
@@ -362,6 +362,11 @@ async fn admit(harness: &Arc<Harness>, answer: &Value, id: &str) -> Route {
             "decision_id":answer["decision_id"],"admission_id":id,"conversation_key":id}),
     )
     .await;
+    assert_restricted_grant(&admission);
+    (runner, admission)
+}
+
+fn assert_restricted_grant(admission: &Value) {
     assert!(matches!(
         admission["account"]["credential_id"].as_str(),
         Some("credential-1" | "credential-2")
@@ -372,7 +377,6 @@ async fn admit(harness: &Arc<Harness>, answer: &Value, id: &str) -> Route {
         .as_str()
         .unwrap()
         .starts_with("cost_nothing_extra:pin_"));
-    runner
 }
 
 fn assert_covered_replacement(harness: &Harness, answer: &Value, slot: u64) {
@@ -409,7 +413,7 @@ async fn replacements_and_refills_inherit_the_original_cost_after_reopening() {
         assert!(answer.get("shortfall").is_some(), "{answer}");
         let standing = &seats[1];
         assert_eq!(standing["slot"], 1, "{standing}");
-        let runner = admit(&harness, &standing["answer"], "standing-seat").await;
+        let (runner, _) = admit(&harness, &standing["answer"], "standing-seat").await;
         result(
             &runner,
             "route.account_observe",
@@ -491,6 +495,94 @@ async fn replacements_and_refills_inherit_the_original_cost_after_reopening() {
         }
     })
     .await;
+}
+
+async fn replacement_renewal_after_restart(close_first: bool) {
+    let _clock = crate::InjectedClock::set(NOW);
+    let families = ["claude", "gpt", "gemini", "grok"];
+    let harness = configured_with_families(1, families);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let caller = harness.bind(reserved("prefrontal"), None).await;
+        let mut original = request(false);
+        original["cost"] = json!("nothing_extra");
+        let selected = panel(&caller, &original).await;
+        assert_eq!(selected["cost"], "nothing_extra", "{selected}");
+        let id = selected["panel_id"].as_str().unwrap();
+        install_fixture(&harness, families, &[("fixture-replacement", "qwen")]);
+        let replaced = panel(&caller, &replacement(id, 0)).await;
+        assert_covered_replacement(&harness, &replaced, 0);
+        let seat = &replaced["seat"]["answer"];
+        drop(caller);
+
+        let harness = upgrade_harness(harness);
+        let (runner, first) = admit(&harness, seat, "replacement-first").await;
+        let runner_module = seat["runner"]["module"].as_str().unwrap();
+        if close_first {
+            for kind in ["admission_started", "run_finished"] {
+                result(
+                    &runner,
+                    "route.account_observe",
+                    &json!({"kind":kind,"event_id":kind,"admission_id":"replacement-first",
+                        "run_id":"replacement-run"}),
+                )
+                .await;
+            }
+        }
+        drop(runner);
+
+        let harness = upgrade_harness(harness);
+        let open = crate::account_state::open_preflight_admission(
+            harness.store(),
+            &format!("reserved:{runner_module}"),
+            "replacement-first",
+            NOW as i64,
+        )
+        .unwrap();
+        assert_eq!(open.is_none(), close_first);
+        let runner = harness.bind(reserved(runner_module), None).await;
+        let renew = json!({"mode":"renew", "provider":seat["route"]["provider"],
+            "model":seat["route"]["model"], "admission_id":"replacement-renewal",
+            "conversation_key":"replacement-first", "hold_wait_max_s":0,
+            "expected_pin":{"id":first["pin"]["id"],"generation":first["pin"]["generation"]}});
+
+        // A retained pin still has to pass the cost check; ending the run
+        // does not turn its expected pin into permission to ignore allowance.
+        select::key_readings(
+            &harness,
+            fixture::SUBSCRIPTION_PROVIDER,
+            &[
+                ("credential-1", NOW, 100, Some(RESET)),
+                ("credential-2", NOW, 100, Some(RESET)),
+            ],
+        );
+        let (kind, body) = runner.call("route.account_for", &renew).await;
+        assert_eq!(kind, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "account_pool_exhausted", "{body}");
+        assert_eq!(body["detail"]["reset_at_ms"], RESET, "{body}");
+
+        select::key_readings(
+            &harness,
+            fixture::SUBSCRIPTION_PROVIDER,
+            &[
+                ("credential-1", NOW, 20, Some(RESET)),
+                ("credential-2", NOW, 20, Some(RESET)),
+            ],
+        );
+        let renewed = result(&runner, "route.account_for", &renew).await;
+        assert_restricted_grant(&renewed);
+        assert_eq!(renewed["account"], first["account"], "{renewed}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restricted_replacement_renews_by_expected_pin_after_restart() {
+    replacement_renewal_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn restricted_replacement_renews_by_expected_pin_after_close_and_restart() {
+    replacement_renewal_after_restart(true).await;
 }
 
 #[test]

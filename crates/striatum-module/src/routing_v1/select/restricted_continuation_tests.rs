@@ -121,12 +121,28 @@ async fn restricted_continuation_records_the_rule_for_replay_and_recovery_after_
         let (harness, mut shape) = key_fixture("apikey");
         publish(&harness, &[(START, SubscriptionIncluded, 20, Some(RESET))]);
         let consumer = harness.bind(reserved("example-consumer"), None).await;
-        let runner = harness.bind(reserved(RUNNER), None).await;
         shape["cost"] = json!("nothing_extra");
         let selection = selected(&consumer, &shape).await;
+        assert_eq!(selection["cost"], "nothing_extra", "{selection}");
+
+        let reopened = reopen(&harness);
+        drop(consumer);
+        drop(harness);
+        let harness = reopened;
+        publish(&harness, &[(START, SubscriptionIncluded, 20, Some(RESET))]);
+        let runner = harness.bind(reserved(RUNNER), None).await;
         let mut initial = admission(PROVIDER, RUN, false);
         initial["decision_id"] = selection["decision_id"].clone();
-        assert_grant(&ask(&runner, &initial).await, START, None, true);
+        let first = ask(&runner, &initial).await;
+        assert_grant(&first, START, None, true);
+
+        let reopened = reopen(&harness);
+        drop(runner);
+        drop(harness);
+        let harness = reopened;
+        publish(&harness, &[(START, SubscriptionIncluded, 20, Some(RESET))]);
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        assert_eq!(ask(&runner, &initial).await, first);
         start(&runner, "original-started", None).await;
 
         publish(
@@ -166,6 +182,8 @@ async fn restricted_continuation_records_the_rule_for_replay_and_recovery_after_
         assert_grant(&moved, SPARE, None, true);
 
         let reopened = reopen(&harness);
+        drop(runner);
+        drop(harness);
         publish(
             &reopened,
             &[
@@ -184,6 +202,34 @@ async fn restricted_continuation_records_the_rule_for_replay_and_recovery_after_
             derived["expected_pin"] = pin.clone();
             let detail = deny(&runner, &derived, "account_unservable").await;
             assert_eq!(detail["reason"], "none_without_extra_cost", "{detail}");
+        }
+
+        publish(
+            &reopened,
+            &[
+                (SPARE, SubscriptionIncluded, 15, Some(RESET)),
+                (OVERAGE, MeteredApi, 10, Some(RESET)),
+            ],
+        );
+        let mut fork = admission(PROVIDER, "restart-fork", false);
+        fork["fork_of"] = json!({"admission_id":RUN});
+        assert_grant(&ask(&runner, &fork).await, SPARE, None, true);
+        verify_fact(
+            &reopened,
+            "restart-fork",
+            json!({"kind":"parent_admission", "id":RUN}),
+        );
+
+        let mut pin = pin;
+        for mode in ["renew", "reassign"] {
+            let mut derived = admission(PROVIDER, mode, false);
+            derived["mode"] = json!(mode);
+            derived["conversation_key"] = json!(RUN);
+            derived["expected_pin"] = pin.clone();
+            let grant = ask(&runner, &derived).await;
+            assert_grant(&grant, SPARE, None, true);
+            verify_fact(&reopened, mode, json!({"kind":"pin", "id":pin["id"]}));
+            pin = json!({"id":grant["pin"]["id"],"generation":grant["pin"]["generation"]});
         }
     })
     .await;
