@@ -108,6 +108,43 @@ fn preparation_answer(reply: &OpReply) -> Option<ContinueAnswer> {
     })
 }
 
+fn retry_candidates<'a>(
+    classes: &'a ClassContext,
+    class: &IndexedRouteClass,
+    params: &AccountForParams,
+    compatible: impl Fn(&str) -> bool,
+) -> BTreeMap<&'a str, &'a str> {
+    let provider = normalize(&params.provider);
+    let model = &params.model;
+    let size = striatum_core::accounts::input_size_class(
+        params
+            .request_input_tokens
+            .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+    );
+    // Keep temporarily blocked logins, but not logins the run could never use
+    // under its saved terms. Only the former can supply a retry clock.
+    class
+        .reborrow(classes)
+        .rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row.id.as_str();
+            let account = classes.account_id(row);
+            (row.state == "active"
+                && row.condition.is_none()
+                && params.offers_pair(account, id)
+                && compatible(id)
+                && classes.size_allows(&provider, model, account, id, size)
+                && !classes.eligibility.iter().any(|entry| {
+                    entry.provider == provider
+                        && entry.credential_id == id
+                        && (entry.model.is_empty() || entry.model == *model)
+                }))
+            .then_some((id, account))
+        })
+        .collect()
+}
+
 fn billing_preparation_answer(answer: ContinueAnswer) -> ContinueAnswer {
     match answer {
         ContinueAnswer::Hold(hold)
@@ -607,6 +644,8 @@ pub(crate) fn continue_account_with_call(
     });
     let mut original_class = None;
     let mut bound_tier = None;
+    let mut bound_retry_preparation = false;
+    let quota_continuation = !billing && request.exhausted.limit_window != "signed_out";
     let mut refusal_tier = parsed.as_ref().and_then(|params| params.service_tier);
     let prepared = parsed.as_ref().map(|params| {
         let ctx = paid_preparation.as_ref().unwrap_or(ctx);
@@ -639,6 +678,15 @@ pub(crate) fn continue_account_with_call(
                 json!({})));
         }
         if (params.model_decision_id.is_some() || input.is_some()) && !inputs_pending {
+            if quota_continuation
+                && bound_tier.as_ref().is_some_and(|bound| !bound.tier.is_standard())
+                && !roster_has_tier_candidate(&roster, params)
+            {
+                // Choose the retry time inside the account command, after it
+                // reads this run's sign-out and billing exclusions.
+                bound_retry_preparation = true;
+                return Ok((roster, fenced, class));
+            }
             let mut params = params.clone();
             let held_until = if billing { None } else { fenced
                 .values()
@@ -789,6 +837,8 @@ pub(crate) fn continue_account_with_call(
         })
         .collect();
     let body_json = serde_json::to_string(request).map_err(unavailable)?;
+    #[cfg(test)]
+    admission::run_after_roster_hook(&request.selection_id);
     let store = ctx.store;
     let ctx = ctx.command_context();
     let request = request.clone();
@@ -981,6 +1031,18 @@ pub(crate) fn continue_account_with_call(
             let Some(method) = committed["account"]["method"].as_str().filter(|method|*method!="unknown") else {
                 return Ok(refuse("unknown_decision", "previous authentication method is unknown"));
             };
+            let excluded = |id: &str| signed_out.contains(id) || billing_excluded.contains(id);
+            let clock_candidates = original_class.as_ref().filter(|_| quota_continuation).map(|class| {
+                retry_candidates(classes, class, parsed.as_ref().unwrap(), |id| {
+                    !excluded(id)
+                        && classes.method(id) == method
+                        && input.as_ref().is_none_or(|input| input.compatible(classes, id))
+                        && bound_tier.as_ref().is_none_or(|bound| bound.supports(id))
+                })
+            });
+            let in_retry_scope = |id: &str| {
+                clock_candidates.as_ref().map_or_else(|| !excluded(id), |rows| rows.contains_key(id))
+            };
             let with_snapshot = |hold: ContinueHold, params: &AccountForParams, blocks: Option<&[(String, Fence)]>, keep_free_percent: Option<f64>| {
                 if !pool_reset_hold(&hold) {
                     return hold;
@@ -1044,11 +1106,26 @@ pub(crate) fn continue_account_with_call(
                     });
                 }
             };
+            if bound_retry_preparation {
+                let params = parsed.as_ref().unwrap();
+                let until = clock_candidates.iter().flat_map(|rows| rows.values())
+                    .filter_map(|account| route_fenced.get(*account).copied())
+                    .chain(classes.reserved_probe_accounts_scoped(provider, &params.model, params, in_retry_scope)
+                        .into_iter().map(|(_, at)| at))
+                    .filter(|at| *at > ctx.now_ms)
+                    .min();
+                let reply = until.map_or_else(|| bound_service_tier_refusal(params), |at| {
+                    because("route_fence", lost_probe_refusal(at, ctx.now_ms, Value::Null, json!([])))
+                });
+                return Ok(match preparation_answer(&reply).expect("bound-tier refusal has a known code") {
+                    ContinueAnswer::Hold(hold) => ContinueAnswer::Hold(with_snapshot(hold, params, None, None)),
+                    answer => answer,
+                });
+            }
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();
             let params = &mut params;
-            let excluded = |id: &str| signed_out.contains(id) || billing_excluded.contains(id);
             let paid = if billing {
                 let mut excluded = &signed_out | &billing_excluded;
                 // The current refusal does not join the run's exclusions until its answer commits.
@@ -1171,7 +1248,7 @@ pub(crate) fn continue_account_with_call(
                 let select_id = params.model_decision_id.take();
                 let mut details = ServeDetails::default();
                 details.paid_candidates = paid.as_ref();
-                details.continuation_exclusions = Some(&excluded);
+                details.continuation_retry_scope = Some(&in_retry_scope);
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,
                     continuation_pin_view.clone(), &fingerprint(params), &mut details,
