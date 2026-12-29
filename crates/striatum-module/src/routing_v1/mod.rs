@@ -71,6 +71,7 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+mod pinnable_models;
 #[cfg(test)]
 mod readiness_tests;
 mod reads;

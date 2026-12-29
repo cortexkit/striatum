@@ -106,8 +106,13 @@ impl<'a> SourceInventory<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn candidates(&self) -> &[Candidate] {
         &self.candidates
+    }
+
+    pub(super) fn take_candidates(&mut self) -> Vec<Candidate> {
+        std::mem::take(&mut self.candidates)
     }
 
     pub(super) fn catalog_version(&self) -> &str {
