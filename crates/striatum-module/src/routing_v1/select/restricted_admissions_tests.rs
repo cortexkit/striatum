@@ -4,6 +4,8 @@ use super::*;
 mod continuations;
 #[path = "pin_generation_tests.rs"]
 mod pin_generations;
+#[path = "restricted_recovery_tests.rs"]
+mod recovery;
 #[path = "admission_replay_tests.rs"]
 mod replay;
 #[path = "rule_source_tests.rs"]

@@ -1,0 +1,296 @@
+use super::*;
+
+const PROVIDER: &str = "anthropic-platform";
+const FIRST_RESET: u64 = RESET - 120_000;
+const PAID_RESET: u64 = FIRST_RESET - 120_000;
+
+fn relist(harness: &Harness, view: &str, edit: impl FnOnce(&mut Vec<ListedCredential>)) {
+    let credentials = harness.credentials();
+    let mut credentials = credentials.lock().unwrap();
+    let mut rows = credentials.listed_credentials().to_vec();
+    edit(&mut rows);
+    let listing = ScopedCredentialListing {
+        view: view.into(),
+        credentials: rows,
+        grant_tuples: crate::broca_credentials::every_permission(),
+        ..Default::default()
+    };
+    credentials.apply_listing(&listing, NOW);
+    drop(credentials);
+    crate::account_quota::apply_roster_listing(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &listing,
+        NOW as i64,
+    );
+}
+
+fn add_covered(rows: &mut Vec<ListedCredential>, plan: &str, other: &str) {
+    let mut row = rows.iter().find(|row| row.id == plan).unwrap().clone();
+    row.id = other.into();
+    row.account_id = Some(other.into());
+    rows.push(row);
+}
+
+fn restricted(request: &Value) -> Value {
+    let mut request = request.clone();
+    request["cost"] = json!("nothing_extra");
+    request
+}
+
+fn offer_only(request: &mut Value, ids: &[&str]) {
+    request["candidates"] = json!({
+        "view_digest":"fixture-offered",
+        "accounts":ids.iter().map(|id| json!({"account_id":id,"credential_id":id})).collect::<Vec<_>>(),
+    });
+}
+
+#[tokio::test]
+async fn mixed_quota_and_reserve_keep_the_first_covered_return() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, selection) = key_fixture("apikey");
+        let first = credential("apikey", COVERED);
+        let reserve = credential("apikey", "fixture-plan-reserve");
+        relist(&harness, "fixture-two-plans", |rows| {
+            rows.retain(|row| row.id == first);
+            add_covered(rows, &first, &reserve);
+        });
+        harness.edit_config(|config| {
+            config["providers"][PROVIDER]["accounts"]["weekly_reserve_percent"] = json!(10);
+        });
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[
+                (&first, NOW, 100, Some(FIRST_RESET)),
+                (&reserve, NOW, 95, Some(RESET)),
+            ],
+        );
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let mut reserve_control = admission(PROVIDER, "reserve-alone", false);
+        offer_only(&mut reserve_control, &[&reserve]);
+        let reserve_only = runner.call("route.account_for", &reserve_control).await;
+        let ordinary = runner
+            .call("route.account_for", &admission(PROVIDER, "ordinary-mixed", false))
+            .await;
+        let select = caller.call("route.select", &restricted(&selection)).await;
+        let admit = runner
+            .call(
+                "route.account_for",
+                &restricted(&admission(PROVIDER, "covered-mixed", false)),
+            )
+            .await;
+
+        assert_eq!(reserve_only.0, FrameType::Error, "{reserve_only:?}");
+        assert_eq!(reserve_only.1["code"], "account_pool_reserve_limited", "{reserve_only:?}");
+        assert_eq!(ordinary.0, FrameType::Error, "{ordinary:?}");
+        assert!(
+            select.0 == FrameType::Error
+                && select.1["code"] == "no_route"
+                && select.1["detail"]["reason"] == "quota_or_cooldown"
+                && select.1["detail"]["reset_at_ms"] == FIRST_RESET
+                && admit.0 == FrameType::Error
+                && admit.1["code"] == "account_pool_exhausted"
+                && admit.1["detail"]["reset_at_ms"] == FIRST_RESET,
+            "covered select: {select:?}; covered admission: {admit:?}; ordinary mixed: {ordinary:?}; reserve only: {reserve_only:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_untimed_covered_login_does_not_hide_a_dated_covered_sibling() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, selection) = key_fixture("apikey");
+        let untimed = credential("apikey", COVERED);
+        let timed = credential("apikey", "fixture-plan-dated");
+        let paid = credential("apikey", METERED);
+        relist(&harness, "fixture-timed-plans", |rows| {
+            add_covered(rows, &untimed, &timed);
+        });
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let mut ordinary = admission(PROVIDER, "ordinary-paid", false);
+        offer_only(&mut ordinary, &[&untimed, &timed, &paid]);
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[
+                (&untimed, NOW, 100, None),
+                (&timed, NOW, 100, Some(RESET)),
+                (&paid, NOW, 20, Some(PAID_RESET)),
+            ],
+        );
+        assert_grant(&ask(&runner, &ordinary).await, &paid, None, false);
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[
+                (&untimed, NOW, 100, None),
+                (&timed, NOW, 100, Some(RESET)),
+                (&paid, NOW, 100, Some(PAID_RESET)),
+            ],
+        );
+        let detail = refused(&caller, &restricted(&selection), "no_route").await;
+        assert_eq!(detail["reason"], "quota_or_cooldown", "{detail}");
+        assert_eq!(detail["reset_at_ms"], RESET, "{detail}");
+
+        let mut request = restricted(&admission(PROVIDER, "both-plans", false));
+        offer_only(&mut request, &[&untimed, &timed, &paid]);
+        let detail = deny(&runner, &request, "account_pool_exhausted").await;
+        assert_eq!(detail["reset_at_ms"], RESET, "{detail}");
+
+        let mut request = restricted(&admission(PROVIDER, "no-dated-plan", false));
+        offer_only(&mut request, &[&untimed, &paid]);
+        let detail = deny(&runner, &request, "account_unservable").await;
+        assert_eq!(detail["reason"], "none_without_extra_cost", "{detail}");
+        assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+        assert!(detail.get("retry_after_s").is_none(), "{detail}");
+
+        relist(&harness, "fixture-no-dated-plan", |rows| {
+            rows.retain(|row| row.id != timed);
+        });
+        let detail = refused(&caller, &restricted(&selection), "no_route").await;
+        assert_eq!(detail["reason"], "quota_or_cooldown", "{detail}");
+        assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+        assert!(detail.get("retry_after_s").is_none(), "{detail}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_metered_login_does_not_mask_a_covered_login_that_needs_sign_in() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, selection) = key_fixture("apikey");
+        let plan = credential("apikey", COVERED);
+        let paid = credential("apikey", METERED);
+        relist(&harness, "fixture-signed-out-plan", |rows| {
+            rows.retain(|row| row.id == plan || row.id == paid);
+            rows.iter_mut().find(|row| row.id == plan).unwrap().state = "needs_reauth".into();
+        });
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[(&plan, NOW, 20, Some(RESET)), (&paid, NOW, 20, Some(RESET))],
+        );
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        assert!(selected(&caller, &selection).await.get("cost").is_none());
+        let ordinary = admission(PROVIDER, "ordinary-signed-out-plan", false);
+        assert_grant(&ask(&runner, &ordinary).await, &paid, None, false);
+
+        let select = caller.call("route.select", &restricted(&selection)).await;
+        let mut covered = restricted(&admission(PROVIDER, "covered-signed-out-plan", false));
+        offer_only(&mut covered, &[&plan, &paid]);
+        let admit = runner.call("route.account_for", &covered).await;
+
+        assert!(
+            select.0 == FrameType::Error
+                && select.1["code"] == "auth_required"
+                && select.1["detail"]["reset_at_ms"].is_null()
+                && admit.0 == FrameType::Error
+                && admit.1["code"] == "auth_required"
+                && admit.1["detail"]["reset_at_ms"].is_null(),
+            "covered select: {select:?}; covered admission: {admit:?}"
+        );
+    })
+    .await;
+}
+
+async fn observe(runner: &Route, admission_id: &str, observation: Value) {
+    let mut request = json!({
+        "admission_id":admission_id, "run_id":admission_id, "observed_at_ms":NOW,
+        "event_id":format!("{admission_id}-{}", observation["kind"].as_str().unwrap()),
+    });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(observation.as_object().unwrap().clone());
+    let (frame, body) = runner.call("route.account_observe", &request).await;
+    assert_eq!(frame, FrameType::Response, "{request}: {body}");
+    assert_eq!(body["result"]["observation"]["bound"], true, "{body}");
+}
+
+fn renew(run: &str, id: &str, grant: &Value) -> Value {
+    let mut request = admission(PROVIDER, id, false);
+    request["conversation_key"] = json!(run);
+    request["mode"] = json!("renew");
+    request["expected_pin"] = json!({
+        "id":grant["pin"]["id"], "generation":grant["pin"]["generation"],
+    });
+    request
+}
+
+#[tokio::test]
+async fn running_renewal_inherits_allowance_without_switching_to_a_spare() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        let plan = credential("apikey", COVERED);
+        let spare = credential("apikey", "fixture-plan-idle");
+        relist(&harness, "fixture-renewal-plans", |rows| {
+            add_covered(rows, &plan, &spare)
+        });
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let room = (&*spare, NOW, 20, Some(RESET));
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET)), room]);
+
+        let mut ordinary_start = admission(PROVIDER, "running-ordinary", false);
+        offer_only(&mut ordinary_start, &[&plan]);
+        let ordinary = ask(&runner, &ordinary_start).await;
+        assert_grant(&ordinary, &plan, None, false);
+        observe(
+            &runner,
+            "running-ordinary",
+            json!({"kind":"admission_started"}),
+        )
+        .await;
+        let mut covered_start = restricted(&admission(PROVIDER, "running-covered", false));
+        offer_only(&mut covered_start, &[&plan]);
+        let covered = ask(&runner, &covered_start).await;
+        assert_grant(&covered, &plan, Some("nothing_extra"), true);
+        observe(
+            &runner,
+            "running-covered",
+            json!({"kind":"admission_started"}),
+        )
+        .await;
+
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[(&plan, NOW - 3_600_000, 100, Some(RESET)), room],
+        );
+        let fresh = ask(
+            &runner,
+            &restricted(&admission(PROVIDER, "fresh-spare", false)),
+        )
+        .await;
+        assert_grant(&fresh, &spare, Some("nothing_extra"), true);
+        let kept = ask(
+            &runner,
+            &renew("running-ordinary", "ordinary-renewal", &ordinary),
+        )
+        .await;
+        assert_grant(&kept, &plan, None, false);
+        assert_eq!(kept["pin"]["id"], ordinary["pin"]["id"], "{kept}");
+
+        let request = renew("running-covered", "covered-renewal", &covered);
+        let detail = deny(&runner, &request, "account_pool_exhausted").await;
+        assert_eq!(detail["reset_at_ms"], RESET, "{detail}");
+        assert_eq!(ask(&runner, &covered_start).await, covered);
+
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET)), room]);
+        let kept = ask(&runner, &request).await;
+        assert_grant(&kept, &plan, None, true);
+        assert_eq!(kept["pin"]["id"], covered["pin"]["id"], "{kept}");
+        assert_eq!(
+            kept["pin"]["generation"], covered["pin"]["generation"],
+            "{kept}"
+        );
+    })
+    .await;
+}
