@@ -46,7 +46,8 @@ pub use decision_detail::{
 };
 mod decision_facts;
 pub use decision_facts::{
-    BoundDecision, BoundServiceTier, DecisionFacts, DecisionKind, TaskAttribution, UnboundDecision,
+    BoundDecision, BoundServiceTier, CostRestriction, DecisionFacts, DecisionKind, TaskAttribution,
+    UnboundDecision, COST_RESTRICTION_MEMBER,
 };
 mod report_delivery;
 #[cfg(test)]

@@ -3,8 +3,8 @@
 //! A selection leaves a ledger row and a binding. The ledger is history: it may
 //! be pruned after days and a backup leaves it out, while the binding lives as
 //! long as anything can name it. So everything that a later request acts on is
-//! in the binding row, and only explanations, diagnostics, job counts and
-//! outcomes read the ledger.
+//! in the binding row. Account requests that allow a ledger-only decision use
+//! the ledger's copy of its requirements instead when the binding is gone.
 //!
 //! One thing stays there: the login that served the decision. It changes after
 //! the selection, with every admission, so it isn't one of the facts that are
@@ -14,7 +14,7 @@
 //! that names a login doesn't settle that test.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use striatum_core::accounts::AllowedAccountClass;
 use striatum_core::route_state_store::ChosenBy;
@@ -37,6 +37,13 @@ pub struct DecisionFacts {
     /// admit.
     #[serde(default)]
     pub login_not_required: bool,
+    /// What the selection may charge, whether or not its answer echoed it.
+    #[serde(
+        default,
+        deserialize_with = "CostRestriction::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cost_restriction: Option<CostRestriction>,
     /// The share of each account's week that a person keeps for their own chats
     /// (`keep_free_percent`) holds for this work. How large it is, the settings
     /// say at each account request. Absent, and so false, in older rows.
@@ -51,6 +58,47 @@ pub struct DecisionFacts {
     /// Whom a usage report is counted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskAttribution>,
+}
+
+pub const COST_RESTRICTION_MEMBER: &str = "cost_restriction";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostRestriction {
+    NothingExtra,
+}
+
+impl CostRestriction {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NothingExtra => "nothing_extra",
+        }
+    }
+
+    pub fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // The default applies only to a missing member. Explicit null is invalid.
+        Self::deserialize(deserializer).map(Some)
+    }
+}
+
+impl Serialize for CostRestriction {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CostRestriction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        let restriction = Self::NothingExtra;
+        if value == restriction.as_str() {
+            Ok(restriction)
+        } else {
+            Err(serde::de::Error::custom("unknown stored cost restriction"))
+        }
+    }
 }
 
 /// A version that doesn't know a value can't read the facts that have it, and
@@ -85,6 +133,15 @@ pub struct TaskAttribution {
 }
 
 impl DecisionFacts {
+    fn checked(self) -> rusqlite::Result<Self> {
+        if self.cost_restriction.is_some() && self.login_not_required {
+            return Err(unreadable(serde::de::Error::custom(
+                "a decision with a cost restriction must require a login",
+            )));
+        }
+        Ok(self)
+    }
+
     pub fn is_engine(&self) -> bool {
         matches!(self.kind, DecisionKind::Engine { .. })
     }
@@ -154,7 +211,10 @@ impl SqliteRouteStateStore {
                     Some(facts) => serde_json::from_str(&facts).map_err(unreadable)?,
                     None => facts_of_older_decision(c, decision_id, answer.as_deref())?,
                 };
-                Ok(Some(BoundDecision { binding, facts }))
+                Ok(Some(BoundDecision {
+                    binding,
+                    facts: facts.checked()?,
+                }))
             })
             .map_err(err)
     }
@@ -210,6 +270,7 @@ fn facts_of_older_decision(
                     logins: Vec::new(),
                 }),
             login_not_required: false,
+            cost_restriction: None,
             respects_keep_free: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),
@@ -288,11 +349,17 @@ fn ledger_facts(
                     },
                     service_tier,
                     login_not_required: requirements["login_not_required"] == true,
+                    cost_restriction: requirements
+                        .get(COST_RESTRICTION_MEMBER)
+                        .map(CostRestriction::deserialize)
+                        .transpose()
+                        .map_err(unreadable)?,
                     respects_keep_free: false,
                     hold_wait_max_s: requirements["hold_wait_max_s"].as_u64(),
                     estimated_task_usd: answer.and_then(estimated_task_usd),
                     task,
-                },
+                }
+                .checked()?,
             })
         },
     )

@@ -3,11 +3,12 @@
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use striatum_store::SqliteRouteStateStore;
+use striatum_store::{CostRestriction, SqliteRouteStateStore};
 use subc_protocol::FrameType;
 
 use super::account_classes_tests::{setup, NOW, OWNER, RUNNER};
 use super::conformance_tests::reserved;
+use crate::account_selection::{RequestDecision, ACCOUNT_FOR_OP};
 
 type Keep = fn(&SqliteRouteStateStore, &str);
 
@@ -71,4 +72,113 @@ async fn a_selection_that_cannot_be_bound_leaves_nothing_behind() {
         )
         .await;
     assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+}
+
+#[tokio::test]
+async fn request_decision_reads_the_restriction_from_the_existing_binding_or_ledger() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let (ty, selected) = owner
+        .call(
+            "route.select",
+            &json!({"consumer":"mason","requirements":{"iq":30}}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let selected = &selected["result"];
+    let id = selected["decision_id"].as_str().unwrap();
+    let store = harness.store();
+    let request = json!({"model_decision_id": id, "decision_id": "unused-decision"});
+    let read = || RequestDecision::of_request(ACCOUNT_FOR_OP, &request, store);
+    assert_eq!(
+        read().get().unwrap().unwrap().facts().cost_restriction,
+        None
+    );
+
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE routing_v1_decision SET facts_json =
+               json_set(facts_json, '$.cost_restriction', 'nothing_extra') WHERE decision_id = ?1",
+                [id],
+            )?;
+            conn.execute(
+                "UPDATE model_route_decisions SET requirements_json =
+               json_set(requirements_json, '$.cost_restriction', 'nothing_extra') WHERE id = ?1",
+                [id],
+            )
+        })
+        .unwrap();
+    let bound = read();
+    assert!(bound.get().unwrap().unwrap().binding().is_some());
+
+    store.prune_v1_decisions(i64::MAX, 10).unwrap();
+    let unbound = read();
+    assert!(unbound.get().unwrap().unwrap().binding().is_none());
+    store.forget_ledger_row_for_test(id).unwrap();
+    assert!(read().get().unwrap().is_none());
+    for read in [bound, unbound] {
+        assert_eq!(
+            read.get().unwrap().unwrap().facts().cost_restriction,
+            Some(CostRestriction::NothingExtra)
+        );
+    }
+
+    let (ty, refused) = runner
+        .call(
+            ACCOUNT_FOR_OP,
+            &json!({
+                "provider":selected["route"]["provider"], "model":selected["route"]["model"],
+                "decision_id":id, "conversation_key":"choice", "admission_id":"choice",
+            }),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "unknown_decision", "{refused}");
+}
+
+#[tokio::test]
+async fn neither_explain_form_exposes_the_stored_cost_restriction() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let (ty, selected) = owner
+        .call(
+            "route.select",
+            &json!({"consumer":"mason","requirements":{"iq":30}}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let id = selected["result"]["decision_id"].as_str().unwrap();
+    let explain = || async {
+        let current = owner
+            .call_raw("route.explain", &json!({"decision_id":id}))
+            .await;
+        let legacy = operator
+            .call_raw("route.explain", &json!({"decisionID":id}))
+            .await;
+        assert_eq!(current.0, FrameType::Response);
+        assert_eq!(legacy.0, FrameType::Response);
+        [current.1, legacy.1]
+    };
+    let ordinary = explain().await;
+    harness
+        .store()
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE routing_v1_decision SET facts_json =
+               json_set(facts_json, '$.cost_restriction', 'nothing_extra') WHERE decision_id = ?1",
+                [id],
+            )?;
+            conn.execute(
+                "UPDATE model_route_decisions SET requirements_json =
+               json_set(requirements_json, '$.cost_restriction', 'nothing_extra') WHERE id = ?1",
+                [id],
+            )
+        })
+        .unwrap();
+    assert_eq!(explain().await, ordinary);
 }

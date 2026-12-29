@@ -155,6 +155,7 @@ pub(super) async fn handle_route_explain(
         // Recorded for routing's own counts. The explanation already tells a
         // caller when somebody named the model.
         members.remove(striatum_store::MODEL_CHOSEN_BY);
+        members.remove(striatum_store::COST_RESTRICTION_MEMBER);
     }
     let result = json!({
         "decisionID": decision.id,

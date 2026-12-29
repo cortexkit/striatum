@@ -1,5 +1,5 @@
 use super::*;
-use crate::V1Recorded;
+use crate::{V1Recorded, COST_RESTRICTION_MEMBER};
 use run_evidence::BILLING_MARKER_MEMBER;
 
 pub enum ContinuationRecord<'a> {
@@ -374,9 +374,9 @@ impl AccountTx<'_> {
     }
 
     /// Copy a selection's binding with what later requests act on, and its
-    /// ledger row while there is one; only identity and lifecycle are new.
-    /// `facts` are those of `previous`. An older binding has none of its own, and
-    /// the ledger row and the answer they were read from may not outlive the run.
+    /// ledger row while there is one. An older binding has no facts of its own,
+    /// so the copy keeps the supplied facts. The continuing admission may add a
+    /// cost restriction even when the previous model decision had none.
     pub fn link_continued_decision(
         &self,
         previous: &str,
@@ -389,6 +389,7 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::continuation::link_continued_decision",
         );
+        let restriction = facts.cost_restriction.map(crate::CostRestriction::as_str);
         // Copy every selection column so later pricing/profile additions follow switches too.
         let columns: Vec<String> = self
             .conn
@@ -404,6 +405,7 @@ impl AccountTx<'_> {
                 "id" => "?2".into(),
                 "created_at" => "?3".into(),
                 "previous_decision_id" => "?1".into(),
+                "requirements_json" => continued_restriction_sql("requirements_json", "?4"),
                 "outcome" | "outcome_at" | "outcome_error" | "provider_identity_json" => {
                     "NULL".into()
                 }
@@ -416,10 +418,25 @@ impl AccountTx<'_> {
             .collect::<Vec<_>>()
             .join(",");
         // The row is history. When it was pruned, the move goes on without one.
-        self.conn.execute(&format!("INSERT INTO model_route_decisions ({names}) SELECT {} FROM model_route_decisions WHERE id=?1",values.join(",")),params![previous,decision,now]).map_err(err)?;
+        self.conn.execute(&format!("INSERT INTO model_route_decisions ({names}) SELECT {} FROM model_route_decisions WHERE id=?1",values.join(",")),params![previous,decision,now,restriction]).map_err(err)?;
+        let binding_facts = continued_restriction_sql("COALESCE(facts_json,?5)", "?6");
         self.conn.execute(
-            "INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class,facts_json) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class,COALESCE(facts_json,?5) FROM routing_v1_decision WHERE decision_id=?1",
-            params![previous,decision,now,until,serde_json::to_string(facts).map_err(err)?],
+            &format!("INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class,facts_json) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class,{binding_facts} FROM routing_v1_decision WHERE decision_id=?1"),
+            params![previous,decision,now,until,serde_json::to_string(facts).map_err(err)?,restriction],
         ).map(|_|()).map_err(err)
     }
+}
+
+fn continued_restriction_sql(stored: &str, restriction: &str) -> String {
+    let path = format!("$.{COST_RESTRICTION_MEMBER}");
+    // Keep an ordinary copy byte for byte. When adding a restriction, fail the
+    // insert on malformed stored facts instead of replacing them with valid ones.
+    format!(
+        "CASE WHEN {restriction} IS NULL THEN {stored}
+              WHEN json_type({stored}) = 'object' AND json_type({stored}, '{path}') IS NULL
+                THEN json_insert({stored}, '{path}', {restriction})
+              WHEN json_type({stored}, '{path}') = 'text'
+                AND json_extract({stored}, '{path}') = {restriction} THEN {stored}
+              ELSE json('') END"
+    )
 }

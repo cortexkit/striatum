@@ -2324,6 +2324,7 @@ async fn select_at_tier_attempt(
                 .unwrap_or_default(),
         }),
         login_not_required: keyless,
+        cost_restriction: None,
         respects_keep_free,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price

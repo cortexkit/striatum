@@ -51,6 +51,7 @@ fn facts() -> DecisionFacts {
             logins: vec!["oauth:example:first".into(), "oauth:example:second".into()],
         }),
         login_not_required: true,
+        cost_restriction: None,
         respects_keep_free: false,
         hold_wait_max_s: Some(120),
         estimated_task_usd: Some(0.25),
@@ -84,10 +85,20 @@ fn ledger_input(id: &str) -> DecisionInput {
 
 impl Rig {
     fn select(&self, id: &str, facts: &DecisionFacts) -> RouteStateResult<()> {
+        self.select_with_input(id, facts, ledger_input(id), "{}")
+    }
+
+    fn select_with_input(
+        &self,
+        id: &str,
+        facts: &DecisionFacts,
+        ledger: DecisionInput,
+        answer_json: &str,
+    ) -> RouteStateResult<()> {
         self.store.v1_record_selection(&SelectionWrite {
             ledger: &DecisionInput {
                 model_chosen_by: Some(facts.chosen_by),
-                ..ledger_input(id)
+                ..ledger
             },
             selected_harness: Some("runner-one"),
             provider_identity: None,
@@ -96,7 +107,7 @@ impl Rig {
                 ..binding(id)
             },
             facts,
-            answer_json: "{}",
+            answer_json,
         })
     }
 
@@ -125,6 +136,7 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
                 chosen_by: ChosenBy::Routing,
                 service_tier: None,
                 login_not_required: false,
+                cost_restriction: None,
                 respects_keep_free: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
@@ -286,6 +298,7 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
             chosen_by: ChosenBy::Routing,
             service_tier: None,
             login_not_required: false,
+            cost_restriction: None,
             respects_keep_free: false,
             hold_wait_max_s: None,
             estimated_task_usd: Some(0.25),
@@ -418,4 +431,320 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
     // And forward again.
     let again = SqliteRouteStateStore::open(&descriptor).unwrap();
     assert!(again.bound_decision("after").unwrap().is_some());
+}
+
+fn login_facts(cost_restriction: Option<CostRestriction>) -> DecisionFacts {
+    DecisionFacts {
+        login_not_required: false,
+        cost_restriction,
+        ..facts()
+    }
+}
+
+fn login_ledger(id: &str) -> DecisionInput {
+    DecisionInput {
+        requirements_json: r#"{"iq":50,"hold_wait_max_s":120}"#.into(),
+        ..ledger_input(id)
+    }
+}
+
+fn stored_copies(store: &SqliteRouteStateStore, id: &str) -> (String, String) {
+    store
+        .with_writer_for_test(|conn| {
+            conn.query_row(
+                "SELECT b.facts_json, l.requirements_json
+                 FROM routing_v1_decision b JOIN model_route_decisions l ON b.decision_id = l.id
+                 WHERE b.decision_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn cost_restriction_survives_reopen_and_binding_pruning_without_needing_an_echo() {
+    let rig = rig("decision-restriction-reopen");
+    let restriction = Some(CostRestriction::NothingExtra);
+    for (id, answer) in [
+        ("explicit", r#"{"cost":"nothing_extra"}"#),
+        ("inherited", "{}"),
+    ] {
+        rig.select_with_input(id, &login_facts(restriction), login_ledger(id), answer)
+            .unwrap();
+        let (binding, ledger) = stored_copies(&rig.store, id);
+        for copy in [binding, ledger] {
+            let copy: Value = serde_json::from_str(&copy).unwrap();
+            assert_eq!(copy[COST_RESTRICTION_MEMBER], "nothing_extra", "{id}");
+        }
+        assert_eq!(
+            rig.store.v1_selection_json(id).unwrap().as_deref(),
+            Some(answer)
+        );
+    }
+    let Rig { _scratch, store } = rig;
+    drop(store);
+    let store = SqliteRouteStateStore::open(&descriptor(&_scratch)).unwrap();
+    for id in ["explicit", "inherited"] {
+        assert_eq!(
+            store
+                .bound_decision(id)
+                .unwrap()
+                .unwrap()
+                .facts
+                .cost_restriction,
+            restriction
+        );
+    }
+    store.forget_ledger_row_for_test("explicit").unwrap();
+    assert_eq!(
+        store
+            .bound_decision("explicit")
+            .unwrap()
+            .unwrap()
+            .facts
+            .cost_restriction,
+        restriction
+    );
+    store.prune_v1_decisions(3, 10).unwrap();
+    assert_eq!(store.bound_decision("inherited").unwrap(), None);
+    assert_eq!(
+        store
+            .unbound_decision("inherited")
+            .unwrap()
+            .unwrap()
+            .facts
+            .cost_restriction,
+        restriction
+    );
+    assert_eq!(store.unbound_decision("explicit").unwrap(), None);
+}
+
+#[test]
+fn ordinary_decision_bytes_are_unchanged_and_an_echo_is_not_a_fact() {
+    let rig = rig("decision-restriction-ordinary");
+    let id = "ordinary";
+    let answer = r#"{"cost":"nothing_extra"}"#;
+    rig.select_with_input(
+        id,
+        &facts(),
+        DecisionInput {
+            requirements_json: r#"{"cost_restriction":"nothing_extra","iq":50,"login_not_required":true,"hold_wait_max_s":120}"#.into(),
+            ..ledger_input(id)
+        },
+        answer,
+    )
+    .unwrap();
+    let (binding, ledger) = stored_copies(&rig.store, id);
+    assert_eq!(
+        binding,
+        concat!(
+            r#"{"kind":"model","chosen_by":"request","service_tier":{"tier":"fast","logins":["oauth:example:first","oauth:example:second"]},"#,
+            r#""login_not_required":true,"hold_wait_max_s":120,"estimated_task_usd":0.25,"task":{"task_id":"task-one","workload":"example.build"}}"#,
+        )
+    );
+    assert_eq!(
+        ledger,
+        r#"{"hold_wait_max_s":120,"iq":50,"login_not_required":true,"model_chosen_by":"request"}"#
+    );
+    assert_eq!(
+        rig.store
+            .bound_decision(id)
+            .unwrap()
+            .unwrap()
+            .facts
+            .cost_restriction,
+        None
+    );
+    assert_eq!(
+        rig.store
+            .unbound_decision(id)
+            .unwrap()
+            .unwrap()
+            .facts
+            .cost_restriction,
+        None
+    );
+    rig.store.forget_decision_facts_for_test(id).unwrap();
+    rig.store.forget_ledger_row_for_test(id).unwrap();
+    assert_eq!(
+        rig.store
+            .bound_decision(id)
+            .unwrap()
+            .unwrap()
+            .facts
+            .cost_restriction,
+        None
+    );
+}
+
+const BAD_RESTRICTIONS: [&str; 5] = [
+    "null",
+    r#""future_value""#,
+    "true",
+    "[]",
+    r#"{"nothing_extra":null}"#,
+];
+
+fn change_stored_restriction(store: &SqliteRouteStateStore, id: &str, binding: bool, value: &str) {
+    let sql = if binding {
+        "UPDATE routing_v1_decision SET facts_json =
+            json_set(facts_json, '$.cost_restriction', json(?2)) WHERE decision_id = ?1"
+    } else {
+        "UPDATE model_route_decisions SET requirements_json =
+            json_set(requirements_json, '$.cost_restriction', json(?2)) WHERE id = ?1"
+    };
+    store
+        .with_writer_for_test(|conn| conn.execute(sql, [id, value]))
+        .unwrap();
+}
+
+#[test]
+fn malformed_cost_restriction_in_binding_is_a_store_failure() {
+    let rig = rig("bad-binding-restriction");
+    let restriction = Some(CostRestriction::NothingExtra);
+    let id = "selection";
+    rig.select_with_input(id, &login_facts(restriction), login_ledger(id), "{}")
+        .unwrap();
+    for value in BAD_RESTRICTIONS {
+        change_stored_restriction(&rig.store, id, true, value);
+        assert!(
+            rig.store.bound_decision(id).is_err(),
+            "binding accepted {value}"
+        );
+        assert_eq!(
+            rig.store
+                .unbound_decision(id)
+                .unwrap()
+                .unwrap()
+                .facts
+                .cost_restriction,
+            restriction
+        );
+    }
+}
+
+#[test]
+fn malformed_cost_restriction_in_ledger_is_a_store_failure() {
+    let rig = rig("bad-ledger-restriction");
+    let restriction = Some(CostRestriction::NothingExtra);
+    let id = "selection";
+    rig.select_with_input(id, &login_facts(restriction), login_ledger(id), "{}")
+        .unwrap();
+    for value in BAD_RESTRICTIONS {
+        change_stored_restriction(&rig.store, id, false, value);
+        assert!(
+            rig.store.unbound_decision(id).is_err(),
+            "ledger accepted {value}"
+        );
+        assert_eq!(
+            rig.store
+                .bound_decision(id)
+                .unwrap()
+                .unwrap()
+                .facts
+                .cost_restriction,
+            restriction
+        );
+    }
+}
+
+#[test]
+fn a_cost_restriction_on_a_keyless_decision_is_a_store_failure() {
+    let rig = rig("keyless-restriction");
+    let id = "selection";
+    rig.select(id, &facts()).unwrap();
+    for binding in [true, false] {
+        change_stored_restriction(&rig.store, id, binding, r#""nothing_extra""#);
+        let error = if binding {
+            rig.store.bound_decision(id).unwrap_err()
+        } else {
+            rig.store.unbound_decision(id).unwrap_err()
+        };
+        assert!(error.text.contains("must require a login"), "{error}");
+    }
+}
+
+#[test]
+fn a_continued_decision_can_add_but_not_erase_a_cost_restriction() {
+    let rig = rig("continued-restriction");
+    let restriction = Some(CostRestriction::NothingExtra);
+    for (prior, supplied, expected) in [
+        (None, None, None),
+        (None, restriction, restriction),
+        (restriction, None, restriction),
+    ] {
+        let previous = format!("previous-{prior:?}-{supplied:?}");
+        let next = format!("next-{prior:?}-{supplied:?}");
+        rig.select_with_input(
+            &previous,
+            &login_facts(prior),
+            login_ledger(&previous),
+            "{}",
+        )
+        .unwrap();
+        let previous_copies = stored_copies(&rig.store, &previous);
+        let supplied = DecisionFacts {
+            hold_wait_max_s: None,
+            ..login_facts(supplied)
+        };
+        rig.store
+            .account_transaction(|tx| {
+                tx.link_continued_decision(&previous, &next, 50, 60, &supplied)
+            })
+            .unwrap();
+        let next_copies = stored_copies(&rig.store, &next);
+        if prior == expected {
+            assert_eq!(next_copies, previous_copies);
+        } else {
+            for (before, after) in [
+                (previous_copies.0, next_copies.0),
+                (previous_copies.1, next_copies.1),
+            ] {
+                let before: Value = serde_json::from_str(&before).unwrap();
+                let mut after: Value = serde_json::from_str(&after).unwrap();
+                assert_eq!(
+                    after
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(COST_RESTRICTION_MEMBER),
+                    Some(json!("nothing_extra"))
+                );
+                assert_eq!(after, before);
+            }
+        }
+        assert_eq!(
+            rig.store.bound_decision(&next).unwrap().unwrap().facts,
+            login_facts(expected)
+        );
+        assert_eq!(
+            rig.store
+                .unbound_decision(&next)
+                .unwrap()
+                .unwrap()
+                .facts
+                .cost_restriction,
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_continued_decision_does_not_replace_malformed_cost_restrictions() {
+    let rig = rig("continued-malformed-restriction");
+    let facts = login_facts(Some(CostRestriction::NothingExtra));
+    for (previous, binding) in [("bad-binding", true), ("bad-ledger", false)] {
+        rig.select_with_input(previous, &facts, login_ledger(previous), "{}")
+            .unwrap();
+        change_stored_restriction(&rig.store, previous, binding, "null");
+        let result = rig.store.account_transaction(|tx| {
+            tx.link_continued_decision(previous, "moved", 50, 60, &facts)
+        });
+        assert!(
+            result.is_err(),
+            "projected over a malformed fact on {previous}"
+        );
+        assert_eq!(rig.store.bound_decision("moved").unwrap(), None);
+        assert_eq!(rig.store.unbound_decision("moved").unwrap(), None);
+    }
 }

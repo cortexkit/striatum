@@ -1132,6 +1132,7 @@ fn select_request(
                 chosen_by,
                 service_tier: None,
                 login_not_required: false,
+                cost_restriction: None,
                 respects_keep_free: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,

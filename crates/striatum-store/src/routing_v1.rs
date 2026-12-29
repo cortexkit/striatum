@@ -210,7 +210,7 @@ impl SqliteRouteStateStore {
                 selection.selected_harness,
                 None,
                 facts.task.as_ref().map(|task| task.task_id.as_str()),
-                facts.service_tier.as_ref(),
+                Some(facts),
                 selection.provider_identity,
             )?,
             // Computed here because a value computed inside a command isn't
