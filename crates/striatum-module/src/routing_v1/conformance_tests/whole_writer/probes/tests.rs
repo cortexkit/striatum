@@ -29,6 +29,7 @@ impl World {
         let session = format!("native-pool-probe-{nonce}-{}", self.sequence);
         let serving_account = account.clone();
         let owned_session = session.clone();
+        let first = self.trace.entries().len();
         let outcome = self.command("pool/native acquire with due probe", move |tx| {
             let wall = tx
                 .working_blocks()?
@@ -51,6 +52,7 @@ impl World {
         let PoolAcquireOutcome::Leased(lease) = outcome else {
             panic!("due pool probe did not get a lease: {outcome:?}");
         };
+        self.assert_writes_since(first, &["account_tx::key_pool::pool_acquire_for_route"]);
         self.command("pool/claimed clock is durable", move |tx| {
             let clocks = tx.working_blocks()?.unwrap().blocks(now).unwrap().blocks;
             assert!(

@@ -1,6 +1,9 @@
 //! Reviewed non-writer entries remain observed: a durable account-row write in
 //! any of these scopes is a coverage failure, not an exemption from tracing.
 
+const ADMISSION_FOR_REPLAY: &str =
+    "account_tx::account_selection::state_rows::admission_for_replay";
+
 pub(super) const READ_ONLY: &[(&str, &str)] = &[
     (
         "module_adapter::held_pool_keys",
@@ -104,7 +107,11 @@ pub(super) const READ_ONLY: &[(&str, &str)] = &[
     ),
     (
         "account_tx::account_selection::state_rows::admission_by_key",
-        "performs the keyed admission replay lookup",
+        "selects an admission by its primary key",
+    ),
+    (
+        ADMISSION_FOR_REPLAY,
+        "reads a stored admission and its cost proof by primary key",
     ),
     (
         "account_tx::account_selection::state_rows::fork_parent_by_key",
@@ -217,6 +224,15 @@ pub(super) const ADDITIONAL_READ_ONLY: &[(&str, &str)] = &[
 
 pub(super) fn entries() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     READ_ONLY.iter().chain(ADDITIONAL_READ_ONLY)
+}
+
+pub(super) fn assert_admission_replay_observed(step: &[striatum_store::writer_entry_trace::Entry]) {
+    assert!(
+        step.iter().any(
+            |entry| entry.name == ADMISSION_FOR_REPLAY && entry.account_rows_written == Some(0)
+        ),
+        "expected a non-writing admission replay lookup: {step:?}"
+    );
 }
 
 #[tokio::test]

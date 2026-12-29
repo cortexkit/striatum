@@ -648,6 +648,10 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::admission_by_key",
+        );
         self.admission_by_key_with_proof(principal, admission_id, false)
     }
 
@@ -656,6 +660,10 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::admission_for_replay",
+        );
         self.admission_by_key_with_proof(principal, admission_id, true)
     }
 
@@ -665,10 +673,6 @@ impl AccountTx<'_> {
         admission_id: &str,
         replay: bool,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::account_selection::state_rows::admission_by_key",
-        );
         let proof = if replay {
             format!(
                 ", {}",
