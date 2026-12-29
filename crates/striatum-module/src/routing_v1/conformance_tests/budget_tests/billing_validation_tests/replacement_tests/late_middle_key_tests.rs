@@ -8,13 +8,16 @@ const DAY: u64 = 86_400_000;
 const PRUNED: u64 = NOW + 40 * DAY;
 const SIBLING: &str = "fixture-started-sibling";
 
-fn chain_catalog(keys: &[&str]) -> Catalog {
+fn chain_catalog(keys: &[&str], separate_middle: bool) -> Catalog {
     let mut roster = catalog(keys);
-    // A report for B must not match A's account even after A's chain closes.
-    for row in &mut roster.accounts {
-        if row.credential_id == B {
-            row.account_id = B.into();
-        }
+    if separate_middle {
+        // Distinct accounts also exercise the account mismatch after A's chain closes.
+        roster
+            .accounts
+            .iter_mut()
+            .find(|row| row.credential_id == B)
+            .unwrap()
+            .account_id = B.into();
     }
     roster
 }
@@ -27,22 +30,26 @@ struct Chain {
 }
 
 impl Chain {
-    async fn offer(subject: &KitSubject, runner: &Route) -> Self {
+    async fn offer(subject: &KitSubject, runner: &Route, separate_middle: bool) -> Self {
         let original = start(subject, runner, true).await;
         subject
-            .configure_catalog(&chain_catalog(&[A, B]))
+            .configure_catalog(&chain_catalog(&[A, B], separate_middle))
             .await
             .unwrap();
         let middle = answer(ask(runner, &original).await);
         assert_eq!(middle["kind"], "offer", "{middle}");
         assert_eq!(middle["credential_id"], B, "{middle}");
-        assert_eq!(middle["account"], B, "{middle}");
+        assert_eq!(
+            middle["account"],
+            if separate_middle { B } else { SHARED },
+            "{middle}"
+        );
         let harness = subject.harness();
         start_offer(&harness, runner, &middle, "fixture-used-middle", NOW).await;
 
         let _clock = crate::InjectedClock::set(MOVED);
         subject
-            .configure_catalog(&chain_catalog(&[A, B, C]))
+            .configure_catalog(&chain_catalog(&[A, B, C], separate_middle))
             .await
             .unwrap();
         // A newer reading makes the move remember B without writing its global block.
@@ -77,19 +84,12 @@ impl Chain {
     }
 
     async fn refuse_middle(&self, runner: &Route, event: &str) -> Value {
-        let result = answer(runner.call("route.account_observe", &json!({
-            "kind":"credential_refused", "event_id":event, "admission_id":RUN, "run_id":RUN,
-            "served_account_id":self.middle["account"], "credential_id":B,
-            "provider_code":BILLING_EXHAUSTED,
-        })).await);
-        let observation = &result["observation"];
-        assert_eq!(observation["duplicate"], false, "{result}");
-        assert!(observation["id"].is_string(), "{result}");
-        observation.clone()
+        refuse(runner, event, RUN, RUN, &self.middle["account"], B).await
     }
 
     fn assert_first_block(&self, harness: &Harness, first: &Value) {
-        assert!(has_refusal(first), "{first}");
+        assert_eq!(first["bound"], true, "{first}");
+        assert!(has_refusal(first, B), "{first}");
         let wall = block(harness, &self.middle_exit).unwrap();
         assert_eq!(wall.code, BILLING_EXHAUSTED);
         assert_eq!(wall.observed_at_ms, MOVED as i64);
@@ -104,6 +104,28 @@ impl Chain {
             "the top-up must clear B's block"
         );
     }
+}
+
+async fn refuse(
+    runner: &Route,
+    event: &str,
+    admission: &str,
+    run: &str,
+    account: &Value,
+    credential: &str,
+) -> Value {
+    let mut body = json!({
+        "kind":"credential_refused", "event_id":event, "admission_id":admission, "run_id":run,
+        "credential_id":credential, "provider_code":BILLING_EXHAUSTED,
+    });
+    if !account.is_null() {
+        body["served_account_id"] = account.clone();
+    }
+    let result = answer(runner.call("route.account_observe", &body).await);
+    let observation = &result["observation"];
+    assert_eq!(observation["duplicate"], false, "{result}");
+    assert!(observation["id"].is_string(), "{result}");
+    observation.clone()
 }
 
 async fn start_offer(harness: &Harness, runner: &Route, offer: &Value, event: &str, at: u64) {
@@ -131,14 +153,14 @@ async fn admit_on(runner: &Route, id: &str, offer: &Value) {
     );
 }
 
-fn has_refusal(observation: &Value) -> bool {
+fn has_refusal(observation: &Value, credential: &str) -> bool {
     observation["effects"]
         .as_array()
         .unwrap()
         .iter()
         .any(|entry| {
             let effect: Value = serde_json::from_str(entry.as_str().unwrap()).unwrap();
-            effect["effect"] == "credential_refused" && effect["credential_id"] == B
+            effect["effect"] == "credential_refused" && effect["credential_id"] == credential
         })
 }
 
@@ -151,29 +173,32 @@ fn assert_no_second_block(
 ) {
     assert_ne!(first["id"], repeat["id"]);
     let wall = block(harness, &chain.middle_exit);
-    assert!(wall.is_none() && !has_refusal(repeat),
+    assert!(wall.is_none() && !has_refusal(repeat, B),
         "a distinct report for the same served key recreated a cleared global block: first={first}, repeat={repeat}, block={wall:?}, retention={context:?}");
+    assert_eq!(repeat["bound"], true, "{repeat}");
 }
 
 #[tokio::test]
 async fn late_middle_key_report_does_not_reblock_after_a_top_up() {
-    let _clock = crate::InjectedClock::set(NOW);
-    let (subject, runner) = setup_billing(true, false, true).await;
-    let harness = subject.harness();
-    let chain = Chain::offer(&subject, &runner).await;
-    let _clock = crate::InjectedClock::set(MOVED);
-    chain.use_last(&harness, &runner).await;
-    let first = chain
-        .refuse_middle(&runner, "fixture-middle-first-report")
-        .await;
-    chain.assert_first_block(&harness, &first);
+    for separate_middle in [true, false] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let (subject, runner) = setup_billing(true, false, true).await;
+        let harness = subject.harness();
+        let chain = Chain::offer(&subject, &runner, separate_middle).await;
+        let _clock = crate::InjectedClock::set(MOVED);
+        chain.use_last(&harness, &runner).await;
+        let first = chain
+            .refuse_middle(&runner, "fixture-middle-first-report")
+            .await;
+        chain.assert_first_block(&harness, &first);
 
-    let _clock = crate::InjectedClock::set(TOPPED_UP);
-    chain.top_up(&harness, &runner).await;
-    let repeat = chain
-        .refuse_middle(&runner, "fixture-middle-second-report")
-        .await;
-    assert_no_second_block(&harness, &chain, &first, &repeat, ());
+        let _clock = crate::InjectedClock::set(TOPPED_UP);
+        chain.top_up(&harness, &runner).await;
+        let repeat = chain
+            .refuse_middle(&runner, "fixture-middle-second-report")
+            .await;
+        assert_no_second_block(&harness, &chain, &first, &repeat, ());
+    }
 }
 
 #[tokio::test]
@@ -181,12 +206,11 @@ async fn middle_key_report_bound_before_last_offer_is_used_does_not_reblock() {
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, runner) = setup_billing(true, false, true).await;
     let harness = subject.harness();
-    let chain = Chain::offer(&subject, &runner).await;
+    let chain = Chain::offer(&subject, &runner, true).await;
     let _clock = crate::InjectedClock::set(MOVED);
     let first = chain
         .refuse_middle(&runner, "fixture-middle-current-report")
         .await;
-    assert_eq!(first["bound"], true, "{first}");
     chain.assert_first_block(&harness, &first);
     chain.use_last(&harness, &runner).await;
 
@@ -196,6 +220,107 @@ async fn middle_key_report_bound_before_last_offer_is_used_does_not_reblock() {
         .refuse_middle(&runner, "fixture-middle-now-late-report")
         .await;
     assert_no_second_block(&harness, &chain, &first, &repeat, ());
+}
+
+#[tokio::test]
+async fn late_billing_report_cannot_reuse_a_marker_for_a_different_pair() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let harness = subject.harness();
+    let chain = Chain::offer(&subject, &runner, false).await;
+    let _clock = crate::InjectedClock::set(MOVED);
+    chain.use_last(&harness, &runner).await;
+    let first = chain
+        .refuse_middle(&runner, "fixture-mismatch-control-first")
+        .await;
+    chain.assert_first_block(&harness, &first);
+
+    let _clock = crate::InjectedClock::set(TOPPED_UP);
+    chain.top_up(&harness, &runner).await;
+    for (event, admission, run, account, credential) in [
+        (
+            "fixture-wrong-account-report",
+            RUN,
+            RUN,
+            &chain.last["account"],
+            B,
+        ),
+        (
+            "fixture-wrong-key-report",
+            RUN,
+            RUN,
+            &chain.middle["account"],
+            C,
+        ),
+        (
+            "fixture-wrong-run-report",
+            RUN,
+            "fixture-other-run",
+            &chain.middle["account"],
+            B,
+        ),
+        (
+            "fixture-wrong-current-run-report",
+            RUN,
+            "fixture-other-run",
+            &chain.last["account"],
+            C,
+        ),
+        ("fixture-missing-account-report", RUN, RUN, &Value::Null, B),
+        (
+            "fixture-wrong-admission-report",
+            "fixture-unknown-admission",
+            RUN,
+            &chain.middle["account"],
+            B,
+        ),
+    ] {
+        let observation = refuse(&runner, event, admission, run, account, credential).await;
+        assert_eq!(observation["bound"], false, "{event}: {observation}");
+        // These are independent reports under the ordinary global refusal policy.
+        assert!(
+            has_refusal(&observation, credential),
+            "{event}: {observation}"
+        );
+    }
+    let evidence = crate::account_state::snapshot(harness.store()).unwrap();
+    assert!(!evidence
+        .run_evidence
+        .has_billing_refusal(&principal(), RUN, RUN, C));
+}
+
+#[tokio::test]
+async fn unused_offer_on_the_original_account_is_not_billing_evidence() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let harness = subject.harness();
+    let original = start(&subject, &runner, true).await;
+    subject.configure_catalog(&catalog(&[A, B])).await.unwrap();
+    let offer = answer(ask(&runner, &original).await);
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    assert_eq!(offer["credential_id"], B, "{offer}");
+    assert_eq!(
+        offer["account"], original["exhausted"]["account"],
+        "{offer}"
+    );
+    assert_eq!(used(&harness, &offer), (None, "reserved".into()));
+
+    let observed = refuse(
+        &runner,
+        "fixture-unused-key-report",
+        RUN,
+        RUN,
+        &offer["account"],
+        B,
+    )
+    .await;
+    assert_eq!(observed["bound"], false, "{observed}");
+    assert!(has_refusal(&observed, B), "{observed}");
+    assert_eq!(used(&harness, &offer), (None, "reserved".into()));
+    let evidence = crate::account_state::snapshot(harness.store()).unwrap();
+    assert!(!evidence
+        .run_evidence
+        .has_billing_refusal(&principal(), RUN, RUN, B));
 }
 
 fn admission_state(harness: &Harness, id: &str) -> Option<String> {
@@ -221,7 +346,7 @@ async fn late_middle_key_report_does_not_reblock_after_prune_and_reopen() {
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, runner) = setup_billing(true, false, true).await;
     let harness = subject.harness();
-    let chain = Chain::offer(&subject, &runner).await;
+    let chain = Chain::offer(&subject, &runner, true).await;
     let _clock = crate::InjectedClock::set(MOVED);
     chain.use_last(&harness, &runner).await;
     let original_scope: Option<String> = harness
@@ -281,7 +406,7 @@ async fn late_middle_key_report_does_not_reblock_after_prune_and_reopen() {
         config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(false);
     });
     subject
-        .configure_catalog(&chain_catalog(&[A, B, C]))
+        .configure_catalog(&chain_catalog(&[A, B, C], true))
         .await
         .unwrap();
     credit(B, PRUNED, PRUNED + DAY, 60);
@@ -321,4 +446,5 @@ async fn late_middle_key_report_does_not_reblock_after_prune_and_reopen() {
         &repeat,
         (started_scopes, reopened_scopes, first_retained),
     );
+    assert_eq!(first_retained, Some(true));
 }
