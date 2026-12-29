@@ -1038,3 +1038,19 @@ names, keys and ids are invented. Every copy matched the set's own `SHA256SUMS`.
 | `broca-second-admission-v2/asked-again.routing.jsonl` | `5bad9611298d90b66177cf4d2b1204298e72ff3e7fcd58a33d252800af3d003d` |
 | `broca-second-admission-v2/conflict.routing.jsonl` | `bf4eae088374d9d7488b372cc3e8b2a2ce7d73116553e7f8b0210ff37346472d` |
 | `broca-second-admission-v2/moved.routing.jsonl` | `b7a4aa87fc411d33fe9d6a1fdfd2673ca9b330b76b42e644aa9b7753c87bdbb6` |
+
+`magic-context-old-plugin-report-v1/` holds the report that Magic Context makes of an old
+plugin's settings, recorded from its real code (set `old-plugin-report-v1-pretag`,
+SHA256SUMS `2459df833ca3421a8c8127fa145389ac0e01c849fe58ba21581b48bbc31d8d40`). All values are invented.
+
+| File | SHA-256 |
+| --- | --- |
+| `magic-context-old-plugin-report-v1/both-apps.json` | `4a689de1bf17f9082a32f9163e8d57d01d8b5d25d1a0dc63d1133dd74ab17456` |
+| `magic-context-old-plugin-report-v1/chat-model-first.json` | `c5d2a6e72863301b691f260dffbecfa7e3a2fd39da225e6698218b9da1575473` |
+| `magic-context-old-plugin-report-v1/left-behind.json` | `4d87ce024b4b4fb96b57ee45d8f7bcd18a6d77e3ff3eeb75ce85f636b52abc71` |
+| `magic-context-old-plugin-report-v1/mixed-sources-and-empty-overrides.json` | `bf897664d8a2caf019fb5cac7d0d6488bb38b8eb66f3d07e1a223626cac976fa` |
+| `magic-context-old-plugin-report-v1/nothing-set.json` | `a187b553b937b194b37a325448ca67e69484b90ff06c07ec9174e63cce5af9ca` |
+| `magic-context-old-plugin-report-v1/project-file-names-a-nightly-model.json` | `e2e050e0d6238fca08ab8f8f9e7a35e05bdc35936cbc05e78c817d4da42c2abc` |
+| `magic-context-old-plugin-report-v1/project-uses-a-named-profile.json` | `3000edb57dff90dc3b8a7d7bbd3c505f8f7b25a03bb318b08bfb39b74a4b2590` |
+| `magic-context-old-plugin-report-v1/settings-with-keys-and-offs.json` | `62dac3b243111a1a7ad4d09e755c5a662c99eeb31026c76f17939b3aa704363d` |
+| `magic-context-old-plugin-report-v1/README.md` | `3171666aca6ac520d6be49fb0460f5014a19faa3af2db1561fac2824cddfb66c` |

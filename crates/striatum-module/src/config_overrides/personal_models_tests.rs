@@ -247,3 +247,125 @@ fn personal_models_reject_duplicate_keys_at_each_level() {
         );
     }
 }
+
+/// Setup saves the report's choices for one profile per app. It removes `set_by`
+/// and joins the entries of a project that the person and the project's own file
+/// both configured.
+fn as_saved_by_setup(report: &Value) -> Value {
+    let choices = &report["choices"];
+    let profiles: Vec<_> = choices["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|app| {
+            let mut projects = std::collections::BTreeMap::<&str, Vec<Value>>::new();
+            for project in choices["projects"].as_array().unwrap() {
+                if project["app"] == app["app"] {
+                    projects
+                        .entry(project["project_id"].as_str().unwrap())
+                        .or_default()
+                        .extend(project["choices"].as_array().unwrap().iter().cloned());
+                }
+            }
+            let projects: Vec<_> = projects
+                .into_iter()
+                .map(|(id, choices)| json!({"project_id": id, "choices": choices}))
+                .collect();
+            json!({
+                "harness": app["app"],
+                "profile_id": "daily",
+                "choices": app["choices"],
+                "projects": projects
+            })
+        })
+        .collect();
+    json!({ "personal_models": profiles })
+}
+
+#[test]
+fn recorded_old_plugin_choices_keep_their_order_and_empty_overrides() {
+    const REPORTS: [(&str, &str); 8] = [
+        ("both apps", include_str!("../../fixtures/magic-context-old-plugin-report-v1/both-apps.json")),
+        ("chat first", include_str!("../../fixtures/magic-context-old-plugin-report-v1/chat-model-first.json")),
+        ("left behind", include_str!("../../fixtures/magic-context-old-plugin-report-v1/left-behind.json")),
+        ("mixed", include_str!("../../fixtures/magic-context-old-plugin-report-v1/mixed-sources-and-empty-overrides.json")),
+        ("nothing set", include_str!("../../fixtures/magic-context-old-plugin-report-v1/nothing-set.json")),
+        ("project file", include_str!("../../fixtures/magic-context-old-plugin-report-v1/project-file-names-a-nightly-model.json")),
+        ("named profile", include_str!("../../fixtures/magic-context-old-plugin-report-v1/project-uses-a-named-profile.json")),
+        ("keys and offs", include_str!("../../fixtures/magic-context-old-plugin-report-v1/settings-with-keys-and-offs.json")),
+    ];
+    let configs: std::collections::BTreeMap<_, _> = REPORTS
+        .into_iter()
+        .map(|(name, report)| {
+            let settings = as_saved_by_setup(&serde_json::from_str(report).unwrap());
+            crate::managed_settings::validate_user_file(
+                crate::DEFAULT_MODULE_ID,
+                Some(&settings.to_string()),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            (name, compile_unpublished(&settings).unwrap())
+        })
+        .collect();
+    let opencode = PersonalModelHarness::Opencode2;
+
+    let orders = configs["both apps"].personal_model_orders(opencode, "daily", None);
+    let (profile, _) = orders.as_policy();
+    let named: Vec<_> = profile
+        .summary
+        .unwrap()
+        .iter()
+        .map(|choice| match choice {
+            SummaryChoice::Model(model) => (model.model, model.effort),
+            SummaryChoice::ChatModel => panic!("no chat model was configured"),
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("claude-haiku-4-5", Some("low")),
+            ("gpt-5.4-mini", None),
+            ("deepseek-chat", None)
+        ]
+    );
+    let curate: Vec<_> = profile.nightly_tasks["curate"]
+        .iter()
+        .map(|choice| choice.effort)
+        .collect();
+    assert_eq!(curate, [Some("high"), None]);
+
+    assert!(matches!(
+        configs["chat first"]
+            .personal_model_orders(opencode, "daily", None)
+            .as_policy()
+            .0
+            .summary,
+        Some([SummaryChoice::ChatModel, SummaryChoice::Model(_)])
+    ));
+
+    let orders =
+        configs["mixed"].personal_model_orders(opencode, "daily", Some("pj-0000000000000001"));
+    let (profile, project) = orders.as_policy();
+    assert_eq!(profile.dream.unwrap()[0].model, "nightly");
+    assert_eq!(profile.nightly_tasks["keeper"], []);
+    let project = project.unwrap();
+    assert!(matches!(
+        project.summary,
+        Some([SummaryChoice::Model(ModelChoice {
+            provider: "local",
+            model: "summary",
+            ..
+        })])
+    ));
+    assert_eq!(project.dream, Some([].as_slice()));
+
+    let orders = configs["project file"].personal_model_orders(
+        opencode,
+        "daily",
+        Some("pj-0000000000000001"),
+    );
+    let nightly = orders.as_policy().1.unwrap().dream.unwrap()[0];
+    assert_eq!(
+        (nightly.provider, nightly.model),
+        ("openrouter", "example/model-x")
+    );
+}
