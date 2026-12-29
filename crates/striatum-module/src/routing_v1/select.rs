@@ -81,7 +81,7 @@ mod selection_setup;
 #[cfg(test)]
 #[path = "../causes/selection_tests.rs"]
 mod selection_tests;
-mod speed_twin_pin;
+pub(super) mod speed_twin_pin;
 mod tier_catalog;
 mod tier_fallback;
 use tier_fallback::{select_with_tier_fallback, PlanCapacity, TierTrace};

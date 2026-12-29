@@ -99,6 +99,7 @@ mod settings_simulate;
 #[cfg(test)]
 mod settings_simulate_tests;
 mod shapes;
+mod source_inventory;
 #[cfg(test)]
 mod subscription_incident_tests;
 mod task_preview;

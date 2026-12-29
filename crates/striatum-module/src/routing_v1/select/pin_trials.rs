@@ -84,19 +84,44 @@ impl<'a> PreparedPinTrials<'a> {
         deps: &'a Deps<'a>,
         project_layers: &'a crate::tier_settings::Layers,
     ) -> Result<Self, Refusal> {
+        Self::prepare_with_pool_reader(
+            consumer,
+            caller,
+            deps,
+            project_layers,
+            |pool, target, now, blocks| deps.store.read_pool_key_view(pool, target, now, blocks),
+        )
+        .await
+    }
+
+    pub(in crate::routing_v1) async fn prepare_with_pool_reader(
+        consumer: &str,
+        caller: &'a Caller,
+        deps: &'a Deps<'a>,
+        project_layers: &'a crate::tier_settings::Layers,
+        mut read_pool: impl FnMut(
+            &str,
+            &str,
+            i64,
+            &striatum_store::BlockState,
+        )
+            -> striatum_core::RouteStateResult<striatum_store::PoolKeyView>,
+    ) -> Result<Self, Refusal> {
         let config = operator_config(deps);
         let consumers = super::super::consumers::effective(&config);
         consumers
             .admit(consumer, caller)
             .map_err(crate::causes::selection::task_admission)?;
-        if super::super::describe::capabilities().contains(&"consumer_declarations") {
-            check_llm_kind(
-                consumers
-                    .defaults_for(consumer)
-                    .kind
-                    .as_ref()
-                    .map(|kind| kind.as_str()),
-            )?;
+        let defaults = consumers.defaults_for(consumer);
+        let kind = super::super::consumers::kind::resolve(
+            defaults.kind.as_ref().map(|kind| kind.as_str()),
+            None,
+        )?;
+        if kind != "llm" {
+            return Err(Refusal::invalid_request(
+                "consumer",
+                "Only LLM consumers can search for pinnable models.",
+            ));
         }
         let params = json!({"consumer": consumer, "requirements": {"iq": 0}});
         {
@@ -169,10 +194,7 @@ impl<'a> PreparedPinTrials<'a> {
         let base = trials.prepare_attempt(None, None)?;
         let blocks = &base.private.blocks;
         for (pool, target) in &trials.shared.catalog_targets {
-            let view = deps
-                .store
-                .read_pool_key_view(pool, target, now as i64, blocks)
-                .map_err(store_refusal)?;
+            let view = read_pool(pool, target, now as i64, blocks).map_err(store_refusal)?;
             let keys = trials
                 .credentials
                 .lock()
@@ -215,6 +237,10 @@ impl<'a> PreparedPinTrials<'a> {
 
     pub(in crate::routing_v1) fn request_inputs(&self) -> &RequestInputs {
         &self.shared
+    }
+
+    pub(in crate::routing_v1) fn speed_twin_facts(&self) -> &[ModelFact] {
+        &self.shared.facts
     }
 
     pub(in crate::routing_v1) fn catalog_display_snapshot(
