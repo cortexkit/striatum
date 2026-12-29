@@ -138,6 +138,46 @@ fn cost_refusal_time_is_the_first_complete_covered_reset() {
 }
 
 #[test]
+fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_returning_soon() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = fixture_with_fallback();
+    let plan = subscription(1);
+    let paid = metered(2);
+    fixture.listing.credentials = vec![plan.clone(), paid.clone()];
+    fixture.publish_listing();
+    fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 20));
+    fixture.set_reading(2, |entry| *entry = Value::Null);
+    let pause = |credential_id| striatum_store::AccountRouteFence {
+        provider: PROVIDER.into(),
+        credential_id,
+        model: MODEL.into(),
+        decision_id: String::new(),
+        until_ms: NOW + 30_000,
+        recorded_at: NOW,
+    };
+    fixture
+        .store()
+        .record_transient_account_route_fence(&pause(plan.id))
+        .unwrap();
+    let paused = preview(&fixture);
+    assert!(paused.returns_soon);
+    assert_eq!(paused.reset_at_ms, None);
+
+    fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 100));
+    let exhausted = preview(&fixture);
+    assert!(!exhausted.returns_soon);
+
+    fixture.listing.view = "only-metered-pause".into();
+    fixture.listing.credentials = vec![paid.clone()];
+    fixture.publish_listing();
+    fixture
+        .store()
+        .record_transient_account_route_fence(&pause(paid.id))
+        .unwrap();
+    assert!(!preview(&fixture).returns_soon);
+}
+
+#[test]
 fn cost_refusal_does_not_hide_the_covered_login_that_needs_sign_in() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = Fixture::new(0);

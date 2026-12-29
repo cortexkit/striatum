@@ -2040,6 +2040,9 @@ pub(crate) struct PreflightRefusal {
     pub code: String,
     pub message: String,
     pub reset_at_ms: Option<i64>,
+    /// Only for no-extra-cost preflight: a plan-covered login with allowance
+    /// would serve but for a temporary backoff.
+    pub returns_soon: bool,
 }
 
 /// Keep dated account evidence separate from the legacy diagnostic message.
@@ -2136,6 +2139,7 @@ fn preflight_account(
                 code: "account_selection_unavailable".into(),
                 message: "account allocation is disabled".into(),
                 reset_at_ms: None,
+                returns_soon: false,
             });
         }
         return Ok(Vec::new());
@@ -2186,6 +2190,7 @@ fn preflight_account(
                                 .blocked_reset(provider, model, priced_per_token)
                                 .flatten()
                         }),
+                    returns_soon: false,
                 });
             }
         } else if restricted_fact.is_none() {
@@ -2212,6 +2217,7 @@ fn preflight_account(
                     code: "account_selection_unavailable".into(),
                     message: error.to_string(),
                     reset_at_ms: None,
+                    returns_soon: false,
                 }
             })?,
         )
@@ -2220,6 +2226,7 @@ fn preflight_account(
         code: "account_selection_unavailable".into(),
         message: error.to_string(),
         reset_at_ms: None,
+        returns_soon: false,
     };
     // Fences come from the same published state as the demand, so one
     // decision never mixes two generations.
@@ -2267,6 +2274,7 @@ fn preflight_account(
         operator_override: None,
         policy: policy.clone(),
     };
+    let mut returns_soon = false;
     let decision = if let Some(fact) = restricted_fact {
         let classes = ctx.classes.as_ref();
         let logins = restricted_allocation::Logins::new(
@@ -2285,9 +2293,20 @@ fn preflight_account(
                 continuation_wall: None,
             },
         );
-        let decision = logins
-            .decide(&request, &allocator_state, ctx.now_ms, &inputs)
-            .map_err(restricted_allocation::select_refusal)?;
+        let decision = logins.decide(&request, &allocator_state, ctx.now_ms, &inputs);
+        if decision
+            .as_ref()
+            .map_or(true, |decision| decision.admission().is_none())
+        {
+            returns_soon = logins
+                .transient_retries(&request, &allocator_state, ctx.now_ms, &inputs)
+                .next()
+                .is_some();
+        }
+        let decision = decision.map_err(|refusal| PreflightRefusal {
+            returns_soon,
+            ..restricted_allocation::select_refusal(refusal)
+        })?;
         if let Some(kept) = project_logins_with_reserve.filter(|_| decision.admission().is_some()) {
             return Ok(logins.admissible_logins(
                 &request,
@@ -2316,6 +2335,7 @@ fn preflight_account(
                 rfc3339(hold.reset_at_ms)
             ),
             reset_at_ms: Some(hold.reset_at_ms),
+            returns_soon,
         }),
         Outcome::Refuse(refusal) => {
             let code = refusal_code(refusal.code).to_string();
@@ -2344,6 +2364,7 @@ fn preflight_account(
                     message: format!("{}: {code}", make_capacity_key(provider, model)),
                     code,
                     reset_at_ms,
+                    returns_soon,
                 });
             }
             // A retry includes jitter/margin and is not itself a provider reset.
@@ -2406,6 +2427,7 @@ fn preflight_account(
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
                 }),
+                returns_soon: false,
             })
         }
     }

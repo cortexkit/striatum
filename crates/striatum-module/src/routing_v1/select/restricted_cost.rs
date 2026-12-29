@@ -96,6 +96,7 @@ pub(in crate::routing_v1) fn check_candidates(
                     code: NO_COVERAGE.into(),
                     message: "the runner can only serve this route without a login".into(),
                     reset_at_ms: None,
+                    returns_soon: false,
                 })
             } else {
                 context.policy = operator.allocator_policy_ref(&fact.provider_id);
@@ -211,6 +212,7 @@ pub(super) fn pool_refusal(refusal: key_pool::PoolRefusal, pin: Option<&str>, no
             code: "quota_exhausted".into(),
             message: refusal.message,
             reset_at_ms,
+            returns_soon: false,
         },
         pin,
         now,

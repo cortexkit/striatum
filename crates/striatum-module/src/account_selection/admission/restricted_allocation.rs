@@ -1,5 +1,5 @@
 use super::*;
-use class_context::AllowanceBlocks;
+use class_context::{AllowanceBlocks, LoginAllowance};
 use striatum_core::accounts::{
     allowance::AllowanceState, decide_without_extra_cost, AllocationContext, AllowedAccountClass,
     CostRefusal,
@@ -37,7 +37,7 @@ pub(super) fn covered_offers(
 }
 
 #[derive(Default)]
-pub(super) struct Logins(BTreeMap<String, (String, AllowanceState)>);
+pub(super) struct Logins(BTreeMap<String, (String, LoginAllowance)>);
 
 pub(super) struct EligibleLogin {
     pub credential: String,
@@ -85,8 +85,38 @@ impl Logins {
         decide_without_extra_cost(request, state, now, inputs, |account, credential| {
             self.0
                 .get(credential)
-                .and_then(|(bound, allowance)| (bound == account).then_some(*allowance))
+                .and_then(|(bound, allowance)| (bound == account).then_some(allowance.state))
         })
+    }
+
+    /// An exact, read-only placement check keeps a pause separate from a
+    /// reserve, a hard filter or a grant that would use paid credits.
+    pub(super) fn transient_retries<'a>(
+        &'a self,
+        request: &'a AccountRequest,
+        state: &'a AllocatorState,
+        now: i64,
+        inputs: &'a AllocationContext,
+    ) -> impl Iterator<Item = (&'a str, &'a str, i64)> + 'a {
+        self.0
+            .iter()
+            .filter_map(move |(id, (account_id, allowance))| {
+                let retry_at = allowance.transient_retry_at_ms?;
+                let mut exact = state.clone();
+                let roster = exact.roster.as_mut()?;
+                roster
+                    .accounts
+                    .retain(|view| view.account_id == *account_id);
+                let account = roster.accounts.first_mut()?;
+                account.credentials.retain(|row| row.credential_id == *id);
+                let decision =
+                    decide_without_extra_cost(request, &exact, now, inputs, |account, login| {
+                        (account == account_id && login == id).then_some(AllowanceState::Eligible)
+                    })
+                    .ok()?;
+                let grant = decision.admission()?;
+                (grant.credential_id == *id).then_some((account_id.as_str(), id.as_str(), retry_at))
+            })
     }
 
     pub(super) fn admissible_logins(
@@ -99,7 +129,7 @@ impl Logins {
     ) -> Vec<EligibleLogin> {
         self.0
             .iter()
-            .filter(|(_, (_, allowance))| *allowance == AllowanceState::Eligible)
+            .filter(|(_, (_, allowance))| allowance.state == AllowanceState::Eligible)
             .filter_map(|(id, (account_id, _))| {
                 let mut exact = state.clone();
                 let roster = exact.roster.as_mut()?;
@@ -178,5 +208,6 @@ pub(super) fn select_refusal(refusal: CostRefusal) -> PreflightRefusal {
         code: code.into(),
         message: message.into(),
         reset_at_ms,
+        returns_soon: false,
     }
 }
