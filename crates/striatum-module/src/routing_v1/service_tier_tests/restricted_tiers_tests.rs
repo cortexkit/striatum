@@ -14,11 +14,7 @@ fn grant(reply: &(FrameType, Value), tier: &str, credential: &str, paid: bool) {
     let result = &reply.1["result"];
     assert_eq!(result["service_tier_chosen"], tier, "{result}");
     assert_eq!(result["account"]["credential_id"], credential, "{result}");
-    assert_eq!(
-        result["paid_credits"].as_bool().unwrap_or(false),
-        paid,
-        "{result}"
-    );
+    assert_eq!(result["reason"]["code"] == "paid_credits", paid, "{result}");
 }
 
 #[tokio::test]
@@ -102,10 +98,7 @@ async fn restricted_tiers_fallback_selection_binds_standard_and_grants_covered_l
         // A Standard binding may omit the tier member on a decision-only admit.
         let result = &admitted.1["result"];
         assert_eq!(result["account"]["credential_id"], "oauth:0", "{result}");
-        assert!(
-            !result["paid_credits"].as_bool().unwrap_or(false),
-            "{result}"
-        );
+        assert_ne!(result["reason"]["code"], "paid_credits", "{result}");
         assert!(result.get("cost").is_none(), "{result}");
     })
     .await;
