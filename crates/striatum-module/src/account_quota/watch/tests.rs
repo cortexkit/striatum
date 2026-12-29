@@ -334,3 +334,466 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+const STARTUP_NOW: u64 = 1_800_000_000_000;
+const RUNNER: &str = "example-runner";
+const FIRST: &str = "example-first";
+const SECOND: &str = "example-second";
+const MODEL: &str = "example-model";
+const GATEWAY_VIEW: &str = "gateway-only";
+const PLATFORM_VIEW: &str = "gateway-and-platform";
+
+fn startup_listing(has_platform_key: bool) -> ScopedCredentialListing {
+    let credential = |id, provider, method| {
+        json!({"id": id, "categories": ["llm-provider"], "type": "apikey",
+            "serves": [provider], "provider_ids": [provider], "auth_method": method,
+            "state": "active", "record_version": 1, "operations": ["get"]})
+    };
+    let mut credentials = vec![credential(
+        "apikey:example-gateway",
+        "openrouter",
+        "gateway",
+    )];
+    let view = if has_platform_key {
+        credentials.push(credential("apikey:example-openai", "openai", "apikey"));
+        PLATFORM_VIEW
+    } else {
+        GATEWAY_VIEW
+    };
+    let mut listing = decode_list_scoped_reply(json!({"result": {
+        "view": view, "credentials": credentials, "grant_tuples": []
+    }}))
+    .unwrap();
+    listing.grant_tuples = crate::broca_credentials::every_permission();
+    listing
+}
+
+fn locked() -> CredentialResolverError {
+    decode_list_scoped_reply(json!({"result": {"error": {
+        "class": "transient", "code": "vault_locked", "message": "vault locked"
+    }}}))
+    .unwrap_err()
+}
+
+type Event = Result<WatchNotice, ScopedWatchOutcome>;
+type OpenReply = Result<mpsc::UnboundedReceiver<Event>, CredentialResolverError>;
+type ListReply = Result<ScopedCredentialListing, CredentialResolverError>;
+type Request<T> = (Instant, oneshot::Sender<T>);
+
+struct StartupRoute {
+    opens: mpsc::UnboundedSender<Request<OpenReply>>,
+    lists: mpsc::UnboundedSender<Request<ListReply>>,
+}
+
+#[async_trait::async_trait]
+impl Route for StartupRoute {
+    async fn open(&self) -> Result<Box<dyn NoticeStream>, CredentialResolverError> {
+        Ok(Box::new(FakeStream(startup_request(&self.opens).await?)))
+    }
+
+    async fn list(&self) -> ListReply {
+        startup_request(&self.lists).await
+    }
+}
+
+async fn startup_request<T>(requests: &mpsc::UnboundedSender<Request<T>>) -> T {
+    let (reply, receive) = oneshot::channel();
+    requests.send((Instant::now(), reply)).unwrap();
+    receive.await.unwrap()
+}
+
+struct Startup {
+    started: Instant,
+    _scratch: cortexkit_test_support::ScratchDir,
+    store: striatum_store::SqliteRouteStateStore,
+    credentials: crate::SharedBrocaCredentials,
+    state: SharedAccountQuota,
+    opens: mpsc::UnboundedReceiver<Request<OpenReply>>,
+    lists: mpsc::UnboundedReceiver<Request<ListReply>>,
+    describe: crate::routing_v1::runners::DescribeCache,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Startup {
+    fn new() -> Self {
+        use striatum_core::RouteStateStore;
+
+        let started = Instant::now();
+        let scratch = cortexkit_test_support::ScratchDir::new("vault-watch-startup");
+        let store = striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+            "striatum",
+            scratch.path().join("store.db").to_string_lossy(),
+        ))
+        .unwrap();
+        let fact = crate::tests::fact("openai", MODEL);
+        store
+            .upsert_fact(&fact, striatum_core::FactSource::Seed)
+            .unwrap();
+        let snapshot = crate::fusiform_catalog::decode_catalog_get(
+            &serde_json::to_vec(&json!({"catalog_version": 1, "resolved_at_ms": 123,
+                "models": {format!("openai/{MODEL}"): {"existence": "present", "capability.tool_call": true}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (updates, cursor) = snapshot.parts();
+        store.apply_fusiform_catalog(updates, cursor).unwrap();
+
+        let mut credentials = crate::BrocaCredentials::default();
+        credentials.catalog_snapshot = Some(snapshot);
+        credentials.publish_billing_catalog(
+            crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&[fact]),
+        );
+        credentials.apply_listing(&startup_listing(false), STARTUP_NOW - 3600_000);
+        credentials.note_restored(STARTUP_NOW);
+        let mut describe = crate::routing_v1::runners::DescribeCache::default();
+        describe.catalog(
+            &json!([{"module_id": RUNNER, "nonce_verified": true,
+                "role_declarations": {"routing/v1": {"runner": {
+                    "follows_account_choice": true, "harnesses": [FIRST, SECOND]
+                }}}
+            }]),
+            &[],
+            &mut credentials,
+            STARTUP_NOW as i64,
+        );
+        let credentials = Arc::new(Mutex::new(credentials));
+        let state = Arc::new(Mutex::new(AccountQuotaState::default()));
+        let (open, opens) = mpsc::unbounded_channel();
+        let (list, lists) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(
+            Arc::new(StartupRoute {
+                opens: open,
+                lists: list,
+            }),
+            Arc::clone(&state),
+            Arc::clone(&credentials),
+            {
+                let credentials = Arc::clone(&credentials);
+                // Use the in-memory publication path so SQLite scheduling cannot
+                // affect the watch timer. The picker still reads real catalog facts.
+                move |reply: ListReply| {
+                    let credentials = Arc::clone(&credentials);
+                    async move {
+                        let mut credentials = credentials.lock().unwrap();
+                        match reply {
+                            Ok(listing) => {
+                                credentials.apply_listing(&listing, startup_now(started));
+                                Some(listing.view)
+                            }
+                            Err(error) => {
+                                credentials.note_failure(error);
+                                None
+                            }
+                        }
+                    }
+                }
+            },
+        ));
+        Self {
+            started,
+            _scratch: scratch,
+            store,
+            credentials,
+            state,
+            opens,
+            lists,
+            describe,
+            task,
+        }
+    }
+
+    async fn at(&self, seconds: u64) {
+        let target = self.started + Duration::from_secs(seconds);
+        assert!(Instant::now() <= target, "passed T+{seconds}s");
+        tokio::time::advance(target - Instant::now()).await;
+        tokio::task::yield_now().await;
+    }
+
+    async fn open_at(&mut self, seconds: u64) -> oneshot::Sender<OpenReply> {
+        request_at(self.started, seconds, &mut self.opens).await
+    }
+
+    async fn list_at(&mut self, seconds: u64) -> oneshot::Sender<ListReply> {
+        request_at(self.started, seconds, &mut self.lists).await
+    }
+
+    async fn list_reply_at(&mut self, seconds: u64, reply: ListReply) {
+        self.list_at(seconds).await.send(reply).unwrap();
+        self.at(seconds).await;
+    }
+
+    async fn open_stream_at(&mut self, seconds: u64) -> mpsc::UnboundedSender<Event> {
+        let (events, stream) = mpsc::unbounded_channel();
+        self.open_at(seconds).await.send(Ok(stream)).unwrap();
+        events
+    }
+
+    fn no_requests(&mut self) {
+        assert!(self.opens.try_recv().is_err(), "unexpected watch opening");
+        assert!(self.lists.try_recv().is_err(), "unexpected Vault list read");
+    }
+
+    async fn locked_without_notices(&mut self) -> mpsc::UnboundedSender<Event> {
+        let events = self.open_stream_at(0).await;
+        self.list_reply_at(0, Err(locked())).await;
+        assert_eq!(self.health().state, "awaiting_notice");
+        assert_eq!(self.view(), GATEWAY_VIEW);
+        events
+    }
+
+    async fn start_runner(&mut self) {
+        self.at(10).await; // Vault unlocks, but there is no platform key yet.
+        self.no_requests();
+        self.at(20).await; // Vault gains a key, but there is no watch to signal it.
+        self.no_requests();
+        self.at(51).await;
+        self.publish_runner_list(&[FIRST]);
+    }
+
+    fn assert_platform_model(&self) {
+        let reply = self.picker();
+        assert_eq!(reply["models"][0]["provider"], "openai", "{reply}");
+        assert_eq!(reply["models"][0]["model"], MODEL, "{reply}");
+        assert_eq!(reply["models"][0]["billing"], "per_token", "{reply}");
+    }
+
+    fn health(&self) -> Health {
+        self.state.lock().unwrap().vault_watch.clone()
+    }
+
+    fn view(&self) -> String {
+        self.credentials
+            .lock()
+            .unwrap()
+            .listing_version()
+            .unwrap()
+            .0
+            .to_owned()
+    }
+
+    fn publish_runner_list(&mut self, harnesses: &[&str]) {
+        let lists: serde_json::Map<_, _> = harnesses
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    json!([{"provider": "openai", "models": [MODEL]}]),
+                )
+            })
+            .collect();
+        self.describe.reply(
+            RUNNER,
+            Some(
+                &json!({"capabilities": [cortexkit_role_llm_runner::capabilities::SERVES],
+                "serves": {"generation": harnesses.join("-"), "harnesses": lists}}),
+            ),
+            &mut self.credentials.lock().unwrap(),
+            startup_now(self.started) as i64,
+        );
+    }
+
+    fn picker(&self) -> serde_json::Value {
+        let _clock = crate::routing_clock::InjectedClock::set(startup_now(self.started));
+        let credentials = self.credentials.lock().unwrap();
+        let reply = crate::head_choices::choices_for_harness(
+            &self.store,
+            &crate::config_overrides::LiveConfig::default(),
+            &credentials,
+            RUNNER,
+            Some(SECOND),
+        )
+        .unwrap();
+        crate::head_choices::follow_empty_answer(&reply, &credentials);
+        reply
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn startup_now(started: Instant) -> u64 {
+    STARTUP_NOW + started.elapsed().as_millis() as u64
+}
+
+async fn request_at<T>(
+    started: Instant,
+    seconds: u64,
+    requests: &mut mpsc::UnboundedReceiver<Request<T>>,
+) -> oneshot::Sender<T> {
+    let deadline = started + Duration::from_secs(seconds + 1);
+    let (at, reply) = tokio::time::timeout_at(deadline, requests.recv())
+        .await
+        .unwrap_or_else(|_| panic!("no request by T+{seconds}s"))
+        .unwrap();
+    assert_eq!(at - started, Duration::from_secs(seconds));
+    reply
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_single_locked_failure_recovers_on_the_first_poll_without_a_notice() {
+    let mut startup = Startup::new();
+    let _events = startup.locked_without_notices().await;
+    startup.start_runner().await;
+    startup.at(59).await;
+    startup.no_requests();
+
+    startup.list_reply_at(60, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    assert_eq!(startup.health().state, "awaiting_notice");
+    assert!(!startup.health().live);
+    assert_eq!(
+        startup.picker()["models"],
+        json!([]),
+        "the second runner list has not arrived"
+    );
+
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    startup.assert_platform_model();
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_stale_list_handle_leaves_the_picker_empty_until_120_seconds() {
+    let mut startup = Startup::new();
+    let _events = startup.locked_without_notices().await;
+    startup.start_runner().await;
+    // The locked read used a connected listing handle. Model the first poll
+    // trying that stale handle after Vault closed it on unlock, independently
+    // of the separate watch, which has produced no notice.
+    startup
+        .list_reply_at(
+            60,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+
+    let runner_wake = startup
+        .credentials
+        .lock()
+        .unwrap()
+        .runner_logins_wake
+        .clone();
+    let take_runner_wake = || {
+        let notified = runner_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable()
+    };
+    // Applying the restored listing can already have woken the runners.
+    take_runner_wake();
+    for (second, wakes_runner) in [(64, true), (65, false), (118, true)] {
+        startup.at(second).await;
+        assert_eq!(startup.view(), GATEWAY_VIEW);
+        let reply = startup.picker();
+        assert_eq!(reply["models"], json!([]), "{reply}");
+        assert_ne!(reply["empty"]["reason"], "list_pending", "{reply}");
+        assert_eq!(
+            take_runner_wake(),
+            wakes_runner,
+            "runner wake at T+{second}s"
+        );
+        tokio::task::yield_now().await;
+        startup.no_requests();
+    }
+    startup.at(119).await;
+    startup.no_requests();
+
+    // The successful inventory retry does not depend on a live watch.
+    startup.list_reply_at(120, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    assert!(!startup.health().live);
+    startup.assert_platform_model();
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_goodbye_before_the_first_key_forces_a_read_and_one_second_reconnect() {
+    let mut startup = Startup::new();
+    let events = startup.locked_without_notices().await;
+    startup.at(10).await;
+    assert_eq!(startup.health().state, "awaiting_notice");
+    events
+        .send(Err(ScopedWatchOutcome::TransportLost(
+            CredentialResolverError::transport("route closed"),
+        )))
+        .unwrap();
+    startup.list_reply_at(10, Ok(startup_listing(false))).await;
+    startup.no_requests();
+    let _events = startup.open_stream_at(11).await;
+    startup.at(20).await;
+    startup.no_requests();
+    startup.at(51).await;
+    startup.publish_runner_list(&[FIRST]);
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    assert_eq!(startup.picker()["models"], json!([]));
+    startup.at(69).await;
+    assert_eq!(startup.view(), GATEWAY_VIEW);
+    startup.no_requests();
+
+    startup.list_reply_at(70, Ok(startup_listing(true))).await;
+    startup.assert_platform_model();
+    startup.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_vault_wake_during_a_doomed_poll_does_not_queue_another_read() {
+    let mut startup = Startup::new();
+    let _events = startup.locked_without_notices().await;
+    startup.start_runner().await;
+    let doomed = startup.list_at(60).await;
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    startup.at(64).await;
+    startup
+        .credentials
+        .lock()
+        .unwrap()
+        .vault_list_wake
+        .notify_one();
+    startup.at(65).await;
+    doomed
+        .send(Err(CredentialResolverError::unavailable()))
+        .unwrap();
+    startup.at(65).await;
+    startup.no_requests();
+    assert_eq!(startup.picker()["models"], json!([]));
+
+    startup.at(124).await;
+    startup.no_requests();
+    assert_eq!(startup.view(), GATEWAY_VIEW);
+    startup.list_reply_at(125, Ok(startup_listing(true))).await;
+    startup.assert_platform_model();
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_healthy_watch_sees_the_first_key_before_the_runner_lists_arrive() {
+    let mut startup = Startup::new();
+    let events = startup.locked_without_notices().await;
+    startup.at(10).await;
+    events.send(Ok(notice("epoch-a", 1, GATEWAY_VIEW))).unwrap();
+    startup.list_reply_at(10, Ok(startup_listing(false))).await;
+    startup.at(20).await;
+    startup.no_requests();
+    events
+        .send(Ok(notice("epoch-a", 2, PLATFORM_VIEW)))
+        .unwrap();
+    startup.list_reply_at(20, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    let health = startup.health();
+    assert!(health.live);
+    assert_eq!(health.last_seq, Some(2));
+    assert_eq!(health.listing_poll_secs, 900);
+
+    startup.at(51).await;
+    startup.publish_runner_list(&[FIRST]);
+    assert_eq!(startup.picker()["models"], json!([]));
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    startup.assert_platform_model();
+    startup.no_requests();
+}
