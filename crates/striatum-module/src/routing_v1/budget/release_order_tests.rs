@@ -303,3 +303,35 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
     .unwrap();
     assert!(!excluded(&store));
 }
+
+#[test]
+fn release_exclusion_order_matches_the_allocator_key_of_a_scoped_run() {
+    let (_scratch, store) = fixture();
+    let run = key(r#"session:["reserved:fixture","one"]"#, "same-id");
+    let other = key(r#"session:["reserved:fixture","two"]"#, "same-id");
+    let admission = reservation(
+        &store,
+        r#"session-owner:"reserved:fixture""#,
+        r#"["one","same-id"]"#,
+        json!({}),
+    );
+    let recovered = RecoveredRunHold {
+        run: run.clone(),
+        issuer: OWNER.into(),
+        hold_id: Some(HOLD.into()),
+        inherited: true,
+    };
+    crate::account_writer::execute(&store, AccountCommandKind::Admit, move |cmd| {
+        cmd.insert_admission(&admission)?;
+        cmd.insert_recovered_run_hold(&recovered)?;
+        assert!(cmd.hold_in_use(PRINCIPAL, OWNER, HOLD));
+        Ok(())
+    })
+    .unwrap();
+    assert!(crate::account_state::spending_run_is_open(
+        &store, &run.0, &run.1,
+    ));
+    assert!(!crate::account_state::spending_run_is_open(
+        &store, &other.0, &other.1,
+    ));
+}

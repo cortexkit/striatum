@@ -143,6 +143,10 @@ fn session_recorded_principal(owner: &str, reference: &str) -> String {
     )
 }
 
+fn session_allocator_principal(owner: &str) -> String {
+    format!("session-owner:{}", serde_json::to_string(owner).unwrap())
+}
+
 /// A saved continuation uses the allocator's key. Budget uses the recorded
 /// principal and the public ID, keeping two sessions of one owner distinct.
 pub(crate) fn recorded_admission_key(key: (String, String)) -> Option<(String, String)> {
@@ -150,7 +154,12 @@ pub(crate) fn recorded_admission_key(key: (String, String)) -> Option<(String, S
         return Some(key);
     };
     let (reference, id) = serde_json::from_str::<(String, String)>(&key.1).ok()?;
-    Some((session_recorded_principal(owner, &reference), id))
+    // Older continuation records can have an unquoted owner.
+    let decoded = serde_json::from_str::<String>(owner);
+    Some((
+        session_recorded_principal(decoded.as_deref().unwrap_or(owner), &reference),
+        id,
+    ))
 }
 
 pub(crate) fn allocator_principal(recorded: &str) -> std::borrow::Cow<'_, str> {
@@ -159,7 +168,7 @@ pub(crate) fn allocator_principal(recorded: &str) -> std::borrow::Cow<'_, str> {
         .and_then(|pair| serde_json::from_str::<(String, String)>(pair).ok())
         .map_or_else(
             || recorded.into(),
-            |(owner, _)| format!("session-owner:{owner}").into(),
+            |(owner, _)| session_allocator_principal(&owner).into(),
         )
 }
 
@@ -172,7 +181,7 @@ pub(crate) fn allocator_admission_identity<'a>(
     };
     let (owner, reference) = serde_json::from_str::<(String, String)>(scope).ok()?;
     Some((
-        format!("session-owner:{owner}").into(),
+        session_allocator_principal(&owner).into(),
         scoped_admission_key(&reference, id).into(),
     ))
 }
@@ -318,10 +327,7 @@ fn account_caller<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Result<AccountCall
     }) {
         return Ok(AccountCaller {
             module: scope.owner.strip_prefix("reserved:").unwrap(),
-            principal: format!(
-                "session-owner:{}",
-                serde_json::to_string(&scope.owner).unwrap()
-            ),
+            principal: session_allocator_principal(&scope.owner),
             session: Some(scope),
         });
     }
