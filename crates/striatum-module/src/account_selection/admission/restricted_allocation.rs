@@ -39,6 +39,12 @@ pub(super) fn covered_offers(
 #[derive(Default)]
 pub(super) struct Logins(BTreeMap<String, (String, AllowanceState)>);
 
+pub(super) struct EligibleLogin {
+    pub credential: String,
+    pub account: String,
+    pub kept: bool,
+}
+
 impl Logins {
     pub(super) fn new(
         classes: Option<&ClassContext>,
@@ -83,13 +89,14 @@ impl Logins {
         })
     }
 
-    pub(super) fn admissible_pool_logins(
+    pub(super) fn admissible_logins(
         &self,
         request: &AccountRequest,
         state: &AllocatorState,
         now: i64,
         inputs: &AllocationContext,
-    ) -> Vec<String> {
+        keep_free_percent: f64,
+    ) -> Vec<EligibleLogin> {
         self.0
             .iter()
             .filter(|(_, (_, allowance))| *allowance == AllowanceState::Eligible)
@@ -103,7 +110,27 @@ impl Logins {
                 account.credentials.retain(|row| row.credential_id == *id);
                 let decision = self.decide(request, &exact, now, inputs).ok()?;
                 let grant = decision.admission()?;
-                (grant.credential_id == *id).then(|| id.clone())
+                if grant.credential_id != *id {
+                    return None;
+                }
+                let kept = if keep_free_percent > 0.0 {
+                    let mut placement = inputs.clone();
+                    placement.at_limit.clear();
+                    striatum_core::accounts::decide::probe_cold_account_kept_share(
+                        request,
+                        &exact,
+                        now,
+                        &placement,
+                        keep_free_percent,
+                    )?
+                } else {
+                    false
+                };
+                Some(EligibleLogin {
+                    credential: id.clone(),
+                    account: grant.account_id.clone(),
+                    kept,
+                })
             })
             .collect()
     }

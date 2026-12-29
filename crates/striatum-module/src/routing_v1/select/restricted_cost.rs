@@ -100,6 +100,63 @@ pub(super) fn check_candidates(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capacity_account_source<'a>(
+    cost: Option<Cost>,
+    deps: &'a Deps<'_>,
+    live: &'a config_overrides::LiveConfig,
+    operator: &'a config_overrides::LiveConfig,
+    classes: Option<&'a account_selection::ClassContext>,
+    evaluation: Option<&'a Evaluation<'_>>,
+    blocks: &'a Blocks,
+    priced_per_token: bool,
+    now: f64,
+) -> impl FnMut(&ModelFact) -> Option<Vec<(String, bool)>> + 'a {
+    let mut source = None;
+    move |fact| {
+        cost?;
+        let route = fact.route_id();
+        if blocks.contains_key(&route as &dyn RouteLookup) {
+            return Some(Vec::new());
+        }
+        let (context, private) = source.get_or_insert_with(|| {
+            let context = account_selection::Ctx {
+                store: deps.store,
+                accounts: crate::ACCOUNT_QUOTA.get(),
+                flags: live.account_flags(),
+                policy: operator.allocator_policy_ref(""),
+                now_ms: classes.map_or(now as i64, |classes| classes.now_ms),
+                classes: classes.cloned(),
+            };
+            let private = evaluation
+                .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
+                .map(|view| view.accounts.state());
+            (context, private)
+        });
+        context.policy = operator.allocator_policy_ref(&fact.provider_id);
+        let keep_free = context
+            .classes
+            .as_ref()
+            .filter(|_| !priced_per_token)
+            .map_or(0.0, |classes| {
+                classes
+                    .config
+                    .pricing()
+                    .keep_free_percent(&fact.provider_id)
+            });
+        Some(
+            admission::concurrency_accounts_without_extra_cost(
+                context,
+                fact,
+                priced_per_token,
+                private.as_ref(),
+                keep_free,
+            )
+            .unwrap_or_default(),
+        )
+    }
+}
+
 fn is_quota(code: &str) -> bool {
     matches!(
         code,

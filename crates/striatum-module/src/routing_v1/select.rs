@@ -1720,7 +1720,7 @@ async fn select_at_tier_attempt(
         .pin
         .as_deref()
         .or(inputs.slot_pin.as_deref())
-        .filter(|_| request.pin_fallback != Some(PinFallback::Route))
+        .filter(|_| request.cost.is_some() || request.pin_fallback != Some(PinFallback::Route))
         .map(|pin| {
             inputs
                 .panel_pin
@@ -1748,6 +1748,17 @@ async fn select_at_tier_attempt(
                     })
                 })
         },
+        restricted_cost::capacity_account_source(
+            request.cost,
+            deps,
+            live_config,
+            operator_config,
+            priced.classes.as_ref(),
+            evaluation,
+            cost_blocks,
+            priced_per_token,
+            now,
+        ),
     )
     .map_err(store_refusal)?;
     let use_concurrency = std::cell::Cell::new(concurrency.has_limits_in_effect());

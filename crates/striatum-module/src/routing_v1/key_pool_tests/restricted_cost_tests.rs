@@ -186,3 +186,86 @@ async fn restricted_lease_cannot_become_a_recovery_probe_between_preflight_and_a
         assert_eq!(read_clock().last_claimed_at, Some(NOW as i64));
     }
 }
+
+#[tokio::test]
+async fn restricted_lease_resumes_after_the_standing_billing_block_clears() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture(false);
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let store = harness.store();
+    let shared = harness.credentials();
+    let fingerprint = shared
+        .lock()
+        .unwrap()
+        .pool_billing_fingerprint(COVERED)
+        .unwrap();
+    store
+        .pool_wall_with_listing(
+            POOL,
+            COVERED,
+            striatum_store::PoolWallKind::Billing,
+            NOW as i64,
+            "fixture billing refusal",
+            NOW as i64 - 60_000,
+            Some(&fingerprint),
+        )
+        .unwrap();
+    let request = request();
+    super::super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (kind, body) = caller.call("route.select", &request).await;
+        assert_eq!(kind, FrameType::Error, "{body}");
+        let blocked = store
+            .fence_rechecks()
+            .unwrap()
+            .into_iter()
+            .find(|clock| clock.credential_id.as_deref() == Some(COVERED))
+            .unwrap();
+        assert!(blocked.due_at() <= NOW as i64);
+        assert!(blocked.claim_owner.is_none());
+        assert!(blocked.last_claimed_at.is_none());
+
+        // A replacement in Vault clears the billing refusal through the
+        // ordinary listing repair path, not through a successful probe.
+        {
+            let mut credentials = shared.lock().unwrap();
+            let mut rows = credentials.listed_credentials().to_vec();
+            rows.iter_mut()
+                .find(|row| row.id == COVERED)
+                .unwrap()
+                .record_version += 1;
+            let listing = ScopedCredentialListing {
+                view: "fixture-cost-replacement".into(),
+                credentials: rows,
+                ..Default::default()
+            };
+            assert!(credentials.apply_listing(&listing, NOW));
+            crate::account_quota::apply_roster_listing(
+                &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+                &listing,
+                NOW as i64,
+            );
+        }
+        crate::credential_fences::live_with_eligibility(store, &shared, true).unwrap();
+        let rechecks = || {
+            store
+                .fence_rechecks()
+                .unwrap()
+                .into_iter()
+                .any(|clock| clock.credential_id.as_deref() == Some(COVERED))
+        };
+        assert!(!rechecks(), "the block must be cleared before retrying");
+        let (kind, body) = caller.call("route.select", &request).await;
+        assert_eq!(kind, FrameType::Response, "{body}");
+        assert_eq!(
+            body["result"]["runner"]["auth"]["credential_id"], COVERED,
+            "{body}"
+        );
+        assert_eq!(body["result"]["cost"], "nothing_extra", "{body}");
+        assert!(store
+            .account_read(|tx| tx.probe_authorization_owners())
+            .unwrap()
+            .is_empty());
+        assert!(!rechecks());
+    })
+    .await;
+}

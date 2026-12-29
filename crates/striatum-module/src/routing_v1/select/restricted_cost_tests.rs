@@ -8,6 +8,9 @@ use cortexkit_claustrum_client::{ChargeBasis, ListedCredential, ScopedCredential
 use std::sync::Arc;
 use subc_protocol::FrameType;
 
+#[path = "restricted_concurrency_tests.rs"]
+mod concurrency;
+
 const NOW: u64 = 1_800_000_000_000;
 const RESET: u64 = NOW + 600_000;
 const COVERED: &str = "fixture-plan-key";

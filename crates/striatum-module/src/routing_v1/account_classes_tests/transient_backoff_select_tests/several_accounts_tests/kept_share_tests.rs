@@ -193,6 +193,7 @@ async fn concurrency_views_keep_the_reserved_account_in_the_general_listing() {
         NOW as i64,
         None,
         |fact| fact.model_id == model,
+        |_| None,
     )
     .unwrap();
     assert_eq!(SELECT_ELIGIBILITY_PROBES.load(Relaxed) - before, 1);

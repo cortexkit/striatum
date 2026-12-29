@@ -1975,7 +1975,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
-    preflight_account(ctx, provider, model, priced_per_token, private, None, false).map(drop)
+    preflight_account(ctx, provider, model, priced_per_token, private, None, None).map(drop)
 }
 
 /// A read-only check for the exact route of a restricted selection. It shares
@@ -1986,7 +1986,7 @@ pub(crate) fn preflight_without_extra_cost(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
-    preflight_restricted(ctx, fact, priced_per_token, private, false).map(drop)
+    preflight_restricted(ctx, fact, priced_per_token, private, None).map(drop)
 }
 
 /// A legacy key pool can lease any allowed member, not only the allocator's
@@ -1996,7 +1996,33 @@ pub(crate) fn pool_logins_without_extra_cost(
     fact: &striatum_core::ModelFact,
     priced_per_token: bool,
 ) -> Result<Vec<String>, PreflightRefusal> {
-    preflight_restricted(ctx, fact, priced_per_token, None, true)
+    preflight_restricted(ctx, fact, priced_per_token, None, Some(0.0))
+        .map(|logins| logins.into_iter().map(|login| login.credential).collect())
+}
+
+/// A cap counts slots by account, but only a login that can actually serve
+/// restricted work can make that account a candidate for another slot.
+pub(crate) fn concurrency_accounts_without_extra_cost(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    keep_free_percent: f64,
+) -> Result<Vec<(String, bool)>, PreflightRefusal> {
+    let mut accounts = BTreeMap::new();
+    for login in preflight_restricted(
+        ctx,
+        fact,
+        priced_per_token,
+        private,
+        Some(keep_free_percent),
+    )? {
+        accounts
+            .entry(login.account)
+            .and_modify(|kept| *kept &= login.kept)
+            .or_insert(login.kept);
+    }
+    Ok(accounts.into_iter().collect())
 }
 
 fn preflight_restricted(
@@ -2004,8 +2030,8 @@ fn preflight_restricted(
     fact: &striatum_core::ModelFact,
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
-    all_logins: bool,
-) -> Result<Vec<String>, PreflightRefusal> {
+    project_logins_with_reserve: Option<f64>,
+) -> Result<Vec<restricted_allocation::EligibleLogin>, PreflightRefusal> {
     preflight_account(
         ctx,
         &fact.provider_id,
@@ -2013,7 +2039,7 @@ fn preflight_restricted(
         priced_per_token,
         private,
         Some(fact),
-        all_logins,
+        project_logins_with_reserve,
     )
 }
 
@@ -2024,8 +2050,8 @@ fn preflight_account(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
     restricted_fact: Option<&striatum_core::ModelFact>,
-    all_logins: bool,
-) -> Result<Vec<String>, PreflightRefusal> {
+    project_logins_with_reserve: Option<f64>,
+) -> Result<Vec<restricted_allocation::EligibleLogin>, PreflightRefusal> {
     if !ctx.flags.enabled {
         if restricted_fact.is_some() {
             return Err(PreflightRefusal {
@@ -2183,12 +2209,13 @@ fn preflight_account(
         let decision = logins
             .decide(&request, &allocator_state, ctx.now_ms, &inputs)
             .map_err(restricted_allocation::select_refusal)?;
-        if all_logins && decision.admission().is_some() {
-            return Ok(logins.admissible_pool_logins(
+        if let Some(kept) = project_logins_with_reserve.filter(|_| decision.admission().is_some()) {
+            return Ok(logins.admissible_logins(
                 &request,
                 &allocator_state,
                 ctx.now_ms,
                 &inputs,
+                kept,
             ));
         }
         decision
