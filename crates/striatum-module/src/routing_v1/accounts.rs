@@ -802,6 +802,8 @@ fn account_for_inner(
     // Every refusal from here on was decided without the admission record: an
     // identical request may have committed this admission id since the check
     // above. Look again before refusing, and answer as that admission did.
+    let derived_cost =
+        std::cell::OnceCell::<account_selection::admission::cost::DerivedCostSlot>::new();
     let attempt = |opened: saved_reset::Opened,
                    examine: Option<&mut saved_reset::Next>|
      -> Result<Option<Value>, Refusal> {
@@ -813,6 +815,7 @@ fn account_for_inner(
         let mut consumer = None;
         let mut bound_model = None;
         let mut engine_decision = false;
+        let keyless;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
@@ -861,28 +864,18 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if facts.login_not_required {
-                return Err(login_not_required());
-            }
+            keyless = facts.login_not_required;
             if let Some(cap) = facts.hold_wait_max_s {
                 hold_wait_max_s = hold_wait_max_s.min(cap);
             }
-        } else if !media_caller
-            && super::runners::unbound_route_is_keyless(
-                deps,
-                authority.module,
-                &request.provider,
-                &request.model,
-            )
-        {
-            if request.cost.is_some() {
-                return Err(Refusal::account_unservable(
-                    AccountUnservableReason::NoneWithoutExtraCost,
-                    vec![],
-                    vec![],
-                ));
-            }
-            return Err(login_not_required());
+        } else {
+            keyless = !media_caller
+                && super::runners::unbound_route_is_keyless(
+                    deps,
+                    authority.module,
+                    &request.provider,
+                    &request.model,
+                );
         }
 
         let mut parsed = account_selection::admission::AccountForParams::from_v1(
@@ -898,6 +891,20 @@ fn account_for_inner(
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
         parsed.set_named_decision(named);
+        parsed.track_derived_cost(|| derived_cost.get_or_init(Default::default).clone());
+        parsed.recover_derived_cost();
+        if keyless && !parsed.has_derived_cost_source() {
+            return Err(if request.cost.is_some() {
+                Refusal::account_unservable(
+                    AccountUnservableReason::NoneWithoutExtraCost,
+                    vec![],
+                    vec![],
+                )
+            } else {
+                login_not_required()
+            });
+        }
+        parsed.keyless = keyless;
         let config = super::operator_config(deps);
         let flags = config.account_flags();
         let policy = config.allocator_policy(&request.provider);
@@ -1060,7 +1067,7 @@ fn op_refusal(reply: OpReply) -> Refusal {
     }
 }
 
-fn login_not_required() -> Refusal {
+pub(crate) fn login_not_required() -> Refusal {
     Refusal::with(
         RefusalCode::AccountUnservable,
         "The selected runner serves this model without a login; there is no account to admit.",
@@ -1661,6 +1668,11 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
         }
         "no_eligible_account" => {
             Refusal::account_unservable(AccountUnservableReason::NoEligibleAccount, vec![], vec![])
+        }
+        "account_unservable"
+            if detail.is_some_and(|detail| detail["reason"] == "login_not_required") =>
+        {
+            login_not_required()
         }
         "account_unservable" => {
             // The allocator already used the bounded constructor. Preserve its

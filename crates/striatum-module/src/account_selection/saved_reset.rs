@@ -609,6 +609,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
     if params.mode == RequestMode::Renew {
         return Next::Refuse;
     }
+    params.recover_derived_cost();
     let parent = params
         .call
         .as_ref()

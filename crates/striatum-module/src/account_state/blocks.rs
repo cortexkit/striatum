@@ -360,6 +360,24 @@ impl Published<'_> {
         state.running_login(principal, provider, *now_ms, hash)
     }
 
+    /// The published pin for roster preparation. The writer must read its own
+    /// affinity again before using this pin to authorize a grant.
+    pub(crate) fn conversation_affinity(
+        &self,
+        principal: &str,
+        provider: &str,
+        hash: impl FnOnce(&str) -> String,
+    ) -> Option<striatum_store::AccountAffinityRow> {
+        let Self::State { state, .. } = self else {
+            return None;
+        };
+        let conversation = hash(state.selection_salt.as_deref()?);
+        state
+            .admissions
+            .affinity(principal, &conversation, provider)
+            .map(super::compact_rows::expand_affinity)
+    }
+
     /// The pin that a renewal names, with its run if that still runs. `None`
     /// when the conversation is on another pin, or in a preview's own copy.
     pub(crate) fn run_on_pin(

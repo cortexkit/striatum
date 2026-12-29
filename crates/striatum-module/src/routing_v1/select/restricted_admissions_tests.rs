@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "rule_source_tests.rs"]
+mod rule_sources;
+
 const RUNNER: &str = crate::routing_v1::gateway_tests::RUNNER;
 
 fn admission(provider: &str, id: &str, with_caller: bool) -> Value {

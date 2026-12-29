@@ -1,10 +1,13 @@
 use cortexkit_role_routing::{capabilities::COST_NOTHING_EXTRA, cost::Cost, errors::Refusal};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use striatum_core::{RouteStateResult, RouteStateStoreError};
 use striatum_store::CostRestriction;
 
 use super::super::new_id;
+use super::{pin_conflict, AccountAffinityRow, AccountForParams, OpReply, RequestMode};
+use crate::routing_v1::budget::AllocationReply;
 
 pub(crate) fn check_member(params: &Value, capabilities: &[&str]) -> Result<(), Refusal> {
     let Some(value) = params.get("cost") else {
@@ -61,6 +64,15 @@ pub(in crate::account_selection) struct CostFact {
 }
 
 impl CostFact {
+    pub(super) fn from_pin(pin: &AccountAffinityRow) -> RouteStateResult<Option<Self>> {
+        Ok(pin_rule(&pin.pin_id)?.map(|rule| Self {
+            rule,
+            source: CostSource::Pin {
+                id: pin.pin_id.clone(),
+            },
+        }))
+    }
+
     pub(in crate::account_selection) fn inherited(id: &str, rule: CostRestriction) -> Self {
         Self {
             rule,
@@ -78,6 +90,100 @@ impl CostFact {
             rule,
             source: CostSource::Cost,
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DerivedCostSlot(Arc<Mutex<Option<CostFact>>>);
+
+impl AccountForParams {
+    pub(super) fn depends_on_expected_pin(&self) -> bool {
+        self.expected_pin.is_some()
+            && (self.mode != RequestMode::Admit
+                || (self.fork_of.is_none()
+                    && self.explicit_cost.is_none()
+                    && self.model_decision_id.is_none()))
+    }
+
+    pub(crate) fn has_derived_cost_source(&self) -> bool {
+        self.depends_on_expected_pin() || self.fork_of.is_some()
+    }
+
+    pub(crate) fn track_derived_cost(&mut self, slot: impl FnOnce() -> DerivedCostSlot) {
+        if self.has_derived_cost_source() {
+            self.derived_cost = Some(slot());
+        }
+    }
+
+    pub(crate) fn recover_derived_cost(&mut self) {
+        if let Some(fact) = self
+            .derived_cost
+            .as_ref()
+            .and_then(|slot| slot.0.lock().unwrap().clone())
+        {
+            self.cost_restriction = Some(fact);
+        }
+    }
+
+    pub(super) fn remember_derived_cost(&self) {
+        if let Some(slot) = &self.derived_cost {
+            slot.0.lock().unwrap().clone_from(&self.cost_restriction);
+        }
+    }
+
+    pub(super) fn verified_pin<'a>(
+        &self,
+        affinity: Option<&'a AccountAffinityRow>,
+        now: i64,
+    ) -> Result<&'a AccountAffinityRow, OpReply> {
+        let expected = self.expected_pin.as_ref().expect("pin-dependent request");
+        let Some(pin) = affinity.filter(|pin| {
+            pin.pin_id == expected.id
+                && pin.pin_generation == expected.generation
+                && (pin.expires_at > now || pin.lease_valid_until.is_some_and(|until| until > now))
+        }) else {
+            return Err(pin_conflict(affinity, expected));
+        };
+        Ok(pin)
+    }
+
+    pub(super) fn with_derived_cost(
+        &self,
+        source: Option<CostFact>,
+    ) -> Result<Option<CostFact>, OpReply> {
+        if source.is_some()
+            && self.model_decision_id.is_some()
+            && self
+                .decision
+                .if_read()
+                .is_some_and(|decision| decision.facts().cost_restriction.is_none())
+        {
+            return Err(OpReply::refused(Refusal::invalid_request(
+                self.named_decision_field.unwrap_or("model_decision_id"),
+                "the named decision does not preserve the admission's cost restriction",
+            )));
+        }
+        // A named restricted decision or an explicit cost is the recorded
+        // source when the request sends one, even if the pin agrees with it.
+        Ok(self
+            .cost_restriction
+            .as_ref()
+            .filter(|fact| matches!(fact.source, CostSource::Cost | CostSource::Decision { .. }))
+            .cloned()
+            .or(source))
+    }
+
+    pub(super) fn keyless_refusal(&self) -> Option<OpReply> {
+        self.keyless.then(|| {
+            if self.cost_restriction.is_some() {
+                super::restricted_allocation::admission_refusal(
+                    striatum_core::accounts::CostRefusal::NoCoverage,
+                    0,
+                )
+            } else {
+                OpReply::refused(crate::routing_v1::accounts::login_not_required())
+            }
+        })
     }
 }
 

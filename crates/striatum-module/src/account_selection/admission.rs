@@ -517,6 +517,12 @@ pub(crate) struct AccountForParams {
     explicit_cost: Option<Cost>,
     #[serde(skip)]
     pub(super) cost_restriction: Option<CostFact>,
+    #[serde(skip)]
+    derived_cost: Option<cost::DerivedCostSlot>,
+    #[serde(skip)]
+    named_decision_field: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) keyless: bool,
     /// Holds the resolved parent login across saved-reset retries when there
     /// is no call record to share it.
     #[serde(skip)]
@@ -694,6 +700,9 @@ impl AccountForParams {
             opened: Default::default(),
             explicit_cost: request.cost,
             cost_restriction: None,
+            derived_cost: None,
+            named_decision_field: request.decision_id.as_ref().map(|_| "decision_id"),
+            keyless: false,
             fork_reset_login: None,
             decision: RequestDecision::default(),
             service_tier: request.service_tier,
@@ -921,6 +930,11 @@ pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpRe
     let mut parsed: AccountForParams = serde_json::from_value(params.clone())
         .map_err(|error| invalid(format!("invalid route.account_for params: {error}")))?;
     parsed.explicit_cost = explicit_cost;
+    parsed.named_decision_field = if parsed.model_decision_id.is_some() {
+        Some("model_decision_id")
+    } else {
+        parsed.decision_id.as_ref().map(|_| "decision_id")
+    };
     if parsed.model_decision_id.is_none() {
         parsed.model_decision_id = parsed.decision_id.clone();
     }
@@ -969,6 +983,7 @@ pub(super) fn account_for_with_restriction(
     if let Some(inherited) = inherited_cost {
         parsed.cost_restriction.get_or_insert(inherited);
     }
+    parsed.track_derived_cost(Default::default);
     if let Some(refusal) = budget
         .as_ref()
         .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
@@ -994,12 +1009,15 @@ pub(super) fn account_for_with_restriction(
     let mode = parsed.mode;
     // The raw body cannot recover a rule inherited from a stored decision.
     let cost_restriction = parsed.cost_restriction.clone();
+    let derived_cost = parsed.derived_cost.clone();
     let repeat = |opened: saved_reset::Opened| {
         let mut again = parse_account_for(params)?;
         again.call.clone_from(&parsed_call);
         again.budget.clone_from(&parsed_budget);
         again.decision = decision.clone();
         again.cost_restriction.clone_from(&cost_restriction);
+        again.derived_cost.clone_from(&derived_cost);
+        again.recover_derived_cost();
         again.fork_reset_login.clone_from(&fork_reset_login);
         again.opened = opened;
         Ok::<_, OpReply>(again)
@@ -1312,6 +1330,21 @@ fn prepare_and_admit(
     prepared_reset: &mut Option<PreparationReset>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
+    if parsed.depends_on_expected_pin() {
+        let affinity = published.conversation_affinity(principal, &provider, |salt| {
+            conversation_hash(salt, principal, &parsed.conversation_key)
+        });
+        let pin = parsed.verified_pin(affinity.as_ref(), ctx.now_ms)?;
+        let source = CostFact::from_pin(pin).map_err(store_error)?;
+        parsed.cost_restriction = parsed.with_derived_cost(source)?;
+        parsed.remember_derived_cost();
+    }
+    if let Some(refusal) = parsed
+        .keyless_refusal()
+        .filter(|_| parsed.fork_of.is_none())
+    {
+        return Err(refusal);
+    }
     if parsed.mode == RequestMode::Renew {
         parsed.renewed_run = renewal::renewed_run(&parsed, principal, ctx, &provider, &published);
     }
@@ -2604,7 +2637,6 @@ pub(super) fn serve_with_details(
     }
     checking("admission_transaction");
     let now = ctx.now_ms;
-    let restricted = params.cost_restriction.is_some();
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
@@ -2631,6 +2663,53 @@ pub(super) fn serve_with_details(
     let salt = tx.salt(now, fresh_salt)?;
     let hash = conversation_hash(&salt, principal, &params.conversation_key);
     let affinity_row = tx.affinity(principal, &hash, provider)?;
+    let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
+    if params.fork_of.is_some() && fork_parent.is_none() {
+        return Ok(fork_invalid());
+    }
+    let verified = if params.depends_on_expected_pin() {
+        match params.verified_pin(affinity_row.as_ref(), now) {
+            Ok(pin) => CostFact::from_pin(pin)?,
+            Err(reply) => return Ok(reply),
+        }
+    } else if let Some(parent) = &fork_parent {
+        cost::pin_rule(&parent.pin_id)?.map(|rule| CostFact {
+            rule,
+            source: cost::CostSource::ParentAdmission {
+                id: parent.admission_id.clone(),
+            },
+        })
+    } else {
+        None
+    };
+    let mut resolved = None;
+    if params.has_derived_cost_source() {
+        let effective = match params.with_derived_cost(verified) {
+            Ok(effective) => effective,
+            Err(reply) => return Ok(reply),
+        };
+        if (params.depends_on_expected_pin() || params.cost_restriction.is_some())
+            && effective.as_ref().map(|fact| fact.rule)
+                != params.cost_restriction.as_ref().map(|fact| fact.rule)
+        {
+            // Roster preparation used a verified rule. An initial fork has
+            // no such snapshot; its roster already includes its parent's login.
+            return Err(RouteStateStoreError::other(
+                "the source's cost restriction changed during admission preparation",
+            ));
+        }
+        if effective != params.cost_restriction {
+            let mut parsed = params.clone();
+            parsed.cost_restriction = effective;
+            resolved = Some(parsed);
+        }
+    }
+    let params = resolved.as_ref().unwrap_or(params);
+    params.remember_derived_cost();
+    if let Some(refusal) = params.keyless_refusal() {
+        return Ok(refusal);
+    }
+    let restricted = params.cost_restriction.is_some();
     let current_rule = affinity_row
         .as_ref()
         .map(|row| cost::pin_rule(&row.pin_id))
@@ -2651,10 +2730,6 @@ pub(super) fn serve_with_details(
         }
         Ok(())
     };
-    let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
-    if params.fork_of.is_some() && fork_parent.is_none() {
-        return Ok(fork_invalid());
-    }
     if let Some(refusal) = fork_parent
         .as_ref()
         .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
@@ -2718,16 +2793,6 @@ pub(super) fn serve_with_details(
         })
         .map(|classes| classes.transient_pauses(roster, provider, &params.model))
         .unwrap_or_default();
-    if let Some(expected) = &params.expected_pin {
-        let current = affinity_row
-            .as_ref()
-            .map(|row| (row.pin_id.as_str(), row.pin_generation));
-        if params.mode != RequestMode::Admit
-            && current != Some((expected.id.as_str(), expected.generation))
-        {
-            return Ok(pin_conflict(affinity_row.as_ref(), expected));
-        }
-    }
     let renewal = params.extends_running_work();
     if let Some(refusal) = affinity_row
         .as_ref()
