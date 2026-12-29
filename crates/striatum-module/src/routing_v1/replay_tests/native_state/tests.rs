@@ -16,6 +16,9 @@ const NEWER_TABLES: &[&str] = &[
     "model_retired_block",
     "model_retired_event",
     "model_spend_state",
+    "spending_approval_issuer",
+    "spending_recovered_run_hold",
+    "spending_release_exclusion",
 ];
 
 pub(super) fn project_empty_newer_tables(object: &mut serde_json::Map<String, Value>) {
@@ -76,6 +79,9 @@ pub(super) const INCLUDED_TABLES: &[&str] = &[
     "routing_v1_decision",
     "routing_v1_report",
     "routing_v1_report_delivery",
+    "spending_approval_issuer",
+    "spending_recovered_run_hold",
+    "spending_release_exclusion",
     "success_proof",
 ];
 
@@ -333,7 +339,13 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                             ValueRef::Real(value) => json!(value),
                             ValueRef::Text(value) => {
                                 let text = std::str::from_utf8(value).unwrap();
-                                if *name == "model_spend_state" {
+                                if matches!(
+                                    *name,
+                                    "model_spend_state"
+                                        | "spending_approval_issuer"
+                                        | "spending_recovered_run_hold"
+                                        | "spending_release_exclusion"
+                                ) {
                                     json!(text)
                                 } else {
                                     serde_json::from_str(text).unwrap_or_else(|_| json!(text))
@@ -441,7 +453,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (41, 24));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (44, 24));
     let captured = snapshot(&harness);
     assert_eq!(
         captured
@@ -460,6 +472,9 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
         "model_retired_block",
         "model_retired_event",
         "model_spend_state",
+        "spending_approval_issuer",
+        "spending_recovered_run_hold",
+        "spending_release_exclusion",
     ] {
         assert!(
             captured[table].is_array(),
@@ -509,6 +524,50 @@ fn replay_compares_all_model_spend_fields_except_an_absent_row_in_older_recordin
             "limits": "none",
             "multiple_owners": 1,
         }]),
+    );
+}
+
+#[test]
+fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
+    let harness = Harness::new("replay-spending-records");
+    let mut empty = snapshot(&harness);
+    project_empty_newer_tables(empty.as_object_mut().unwrap());
+    for table in [
+        "spending_approval_issuer",
+        "spending_recovered_run_hold",
+        "spending_release_exclusion",
+    ] {
+        assert!(empty.get(table).is_none());
+    }
+    rusqlite::Connection::open(harness.store_path())
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO spending_release_exclusion VALUES ('issuer','123','principal','request');
+             INSERT INTO spending_approval_issuer VALUES ('issuer','principal','selection','true',NULL,'admission',1);
+             INSERT INTO spending_recovered_run_hold VALUES ('principal','admission','issuer','[]',1);",
+        )
+        .unwrap();
+    let mut populated = snapshot(&harness);
+    project_empty_newer_tables(populated.as_object_mut().unwrap());
+    assert_eq!(
+        populated["spending_release_exclusion"],
+        json!([{
+            "issuer": "issuer", "hold_id": "123", "principal": "principal", "request_id": "request",
+        }])
+    );
+    assert_eq!(
+        populated["spending_approval_issuer"],
+        json!([{
+            "issuer": "issuer", "principal": "principal", "admission_id": "selection", "card_id": "true",
+            "spending_request_id": null, "run_admission_id": "admission", "resolved": 1,
+        }])
+    );
+    assert_eq!(
+        populated["spending_recovered_run_hold"],
+        json!([{
+            "principal": "principal", "admission_id": "admission", "issuer": "issuer",
+            "hold_id": "[]", "inherited": 1,
+        }])
     );
 }
 

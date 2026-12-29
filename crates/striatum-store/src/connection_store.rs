@@ -195,6 +195,9 @@ pub const ACCOUNT_TABLES: &[&str] = &[
     "pool_session_affinity",
     "routing_v1_affinity",
     "account_selection_salt",
+    "spending_release_exclusion",
+    "spending_approval_issuer",
+    "spending_recovered_run_hold",
 ];
 
 #[cfg(any(test, feature = "test-support"))]

@@ -57,7 +57,7 @@ fn model_spend_state_offline_upgrade_reopen_and_undo_restore_the_117_backup() {
         fs::copy(path, backup.join(path.file_name().unwrap())).unwrap();
     }
 
-    let upgraded = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let upgraded = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 120).unwrap();
     assert_eq!(
         upgraded.model_spend_state().unwrap(),
         ModelSpendState::default()
@@ -65,7 +65,7 @@ fn model_spend_state_offline_upgrade_reopen_and_undo_restore_the_117_backup() {
     assert_eq!(upgraded.quota_snapshot().unwrap().unwrap(), previous_quota);
     upgraded.put_model_spend_state(&limits_state()).unwrap();
     drop(upgraded);
-    let reopened = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let reopened = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 120).unwrap();
     assert_eq!(reopened.model_spend_state().unwrap(), limits_state());
     drop(reopened);
     assert_eq!(schema_version(&db), 120);

@@ -24,6 +24,7 @@ mod reconcile;
 mod run_evidence;
 mod shared_text;
 pub(crate) use shared_text::SharedText;
+mod spending_records;
 mod waiters;
 
 pub(crate) use admissions::AdmissionState;
@@ -46,6 +47,7 @@ pub(crate) struct AccountState {
     /// Maintained by every admission, affinity and continuation writer and
     /// read by request paths instead of those tables.
     pub(crate) admissions: AdmissionState,
+    spending_records: striatum_store::SpendingRecords,
     pub(crate) run_evidence: run_evidence::RunEvidence,
     pub(crate) inflight: InflightLedger,
     /// The block tables as SQL holds them. The writer copies every row a
@@ -233,6 +235,7 @@ impl AccountState {
             generation: 0,
             selection_salt: tx.existing_salt()?.map(Arc::new),
             admissions,
+            spending_records: tx.load_spending_records()?,
             run_evidence,
             inflight,
             blocks: tx.load_block_state()?,

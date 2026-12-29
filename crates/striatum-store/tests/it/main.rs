@@ -13,5 +13,6 @@ mod reads_off_writer;
 mod release_stores;
 mod retention;
 mod route_state_store;
+mod spending_records_tests;
 mod wal_checkpoints;
 mod writer_counters;

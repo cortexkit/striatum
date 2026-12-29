@@ -58,6 +58,18 @@ pub const BACKUP_EXCLUDABLE_TABLES: &[(&str, &str)] = &[
 
 /// Tables every backup must carry, each with the reason.
 pub const BACKUP_REQUIRED_TABLES: &[(&str, &str)] = &[
+    (
+        "spending_release_exclusion",
+        "a hold sent for unused release cannot become usable or be released again after restore",
+    ),
+    (
+        "spending_approval_issuer",
+        "unresolved approvals must stay with their attested issuer, and saved answers must not revive resolved cards",
+    ),
+    (
+        "spending_recovered_run_hold",
+        "preserves the issuer and authoritative hold binding where the run's saved answer does not reflect it",
+    ),
     ("history_layout", "pairs state with the matching archive and records the last acknowledged move"),
     ("pending_account_hold", "committed diagnostic holds not yet durable in history, also protects live references"),
     ("pending_quota_reading_log", "committed quota samples not yet durable in history"),

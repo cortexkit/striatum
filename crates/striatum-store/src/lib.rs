@@ -65,6 +65,11 @@ mod memory_trim;
 pub use memory_trim::{trim_memory, TRIMS_MEMORY};
 mod model_spend_state;
 pub use model_spend_state::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
+mod spending_records;
+pub use spending_records::{
+    ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion, SpendingRecords,
+    SpendingRunKey,
+};
 mod operator_quality;
 mod prune_facts;
 mod unscored_reachable;
@@ -355,7 +360,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 119] {
+fn route_state_migrations() -> [Migration; 120] {
     [
         Migration {
             version: 1,
@@ -829,6 +834,10 @@ fn route_state_migrations() -> [Migration; 119] {
         Migration {
             version: 120,
             statements: include_str!("../migrations/120_run_only_billing_refusal.sql"),
+        },
+        Migration {
+            version: 121,
+            statements: include_str!("../migrations/121_spending_records.sql"),
         },
     ]
 }

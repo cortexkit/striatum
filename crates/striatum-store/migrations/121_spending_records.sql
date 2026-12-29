@@ -1,0 +1,27 @@
+CREATE TABLE spending_release_exclusion (
+    issuer TEXT NOT NULL,
+    hold_id TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    PRIMARY KEY (issuer, hold_id)
+);
+
+CREATE TABLE spending_approval_issuer (
+    issuer TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    spending_request_id TEXT,
+    run_admission_id TEXT,
+    resolved INTEGER NOT NULL CHECK (resolved IN (0, 1)),
+    PRIMARY KEY (issuer, principal, admission_id, card_id)
+);
+
+CREATE TABLE spending_recovered_run_hold (
+    principal TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    hold_id TEXT,
+    inherited INTEGER NOT NULL CHECK (inherited IN (0, 1)),
+    PRIMARY KEY (principal, admission_id)
+);

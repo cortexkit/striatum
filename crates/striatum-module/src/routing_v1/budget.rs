@@ -11,6 +11,9 @@ mod model_spend;
 mod moves;
 mod obsolete_placements;
 mod pending_cards;
+mod record_writer;
+#[cfg(test)]
+mod spending_records_tests;
 mod superseded;
 mod transport;
 
@@ -133,6 +136,8 @@ struct State {
     // A replayed pause identifies its issuer, not the terms of a fresh
     // spending request. Never use these entries to approve or withdraw.
     restored_cards: HashMap<Key, String>,
+    #[allow(dead_code)]
+    spending_records: striatum_store::SpendingRecords,
     kept_questions: KeptQuestions,
     obsolete_placements: ObsoletePlacements,
     refused: HashMap<Key, LastRefusal>,
@@ -1204,8 +1209,14 @@ impl Budget {
     ) -> Result<Self, striatum_core::RouteStateStoreError> {
         let spend =
             model_spend::ModelSpend::restored(store.model_spend_state()?, Arc::clone(store));
-        let mut state = State::default();
-        for (run, saved) in store.pending_continuation_cards()? {
+        let mut state = State {
+            spending_records: store.account_read(|tx| tx.load_spending_records())?,
+            ..State::default()
+        };
+        for (stored_run, saved) in store.pending_continuation_cards()? {
+            let run = super::accounts::recorded_admission_key(stored_run).ok_or_else(|| {
+                striatum_core::RouteStateStoreError::other("invalid saved approval admission key")
+            })?;
             let question: Value = serde_json::from_str(&saved.body_json)
                 .map_err(|e| striatum_core::RouteStateStoreError::other(e.to_string()))?;
             // Before issuers were recorded the only owner was astrocyte.

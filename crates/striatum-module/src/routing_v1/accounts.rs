@@ -131,14 +131,26 @@ impl AccountCaller<'_> {
     fn recorded_principal(&self) -> String {
         self.session.map_or_else(
             || self.principal.clone(),
-            |scope| {
-                format!(
-                    "session:{}",
-                    serde_json::to_string(&(&scope.owner, &scope.reference)).unwrap()
-                )
-            },
+            |scope| session_recorded_principal(&scope.owner, &scope.reference),
         )
     }
+}
+
+fn session_recorded_principal(owner: &str, reference: &str) -> String {
+    format!(
+        "session:{}",
+        serde_json::to_string(&(owner, reference)).unwrap()
+    )
+}
+
+/// A saved continuation uses the allocator's key. Budget uses the recorded
+/// principal and the public ID, keeping two sessions of one owner distinct.
+pub(super) fn recorded_admission_key(key: (String, String)) -> Option<(String, String)> {
+    let Some(owner) = key.0.strip_prefix("session-owner:") else {
+        return Some(key);
+    };
+    let (reference, id) = serde_json::from_str::<(String, String)>(&key.1).ok()?;
+    Some((session_recorded_principal(owner, &reference), id))
 }
 
 fn scoped_admission_key(reference: &str, id: &str) -> String {
