@@ -1,8 +1,8 @@
-use super::{cost, AccountAdmissionRow, AccountForParams, OpReply, RequestDecision};
+use super::{cost, AccountForParams, OpReply, RequestDecision};
 use crate::{account_state::AccountCommand, routing_v1::budget::AllocationReply};
 use cortexkit_role_routing::errors::Refusal;
 use striatum_core::RouteStateResult;
-use striatum_store::CostRestriction;
+use striatum_store::{AdmissionReplayRow, CostRestriction};
 
 pub(super) struct ReplayRequest {
     model_decision_id: Option<String>,
@@ -45,9 +45,10 @@ impl ReplayRequest {
     pub(super) fn compare(
         &self,
         tx: &AccountCommand<'_>,
-        row: &AccountAdmissionRow,
+        recorded: &AdmissionReplayRow,
         now: i64,
     ) -> RouteStateResult<Comparison> {
+        let row = &recorded.row;
         let fact = cost::replay_fact(&row.pin_id, row.replay_cost_fact.as_deref())?;
         let stored = fact.as_ref().map(|fact| fact.rule);
         if let Some(id) = &self.model_decision_id {
@@ -73,6 +74,18 @@ impl ReplayRequest {
             // The grant itself can authenticate the exact generation even
             // when the conversation later moved on to a different one.
             if expected.id == row.pin_id && expected.generation == row.pin_generation {
+                return Ok(Comparison::Match);
+            }
+            // A move replaces the input pin. The fingerprint still binds its
+            // exact generation, but a decision omitted on retry is invisible
+            // to the fingerprint. Only use provenance saved with the grant.
+            if row.request_mode == "reassign"
+                && match fact.as_ref().map(|fact| &fact.source) {
+                    Some(cost::CostSource::Pin { id }) => id == &expected.id,
+                    None => recorded.original_without_model_decision,
+                    _ => false,
+                }
+            {
                 return Ok(Comparison::Match);
             }
             let affinity = tx.affinity_for_replay(row);

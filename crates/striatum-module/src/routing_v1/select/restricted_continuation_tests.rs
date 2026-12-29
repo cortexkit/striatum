@@ -7,7 +7,7 @@ const SPARE: &str = "apikey:anthropic:fixture-continue-spare";
 const OVERAGE: &str = "apikey:anthropic:fixture-continue-overage";
 const RUN: &str = "fixture-continue-run";
 
-fn publish(harness: &Harness, entries: &[(&str, ChargeBasis, u64, Option<u64>)]) {
+pub(super) fn publish(harness: &Harness, entries: &[(&str, ChargeBasis, u64, Option<u64>)]) {
     let listing = ScopedCredentialListing {
         view: format!("fixture-continue-{entries:?}"),
         credentials: entries

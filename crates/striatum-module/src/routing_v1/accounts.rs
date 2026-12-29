@@ -805,8 +805,9 @@ fn account_for_inner(
             .map_err(store_unavailable)?
         };
         if plain || open.is_some() {
-            let (pin_id, cost_fact) =
-                open.map_or((None, None), |row| (Some(row.pin_id), row.replay_cost_fact));
+            let (pin_id, cost_fact) = open.map_or((None, None), |replay| {
+                (Some(replay.row.pin_id), replay.row.replay_cost_fact)
+            });
             return deps
                 .store
                 .v1_admission(&principal, &request.admission_id)
