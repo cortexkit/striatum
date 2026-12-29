@@ -14,7 +14,13 @@ async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
 
 /// Like [`fixture`], but the first sign-in is on the plan `first_plan`.
 async fn fixture_on(first_plan: &str, accounts: [(f64, bool); 2]) -> Arc<Harness> {
-    let (harness, mut credentials) = setup(&[first_plan, "pro_200"], true, true);
+    let (harness, credentials) = setup(&[first_plan, "pro_200"], true, true);
+    install_quota_roster(&harness, credentials);
+    publish(accounts);
+    harness
+}
+
+fn install_quota_roster(harness: &Harness, mut credentials: BrocaCredentials) {
     let listing = ScopedCredentialListing {
         view: "tier-accounts-with-usage".into(),
         credentials: credentials
@@ -35,8 +41,6 @@ async fn fixture_on(first_plan: &str, accounts: [(f64, bool); 2]) -> Arc<Harness
         &listing,
         NOW as i64,
     );
-    publish(accounts);
-    harness
 }
 
 fn publish(accounts: [(f64, bool); 2]) {
@@ -44,11 +48,16 @@ fn publish(accounts: [(f64, bool); 2]) {
 }
 
 fn publish_with_saved_reset(accounts: [(f64, bool); 2], saved_reset: bool) {
+    publish_readings(accounts.map(Some), saved_reset);
+}
+
+fn publish_readings(accounts: [Option<(f64, bool)>; 2], saved_reset: bool) {
     let at = |ms: u64| crate::account_selection::rfc3339(ms as i64);
     let entries: Vec<Value> = accounts
         .iter()
         .enumerate()
-        .map(|(index, (used, credits))| {
+        .filter_map(|(index, reading)| {
+            let (used, credits) = (*reading)?;
             let mut entry = json!({
                 "provider":"codex", "apiProvider":"openai", "account":format!("account-{index}"),
                 "credentialRef":format!("oauth:{index}"), "source":"vault", "fetchedAt":at(NOW),
@@ -62,12 +71,12 @@ fn publish_with_saved_reset(accounts: [(f64, bool); 2], saved_reset: bool) {
             if saved_reset {
                 entry["savedResets"] = json!({"availableCount":1});
             }
-            if *credits {
+            if credits {
                 entry["spend"] = json!([{"id":"credits", "label":"Credits", "funding":"purchased",
                     "basis":"reported", "spendable":true,
                     "remaining":{"minor":5000, "exponent":2, "unit":"USD"}}]);
             }
-            entry
+            Some(entry)
         })
         .collect();
     let mut state = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();

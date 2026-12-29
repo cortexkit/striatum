@@ -1142,17 +1142,39 @@ impl ClassContext {
         own: OwnLogin<'_>,
         keep_used_up: bool,
     ) -> Vec<Value> {
+        self.apply_service_tier_for_logins(
+            facts,
+            tier,
+            runners,
+            registry,
+            priced,
+            own,
+            keep_used_up,
+            None,
+        )
+    }
+
+    pub(super) fn apply_service_tier_for_logins(
+        &mut self,
+        facts: &mut [striatum_core::ModelFact],
+        tier: &str,
+        runners: &[crate::config_policy::RunnerPolicy],
+        registry: &crate::routing_v1::runners::Registry,
+        priced: bool,
+        own: OwnLogin<'_>,
+        keep_used_up: bool,
+        included_logins: Option<&BTreeSet<String>>,
+    ) -> Vec<Value> {
         let running = |id: &str| matches!(own, OwnLogin::Running(own) if own == id);
         let mut allowed = HashMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
             let capacity = fact.route_id().capacity().to_owned_id();
             let key = capacity.legacy_capacity_key();
-            let covered_class = self
-                .restricted_selection
+            let covered_class = (self.restricted_selection || included_logins.is_some())
                 .then(|| self.nothing_extra_allocation_class(fact, priced));
             let class = covered_class
-                .filter(|class| !class.rows.is_empty())
+                .filter(|class| included_logins.is_some() || !class.rows.is_empty())
                 .unwrap_or_else(|| self.class(fact, priced));
             let mut candidates = Vec::new();
             let last_run = match own {
@@ -1194,6 +1216,11 @@ impl ClassContext {
             } else {
                 let covered = class.subscription;
                 for row in class.rows {
+                    // Skip ineligible logins before comparing quota rates, so
+                    // a cheaper login cannot rule out one that can serve.
+                    if included_logins.is_some_and(|ids| !ids.contains(&row.id)) {
+                        continue;
+                    }
                     if !crate::service_tiers::level_offered(
                         &self.credentials,
                         fact,
@@ -1223,6 +1250,7 @@ impl ClassContext {
                         _ => false,
                     };
                     if only_own
+                        || (included_logins.is_some() && on_credits == Some(true))
                         || !(keep_used_up || self.restricted_selection || on_credits.is_some())
                     {
                         rejections.push(reject("account", Some(row)));
@@ -1244,7 +1272,9 @@ impl ClassContext {
                         continue;
                     }
                     let account = self.account_id(row);
-                    let credits = if shared_account == Some(account) {
+                    let credits = if included_logins.is_some() {
+                        false
+                    } else if shared_account == Some(account) {
                         *shared_tier_credits.get_or_init(|| self.tier_draws_credits(account))
                     } else {
                         self.tier_draws_credits(account)

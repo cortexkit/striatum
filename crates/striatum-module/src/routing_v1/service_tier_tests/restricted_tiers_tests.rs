@@ -57,6 +57,55 @@ async fn restricted_tiers_fallback_admission_uses_standard_before_paid_overage()
 }
 
 #[tokio::test]
+async fn restricted_tiers_rank_fast_after_filtering_unknown_allowance() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup(&["pro_100", "pro_200"], true, true);
+    let mut prices = served()["plan.prices — every curated row"]["response"].clone();
+    let cheaper = prices["prices"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|price| price["provider_id"] == "openai" && price["tier"] == "pro_100")
+        .unwrap();
+    let fast = cheaper["service_tiers"]["tiers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tier| tier["tier"] == "fast")
+        .unwrap();
+    fast["included_usage_rate"] = json!({"units":15,"exponent":1});
+    credentials.publish_plan_prices(&prices);
+    install_quota_roster(&harness, credentials);
+    // The cheaper login has no reading and no evidence that extras are off.
+    // The other login can serve Fast from its included quota.
+    publish_readings([None, Some((10.0, true))], false);
+
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let ordinary = runner
+            .call(
+                "route.account_for",
+                &account_request("cheaper-fast", Some("fast")),
+            )
+            .await;
+        grant(&ordinary, "fast", "oauth:0", false);
+
+        let restricted = runner
+            .call(
+                "route.account_for",
+                &covered(account_request("included-fast", Some("fast"))),
+            )
+            .await;
+        grant(&restricted, "fast", "oauth:1", false);
+        assert_eq!(
+            restricted.1["result"]["cost"], "nothing_extra",
+            "{restricted:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn restricted_tiers_fallback_selection_binds_standard_and_grants_covered_login() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = fixture_on("unknown", [(10.0, false), (100.0, true)]).await;
