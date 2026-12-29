@@ -124,14 +124,10 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             "fixture",
             None,
             None,
+            ("fixture-provider", "fixture-model", None),
+            42,
             |_| true,
-            || (
-                None,
-                42,
-                Default::default(),
-                None,
-                ("fixture-provider", "fixture-model", None)
-            )
+            || (None, Default::default(), None),
         )
         .is_ok());
     pass.note_paid_credits(true);
@@ -141,14 +137,10 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             "fixture",
             None,
             None,
+            ("fixture-provider", "fixture-model", None),
+            42,
             |_| true,
-            || (
-                None,
-                42,
-                Default::default(),
-                None,
-                ("fixture-provider", "fixture-model", None)
-            )
+            || (None, Default::default(), None),
         ),
         Err(AdmissionError::Budget)
     ));
@@ -190,14 +182,10 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             "same-input",
             None,
             None,
+            ("fixture-provider", "fixture-model", None),
+            42,
             |_| false,
-            || (
-                None,
-                42,
-                Default::default(),
-                None,
-                ("fixture-provider", "fixture-model", None)
-            )
+            || (None, Default::default(), None),
         ),
         Err(AdmissionError::Budget)
     ));
@@ -206,6 +194,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
         decision_id: pass.decision_id,
         phase: Phase::Commit {
             proposal,
+            choice: None,
             hold: None,
             places_hold: false,
             estimate: Estimate {
@@ -226,6 +215,8 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             "same-input",
             None,
             None,
+            ("fixture-provider", "fixture-model", None),
+            42,
             |_| false,
             || unreachable!(),
         )

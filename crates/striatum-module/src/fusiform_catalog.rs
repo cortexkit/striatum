@@ -864,6 +864,53 @@ impl RouteTimeWindows {
             .collect();
         (multiplier, windows)
     }
+
+    /// The earliest instant at which a covering schedule could change the
+    /// quote. A cheaper overlapping window can cause a conservative recheck.
+    pub(crate) fn next_boundary(&self, at_ms: i64) -> Option<i64> {
+        use striatum_core::time_windows::utc_weekday_and_minute;
+        const DAY: i64 = 86_400_000;
+        const MINUTE: i64 = 60_000;
+        let day_start = at_ms - at_ms.rem_euclid(DAY);
+        let mut next = None;
+        let mut consider = |boundary: i64| {
+            if boundary > at_ms && next.is_none_or(|next| boundary < next) {
+                next = Some(boundary);
+            }
+        };
+        for schedule in self.schedules.iter().filter(|schedule| {
+            schedule.timezone == "UTC"
+                && schedule.multiplier.value().is_some()
+                && schedule.covers(&self.provider, &self.model)
+                && schedule.until_ms.is_none_or(|until| at_ms < until)
+        }) {
+            if schedule.established_at_ms > at_ms {
+                consider(schedule.established_at_ms);
+                continue;
+            }
+            if let Some(until) = schedule.until_ms {
+                consider(until);
+            }
+            for exception in &schedule.exceptions {
+                consider(exception.from_ms);
+                consider(exception.until_ms);
+            }
+            for day in 0..=7 {
+                let start = day_start.saturating_add(day * DAY);
+                let (weekday, _) = utc_weekday_and_minute(start);
+                for span in schedule
+                    .spans
+                    .iter()
+                    .filter(|span| span.weekdays.contains(&weekday))
+                {
+                    for minute in [span.start_minute, span.end_minute] {
+                        consider(start.saturating_add(i64::from(minute) * MINUTE));
+                    }
+                }
+            }
+        }
+        next
+    }
 }
 
 /// Published atomically by the catalog poller, read without I/O by selection.

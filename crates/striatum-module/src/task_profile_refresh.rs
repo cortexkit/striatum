@@ -107,6 +107,10 @@ impl ProfileCache {
         )
     }
 
+    pub(crate) fn try_snapshot(&self) -> Option<Arc<ProfileSnapshot>> {
+        self.0.try_read().ok().map(|snapshot| Arc::clone(&snapshot))
+    }
+
     fn publish(&self, snapshot: ProfileSnapshot) {
         *self
             .0

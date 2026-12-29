@@ -345,6 +345,10 @@ async fn a_reader_without_final_answers_cannot_reopen_an_earlier_strict_card() {
 
 #[tokio::test]
 async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
+    check_period_ending_during_the_verdict().await;
+}
+
+async fn check_period_ending_during_the_verdict() {
     let clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
@@ -377,6 +381,26 @@ async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
     assert_eq!(ty, FrameType::Response, "{answer}");
     drop(later);
     drop(clock);
+}
+
+#[test]
+fn spending_admission_and_recovered_continuation_fit_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    Box::pin(check_period_ending_during_the_verdict()).await;
+                    Box::pin(super::paid_move_tests::grant_after_recovering_unrecorded_hold())
+                        .await;
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[tokio::test]

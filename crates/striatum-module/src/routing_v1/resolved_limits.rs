@@ -72,6 +72,7 @@ pub(super) async fn project_model_limits(
         .map(|view| view.model_limits.clone())
 }
 
+#[derive(Clone)]
 pub(crate) struct CallerBearingLimits {
     limits: AccountLimits,
     inherit_project_from_selection: Option<PathBuf>,
@@ -79,6 +80,12 @@ pub(crate) struct CallerBearingLimits {
 }
 
 impl CallerBearingLimits {
+    pub(crate) fn under(&self, user: &Arc<LiveConfig>) -> Self {
+        let mut current = self.clone();
+        current.limits.user = Arc::clone(user);
+        current
+    }
+
     pub(crate) async fn new(user: Arc<LiveConfig>, path: &Path, caller: &Caller) -> Self {
         let project = caller.stamped_project();
         let scoped = project_model_limits(path, project).await;

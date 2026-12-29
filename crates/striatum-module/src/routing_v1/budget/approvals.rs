@@ -9,7 +9,9 @@ use striatum_store::{
 };
 use tokio::sync::OwnedMutexGuard;
 
-use super::{record_writer, refusal, spending_owner_changed, Budget, Key, Pass, Refusal};
+use super::{
+    record_writer, refusal, spending_owner_changed, transport, Budget, Key, Pass, Refusal,
+};
 use crate::account_state::AccountCommand;
 use crate::routing_v1::accounts::AdmissionError;
 use crate::routing_v1::Caller;
@@ -383,7 +385,9 @@ pub(crate) fn execute_continuation(
         crate::account_writer::execute_with_error(store, AccountCommandKind::Repair, move |tx| {
             if let Some(pass) = &writing_budget {
                 pass.reset_exclusion_check();
-                pass.resolve_before_allocation(tx)?;
+                if !pass.is_choice_commit() {
+                    pass.resolve_before_allocation(tx)?;
+                }
             }
             if let Some(pending) = &writing {
                 pending.write(tx)?;
@@ -459,6 +463,7 @@ impl Retry {
             inherited_hold: self.inherited_hold.clone(),
             rejected: self.rejected.clone(),
             paid_binding: None,
+            choice: false,
         }
     }
 }
@@ -475,6 +480,7 @@ pub(super) struct GrantCheck {
     pub(super) inherited_hold: Arc<Mutex<Option<super::RunHold>>>,
     pub(super) rejected: Arc<AtomicBool>,
     pub(super) paid_binding: Option<super::bound_hold::Paid>,
+    pub(super) choice: bool,
 }
 
 impl GrantCheck {
@@ -493,7 +499,16 @@ impl GrantCheck {
         let mut binding_change = None;
         let mut inherited_hold = None;
         if let Some(run) = &self.run {
-            let current = self.budget.1.endpoint().ok();
+            // The choice's command has already proved its issuing endpoint
+            // without taking a blocking transport lock.
+            let endpoint = (!self.choice)
+                .then(|| self.budget.1.endpoint().ok())
+                .flatten();
+            let current = if self.choice {
+                issuer
+            } else {
+                endpoint.as_ref().map(transport::Endpoint::module)
+            };
             let other = |issuer: &str| {
                 state.recovered_owner_differs(run, |old| old != issuer)
                     || tx.run_has_other_hold_issuer(run, issuer)
@@ -508,7 +523,7 @@ impl GrantCheck {
                     .get(run)
                     .is_some_and(|paid| !paid.belongs_to(&self.work))
                 || issuer.is_some_and(other)
-                || current.as_ref().is_some_and(|owner| other(owner.module()))
+                || current.is_some_and(other)
             {
                 return Err(refusal());
             }
@@ -518,9 +533,7 @@ impl GrantCheck {
                 && effective.as_ref().is_some_and(|binding| {
                     binding.row.hold_id.is_none()
                         && (issuer != Some(binding.row.issuer.as_str())
-                            || current
-                                .as_ref()
-                                .is_none_or(|owner| owner.module() != binding.row.issuer))
+                            || current.is_none_or(|owner| owner != binding.row.issuer))
                 })
             {
                 return Err(refusal());
@@ -529,11 +542,10 @@ impl GrantCheck {
                 binding_change = paid
                     .check_on_writer(run, recorded.as_ref(), effective.as_ref())
                     .map_err(|()| refusal())?;
-                if binding_change.as_ref().is_some_and(|row| {
-                    current
-                        .as_ref()
-                        .is_none_or(|owner| owner.module() != row.issuer)
-                }) {
+                if binding_change
+                    .as_ref()
+                    .is_some_and(|row| current.is_none_or(|owner| owner != row.issuer))
+                {
                     return Err(refusal());
                 }
             }
@@ -575,6 +587,7 @@ impl GrantCheck {
         }
         if !self.free
             && known
+            && !self.choice
             && self
                 .budget
                 .1

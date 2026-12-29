@@ -36,6 +36,14 @@ pub(super) fn set_rates(
         .store()
         .upsert_fact(&fact, FactSource::Override)
         .unwrap();
+    publish_plane_rates(subject, fact, plane_rates);
+}
+
+pub(super) fn publish_plane_rates(
+    subject: &KitSubject,
+    mut fact: striatum_core::ModelFact,
+    plane_rates: &[(&str, f64)],
+) {
     fact.billing_plane = Some(BillingPlane {
         provider_id: fact.provider_id.clone(),
         auth_method: "apikey".into(),
@@ -46,7 +54,7 @@ pub(super) fn set_rates(
             .map(|&(key, rate)| (key.into(), BillingRate::Priced { rate }))
             .collect(),
     });
-    let shared = harness.credentials();
+    let shared = subject.harness().credentials();
     let mut credentials = shared.lock().unwrap();
     let catalog =
         PlaneCatalog::ordinary_test_catalog(&[fact]).with_wire_apis(&credentials.wire_apis);

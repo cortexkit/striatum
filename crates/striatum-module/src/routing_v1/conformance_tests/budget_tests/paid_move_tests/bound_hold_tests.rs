@@ -280,6 +280,55 @@ async fn bound_hold_renewal_replacement_rolls_back_with_a_failed_grant() {
 }
 
 #[tokio::test]
+async fn bound_hold_renewal_does_not_replace_a_lapsed_hold_after_repricing() {
+    use super::super::first_wait_tests::{choice, opted_in, wait};
+    use super::super::pricing_tests::{set_rates, setup_with_rates};
+
+    let now = crate::now_ms();
+    let _clock = crate::InjectedClock::set(now);
+    let (subject, _) = setup_with_rates(
+        false,
+        [Some(2.0), Some(5.0)],
+        &[("rate.input", 2.0), ("rate.output", 5.0)],
+    )
+    .await;
+    let subject = Arc::new(subject);
+    let runner = opted_in(&subject).await;
+    let a = Provider::script_tracking_bindings(
+        &subject.harness(),
+        super::super::wait_answer_tests::capable(),
+        vec![
+            Reply::Now(names_hold(HOLD, now + 1000)),
+            Reply::Now(wait(json!(1731))),
+            Reply::Now(names_hold(H2, now + 60_000)),
+        ],
+    )
+    .await;
+    let first = started(&runner).await;
+    seed_binding(&subject, false);
+    let _after = crate::InjectedClock::set(now + 1000);
+    let id = "fixture-repriced-renewal";
+    let mut params = under_pin(id, "renew", &first);
+    let issued = choice(runner.call("route.account_for", &params).await, Some(1731));
+    params["choice"] = issued.clone();
+    let repriced = subject.clone();
+    super::super::choice_commit_tests::after_preparation(id, move || {
+        set_rates(
+            &repriced,
+            [Some(9.0), Some(5.0)],
+            &[("rate.input", 9.0), ("rate.output", 5.0)],
+        );
+    });
+    assert_eq!(
+        choice(runner.call("route.account_for", &params).await, Some(1000)),
+        issued
+    );
+    assert_eq!(calls(&a).len(), 3);
+    no_admission(&subject, id);
+    bound(&subject, RUN, Some(HOLD), false);
+}
+
+#[tokio::test]
 async fn bound_hold_failed_change_sends_no_paid_question_and_retries_lookup() {
     let (subject, runner) = setup(true, false).await;
     let _first_owner = owner(&subject, BUDGET_MODULE, vec![Reply::Now(allow())]).await;

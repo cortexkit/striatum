@@ -203,8 +203,13 @@ async fn a_silent_echo_of_an_omitted_price_keeps_the_exact_form() {
 }
 
 #[tokio::test]
-async fn a_paid_allow_for_an_echo_does_not_publish_a_grant_and_excludes_its_unused_hold() {
-    let (subject, _) = setup(true, true).await;
+async fn a_price_change_before_commit_excludes_the_unused_hold_of_an_echo() {
+    let (subject, _) = setup_with_rates(
+        true,
+        [Some(2.0), Some(5.0)],
+        &[("rate.input", 2.0), ("rate.output", 5.0)],
+    )
+    .await;
     let runner = opted_in(&subject).await;
     let owner = Provider::script_tracking_bindings(
         &subject.harness(),
@@ -220,6 +225,9 @@ async fn a_paid_allow_for_an_echo_does_not_publish_a_grant_and_excludes_its_unus
     let mut params = request(id);
     let issued = choice(runner.call("route.account_for", &params).await, Some(1731));
     params["choice"] = issued.clone();
+    let subject = Arc::new(subject);
+    let repriced = subject.clone();
+    super::choice_commit_tests::after_preparation(id, move || price(&repriced, 9.0));
     assert_eq!(
         choice(runner.call("route.account_for", &params).await, Some(1000)),
         issued
@@ -348,55 +356,74 @@ async fn a_dispatch_probe_replays_a_concurrent_grant_or_refuses_its_conflict() {
     for (caller_bearing, conflicting) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
-        let (subject, _) = setup(true, true).await;
-        let runner = opted_in(&subject).await;
-        let parallel = opted_in(&subject).await;
-        let modules = wait_answer_tests::capable();
-        let first = Provider::script_tracking_bindings(
-            &subject.harness(),
-            modules.clone(),
-            vec![Reply::Now(wait(json!(1731)))],
+        guarded_admission_replay(
+            "fixture-racing-choice",
+            caller_bearing,
+            conflicting,
+            |_, _| {},
         )
         .await;
-        let mut params = request("fixture-racing-choice");
-        if caller_bearing {
-            params["caller"] = json!({"runner":fixture::RUNNER_ONE});
-        }
-        let mut new = params.clone();
-        if conflicting {
-            new["conversation_key"] = json!("fixture-conflicting-conversation");
-        }
-        params["choice"] = choice(runner.call("route.account_for", &params).await, Some(1731));
-        let (gate, mut opens) = tokio::sync::mpsc::unbounded_channel();
-        let second = Provider::script_with_open_gate(
-            &subject.harness(),
-            modules,
-            vec![],
-            Some(BindingTrace::default()),
-            Some(gate),
-        )
-        .await;
-        let (echoed, committed) = tokio::join!(runner.call("route.account_for", &params), async {
-            let (_, _, resume) = opens.recv().await.unwrap();
-            // A request without an attached Budget can commit while the
-            // echo is still waiting for its connection to open.
-            let credentials = subject.harness().credentials();
-            let connection = credentials.lock().unwrap().connection_file_path.take();
-            let committed = parallel.call("route.account_for", &new).await;
-            credentials.lock().unwrap().connection_file_path = connection;
-            resume.send(()).unwrap();
-            committed
-        });
-        assert_eq!(committed.0, FrameType::Response, "{}", committed.1);
-        if conflicting {
-            assert_eq!(echoed.0, FrameType::Error, "{}", echoed.1);
-            assert_eq!(echoed.1["code"], "admission_conflict", "{}", echoed.1);
-        } else {
-            assert_eq!(echoed, committed);
-        }
-        assert_eq!(first.calls.lock().unwrap().len(), 1);
-        assert!(second.calls.lock().unwrap().is_empty());
     }
+}
+
+pub(in super::super) async fn guarded_admission_replay(
+    id: &str,
+    caller_bearing: bool,
+    conflicting: bool,
+    checkpoint: impl Fn(&striatum_store::SqliteRouteStateStore, &str),
+) {
+    let (subject, _) = setup(true, true).await;
+    let runner = opted_in(&subject).await;
+    let parallel = opted_in(&subject).await;
+    let modules = wait_answer_tests::capable();
+    let first = Provider::script_tracking_bindings(
+        &subject.harness(),
+        modules.clone(),
+        vec![Reply::Now(wait(json!(1731)))],
+    )
+    .await;
+    let mut params = request(id);
+    if caller_bearing {
+        params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    let mut new = params.clone();
+    if conflicting {
+        new["conversation_key"] = json!("fixture-conflicting-conversation");
+    }
+    params["choice"] = choice(runner.call("route.account_for", &params).await, Some(1731));
+    let harness = subject.harness();
+    checkpoint(harness.store(), "first verdict");
+    let (gate, mut opens) = tokio::sync::mpsc::unbounded_channel();
+    let second = Provider::script_with_open_gate(
+        &subject.harness(),
+        modules,
+        vec![],
+        Some(BindingTrace::default()),
+        Some(gate),
+    )
+    .await;
+    let (echoed, committed) = tokio::join!(runner.call("route.account_for", &params), async {
+        let (_, _, resume) = opens.recv().await.unwrap();
+        // A request without an attached Budget can commit while the
+        // echo is still waiting for its connection to open.
+        let credentials = subject.harness().credentials();
+        let connection = credentials.lock().unwrap().connection_file_path.take();
+        let committed = parallel.call("route.account_for", &new).await;
+        credentials.lock().unwrap().connection_file_path = connection;
+        checkpoint(harness.store(), "concurrent grant");
+        resume.send(()).unwrap();
+        committed
+    });
+    checkpoint(harness.store(), "guarded replay");
+    assert_eq!(committed.0, FrameType::Response, "{}", committed.1);
+    if conflicting {
+        assert_eq!(echoed.0, FrameType::Error, "{}", echoed.1);
+        assert_eq!(echoed.1["code"], "admission_conflict", "{}", echoed.1);
+    } else {
+        assert_eq!(echoed, committed);
+    }
+    assert_eq!(first.calls.lock().unwrap().len(), 1);
+    assert!(second.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -3,6 +3,31 @@ use super::recovered_hold_tests::{records, sees};
 use super::*;
 
 #[tokio::test]
+async fn the_unchanged_continuation_echo_commits_once_after_a_paid_allow() {
+    let (subject, _) = setup(true, false).await;
+    let runner = opted_in(&subject).await;
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        wait_answer_tests::capable(),
+        vec![
+            Reply::Now(no_hold()),
+            Reply::Now(allow()),
+            Reply::Now(wait(json!(1731))),
+            Reply::Now(allow()),
+        ],
+    )
+    .await;
+    let (_, mut params) = start(&runner, Continue).await;
+    let issued = choice(runner.call("route.account_for", &params).await, Some(1731));
+    params["choice"] = issued;
+    let reply = runner.call("route.account_for", &params).await;
+    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+    assert_eq!(reply.1["result"]["kind"], "offer");
+    assert_eq!(runner.call("route.account_for", &params).await, reply);
+    assert_eq!(calls(&owner).len(), 4);
+}
+
+#[tokio::test]
 async fn a_lookup_wait_stops_the_move_and_an_extension_wait_preserves_the_recovered_hold() {
     for form in FORMS {
         let (subject, _) = setup(true, false).await;

@@ -240,6 +240,11 @@ struct VerdictSource {
 }
 
 impl Resolution {
+    #[cfg(test)]
+    pub(super) fn write(&self, tx: &mut AccountCommand<'_>) -> RouteStateResult<bool> {
+        self.write_with_mode(tx, false)
+    }
+
     pub(super) fn card(&self) -> &CardIdentity {
         &self.identity
     }
@@ -257,14 +262,24 @@ impl Resolution {
         self
     }
 
-    pub(super) fn write(&self, tx: &mut AccountCommand<'_>) -> RouteStateResult<bool> {
+    fn write_with_mode(
+        &self,
+        tx: &mut AccountCommand<'_>,
+        nonblocking: bool,
+    ) -> RouteStateResult<bool> {
         self.applied.store(false, Ordering::Relaxed);
         let state = self.budget.0.lock().unwrap();
         if let Some(source) = &self.verdict {
-            if !self
-                .budget
-                .1
-                .resolution_current(&source.endpoint, source.generation)
+            let current = if nonblocking {
+                self.budget
+                    .1
+                    .try_resolution_current(&source.endpoint, source.generation)
+            } else {
+                self.budget
+                    .1
+                    .resolution_current(&source.endpoint, source.generation)
+            };
+            if !current
                 || match &source.hold {
                     Some(hold) => tx.release_is_excluded(&self.identity.issuer, hold)?,
                     None => false,
@@ -358,6 +373,7 @@ pub(super) struct GrantResolution {
     pub(super) veto: Arc<AtomicBool>,
     pub(super) failed: Arc<Mutex<Option<RouteStateStoreError>>>,
     pub(super) attempted: Arc<AtomicBool>,
+    pub(super) nonblocking: bool,
 }
 
 impl GrantResolution {
@@ -374,7 +390,9 @@ impl GrantResolution {
                 return Ok(());
             }
         }
-        self.resolution.write(tx).map(|_| ())
+        self.resolution
+            .write_with_mode(tx, self.nonblocking)
+            .map(|_| ())
     }
 
     pub(super) fn vetoed(&self) -> bool {
@@ -421,6 +439,27 @@ impl Budget {
         flight: &Arc<OwnedMutexGuard<()>>,
         resolution: Resolution,
     ) -> RouteStateResult<()> {
+        self.save_resolution_with_mode(store, flight, resolution, false)
+            .await
+    }
+
+    pub(super) async fn try_save_resolution(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        resolution: Resolution,
+    ) -> RouteStateResult<()> {
+        self.save_resolution_with_mode(store, flight, resolution, true)
+            .await
+    }
+
+    async fn save_resolution_with_mode(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        resolution: Resolution,
+        nonblocking: bool,
+    ) -> RouteStateResult<()> {
         let command = resolution.clone();
         let write = {
             let state = self.0.lock().unwrap();
@@ -436,7 +475,7 @@ impl Budget {
                 store,
                 AccountCommandKind::Repair,
                 flight,
-                move |tx| command.write(tx).map(|_| ()),
+                move |tx| command.write_with_mode(tx, nonblocking).map(|_| ()),
                 move |result| {
                     if result.is_ok() {
                         resolution.committed();

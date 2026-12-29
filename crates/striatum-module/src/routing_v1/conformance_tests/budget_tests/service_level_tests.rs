@@ -117,6 +117,7 @@ async fn synthetic_admit(
                 renewal: false,
                 connected: true,
                 store: harness.store(),
+                credentials: &shared,
                 surface: Surface::RoutingV1,
                 selection: None,
                 on_pin: false,
@@ -135,8 +136,8 @@ async fn synthetic_admit(
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
                     "service_tier_chosen":tier,
                 });
-                pass.check(&result, "same-input", None, select_task_usd, |_| false, || {
-                    (Some(fact.clone()), 1024, Default::default(), Some(&catalog), (&fact.provider_id, &fact.model_id, None))
+                pass.check(&result, "same-input", None, select_task_usd, (&fact.provider_id, &fact.model_id, None), 1024, |_| false, || {
+                    (Some(fact.clone()), Default::default(), Some(&catalog))
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
                 Ok(json!({"budget_hold":pass.hold()}))

@@ -147,6 +147,9 @@ pub(super) fn prepare_and_admit(
         ctx.classes.as_ref(),
         class,
     ));
+    if let Some(pass) = &parsed.budget {
+        pass.prepare_choice_commit(ctx.classes.as_ref());
+    }
     let mut command_ctx = ctx.command_context();
     command_ctx.reply_limits =
         limits.and_then(|limits| limits.bind(parsed.decision.binding(), &provider, &parsed.model));
@@ -164,13 +167,20 @@ pub(super) fn prepare_and_admit(
                 .budget
                 .as_ref()
                 .is_some_and(|pass| pass.is_choice_probe());
-            if !choice_probe {
+            if !choice_probe
+                && !parsed
+                    .budget
+                    .as_ref()
+                    .is_some_and(|pass| pass.is_choice_commit())
+            {
                 tx.release_expired(command_ctx.now_ms)?;
                 tx.release_expired_continuations(command_ctx.now_ms)?;
             }
             if let Some(pass) = &parsed.budget {
                 pass.reset_exclusion_check();
-                pass.resolve_before_allocation(tx)?;
+                if !pass.is_choice_commit() {
+                    pass.resolve_before_allocation(tx)?;
+                }
                 if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
                     record.choice_dispatch_replay(tx, pass)?;
                     details.public_replay_checked = true;

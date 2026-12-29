@@ -596,14 +596,14 @@ pub(super) async fn handle_legacy_request(
     }
 
     if account_selection::handles(&envelope.method) {
-        let mut reply = answer_account_request(
+        let mut reply = Box::pin(answer_account_request(
             &envelope.method,
             &frame.body,
             request,
             caller,
             deps,
             decision,
-        )
+        ))
         .await;
         // A seat key stays inside routing; send the vault's own account id.
         if let Ok(credentials) = broca_credentials.lock() {
@@ -778,6 +778,7 @@ async fn answer_account_request(
         let limits =
             CallerBearingLimits::new(Arc::clone(settings.config()), settings.path(), caller).await;
         let answer = |current: &crate::request_settings::RequestSettings, pass| {
+            let reloaded = choice.as_ref().map(|_| limits.under(current.config()));
             answer_legacy_account(
                 method,
                 body,
@@ -788,7 +789,7 @@ async fn answer_account_request(
                 current.config(),
                 Some(call.clone()),
                 pass,
-                Some(&limits),
+                Some(reloaded.as_ref().unwrap_or(&limits)),
                 decision,
                 choice.as_ref(),
             )
@@ -799,6 +800,7 @@ async fn answer_account_request(
                     renewal: params["mode"] == "renew",
                     connected: *connected,
                     store: deps.store,
+                    credentials: deps.broca_credentials,
                     surface: Surface::CallerBearing,
                     original: (principal.to_owned(), (*id).to_owned()),
                     selection: None,
@@ -810,11 +812,10 @@ async fn answer_account_request(
                     settings: &settings,
                     choice: choice.as_ref(),
                 };
-                budget
-                    .admit(question, reached.take(), |settings, pass| {
-                        answer(settings, Some(pass))
-                    })
-                    .await
+                Box::pin(budget.admit(question, reached.take(), |settings, pass| {
+                    answer(settings, Some(pass))
+                }))
+                .await
             }
             None => Attempt::Answered(answer(&settings, None)),
         };

@@ -493,7 +493,16 @@ pub(crate) async fn serve(
         &parsed["params"],
         deps.store,
     );
-    serve_request(frame, route_epoch, request, caller, writer, deps, &decision).await
+    Box::pin(serve_request(
+        frame,
+        route_epoch,
+        request,
+        caller,
+        writer,
+        deps,
+        &decision,
+    ))
+    .await
 }
 
 pub(crate) async fn serve_request(
@@ -555,7 +564,7 @@ pub(crate) async fn serve_request(
                 let reply = if method == ops::ROUTE_POOL_BLOCK {
                     pool_block::read(&frame.body, &caller, deps)
                 } else {
-                    answer_with(&method, &params, &caller, deps, decision).await
+                    Box::pin(answer_with(&method, &params, &caller, deps, decision)).await
                 };
                 #[cfg(test)]
                 if let (Some((injected, expected)), Some(before)) = (probe, before) {
@@ -897,7 +906,10 @@ async fn answer_inner(
         ops::ROUTE_ENGINE_EVAL => engines::evaluate(params, caller, deps),
         ops::ROUTE_REPORT => report::report(params, caller, deps).map(|(answer, _)| answer),
         ops::ROUTE_ACCOUNT_FOR => {
-            accounts::account_for_with_budget(params, caller, deps, decision).await
+            Box::pin(accounts::account_for_with_budget(
+                params, caller, deps, decision,
+            ))
+            .await
         }
         ops::ROUTE_ACCOUNT_OBSERVE => accounts::account_observe(params, caller, deps).await,
         ops::ROUTE_SELECT_PANEL => panels::select_panel(params, caller, deps).await,

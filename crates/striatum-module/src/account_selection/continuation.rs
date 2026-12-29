@@ -731,6 +731,9 @@ pub(crate) fn continue_account_with_call(
         .collect();
     let body_json = serde_json::to_string(request).map_err(unavailable)?;
     let store = ctx.store;
+    if let Some(pass) = &budget {
+        pass.prepare_choice_commit(ctx.classes.as_ref());
+    }
     let ctx = ctx.command_context();
     let request = request.clone();
     let principal = principal.to_owned();
@@ -751,6 +754,9 @@ pub(crate) fn continue_account_with_call(
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
             if let Some(pass) = &budget { pass.mark_replay(); }
             return Ok(standing(first, request));
+        }
+        if let Some(pass) = &budget {
+            pass.check_choice_commit(tx)?;
         }
         if let Some(refusal) = pending.as_ref().and_then(|pending| pending.owner_refusal()) {
             return Ok(Err(refusal));
@@ -1043,7 +1049,7 @@ pub(crate) fn continue_account_with_call(
             let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
-                let mut details = ServeDetails::default();
+                let mut details = ServeDetails::after_choice_check();
                 details.budget_select_id = select_id.as_deref();
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,

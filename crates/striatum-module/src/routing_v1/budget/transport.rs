@@ -78,6 +78,7 @@ struct State {
     outage: bool,
     owner: Option<Owner>,
     consumer: Option<Arc<SubcConsumer>>,
+    choice_revision: u64,
     warming: bool,
     warm_pending: bool,
     unsettled_warm: unsettled_channel::Warm,
@@ -91,7 +92,7 @@ struct State {
 
 /// The Spending Tracker as the service's module list describes it. An update
 /// replaces the whole entry, so a new version never keeps the old one's promises.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Owner {
     module: String,
     /// It accepts a request that names no estimate.
@@ -127,6 +128,21 @@ impl State {
 pub(super) struct Endpoint {
     consumer: Arc<SubcConsumer>,
     owner: Owner,
+}
+
+pub(super) struct ChoiceEndpoint {
+    endpoint: Endpoint,
+    generation: u64,
+    revision: u64,
+}
+
+impl ChoiceEndpoint {
+    fn matches(&self, state: &State) -> bool {
+        self.revision == state.choice_revision
+            && Some(self.generation) == state.model_spend.try_generation()
+            && state.still_routes_to(&self.endpoint)
+            && state.owner.as_ref() == Some(&self.endpoint.owner)
+    }
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -567,6 +583,37 @@ impl Owner {
 }
 
 impl Transport {
+    pub(super) fn choice_endpoint(
+        &self,
+        issuer: &Endpoint,
+        generation: u64,
+    ) -> Option<ChoiceEndpoint> {
+        let state = self.0.try_lock().ok()?;
+        let proof = ChoiceEndpoint {
+            endpoint: issuer.clone(),
+            generation,
+            revision: state.choice_revision,
+        };
+        proof.matches(&state).then_some(proof)
+    }
+
+    pub(super) fn choice_endpoint_is_current(&self, proof: &ChoiceEndpoint) -> bool {
+        self.0.try_lock().is_ok_and(|state| proof.matches(&state))
+    }
+
+    pub(super) fn try_resolution_current(
+        &self,
+        endpoint: &Endpoint,
+        generation: Option<u64>,
+    ) -> bool {
+        self.0.try_lock().is_ok_and(|state| {
+            state.still_routes_to(endpoint)
+                && generation.is_some_and(|generation| {
+                    state.model_spend.try_generation() == Some(generation)
+                })
+        })
+    }
+
     pub(super) fn is_current(&self, endpoint: &Endpoint) -> bool {
         self.0.lock().unwrap().still_routes_to(endpoint)
     }
@@ -676,6 +723,7 @@ impl Transport {
                 .consumer
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, consumer));
+        state.choice_revision = state.choice_revision.wrapping_add(1);
         state.owner = owner;
         state.withdrawal_issuers = withdrawal::Issuers::from_catalog(modules);
         state.consumer = Some(Arc::clone(consumer));
@@ -690,6 +738,7 @@ impl Transport {
 
     pub(super) fn clear_consumer(&self) {
         let mut state = self.0.lock().unwrap();
+        state.choice_revision = state.choice_revision.wrapping_add(1);
         state.consumer = None;
         state.warm_pending = false;
         state.unsettled_warm.pending = false;
@@ -841,8 +890,11 @@ impl Transport {
                 {
                     if reason == CANNOT_READ_STRICT {
                         // An older version runs than the module list says.
-                        if let Some(owner) = &mut state.owner {
+                        if let Some(owner) =
+                            state.owner.as_mut().filter(|owner| owner.strict_placement)
+                        {
                             owner.strict_placement = false;
+                            state.choice_revision = state.choice_revision.wrapping_add(1);
                         }
                     }
                     self.queue_warm_up(&mut state);
