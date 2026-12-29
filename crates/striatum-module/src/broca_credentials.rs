@@ -454,6 +454,7 @@ pub struct CredentialData {
     pub(crate) runner_service_tiers:
         BTreeMap<String, crate::routing_v1::runners::RunnerServiceTiers>,
     pub(crate) runner_routed_accounts: BTreeMap<String, Vec<String>>,
+    pub(crate) runner_decision_accounts_only: BTreeMap<String, i64>,
     pub(crate) runner_serves: BTreeMap<String, crate::routing_v1::runners::RunnerServes>,
     pub(crate) runner_list_absences: BTreeMap<String, crate::routing_v1::runners::ListAbsences>,
     pub(crate) runner_describe_connected: BTreeSet<String>,

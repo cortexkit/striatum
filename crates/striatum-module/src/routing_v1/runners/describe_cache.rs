@@ -10,6 +10,17 @@ use crate::supply_changed::Runners;
 
 pub(super) const LAST_GOOD_MS: i64 = 5 * 60_000;
 
+pub(super) fn decision_accounts_only(
+    credentials: &BrocaCredentials,
+    module: &str,
+    now: i64,
+) -> bool {
+    credentials
+        .runner_decision_accounts_only
+        .get(module)
+        .is_some_and(|at| now.saturating_sub(*at) < LAST_GOOD_MS)
+}
+
 pub(super) fn fresh_observation(credentials: &BrocaCredentials, module: &str, now: i64) -> bool {
     credentials
         .runner_describe_observed
@@ -125,6 +136,7 @@ impl DescribeCache {
             .runner_describe_observed
             .keys()
             .chain(credentials.runner_service_tiers.keys())
+            .chain(credentials.runner_decision_accounts_only.keys())
             .chain(credentials.runner_retained_declarations.iter())
             .cloned()
             .collect();
@@ -141,6 +153,7 @@ impl DescribeCache {
                 if cause.starts_with("cleared_") {
                     credentials.runner_service_tiers.remove(&module);
                     credentials.runner_routed_accounts.remove(&module);
+                    credentials.runner_decision_accounts_only.remove(&module);
                 }
             }
         }
@@ -260,6 +273,15 @@ impl DescribeCache {
         } else {
             credentials.runner_routed_accounts.remove(module);
         }
+        // A describe in flight cannot restore decision_accounts_only after the
+        // catalog stops verifying the runner.
+        if credentials.runner_describe_connected.contains(module) && has("decision_accounts_only") {
+            credentials
+                .runner_decision_accounts_only
+                .insert(module.to_owned(), now);
+        } else if !has("decision_accounts_only") {
+            credentials.runner_decision_accounts_only.remove(module);
+        }
         let current = credentials.runner_service_tiers.get(module);
         let recovered = self.failed.remove(module);
         if previous.as_ref() != current || recovered || !had_observation {
@@ -337,6 +359,9 @@ impl DescribeCache {
         credentials
             .runner_routed_accounts
             .retain(|module, _| fresh.contains(module));
+        credentials
+            .runner_decision_accounts_only
+            .retain(|_, at| now.saturating_sub(*at) < LAST_GOOD_MS);
         credentials
             .runner_describe_observed
             .retain(|module, _| fresh.contains(module));
@@ -421,6 +446,45 @@ mod tests {
             "harnesses":["runner-a"],
             "harness_limits":{"runner-a":{"capabilities":["one_off"]}}
         }}}}])
+    }
+
+    #[test]
+    fn decision_accounts_only_expires_and_is_withdrawn_through_describe_refresh() {
+        let (mut cache, mut credentials, policies, modules) = setup();
+        let module = "runner-a";
+        let declared = json!({"result":{"capabilities":["decision_accounts_only"]}});
+        let malformed = json!({"capabilities":["decision_accounts_only", null]});
+
+        assert!(!decision_accounts_only(&credentials, module, 0));
+        assert!(cache.reply(module, Some(&declared), &mut credentials, 1));
+        assert!(decision_accounts_only(&credentials, module, 1));
+        assert!(!cache.reply(module, Some(&malformed), &mut credentials, 2));
+        cache.catalog(&json!([]), &policies, &mut credentials, 3);
+        assert!(decision_accounts_only(&credentials, module, LAST_GOOD_MS));
+        assert!(cache.reply(module, Some(&declared), &mut credentials, 4));
+        assert!(!decision_accounts_only(
+            &credentials,
+            module,
+            LAST_GOOD_MS + 1
+        ));
+        cache.missed_all(&mut credentials, LAST_GOOD_MS + 1);
+        assert!(!credentials
+            .runner_decision_accounts_only
+            .contains_key(module));
+
+        let now = LAST_GOOD_MS + 2;
+        cache.catalog(&modules, &policies, &mut credentials, now);
+        assert!(cache.reply(module, Some(&declared), &mut credentials, now));
+        assert!(decision_accounts_only(&credentials, module, now));
+        assert!(cache.reply(module, Some(&describe()), &mut credentials, now + 1));
+        assert!(!decision_accounts_only(&credentials, module, now + 1));
+
+        assert!(cache.reply(module, Some(&declared), &mut credentials, now + 2));
+        let unverified = json!([{"module_id":module,"nonce_verified":false}]);
+        cache.catalog(&unverified, &policies, &mut credentials, now + 3);
+        assert!(!decision_accounts_only(&credentials, module, now + 3));
+        assert!(cache.reply(module, Some(&declared), &mut credentials, now + 4));
+        assert!(!decision_accounts_only(&credentials, module, now + 4));
     }
 
     #[test]
