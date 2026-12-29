@@ -165,23 +165,19 @@ const CHECK_NAMES: [&str; 8] = [
 ];
 
 #[tokio::test]
-async fn published_nothing_extra_checks_pass_when_served() {
-    use super::super::describe;
-    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
-        assert!(describe::capabilities().contains(&SELECT_PANEL_ESTIMATE));
-        let report = run_suite(&KitSubject::for_suite("nothing-extra-kit")).await;
-        for check in &report.checks {
-            match check.outcome {
-                CheckOutcome::Passed => (),
-                CheckOutcome::NotApplicable { .. } if NOT_APPLICABLE.contains(&check.check) => (),
-                _ => eprintln!("{}: {:?}", check.check, check.outcome),
-            }
+async fn published_nothing_extra_checks_pass_with_production_capabilities() {
+    assert!(super::super::describe::CAPABILITIES.contains(&SELECT_PANEL_ESTIMATE));
+    let report = run_suite(&KitSubject::for_suite("nothing-extra-kit")).await;
+    for check in &report.checks {
+        match check.outcome {
+            CheckOutcome::Passed => (),
+            CheckOutcome::NotApplicable { .. } if NOT_APPLICABLE.contains(&check.check) => (),
+            _ => eprintln!("{}: {:?}", check.check, check.outcome),
         }
-        for name in CHECK_NAMES {
-            assert_eq!(report.outcome(name), Some(&CheckOutcome::Passed), "{name}");
-        }
-    })
-    .await;
+    }
+    for name in CHECK_NAMES {
+        assert_eq!(report.outcome(name), Some(&CheckOutcome::Passed), "{name}");
+    }
 }
 
 #[tokio::test]

@@ -1,9 +1,7 @@
 //! Synthetic frames for Model Runner and Third-Party Harnesses. They prove
 //! Routing's wire behavior, not what a caller or runner does with the replies.
 
-use super::super::describe;
 use super::*;
-use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 
 const NOW: u64 = 1_800_000_000_000;
 const RESET: u64 = NOW + 150 * 60_000;
@@ -281,7 +279,7 @@ async fn capture() -> Value {
 async fn nothing_extra_frames_match_queued_handlers() {
     let _clock = crate::InjectedClock::set(NOW);
     let _ids = striatum_store::replay::Inputs::new(NOW as i64).install();
-    let frames = describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], capture()).await;
+    let frames = capture().await;
     let fresh = serde_json::to_string_pretty(&frames).unwrap() + "\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/routing_v1/conformance_tests/nothing_extra_frames.json");

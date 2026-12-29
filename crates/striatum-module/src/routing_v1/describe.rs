@@ -32,6 +32,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "engine_evals",
     "select_panel",
     cortexkit_role_routing::capabilities::SELECT_PANEL_ESTIMATE,
+    cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA,
     "consumer_models",
     "media_choices",
     "explain",
