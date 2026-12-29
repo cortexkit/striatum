@@ -911,6 +911,16 @@ fn generated_admission_sequences_with_pruning_match_a_fresh_load() {
             97,
         )
         .unwrap();
+        // Keep the older admission tables for the SQL oracle, but give today's
+        // retention queries the indexes they explicitly require.
+        for (migration, index) in [
+            (103, "account_continue_by_last_time"),
+            (119, "account_admission_by_run"),
+            (119, "account_continue_billing_by_run"),
+            (119, "account_observation_signed_out_by_run"),
+        ] {
+            oracle.add_fixture_index_for_test(migration, index).unwrap();
+        }
         let owner = install(&store);
         let mut world = World::default();
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9));
