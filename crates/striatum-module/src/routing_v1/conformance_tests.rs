@@ -1731,6 +1731,7 @@ impl RoutingSubject for KitSubject {
 
     async fn configure_catalog(&self, catalog: &Catalog) -> Result<(), String> {
         let harness = self.harness();
+        let spend_connection = harness.kit_spend.active_connection(&harness).await;
         if harness.kit_template.is_some() {
             harness.kit_spend.remember_catalog(catalog);
         }
@@ -1753,6 +1754,7 @@ impl RoutingSubject for KitSubject {
             .map_err(|e| e.to_string())?;
         }
         install_verified_catalog(&harness, catalog);
+        budget_tests::spend_kit_tests::restore_connection(&harness, spend_connection);
         if catalog.accounts.is_empty() {
             harness.credentials().lock().unwrap().apply_listing(
                 &ScopedCredentialListing {
@@ -1813,14 +1815,7 @@ impl RoutingSubject for KitSubject {
         credentials: &[cortexkit_role_routing_conformance::ContinueCredential],
     ) -> Result<(), String> {
         let harness = self.harness();
-        let spend_connection = harness.kit_spend.has_owner().await.then(|| {
-            let shared = harness.credentials();
-            let credentials = shared.lock().unwrap();
-            (
-                credentials.spending_tracker.clone(),
-                credentials.connection_file_path.clone(),
-            )
-        });
+        let spend_connection = harness.kit_spend.active_connection(&harness).await;
         let mut catalog = harness
             .kit_spend
             .catalog()
@@ -1834,14 +1829,7 @@ impl RoutingSubject for KitSubject {
             .collect();
         install_verified_catalog(&harness, &catalog);
         nothing_extra_kit_tests::restore_paid_overage(&harness, &catalog)?;
-        if let Some((budget, path)) = spend_connection {
-            // The refresh changes the roster, not the owner or the holds it
-            // already issued. The fixture's catalog installer replaces both.
-            let shared = harness.credentials();
-            let mut state = shared.lock().unwrap();
-            state.spending_tracker = budget;
-            state.connection_file_path = path;
-        }
+        budget_tests::spend_kit_tests::restore_connection(&harness, spend_connection);
         for credential in credentials {
             for model in catalog.models.iter().filter(|model| {
                 model.provider == credential.account.provider
@@ -2512,6 +2500,10 @@ impl RoutingSubject for KitSubject {
         Ok(self.harness().kit_spend.set_denial(deny).await)
     }
 
+    async fn configure_spending_unsettled(&self, delay: Option<i64>) -> Result<bool, String> {
+        Ok(self.harness().kit_spend.set_wait(delay).await)
+    }
+
     async fn spending_unsettled_checks(
         &self,
     ) -> Result<Option<Vec<cortexkit_role_routing_conformance::SpendingQuestion>>, String> {
@@ -2632,8 +2624,7 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
-    // The subject has no budget-key search fixture or script that returns a
-    // spending wait. The spending-wait handler tests drive that reply.
+    // The routing kit fixture does not simulate per-key spending limits.
     "key_search_admits_second",
     "key_search_exhaustion",
     "key_search_wider_limit",
@@ -2641,11 +2632,6 @@ const NOT_APPLICABLE: &[&str] = &[
     "key_search_pinned",
     "key_search_lost_answer",
     "key_search_older_owner",
-    "spending_unsettled_admission",
-    "spending_unsettled_changed_choice",
-    "spending_unsettled_continuation",
-    "spending_unsettled_opt_in",
-    "spending_unsettled_unanswered_choice",
 ];
 
 // Consumer priority is read for classification. concurrency_full is a refusal
@@ -2841,6 +2827,16 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "continue_billing_never_returns",
         "continue_billing_asks_for_the_new_key",
         "continue_billing_without_another_key",
+        "pool_reset_distinct_accounts",
+        "pool_reset_earliest_account",
+        "pool_reset_hold_keeps_recheck",
+        "pool_reset_last_window",
+        "pool_reset_provider_time_only",
+        "pool_reset_quota_only",
+        "pool_reset_refusal_keeps_recheck",
+        "pool_reset_time_needs_window",
+        "pool_reset_unknown_count",
+        "pool_reset_working_sign_ins",
         "account_head_turn_runner",
         "account_head_turn_non_runner",
         "pool_block_empty_roster_no_proof",
@@ -2867,6 +2863,11 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "spend_check_only_opted_in",
         "spend_check_admission_not_recorded",
         "spend_check_continuation_not_recorded",
+        "spending_unsettled_opt_in",
+        "spending_unsettled_admission",
+        "spending_unsettled_continuation",
+        "spending_unsettled_changed_choice",
+        "spending_unsettled_unanswered_choice",
     ] {
         assert_eq!(
             report.outcome(check),

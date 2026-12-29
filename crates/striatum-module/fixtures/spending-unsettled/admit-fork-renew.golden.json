@@ -1,0 +1,1753 @@
+[
+  {
+    "caller_bearing": false,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "admit",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_1bd7486765e5d3466cb487d6",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_84c3f89642df06c033cc726c",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      }
+    ]
+  },
+  {
+    "caller_bearing": true,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:de5023ea6f492835ef4af8451df84823ac185cf8688d6e2f77ae30d68d5771a4",
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-admit",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "cold_scored",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-admit",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-replay-admit",
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "admit",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_1bd7486765e5d3466cb487d6",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_84c3f89642df06c033cc726c",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-admit",
+          "strict_placement": true
+        }
+      }
+    ]
+  },
+  {
+    "caller_bearing": false,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "fork",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-parent",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_2afc0b2b2c0433fcbdb843c0",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_222a42ab956c476cd5c77a54",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_952bf8282d34b842c49b20d4",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      }
+    ]
+  },
+  {
+    "caller_bearing": true,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:1919809ccbaa0407b1209a67a43adb0c0113233341de5bee37e825a2a181e809",
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-fork",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-replay-fork-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_9f31e8238505c408bf2d5c48",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "admit"
+            },
+            "reason": {
+              "code": "fork_parent",
+              "decision_id": "acd_952bf8282d34b842c49b20d4",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-fork",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-replay-fork",
+            "fork_of": {
+              "admission_id": "fixture-replay-parent"
+            },
+            "hold_wait_max_s": 0,
+            "initial_input_bytes": 4096,
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "fork",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-parent",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_2afc0b2b2c0433fcbdb843c0",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_222a42ab956c476cd5c77a54",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_952bf8282d34b842c49b20d4",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-replay-fork",
+          "strict_placement": true
+        }
+      }
+    ]
+  },
+  {
+    "caller_bearing": false,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "renew",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_2afc0b2b2c0433fcbdb843c0",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_f2b96695e5e23a9fb2000075",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_84c3f89642df06c033cc726c",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      }
+    ]
+  },
+  {
+    "caller_bearing": true,
+    "exchanges": [
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "retry_after_ms": 1731
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Error",
+        "reply": {
+          "code": "spending_unsettled",
+          "detail": {
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "retry_after_ms": 299
+          },
+          "message": "The spending check is not settled yet. Retry the same account request with this choice."
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "choice": "v1:17f68b758c4f8b5f53dbeb141a97182e4c8793e26f0469499d1e4f2ef2a5ef61",
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      },
+      {
+        "frame_type": "Response",
+        "reply": {
+          "result": {
+            "account": {
+              "account_id": "account-1",
+              "credential_id": "credential-1",
+              "method": "apikey",
+              "provider": "example-subscription"
+            },
+            "admission": {
+              "id": "fixture-replay-renew",
+              "state": "reserved"
+            },
+            "budget_hold": {
+              "expires_at_ms": 1900000000000,
+              "hold_id": "fixture-budget-hold",
+              "owner": "fixture-spending-owner"
+            },
+            "limits": {
+              "context_tokens": 200000,
+              "output_tokens": 64000,
+              "source": {
+                "context_tokens": {
+                  "from": "catalog"
+                },
+                "output_tokens": {
+                  "from": "catalog"
+                }
+              }
+            },
+            "pin": {
+              "admission_valid_until_ms": 1800000060000,
+              "affinity_expires_at_ms": 1800604800000,
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9",
+              "lease_valid_until_ms": 1800000120000,
+              "mode": "renew"
+            },
+            "reason": {
+              "code": "sticky_hit",
+              "decision_id": "acd_84c3f89642df06c033cc726c",
+              "policy_version": "2",
+              "quota_age_band": "full",
+              "quota_fetched_at_ms": 1799999970000
+            }
+          }
+        },
+        "request": {
+          "method": "route.account_for",
+          "params": {
+            "admission_id": "fixture-replay-renew",
+            "caller": {
+              "runner": "runner-one"
+            },
+            "conversation_key": "fixture-run",
+            "expected_pin": {
+              "generation": 1,
+              "id": "pin_4fa31ae771a3f15e6a0f8dd9"
+            },
+            "initial_input_bytes": 4096,
+            "mode": "renew",
+            "model": "model-c",
+            "provider": "example-subscription"
+          }
+        }
+      }
+    ],
+    "mode": "renew",
+    "owner_calls": [
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_bbc4507ae19e777c9f62f921",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run",
+          "strict_placement": true
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_2afc0b2b2c0433fcbdb843c0",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_f2b96695e5e23a9fb2000075",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      },
+      {
+        "method": "budget.verdict",
+        "params": {
+          "credential_id": "credential-1",
+          "decision_id": "acd_84c3f89642df06c033cc726c",
+          "est_cost_nanos": 195072000,
+          "kind": "model",
+          "request_id": "fixture-run"
+        }
+      }
+    ]
+  }
+]

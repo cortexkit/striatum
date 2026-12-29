@@ -235,7 +235,7 @@ impl Provider {
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
-                                        let target = if let Some(trace) = &binding_trace {
+                                        let (capabilities, target) = if let Some(trace) = &binding_trace {
                                             let key = (frame.header.channel, frame.header.epoch);
                                             let (capabilities, target) = &bindings[&key];
                                             trace.lock().unwrap().push((
@@ -243,11 +243,11 @@ impl Provider {
                                                 key,
                                                 capabilities.clone(),
                                             ));
-                                            target.clone()
+                                            (Some(capabilities), target.clone())
                                         } else {
                                             assert_eq!(frame.header.channel, 7);
                                             assert_eq!(frame.header.epoch, route_epoch);
-                                            module.clone()
+                                            (None, module.clone())
                                         };
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
@@ -266,7 +266,7 @@ impl Provider {
                                             }
                                         };
                                         if let Reply::Repeat(respond) = answer {
-                                            answer = respond(&body, &bindings[&(frame.header.channel, frame.header.epoch)].0);
+                                            answer = respond(&body, capabilities.expect("a repeating responder needs binding tracking"));
                                         }
                                         while let Reply::Apply(apply) = answer {
                                             answer = apply(&body);

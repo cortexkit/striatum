@@ -1,24 +1,71 @@
 use super::*;
-use cortexkit_role_routing::SPENDING_UNSETTLED_CONSUMER;
+use cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER;
 use cortexkit_role_routing_conformance::{SpendCheckEffects, SpendingQuestion};
+use std::collections::BTreeSet;
 use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
 pub(in super::super) const OWNER: &str = BUDGET_MODULE;
+type Connection = (crate::routing_v1::budget::Budget, Option<PathBuf>);
 
 #[derive(Default)]
 pub(in super::super) struct Fixture {
     catalog: Mutex<Option<Catalog>>,
     owner: tokio::sync::Mutex<Option<(Provider, Arc<cortexkit_test_support::ScratchDir>)>>,
-    response: Arc<Mutex<SpendResponse>>,
-    questions: Arc<Mutex<Vec<SpendingQuestion>>>,
+    verdicts: Arc<Mutex<Verdicts>>,
 }
 
-#[derive(Clone, Copy, Default)]
-enum SpendResponse {
-    #[default]
-    Allow,
-    DenyExtension,
-    Unanswered,
+#[derive(Default)]
+struct Verdicts {
+    silent: bool,
+    deny_extension: bool,
+    issued_holds: BTreeSet<String>,
+    delay: Option<i64>,
+    questions: Vec<SpendingQuestion>,
+    last_allowed_hold: Option<Value>,
+    expected_extension: Option<Value>,
+}
+
+impl Verdicts {
+    fn answer(&mut self, call: &Value, capabilities: &Value) -> Option<Value> {
+        assert_eq!(call["method"], "budget.verdict", "{call}");
+        let ask = &call["params"];
+        let accepts_wait = capabilities
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|word| word == SPENDING_UNSETTLED_CONSUMER);
+        self.questions.push(SpendingQuestion::new(
+            // A run-hold lookup has no credential. The kit's observation
+            // type uses a string even for questions without one.
+            ask["credential_id"].as_str().unwrap_or_default(),
+            accepts_wait,
+        ));
+        if self.silent {
+            return None;
+        }
+        if let Some(delay) = self.delay.filter(|_| accepts_wait) {
+            return Some(first_wait_tests::wait(json!(delay)));
+        }
+        if let Some(hold) = self.expected_extension.take() {
+            assert_eq!(ask.get("hold_id"), Some(&hold), "{call}");
+        }
+        if let Some(hold) = ask["hold_id"].as_str() {
+            assert!(self.issued_holds.contains(hold), "{call}");
+            if self.deny_extension {
+                return Some(json!({"decision":"refuse", "limit":limit(), "limits":"set"}));
+            }
+        }
+        let mut held = allow();
+        held["limits"] = json!("set");
+        held["hold_id"] = ask
+            .get("hold_id")
+            .cloned()
+            .unwrap_or_else(|| json!(format!("{HOLD}/{}", ask["request_id"].as_str().unwrap())));
+        self.issued_holds
+            .insert(held["hold_id"].as_str().unwrap().to_owned());
+        self.last_allowed_hold = held.get("hold_id").cloned();
+        Some(held)
+    }
 }
 
 impl Fixture {
@@ -32,6 +79,19 @@ impl Fixture {
 
     pub(in super::super) async fn has_owner(&self) -> bool {
         self.owner.lock().await.is_some()
+    }
+
+    pub(in super::super) async fn active_connection(
+        &self,
+        harness: &Harness,
+    ) -> Option<Connection> {
+        self.owner.lock().await.as_ref()?;
+        let shared = harness.credentials();
+        let credentials = shared.lock().unwrap();
+        Some((
+            credentials.spending_tracker.clone(),
+            credentials.connection_file_path.clone(),
+        ))
     }
 
     pub(in super::super) async fn start_owner(&self, harness: &Harness) -> Result<(), String> {
@@ -56,39 +116,16 @@ impl Fixture {
         .map_err(|error| error.to_string())?;
         harness.credentials().lock().unwrap().spending_tracker = budget;
 
-        let response = self.response.clone();
-        let questions = self.questions.clone();
+        let verdicts = Arc::clone(&self.verdicts);
         let owner = Provider::script_tracking_bindings(
             harness,
             wait_answer_tests::capable(),
             vec![Reply::Repeat(Arc::new(move |call, capabilities| {
-                assert_eq!(call["method"], "budget.verdict", "{call}");
-                let params = &call["params"];
-                let key = params["credential_id"]
-                    .as_str()
-                    .expect("budget question key");
-                let accepts_wait = capabilities.as_array().is_some_and(|words| {
-                    words.iter().any(|word| word == SPENDING_UNSETTLED_CONSUMER)
-                });
-                questions
+                verdicts
                     .lock()
                     .unwrap()
-                    .push(SpendingQuestion::new(key, accepts_wait));
-                let extension = params.get("hold_id").is_some();
-                if extension {
-                    assert_eq!(params["hold_id"], HOLD, "{call}");
-                }
-                match *response.lock().unwrap() {
-                    SpendResponse::Unanswered => Reply::Never,
-                    SpendResponse::DenyExtension if extension => {
-                        Reply::Now(json!({"decision":"refuse", "limit":limit(), "limits":"set"}))
-                    }
-                    _ => {
-                        let mut held = allow();
-                        held["limits"] = json!("set");
-                        Reply::Now(held)
-                    }
-                }
+                    .answer(call, capabilities)
+                    .map_or(Reply::Never, Reply::Now)
             }))],
         )
         .await;
@@ -117,12 +154,21 @@ impl Fixture {
         if !self.has_owner().await {
             return false;
         }
-        // Keep the owner discoverable so the unanswered question reaches it.
-        *self.response.lock().unwrap() = if away {
-            SpendResponse::Unanswered
-        } else {
-            SpendResponse::Allow
-        };
+        let mut verdicts = self.verdicts.lock().unwrap();
+        if verdicts.silent && !away {
+            // The outage continuation already has a hold. Its recovery must
+            // extend that hold rather than place another one.
+            verdicts.expected_extension = verdicts.last_allowed_hold.clone();
+        }
+        verdicts.silent = away;
+        true
+    }
+
+    pub(in super::super) async fn set_wait(&self, delay: Option<i64>) -> bool {
+        if !self.has_owner().await {
+            return false;
+        }
+        self.verdicts.lock().unwrap().delay = delay;
         true
     }
 
@@ -130,18 +176,25 @@ impl Fixture {
         if !self.has_owner().await {
             return false;
         }
-        *self.response.lock().unwrap() = if deny {
-            SpendResponse::DenyExtension
-        } else {
-            SpendResponse::Allow
-        };
+        self.verdicts.lock().unwrap().deny_extension = deny;
         true
     }
 
     pub(in super::super) async fn questions(&self) -> Option<Vec<SpendingQuestion>> {
         self.has_owner()
             .await
-            .then(|| self.questions.lock().unwrap().clone())
+            .then(|| self.verdicts.lock().unwrap().questions.clone())
+    }
+}
+
+pub(in super::super) fn restore_connection(harness: &Harness, connection: Option<Connection>) {
+    if let Some((budget, path)) = connection {
+        // Only the account roster changed. Keep the owner and the holds it
+        // already issued when the catalog fixture resets the credentials.
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.spending_tracker = budget;
+        credentials.connection_file_path = path;
     }
 }
 
