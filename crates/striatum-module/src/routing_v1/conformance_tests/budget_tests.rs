@@ -212,9 +212,12 @@ impl Provider {
                                             warm_notify.notify_one();
                                             continue;
                                         }
-                                        captured.lock().unwrap().push(body);
+                                        captured.lock().unwrap().push(body.clone());
                                         notify.notify_one();
-                                        let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
+                                        let mut answer = answers.lock().unwrap().pop_front().unwrap_or_else(|| panic!("unexpected budget call: {body}"));
+                                        while let Reply::Apply(apply) = answer {
+                                            answer = apply(&body);
+                                        }
                                         let answer = match answer {
                                             Reply::Now(value) => Some(value),
                                             Reply::Extend { hold, answer } => {
@@ -244,6 +247,7 @@ impl Provider {
                                             }
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
+                                            Reply::Apply(_) => unreachable!("resolved scripted action"),
                                             Reply::Wire(bytes) => {
                                                 send_reply_bytes(&mut stream, &frame, FrameType::Response, bytes.to_vec()).await;
                                                 None
@@ -324,6 +328,7 @@ impl Provider {
 
 enum Reply {
     Now(Value),
+    Apply(Box<dyn FnOnce(&Value) -> Reply + Send>),
     Extend {
         hold: &'static str,
         answer: Value,

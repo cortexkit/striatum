@@ -1677,6 +1677,10 @@ impl Budget {
             settings,
         } = question;
         let continuation = surface == Surface::Continuation;
+        let billing = continuation_question.is_some_and(|request| {
+            request.exhausted.limit_window
+                == cortexkit_role_routing::account_continue::BILLING_EXHAUSTED
+        });
         let kept_scope = (!continuation || continuation_question.is_some()).then_some(KeptScope {
             original: &original,
             continuation: continuation_question,
@@ -1742,13 +1746,15 @@ impl Budget {
                 state.holds.get(&original).cloned(),
             )
         };
-        let replay = previous.as_ref().filter(|prior| !prior.recovery);
+        let replay = previous
+            .as_ref()
+            .filter(|prior| !billing && !prior.recovery);
         let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         // An approval covers what its card said. So a strict placement is asked
         // about again only while the work would still get those terms.
         let strict_card = previous
             .as_ref()
-            .filter(|prior| prior.request.strict_placement.is_some());
+            .filter(|prior| !billing && prior.request.strict_placement.is_some());
         let changed_owner = {
             let endpoint = std::cell::LazyCell::new(|| self.1.endpoint().ok());
             let differs = |issuer: &str| {
@@ -1769,7 +1775,7 @@ impl Budget {
         };
         let kept_placement =
             replay.filter(|prior| kept_generation.is_some() && prior.request.hold_id.is_none());
-        let needs_live_terms = strict_card.is_some() || kept_generation.is_some();
+        let needs_live_terms = strict_card.is_some() || (!billing && kept_generation.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
             // A continuation or strict card checks the live roster before
@@ -1819,7 +1825,7 @@ impl Budget {
         let inherited = proposal.inherited.take();
         let live_on_credit = proposal.on_credit;
         let live = (strict_card.is_some() || kept_placement.is_some()).then(|| proposal.clone());
-        if let Some(prior) = &previous {
+        if let Some(prior) = previous.as_ref().filter(|_| !billing) {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 self.release_unused(allowed).await;
                 return Attempt::Answered(R::refused(admission_conflict()));
@@ -1909,6 +1915,23 @@ impl Budget {
         } else {
             None
         };
+        let (agent_id, project_id) = spending_scope(caller);
+        // A billing question checks the key the allocator would offer now.
+        // Leave an older card with its issuer, but don't send its question
+        // unless its terms still describe this move.
+        let previous = previous.as_ref().filter(|prior| {
+            !billing
+                || prior.matches_billing_move(
+                    &proposal,
+                    existing_hold.as_ref(),
+                    agent_id,
+                    project_id,
+                    now,
+                )
+        });
+        let kept_generation = kept_generation.filter(|_| previous.is_some());
+        let replay = previous.filter(|prior| !prior.recovery);
+        let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         let (endpoint, mut attempt_generation) = self.1.verdict_endpoint(caller.spend_check_wait);
         // A catalog change during allocation must not re-stamp a question from
         // an ended installation as though it had been sent to the new one.
@@ -1967,7 +1990,6 @@ impl Budget {
                 .is_none_or(|allowed| allowed.asked.hold_id.is_some())
         })
         .map(|run| run.hold.hold_id.clone());
-        let (agent_id, project_id) = spending_scope(caller);
         let replay_terms_changed = extension_replay.is_some_and(|prior| {
             prior.request.agent_id.as_deref() != agent_id
                 || prior.request.project_id.as_deref() != project_id
@@ -2158,6 +2180,9 @@ impl Budget {
                 (request, estimate.nanos.is_none(), estimate)
             }
         };
+        if billing && replay.is_some() {
+            request.card = card;
+        }
 
         // An answer under the run's own id can be about an older key, so look
         // for the hold first and let a question of its own check the new key.
@@ -2948,11 +2973,14 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
-                extension_check: extension_replay.map(|prior| ExtensionCheck {
-                    now,
-                    nanos: prior.estimate.nanos,
-                    paid_credits: Arc::default(),
-                }),
+                extension_check: extension_replay
+                    .map(|prior| prior.estimate)
+                    .or_else(|| (billing && has_answer).then_some(quoted_estimate))
+                    .map(|estimate| ExtensionCheck {
+                        now,
+                        nanos: estimate.nanos,
+                        paid_credits: Arc::default(),
+                    }),
                 run: live_run.clone(),
                 changed: changed.clone(),
             },

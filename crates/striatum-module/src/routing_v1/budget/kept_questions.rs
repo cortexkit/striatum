@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use cortexkit_role_budget::VerdictAsk;
 
 use super::{
-    moved, price_moved, run_moved, tier_moved, transport, Budget, ContinueRequest, EndWatch, Key,
-    Proposal, QuestionTerms, Refusal,
+    moved, normalized_tier, price_moved, run_moved, tier_moved, transport, Budget, ContinueRequest,
+    EndWatch, Key, Proposal, QuestionTerms, Refusal, RunHold,
 };
 
 #[derive(Clone, Copy)]
@@ -176,6 +176,30 @@ impl Budget {
 }
 
 impl QuestionTerms {
+    pub(super) fn matches_billing_move(
+        &self,
+        live: &Proposal,
+        hold: Option<&RunHold>,
+        agent: Option<&str>,
+        project: Option<&str>,
+        now: u64,
+    ) -> bool {
+        !self.recovery
+            && self.request.hold_id.as_deref() == hold.map(|held| held.hold.hold_id.as_str())
+            && (hold.is_some() || self.request.strict_placement.is_some())
+            && self.proposal.credential_id == live.credential_id
+            && self.proposal.account_id == live.account_id
+            && normalized_tier(self.proposal.chosen_tier.as_deref())
+                == normalized_tier(live.chosen_tier.as_deref())
+            && self.proposal.run_id() == live.run_id()
+            && self.proposal.uses_paid_credits == live.uses_paid_credits
+            && self.request.agent_id.as_deref() == agent
+            && self.request.project_id.as_deref() == project
+            && live
+                .step_estimate(now, || {})
+                .is_ok_and(|estimate| estimate.nanos == self.estimate.nanos)
+    }
+
     pub(super) fn placement_moved(
         &self,
         live: &Proposal,

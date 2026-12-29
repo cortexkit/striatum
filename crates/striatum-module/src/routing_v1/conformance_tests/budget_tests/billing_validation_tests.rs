@@ -9,6 +9,7 @@ mod billing_refusal_tests;
 mod no_offer_tests;
 mod replacement_tests;
 mod run_continuity_tests;
+mod spending_tests;
 
 const RUN: &str = "fixture-billing-run";
 const PAID_KEY_ERROR: &str = "the refused credential is not a known pay-per-use key";
