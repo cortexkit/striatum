@@ -289,7 +289,9 @@ impl ClassContext {
                     if !non_quota {
                         block.lifetime = LifetimeClass::Quota;
                     }
-                    if self.holds_due_probes {
+                    // Report the provider reset when it outlasts the due recheck
+                    // that the read-only selection cannot claim.
+                    if held_due {
                         block.quota_reset_at_ms = origin
                             .reset_check_at
                             .filter(|at| *at > self.now_ms)
