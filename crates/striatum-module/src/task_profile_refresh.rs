@@ -24,6 +24,7 @@ use striatum_store::ClosedTaskUsage;
 use striatum_store::{
     ProviderTokenReporting, PublishedEfforts, ReasoningCatalog, SqliteRouteStateStore,
 };
+use tokio::time::Instant;
 
 use samples::{ModelKey, Samples};
 
@@ -95,27 +96,32 @@ impl PartialEq for Cell {
 }
 
 #[derive(Default)]
-pub(crate) struct ProfileCache(RwLock<Arc<ProfileSnapshot>>);
+pub(crate) struct ProfileCache(RwLock<Option<Arc<ProfileSnapshot>>>);
 
 impl ProfileCache {
     pub(crate) fn snapshot(&self) -> Arc<ProfileSnapshot> {
-        Arc::clone(
-            &self
-                .0
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        static EMPTY: OnceLock<Arc<ProfileSnapshot>> = OnceLock::new();
+        self.published_snapshot()
+            .unwrap_or_else(|| Arc::clone(EMPTY.get_or_init(Arc::default)))
+    }
+
+    /// An empty published history is usable; an initial cache has no snapshot yet.
+    pub(crate) fn published_snapshot(&self) -> Option<Arc<ProfileSnapshot>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn try_snapshot(&self) -> Option<Arc<ProfileSnapshot>> {
-        self.0.try_read().ok().map(|snapshot| Arc::clone(&snapshot))
+        self.0.try_read().ok()?.clone()
     }
 
     fn publish(&self, snapshot: ProfileSnapshot) {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(snapshot);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(snapshot));
     }
 }
 
@@ -127,6 +133,11 @@ pub(crate) fn cache() -> &'static ProfileCache {
 #[cfg(test)]
 pub(crate) fn publish_snapshot_for_test(snapshot: ProfileSnapshot) {
     cache().publish(snapshot);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_for_test() {
+    *cache().0.write().unwrap() = None;
 }
 
 impl ProfileSnapshot {
@@ -508,7 +519,7 @@ fn refresh(
 }
 
 #[cfg(test)]
-fn refresh_cache(
+pub(crate) fn refresh_cache(
     cache: &ProfileCache,
     store: &SqliteRouteStateStore,
     path: &Path,
@@ -521,6 +532,44 @@ fn refresh_cache(
 /// How often the loop looks for a new model list. All changes between two looks
 /// share one rebuild.
 const MODEL_CHECK: Duration = Duration::from_secs(5);
+const MAX_FIRST_REFRESH_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct RefreshSchedule {
+    /// Earliest retry and the delay used to set that deadline.
+    first_retry: Option<(Instant, Duration)>,
+}
+
+impl RefreshSchedule {
+    fn pass(
+        &self,
+        hourly: bool,
+        tick: Instant,
+        kept: Option<&Kept>,
+        now: i64,
+        models_changed: bool,
+    ) -> Option<Pass> {
+        match self.first_retry {
+            // Only model ticks retry an unpublished first snapshot, even if an
+            // hourly tick arrives before the backoff expires.
+            Some((retry_at, _)) => (!hourly && tick >= retry_at).then_some(Pass::Full),
+            None if hourly => Some(Pass::hourly(kept, now)),
+            None if kept.is_some() && models_changed => Some(Pass::Models),
+            None => None,
+        }
+    }
+
+    fn completed(&mut self, completed_at: Instant, cache: &ProfileCache) {
+        self.first_retry = if cache.published_snapshot().is_some() {
+            None
+        } else {
+            let delay = self.first_retry.map_or(MODEL_CHECK, |(_, previous)| {
+                (previous * 2).min(MAX_FIRST_REFRESH_BACKOFF)
+            });
+            Some((completed_at + delay, delay))
+        };
+    }
+}
 
 /// Which model list, logins and settings are in use. Two values differ when one
 /// of these was replaced in between, which is cheap to check and needs no read of
@@ -593,6 +642,7 @@ pub(crate) async fn refresh_loop(
     let mut model_checks = every(MODEL_CHECK);
     let mut kept: Option<Kept> = None;
     let mut applied = AppliedModels::read(&path, &credentials);
+    let mut schedule = RefreshSchedule::default();
     loop {
         let is_hourly = tokio::select! {
             biased;
@@ -603,15 +653,17 @@ pub(crate) async fn refresh_loop(
         // still differs at the next look.
         let current = AppliedModels::read(&path, &credentials);
         let now = crate::now_ms() as i64;
-        let pass = if is_hourly {
-            Pass::hourly(kept.as_ref(), now)
-        } else if kept.is_some() && current != applied {
-            Pass::Models
-        } else {
+        let Some(pass) = schedule.pass(
+            is_hourly,
+            Instant::now(),
+            kept.as_ref(),
+            now,
+            current != applied,
+        ) else {
             continue;
         };
         // The job takes the samples along. If it panics they are gone, and the
-        // next hourly pass reads everything.
+        // next read starts over, whether it's an hourly pass or a startup retry.
         let mut held = kept.take();
         let store = Arc::clone(&store);
         let path = path.clone();
@@ -633,6 +685,7 @@ pub(crate) async fn refresh_loop(
             }),
         )
         .await;
+        schedule.completed(Instant::now(), cache);
         match next {
             Ok((held, published)) => {
                 kept = held;
@@ -1234,6 +1287,64 @@ mod tests {
     }
 
     #[test]
+    fn first_refresh_retries_on_model_ticks_with_backoff_from_completion() {
+        let rig = Rig::new("first-refresh-retries");
+        let raw = rusqlite::Connection::open(rig.dir.join("routing.sqlite")).unwrap();
+        raw.execute_batch("ALTER TABLE model_route_usage RENAME TO unavailable_usage;")
+            .unwrap();
+        let cache = ProfileCache::default();
+        let mut schedule = RefreshSchedule::default();
+        let mut kept = None;
+        let mut began = Instant::now();
+        let mut pass = schedule.pass(true, began, None, NOW, false).unwrap();
+        assert_eq!(pass, Pass::Full);
+        for seconds in [5, 10, 20, 40, 60, 60] {
+            assert!(run_pass(pass, &cache, &mut kept, &rig.store, &rig.config, NOW, None).is_err());
+            assert!(cache.published_snapshot().is_none());
+
+            // Give the failed read a duration so the next deadline cannot be
+            // measured from when the read started.
+            let completed = began + Duration::from_secs(7);
+            schedule.completed(completed, &cache);
+            let retry = completed + Duration::from_secs(seconds);
+            let early = retry - Duration::from_millis(1);
+            assert_eq!(schedule.pass(false, early, None, NOW, true), None);
+            assert_eq!(schedule.pass(true, retry, None, NOW, false), None);
+            pass = schedule.pass(false, retry, None, NOW, false).unwrap();
+            assert_eq!(pass, Pass::Full);
+            began = retry;
+        }
+
+        raw.execute_batch("ALTER TABLE unavailable_usage RENAME TO model_route_usage;")
+            .unwrap();
+        assert_eq!(
+            run_pass(pass, &cache, &mut kept, &rig.store, &rig.config, NOW, None),
+            Ok(true)
+        );
+        let empty = cache
+            .published_snapshot()
+            .expect("an empty history was published");
+        assert!(empty.cells.is_empty());
+        schedule.completed(began, &cache);
+
+        // A later failure must keep the published snapshot and the normal schedule.
+        raw.execute_batch("DROP TABLE model_route_usage;").unwrap();
+        let later = began + Duration::from_millis(PROFILE_REFRESH_MS as u64);
+        let now = NOW + PROFILE_REFRESH_MS;
+        let pass = schedule
+            .pass(true, later, kept.as_ref(), now, false)
+            .unwrap();
+        assert!(run_pass(pass, &cache, &mut kept, &rig.store, &rig.config, now, None).is_err());
+        assert!(Arc::ptr_eq(&empty, &cache.published_snapshot().unwrap()));
+        schedule.completed(later, &cache);
+        let next_model = later + MODEL_CHECK;
+        assert_eq!(
+            schedule.pass(false, next_model, kept.as_ref(), now, false),
+            None
+        );
+    }
+
+    #[test]
     fn catalog_workload_and_observed_efforts_have_profiles_without_separate_fact_rows() {
         let rig = Rig::new("efforts");
         let sol = rig.model("openai", "gpt-6-sol");
@@ -1340,6 +1451,7 @@ mod tests {
     async fn the_first_refresh_lets_the_first_model_list_go_ahead() {
         let (_rig, cache, credentials, refresh) = start_refresh_loop("after-first-catalog");
         let first = cache.snapshot();
+        assert!(cache.published_snapshot().is_none());
         tokio::time::sleep(FIRST_CATALOG_WAIT / 2).await;
         assert!(
             Arc::ptr_eq(&first, &cache.snapshot()),
@@ -1354,6 +1466,7 @@ mod tests {
         .unwrap();
         credentials.lock().unwrap().catalog_snapshot = Some(catalog);
         refreshed(cache, &first).await;
+        assert!(cache.published_snapshot().unwrap().cells.is_empty());
         refresh.abort();
     }
 

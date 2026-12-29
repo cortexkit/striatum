@@ -72,6 +72,7 @@ impl RawOwner {
     }
 
     async fn script(harness: &Harness, modules: Value, answers: Vec<RawReply>) -> Self {
+        crate::task_profile_refresh::publish_snapshot_for_test(Default::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let path = harness.dir.join("budget-connection.json");
         let key = [7_u8; 32];

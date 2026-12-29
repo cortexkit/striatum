@@ -132,6 +132,7 @@ impl Provider {
         binding_trace: Option<BindingTrace>,
         open_gate: Option<OpenGate>,
     ) -> Self {
+        crate::task_profile_refresh::publish_snapshot_for_test(Default::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let module = modules[0]["module_id"]
             .as_str()

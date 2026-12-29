@@ -203,7 +203,14 @@ impl QuestionTerms {
         let estimate = if self.request.est_covers.is_some() {
             live.whole_run_estimate(now)
         } else {
-            live.step_estimate(now, || {}).ok()
+            live.step_estimate(
+                now,
+                crate::task_profile_refresh::cache()
+                    .published_snapshot()
+                    .as_deref(),
+                || {},
+            )
+            .ok()
         };
         (self.request.agent_id.as_deref() != agent
             || self.request.project_id.as_deref() != project

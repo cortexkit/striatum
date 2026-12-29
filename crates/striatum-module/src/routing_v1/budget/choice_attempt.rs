@@ -162,7 +162,10 @@ impl Echo<'_> {
             && endpoint.is_none_or(transport::Endpoint::accepts_run_estimate);
         let whole = whole.then(|| proposal.whole_run_quote(now)).flatten();
         let step = (whole.is_none() || endpoint.is_none())
-            .then(|| proposal.step_quote(now, || {}).ok())
+            .then(|| {
+                let profiles = crate::task_profile_refresh::cache().published_snapshot();
+                proposal.step_quote(now, profiles.as_deref(), || {}).ok()
+            })
             .flatten();
         let (agent, project) = spending_scope(self.caller);
         whole.into_iter().chain(step).find_map(|quote| {
@@ -198,10 +201,11 @@ impl Echo<'_> {
     }
 }
 
-pub(super) fn prices_pending() -> Refusal {
+/// `missing` names what routing still loads before it can compare a price.
+pub(super) fn prices_pending(missing: &str) -> Refusal {
     Refusal::with(
         RefusalCode::AccountSelectionUnavailable,
-        "Routing is loading login prices. Retry the same account request in 3 seconds.",
+        format!("Routing is loading {missing}. Retry the same account request in 3 seconds."),
         &json!({"code":"account_selection_unavailable", "cause":"prices_pending",
             "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
     )
@@ -249,7 +253,7 @@ impl Budget {
             && endpoint.is_some_and(transport::Endpoint::accepts_strict_placement)
             && (run.is_none() || (moving && bound_hold.is_none()))
         {
-            return Err(Refused(prices_pending()));
+            return Err(Refused(prices_pending("login prices")));
         }
         let omitted = echo
             .live_form(proposal, endpoint, now)
@@ -378,7 +382,13 @@ impl Budget {
                     |selection| Move::Continuation { selection },
                 );
                 let nanos = proposal
-                    .step_quote(crate::now_ms(), || {})
+                    .step_quote(
+                        crate::now_ms(),
+                        crate::task_profile_refresh::cache()
+                            .published_snapshot()
+                            .as_deref(),
+                        || {},
+                    )
                     .ok()?
                     .estimate
                     .nanos;

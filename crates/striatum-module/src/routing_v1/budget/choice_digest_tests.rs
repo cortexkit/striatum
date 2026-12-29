@@ -64,7 +64,7 @@ fn step(proposal: &Proposal, identity: Identity<'_>, scope: Scope<'_>) -> Spendi
         identity,
         scope,
         proposal,
-        proposal.step_quote(0, || {}).unwrap(),
+        proposal.step_quote(0, None, || {}).unwrap(),
         AmountForm::Omitted,
         0,
     )
@@ -253,7 +253,7 @@ fn flex_and_spot_bind_chosen_and_standard_rates_at_the_same_rounded_amount() {
     let mut proposal = priced();
     let mut before = None;
     let digest = |proposal: &Proposal| {
-        let quote = proposal.step_quote(0, || {}).unwrap();
+        let quote = proposal.step_quote(0, None, || {}).unwrap();
         assert_eq!(quote.estimate.nanos, Some(1));
         choice(IDENTITY, SCOPE, proposal, quote, AmountForm::Quoted, 0)
     };
@@ -279,7 +279,7 @@ fn flex_and_spot_bind_chosen_and_standard_rates_at_the_same_rounded_amount() {
 #[test]
 fn quote_basis_and_amount_form_are_independent_of_rounded_nanos() {
     let proposal = priced();
-    let step = proposal.step_quote(0, || {}).unwrap();
+    let step = proposal.step_quote(0, None, || {}).unwrap();
     let run = proposal.whole_run_quote(0).unwrap();
     let digest = |quote, form| choice(IDENTITY, SCOPE, &proposal, quote, form, 0);
     assert_eq!(step.estimate.nanos, Some(1));
@@ -288,7 +288,7 @@ fn quote_basis_and_amount_form_are_independent_of_rounded_nanos() {
     assert_ne!(quoted, digest(run, AmountForm::Quoted));
     assert_ne!(quoted, digest(step, AmountForm::Omitted));
     assert_ne!(quoted, digest(step, AmountForm::StandIn));
-    let unpriced = self::proposal().step_quote(0, || {}).unwrap();
+    let unpriced = self::proposal().step_quote(0, None, || {}).unwrap();
     assert_ne!(
         digest(unpriced, AmountForm::StandIn),
         digest(unpriced, AmountForm::Omitted)
@@ -327,7 +327,7 @@ fn different_active_price_windows_can_quote_the_same_amount() {
     let mut proposal = priced();
     proposal.time_windows = catalog(false);
     let digest = |proposal: &Proposal, at_ms| {
-        let quote = proposal.step_quote(at_ms, || {}).unwrap();
+        let quote = proposal.step_quote(at_ms, None, || {}).unwrap();
         assert_eq!(quote.estimate.nanos, Some(1));
         choice(IDENTITY, SCOPE, proposal, quote, AmountForm::Quoted, at_ms)
     };

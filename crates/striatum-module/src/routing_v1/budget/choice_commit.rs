@@ -133,7 +133,7 @@ impl Check {
             proposal.whole_run_quote(now)?
         } else {
             proposal
-                .step_quote_with_profile(now, self.profile.as_deref()?, || {})
+                .step_quote(now, Some(self.profile.as_deref()?), || {})
                 .ok()?
         };
         let terms = PaidTerms::new(

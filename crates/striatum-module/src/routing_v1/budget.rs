@@ -70,6 +70,7 @@ use crate::causes;
 use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
 use crate::request_settings::RequestSettings;
 use crate::route_binding::AttributedAgent;
+use crate::task_profile_refresh::{self, ProfileSnapshot};
 
 pub(crate) type Key = (String, String);
 type Flight = tokio::sync::Mutex<()>;
@@ -505,16 +506,13 @@ impl Proposal {
         project_id: Option<&str>,
         now: u64,
         choice_form: Option<bool>,
+        whole_run: Option<estimate::Quote>,
+        profiles: Option<&ProfileSnapshot>,
     ) -> Result<Option<estimate::Quote>, &str> {
-        let whole_run = card
-            .request
-            .est_covers
-            .as_ref()
-            .and_then(|_| self.whole_run_quote(now));
         let covers_run = whole_run.is_some();
         let quote = match whole_run {
             Some(quote) => quote,
-            None => self.step_quote(now, || {})?,
+            None => self.step_quote(now, profiles, || {})?,
         };
         let nanos = quote.estimate.nanos;
         // A tracker that needs an amount was sent the minimum in place of an
@@ -1389,7 +1387,13 @@ impl Pass {
                         };
                         (free
                             || !live
-                                .step_estimate(check.now, || {})
+                                .step_estimate(
+                                    check.now,
+                                    task_profile_refresh::cache()
+                                        .published_snapshot()
+                                        .as_deref(),
+                                    || {},
+                                )
                                 .is_ok_and(|estimate| estimate.nanos == check.nanos))
                         .then(price_moved)
                     }
@@ -2520,23 +2524,69 @@ impl Budget {
                 return self.wait_for_update(outdated, continuation, proposal, allocate);
             }
         }
-        // After a restart a pending card may exist only at the Tracker. Until
-        // login prices arrive, pricing input at the output rate can turn an
-        // unchanged retry into a permanent refusal. A loaded catalog with no
-        // price is different: keep the ordinary unpriced spending check.
+        let compare_card = strict_card.zip(live.as_ref()).filter(|_| strict);
+        let card_quote = compare_card.and_then(|(card, live)| {
+            card.request
+                .est_covers
+                .as_ref()
+                .and_then(|_| live.whole_run_quote(now))
+        });
+        let quote_run = replay.is_none()
+            && extended.is_none()
+            && allowed.as_ref().map_or_else(
+                || {
+                    !continuation
+                        && proposal.run.is_none()
+                        && endpoint
+                            .as_ref()
+                            .is_ok_and(|owner| owner.accepts_run_estimate())
+                },
+                // Recheck the same scope when settings changed during the call.
+                |prior| prior.asked.est_covers.is_some(),
+            );
+        let run_quote = quote_run
+            .then(|| {
+                compare_card
+                    .map_or(&proposal, |(_, live)| live)
+                    .whole_run_quote(now)
+            })
+            .flatten();
+        let prices_step = (compare_card.is_some() && card_quote.is_none())
+            || (replay.is_none() && run_quote.is_none());
+        let profiles = task_profile_refresh::cache().published_snapshot();
+        // After a restart a pending card may exist only at the Tracker. Quoting
+        // before login prices or the usage history load can turn an unchanged
+        // retry into a permanent refusal. A loaded catalog with no price is
+        // different: keep the ordinary unpriced spending check.
         if echo.is_none()
             && strict
             && !renews
             && extended.is_none()
             && (replay.is_none() || strict_card.is_some())
-            && !live.as_ref().unwrap_or(&proposal).login_prices_loaded
         {
-            settle_unused!(self.release_unused(store, &turn, &original, allowed));
-            return Attempt::Answered(R::refused(choice_attempt::prices_pending()));
+            let missing = if !live.as_ref().unwrap_or(&proposal).login_prices_loaded {
+                Some("login prices")
+            } else if prices_step && profiles.is_none() {
+                Some("the usage history for step prices")
+            } else {
+                None
+            };
+            if let Some(missing) = missing {
+                settle_unused!(self.release_unused(store, &turn, &original, allowed));
+                return Attempt::Answered(R::refused(choice_attempt::prices_pending(missing)));
+            }
         }
         let covered_quote =
             if let (true, Some(card), Some(live)) = (strict, strict_card, live.as_ref()) {
-                match live.covered_quote(card, agent_id, project_id, now, choice_form) {
+                match live.covered_quote(
+                    card,
+                    agent_id,
+                    project_id,
+                    now,
+                    choice_form,
+                    card_quote,
+                    profiles.as_deref(),
+                ) {
                     Ok(Some(quote)) => {
                         // The hold stays under the id of the run that was asked about.
                         proposal = Proposal {
@@ -2586,22 +2636,9 @@ impl Budget {
                         "a spending admission id must be 1–128 printable ASCII bytes",
                     )));
                 }
-                let quote_run = extended.is_none()
-                    && allowed.as_ref().map_or_else(
-                        || {
-                            !continuation
-                                && proposal.run.is_none()
-                                && endpoint
-                                    .as_ref()
-                                    .is_ok_and(|owner| owner.accepts_run_estimate())
-                        },
-                        // Recheck the same scope when settings changed during the call.
-                        |prior| prior.asked.est_covers.is_some(),
-                    );
-                let quote = quote_run.then(|| proposal.whole_run_quote(now)).flatten();
-                let (quote, whole_run) = match quote {
+                let (quote, whole_run) = match run_quote {
                     Some(quote) => (quote, true),
-                    None => match self.step_quote(&proposal, now) {
+                    None => match self.step_quote(&proposal, now, profiles.as_deref()) {
                         Ok(quote) => (quote, false),
                         Err(tier) => {
                             let refusal = missing_quote(tier);
@@ -2646,7 +2683,7 @@ impl Budget {
                         .est_covers
                         .as_ref()
                         .and_then(|_| proposal.whole_run_quote(now))
-                        .or_else(|| proposal.step_quote(now, || {}).ok())
+                        .or_else(|| proposal.step_quote(now, profiles.as_deref(), || {}).ok())
                 })?;
                 Some(first_wait::PaidTerms::new(
                     &proposal,

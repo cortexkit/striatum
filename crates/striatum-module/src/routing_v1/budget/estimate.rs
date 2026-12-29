@@ -6,6 +6,7 @@ use striatum_core::ModelFact;
 
 use super::{Budget, Estimate, Proposal};
 use crate::fusiform_catalog::PlaneCatalog;
+use crate::task_profile_refresh::ProfileSnapshot;
 
 const MAX_NANOS: u64 = (1 << 53) - 1;
 
@@ -103,45 +104,19 @@ impl Proposal {
     pub(super) fn step_estimate(
         &self,
         now_ms: u64,
+        profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Estimate, &str> {
-        self.step_quote(now_ms, warn_unpriced_rates)
+        self.step_quote(now_ms, profiles, warn_unpriced_rates)
             .map(|quote| quote.estimate)
     }
 
+    /// `profiles` holds the usual output of each model, or `None` while the
+    /// usage history isn't loaded. The model's output limit then sets the price.
     pub(super) fn step_quote(
         &self,
         now_ms: u64,
-        warn_unpriced_rates: impl FnOnce(),
-    ) -> Result<Quote, &str> {
-        self.step_quote_for(
-            now_ms,
-            |fact| {
-                crate::task_profile_refresh::cache()
-                    .snapshot()
-                    .typical_output(fact)
-            },
-            warn_unpriced_rates,
-        )
-    }
-
-    pub(super) fn step_quote_with_profile(
-        &self,
-        now_ms: u64,
-        profile: &crate::task_profile_refresh::ProfileSnapshot,
-        warn_unpriced_rates: impl FnOnce(),
-    ) -> Result<Quote, &str> {
-        self.step_quote_for(
-            now_ms,
-            |fact| profile.typical_output(fact),
-            warn_unpriced_rates,
-        )
-    }
-
-    fn step_quote_for(
-        &self,
-        now_ms: u64,
-        typical_output: impl FnOnce(&ModelFact) -> Option<f64>,
+        profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Quote, &str> {
         let multiplier = self.price_multiplier(now_ms);
@@ -181,7 +156,7 @@ impl Proposal {
             }
             None => None,
         };
-        let (output, rule) = match fact.and_then(typical_output) {
+        let (output, rule) = match fact.and_then(|fact| profiles?.typical_output(fact)) {
             Some(output) => (output, "catalog_rate_with_task_profile"),
             None => {
                 let maximum = fact.and_then(|fact| {
@@ -266,8 +241,9 @@ impl Budget {
         &self,
         proposal: &'a Proposal,
         now_ms: u64,
+        profiles: Option<&ProfileSnapshot>,
     ) -> Result<Quote, &'a str> {
-        proposal.step_quote(now_ms, || {
+        proposal.step_quote(now_ms, profiles, || {
             let route = proposal.fact.as_ref().map_or_else(
                 || ("unknown".into(), "unknown".into()),
                 |fact| (fact.provider_id.clone(), fact.model_id.clone()),
