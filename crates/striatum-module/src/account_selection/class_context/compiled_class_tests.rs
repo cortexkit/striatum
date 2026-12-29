@@ -81,6 +81,60 @@ fn assert_reference(context: &ClassContext, fact: &striatum_core::ModelFact) {
 }
 
 #[test]
+fn prepared_roster_shares_validated_class_indices_on_miss_and_hit() {
+    use crate::account_selection::admission::{parse_account_for, prepare_roster_with_class};
+
+    let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
+    let fixture = bench::representative_fixture(live_counts());
+    let config = fixture.operator_config();
+    let classes = ClassContext::load(
+        fixture.store(),
+        &fixture.credentials(),
+        config.clone(),
+        crate::ACCOUNT_QUOTA.get(),
+        bench::FIXTURE_NOW as i64,
+    )
+    .unwrap();
+    let fact = classes
+        .facts()
+        .find(|fact| fact.provider_id == "cpu-provider-0")
+        .unwrap()
+        .clone();
+    let policy = config.allocator_policy(&fact.provider_id);
+    let ctx = Ctx {
+        store: fixture.store(),
+        accounts: crate::ACCOUNT_QUOTA.get(),
+        flags: crate::config_overrides::AccountSelectionFlags { enabled: true },
+        policy: &policy,
+        now_ms: bench::FIXTURE_NOW as i64,
+        classes: Some(classes),
+    };
+    let params = parse_account_for(&json!({"provider":fact.provider_id, "model":fact.model_id,
+        "caller":{"runner":"class-fixture"}, "admission_id":"prepared", "conversation_key":"prepared"}))
+        .unwrap();
+    let classes = ctx.classes.as_ref().unwrap();
+    assert!(classes.class_memo.lock().unwrap().is_empty());
+    let prepare = || {
+        let (roster, class) = prepare_roster_with_class(&params, &ctx, true);
+        roster.unwrap();
+        class.unwrap()
+    };
+    let cold = prepare();
+    let cached = prepare();
+    assert!(!cold.indices.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&cold.indices, &cached.indices));
+    {
+        let memo = classes.class_memo.lock().unwrap();
+        let entry = memo[&fact.provider_id][&fact.model_id][0].as_ref().unwrap();
+        assert_eq!(entry.misses, 1);
+        assert!(std::sync::Arc::ptr_eq(&cold.indices, &entry.class.indices));
+    }
+    let expected = answer(reference(classes, &fact, false));
+    assert_eq!(answer(cold.reborrow(classes)), expected);
+    assert_eq!(answer(cached.reborrow(&classes.clone())), expected);
+}
+
+#[test]
 fn compiled_class_equals_old_class_for_every_fact_and_payment_on_both_s0_fixtures() {
     let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
     for production in [true, false] {

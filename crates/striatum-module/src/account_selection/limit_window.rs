@@ -14,9 +14,12 @@ pub(super) fn runner_window(window: &str) -> Option<&'static str> {
 }
 
 fn reading_window(minutes: u32, kind: Option<&str>, used: f64) -> Option<&'static str> {
-    if used != 100.0 {
-        return None;
-    }
+    (used == 100.0)
+        .then(|| window_name(minutes, kind))
+        .flatten()
+}
+
+pub(super) fn window_name(minutes: u32, kind: Option<&str>) -> Option<&'static str> {
     match (minutes, kind) {
         (_, Some("monthly")) => Some("monthly"),
         (300, _) => Some("five_hour"),

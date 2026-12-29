@@ -588,7 +588,15 @@ async fn route_fence_is_exhausted_with_its_reset_on_both_entrypoints() {
         serde_json::from_value(refused.1.clone()).unwrap();
     assert_eq!(refusal.wait_until_ms(), Some(NOW + 15 * 60_000));
     assert_eq!(refusal.code, RefusalCode::AccountPoolExhausted);
-    assert_eq!(serde_json::to_vec(&refused.1).unwrap(), serde_json::to_vec(&json!({
+    let mut before_pool_reset = refused.1;
+    assert_eq!(
+        before_pool_reset["detail"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pool_reset"),
+        Some(json!({"accounts":1})),
+    );
+    assert_eq!(serde_json::to_vec(&before_pool_reset).unwrap(), serde_json::to_vec(&json!({
         "code":"account_pool_exhausted",
         "message":format!("a failed report closed synthetic/model on every account this request may use until {}",
             account_selection::rfc3339((NOW + 15 * 60_000) as i64)),

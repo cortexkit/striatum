@@ -488,6 +488,7 @@ mod admission_refusals;
 use admission_refusals::*;
 mod bound_tier;
 pub(crate) mod limit_window;
+mod pool_reset;
 pub(crate) mod saved_reset;
 use bound_tier::*;
 pub(crate) mod status;

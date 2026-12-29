@@ -210,6 +210,7 @@ fn assert_concurrency_hold(answer: &Value, until_ms: u64) {
     assert_eq!(answer["kind"], "hold", "{answer}");
     assert_eq!(answer["routing_code"], "concurrency_full", "{answer}");
     assert_eq!(answer["until_ms"], until_ms, "{answer}");
+    assert!(answer.get("pool_reset").is_none(), "{answer}");
 }
 
 #[tokio::test]

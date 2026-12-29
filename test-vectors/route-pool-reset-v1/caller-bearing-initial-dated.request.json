@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-initial","caller":{"runner":"runner-one"},"conversation_key":"sample-initial-conversation","model":"model-c","provider":"example-subscription"}}

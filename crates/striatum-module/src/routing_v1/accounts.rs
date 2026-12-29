@@ -1696,6 +1696,10 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
                     refusal.detail.insert(key.into(), value.clone());
                 }
             }
+            if let Some(reset) = cortexkit_role_routing::pool_reset::PoolReset::from_detail(detail)
+            {
+                refusal = refusal.with_pool_reset(reset);
+            }
         }
         if let Some(reset) = refusal.detail.get("reset_at_ms").and_then(Value::as_u64) {
             if quota_recovery_exclusions(refusal.detail.get("exclusions"), reset) {
@@ -2066,6 +2070,9 @@ pub(crate) fn account_refusal_for_test_detail(
 #[cfg(test)]
 #[path = "../causes/accounts_tests.rs"]
 mod account_cause_tests;
+
+#[cfg(test)]
+mod ordinary_pool_reset_tests;
 
 #[cfg(test)]
 mod tests {

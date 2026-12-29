@@ -1,0 +1,1 @@
+{"result":{"detail":"no compatible account is available","kind":"hold","pool_reset":{"accounts":2,"limit_window":"seven_day","resets_at_ms":1800259200000},"routing_code":"account_pool_reserve_limited","until_ms":1800259200000}}

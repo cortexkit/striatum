@@ -4,9 +4,12 @@
 use super::decision::{
     AccountNote, AgeBand, ApplicableWindow, ExclusionReason, ScopedListState, WindowWeight,
 };
+use super::policy::PoolFloor;
+use super::pools::PoolWindowReading;
 use super::quota_now::{age_band, reading_now, reset_over, NextReset, StatedWindow};
 use super::types::{
-    AllocatorPolicy, CallerKind, EpochMs, ModelFamily, QuotaReading, ScopedList, ScopedWindow,
+    AllocatorPolicy, CallerKind, EpochMs, ModelFamily, QuotaReading, QuotaWindow, ScopedList,
+    ScopedWindow,
 };
 
 /// The shortest weighting horizon: one minute.
@@ -85,13 +88,18 @@ pub fn fable_freshly_exhausted(
 /// after every account with a usable reading. Usage Limits can fail to read an
 /// account that works; only an error about the sign-in itself needs a person.
 fn says_nothing(reason: &ExclusionReason) -> bool {
-    let sign_in_works =
-        |class: &str| !(class.starts_with("credential_") || class.starts_with("auth_"));
     match reason {
-        ExclusionReason::EntryErrorClass { error_class } => sign_in_works(error_class),
-        ExclusionReason::StaleClassUnknown { class } => sign_in_works(class),
+        ExclusionReason::EntryErrorClass { error_class } => {
+            !reading_class_refuses_login(error_class)
+        }
+        ExclusionReason::StaleClassUnknown { class } => !reading_class_refuses_login(class),
         _ => reason.tier() == super::decision::ExclusionTier::QuotaUnknown,
     }
+}
+
+/// An error class indicating sign-in failure, not just an unreadable quota.
+pub fn reading_class_refuses_login(class: &str) -> bool {
+    class.starts_with("credential_") || class.starts_with("auth_")
 }
 
 /// The least room, in percent, that a reading of any age leaves on the windows
@@ -143,7 +151,7 @@ fn room_left(
 /// minutes: it would otherwise divide by zero, and an exhausted one
 /// (0 / 0 = NaN) would drop out of the minimum below instead of excluding the
 /// account.
-fn window_weight(
+pub fn window_weight(
     window: ApplicableWindow,
     stated: StatedWindow,
     reserve: f64,
@@ -252,6 +260,50 @@ pub fn reserve_for(window: ApplicableWindow, policy: &AllocatorPolicy) -> f64 {
     }
 }
 
+/// A hard floor applied to a window of the whole (possibly pooled) reading.
+pub fn whole_window_fails_floor(
+    floor: &PoolFloor,
+    window: &PoolWindowReading,
+    observed_at: Option<EpochMs>,
+    now: EpochMs,
+) -> bool {
+    floor.key.name == window.pool
+        && floor
+            .key
+            .window_minutes
+            .is_none_or(|minutes| minutes == window.window_minutes)
+        && observed_at
+            .is_some_and(|at| at.saturating_add(i64::from(window.window_minutes) * 60_000) > now)
+        && 100.0 - window.used_percent < floor.remaining_percent
+}
+
+/// An unnamed hard floor can also apply directly to a general quota window.
+pub fn general_window_fails_floor(floor: &PoolFloor, window: &QuotaWindow, now: EpochMs) -> bool {
+    floor.key.name.is_none()
+        && floor.key.window_minutes == Some(window.window_minutes)
+        && !reset_over(window.resets_at, now)
+        && 100.0 - window.used_percent < floor.remaining_percent
+}
+
+/// Whether the weekly window has only the share reserved for personal chats.
+pub fn inside_weekly_share(
+    reading: &QuotaReading,
+    week: &QuotaWindow,
+    kept: f64,
+    now: EpochMs,
+) -> bool {
+    let used = if StatedWindow::from(week).is_over(reading.observed_at_ms, now) {
+        0.0
+    } else {
+        // Use the provider's measured usage, as model selection does.
+        week.measured()
+    };
+    // Of a week that is used up nothing is left to keep: the limit itself
+    // decides about that account.
+    let left = 100.0 - used;
+    left > 0.0 && left <= kept
+}
+
 /// Assess the timestamp and degradation disclosures shared by cold placement
 /// and quota-only reads. Window, scope and reserve checks are left to the caller.
 pub fn assess_reading(
@@ -290,24 +342,10 @@ pub fn evaluate_quota(
         eval.weight = Some(1.0);
         return eval;
     };
-    let required = reading.required_windows();
-    if required.is_empty() {
+    let windows: Vec<_> = reading.general_window_entries().collect();
+    if windows.is_empty() {
         eval.unknown.insert(0, ExclusionReason::QuotaMissing);
     }
-    let windows: Vec<_> = required
-        .iter()
-        .enumerate()
-        .map(|(index, &id)| {
-            (
-                id,
-                reading
-                    .general_windows
-                    .as_ref()
-                    .and_then(|windows| windows.get(index))
-                    .or_else(|| reading.window(id)),
-            )
-        })
-        .collect();
     for &(window, quota) in &windows {
         match quota {
             None => eval
@@ -338,7 +376,7 @@ pub fn evaluate_quota(
     // an account with no reading: quota unknown, neutral weight, no window
     // weights. Any other unknown reason (age, error, stale class) or a
     // reserve reason still keeps it out.
-    if required.is_empty()
+    if windows.is_empty()
         && eval.reserve.is_empty()
         && eval
             .unknown
@@ -357,7 +395,7 @@ pub fn evaluate_quota(
                 .model_pools
                 .iter()
                 .any(|pool| model.starts_with(pool.model_prefix.as_str()));
-        let figures = !required.is_empty()
+        let figures = !windows.is_empty()
             || super::unmetered::covered_by_included_pool(reading, model, &policy.model_pools);
         if eval.unknown.iter().all(says_nothing) && (figures || !draws_on_named_pool) {
             eval.last_resort = room_left(reading, model, now, policy);

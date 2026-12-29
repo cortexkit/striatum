@@ -310,6 +310,7 @@ fn resets() -> Arc<crate::saved_resets::SavedResets> {
 
 fn given(reply: &(FrameType, Value), account: &str) {
     assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+    assert!(reply.1["result"].get("pool_reset").is_none(), "{reply:?}");
     assert_eq!(
         reply.1["result"]["account"]["account_id"], account,
         "{reply:?}"

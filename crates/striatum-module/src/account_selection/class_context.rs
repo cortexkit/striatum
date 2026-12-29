@@ -180,8 +180,7 @@ struct ClassRowInputs {
 
 pub(super) struct ClassMemoEntry {
     inputs: Vec<ClassRowInputs>,
-    rows: Vec<usize>,
-    subscription: bool,
+    class: IndexedRouteClass,
     #[cfg(test)]
     misses: usize,
 }
@@ -710,6 +709,25 @@ thread_local! {
 pub(crate) struct RouteClass<'a> {
     pub rows: Vec<&'a cortexkit_claustrum_client::ListedCredential>,
     pub subscription: bool,
+}
+
+/// A resolved class can travel with a writer command without copying the vault
+/// rows. The indices are valid for the immutable credential snapshot that was
+/// used to resolve the class.
+#[derive(Clone)]
+pub(super) struct IndexedRouteClass {
+    indices: std::sync::Arc<[usize]>,
+    subscription: bool,
+}
+
+impl IndexedRouteClass {
+    pub(super) fn reborrow<'a>(&self, classes: &'a ClassContext) -> RouteClass<'a> {
+        let rows = classes.credentials.listed_credentials();
+        RouteClass {
+            rows: self.indices.iter().map(|&index| &rows[index]).collect(),
+            subscription: self.subscription,
+        }
+    }
 }
 
 pub(crate) fn media_credential_serves(
@@ -2037,6 +2055,14 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         priced_per_token: bool,
     ) -> RouteClass<'_> {
+        self.indexed_class(fact, priced_per_token).reborrow(self)
+    }
+
+    fn indexed_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> IndexedRouteClass {
         let rows = self.credentials.listed_credentials();
         let entry = self.serving_index.fact(
             &self.config,
@@ -2110,10 +2136,7 @@ impl ClassContext {
             .and_then(|models| models.get(fact.model_id.as_str()))
             .and_then(|slots| slots[slot].as_ref());
         if let Some(entry) = cached.filter(|entry| entry.inputs == inputs) {
-            return RouteClass {
-                rows: entry.rows.iter().map(|&i| &rows[i]).collect(),
-                subscription: entry.subscription,
-            };
+            return entry.class.clone();
         }
         let can_fallback = fallback
             && inputs
@@ -2126,7 +2149,7 @@ impl ClassContext {
                 || inputs
                     .iter()
                     .any(|row| row.serving && row.covered && row.usable));
-        let indices: Vec<_> = inputs
+        let indices = inputs
             .iter()
             .enumerate()
             .filter(|(_, row)| {
@@ -2136,14 +2159,13 @@ impl ClassContext {
             })
             .map(|(i, _)| i)
             .collect();
-        let resolved = RouteClass {
-            rows: indices.iter().map(|&i| &rows[i]).collect(),
+        let class = IndexedRouteClass {
+            indices,
             subscription,
         };
         let entry = ClassMemoEntry {
             inputs,
-            rows: indices,
-            subscription,
+            class: class.clone(),
             #[cfg(test)]
             misses: cached.map_or(1, |entry| entry.misses + 1),
         };
@@ -2151,7 +2173,7 @@ impl ClassContext {
             .or_default()
             .entry(fact.model_id.clone())
             .or_insert_with(|| std::array::from_fn(|_| None))[slot] = Some(entry);
-        resolved
+        class
     }
 
     /// Read the chosen login's plan coverage from the same serving rows that
@@ -2238,6 +2260,17 @@ impl ClassContext {
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
     ) -> AccountView {
+        self.view_with_usage(row, fact, false).0
+    }
+
+    /// Also return the selected source's pool labels and timestamps. Display
+    /// evidence still needs the reading when a due probe bypasses it for scoring.
+    pub(super) fn view_with_usage<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        fact: &'a striatum_core::ModelFact,
+        keep_due_readings: bool,
+    ) -> (AccountView, Option<&'a striatum_core::quota::Usage>) {
         let account_id = self.account_id(row).to_owned();
         let capacity = fact.route_id().capacity().legacy_capacity_key();
         let model_pools = self.config.quota_model_pools();
@@ -2308,7 +2341,7 @@ impl ClassContext {
         } else {
             ModelReach::All
         };
-        AccountView {
+        let view = AccountView {
             account_id: account_id.clone(),
             routing_provider: fact.provider_id.clone(),
             refresh_adapter: row.refresh_adapter.clone().unwrap_or_default(),
@@ -2321,19 +2354,25 @@ impl ClassContext {
             model_reach,
             quota: reading
                 .filter(|_| {
-                    !self
-                        .indexed_origins(&fact.provider_id, &account_id, &row.id, &fact.model_id)
-                        .any(|origin| {
-                            origin.quota
-                                && self.origin_applies(
-                                    origin,
-                                    &fact.provider_id,
-                                    &account_id,
-                                    &row.id,
-                                    &fact.model_id,
-                                )
-                                && self.indexed_origin_due(origin, &account_id, &fact.model_id)
-                        })
+                    keep_due_readings
+                        || !self
+                            .indexed_origins(
+                                &fact.provider_id,
+                                &account_id,
+                                &row.id,
+                                &fact.model_id,
+                            )
+                            .any(|origin| {
+                                origin.quota
+                                    && self.origin_applies(
+                                        origin,
+                                        &fact.provider_id,
+                                        &account_id,
+                                        &row.id,
+                                        &fact.model_id,
+                                    )
+                                    && self.indexed_origin_due(origin, &account_id, &fact.model_id)
+                            })
                 })
                 .filter(|reading| {
                     index.quota_signal.contains(&reading.reading.account_id)
@@ -2367,7 +2406,9 @@ impl ClassContext {
                         &model_pools,
                     )
                 }),
-        }
+        };
+        let usage = view.quota.as_ref().and(usage);
+        (view, usage)
     }
 
     pub(super) fn eligible(
@@ -3080,16 +3121,39 @@ impl ClassContext {
         include_conditioned: bool,
         payment: RosterPayment,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
+        let (roster, fenced, _) = self.build_route_roster_with_class(
+            provider,
+            model,
+            priced_per_token,
+            include_conditioned,
+            payment,
+        );
+        (roster, fenced)
+    }
+
+    pub(super) fn build_route_roster_with_class(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        include_conditioned: bool,
+        payment: RosterPayment,
+    ) -> (
+        RosterBuild,
+        BTreeMap<String, i64>,
+        Option<IndexedRouteClass>,
+    ) {
         let fact = self.fact_for(provider, model);
         let fenced = self.route_fenced_accounts(provider, model);
+        let class = fact
+            .filter(|_| matches!(payment, RosterPayment::Ordinary))
+            .map(|fact| self.indexed_class(fact, priced_per_token));
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
-            let rows = match payment {
-                RosterPayment::Ordinary => self.class(fact, priced_per_token).rows,
-                RosterPayment::BillingContinuation => {
-                    self.billing_continuation_rows(fact, priced_per_token)
-                }
+            let rows = match &class {
+                Some(original) => original.reborrow(self).rows,
+                None => self.billing_continuation_rows(fact, priced_per_token),
             };
             for row in rows.into_iter().filter(|row| {
                 (include_conditioned || row.condition.is_none())
@@ -3118,6 +3182,7 @@ impl ClassContext {
                 },
             },
             skipped,
+            class,
         )
     }
 
@@ -4142,27 +4207,39 @@ impl ClassContext {
         if let Some(roster) = &mut roster.roster {
             for view in &mut roster.accounts {
                 view.credentials.retain(|credential| {
-                    !self.size_refusals.iter().any(|fact| {
-                        fact.provider == provider
-                            && fact.model == model
-                            && fact.credential_id == credential.credential_id
-                            && fact.size_class == class
-                            && self.rechecks.iter().any(|origin| {
-                                matches!(origin.kind.as_str(), "size" | "non_quota_size")
-                                    && origin.applies(
-                                        provider,
-                                        &view.account_id,
-                                        &credential.credential_id,
-                                        model,
-                                    )
-                                    && origin.size_class == Some(class as i64)
-                                    && !self.origin_due(origin, &view.account_id, model)
-                            })
-                    })
+                    self.size_allows(
+                        provider,
+                        model,
+                        &view.account_id,
+                        &credential.credential_id,
+                        class,
+                    )
                 });
             }
             roster.accounts.retain(|view| !view.credentials.is_empty());
         }
+    }
+
+    pub(super) fn size_allows(
+        &self,
+        provider: &str,
+        model: &str,
+        account: &str,
+        credential: &str,
+        class: u32,
+    ) -> bool {
+        !self.size_refusals.iter().any(|fact| {
+            fact.provider == provider
+                && fact.model == model
+                && fact.credential_id == credential
+                && fact.size_class == class
+                && self.rechecks.iter().any(|origin| {
+                    matches!(origin.kind.as_str(), "size" | "non_quota_size")
+                        && origin.applies(provider, account, credential, model)
+                        && origin.size_class == Some(class as i64)
+                        && !self.origin_due(origin, account, model)
+                })
+        })
     }
 }
 
