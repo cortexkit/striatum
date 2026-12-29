@@ -370,8 +370,16 @@ fn configure_pool_keys(
     methods: Option<&[&str]>,
     additional_keys: &[ListedCredential],
 ) -> Arc<Harness> {
-    let facts = routing_facts();
-    harness.install_facts(&facts);
+    configure_pool_facts(harness, methods, additional_keys, &routing_facts())
+}
+
+fn configure_pool_facts(
+    harness: Arc<Harness>,
+    methods: Option<&[&str]>,
+    additional_keys: &[ListedCredential],
+    facts: &[ModelFact],
+) -> Arc<Harness> {
+    harness.install_facts(facts);
     let updates: Vec<_> = facts
         .iter()
         .map(|fact| FusiformFactUpdate {
@@ -428,9 +436,9 @@ fn configure_pool_keys(
         },
         crate::now_ms(),
     );
-    credentials.refresh_serving_methods(&Default::default(), &facts, crate::now_ms() as i64, &[]);
+    credentials.refresh_serving_methods(&Default::default(), facts, crate::now_ms() as i64, &[]);
     credentials.publish_billing_catalog(
-        crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&facts),
+        crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(facts),
     );
     credentials.publish_plan_prices(&json!({ "prices": [] }));
     if let Some(methods) = methods {
@@ -456,7 +464,7 @@ fn configure_pool_keys(
             })
             .collect();
         credentials.publish_billing_catalog(
-            crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&facts)
+            crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(facts)
                 .with_wire_apis(&credentials.wire_apis),
         );
     }
@@ -874,6 +882,7 @@ pub(super) fn before_select_lease(
 ) {
     if provider == POOL {
         restricted_cost_tests::due_before_acquire(store, now);
+        restricted_cost_tests::quota_before_panel_acquire(store, now);
     }
     let wall = provider == POOL
         && WALL_ON_ACQUIRE

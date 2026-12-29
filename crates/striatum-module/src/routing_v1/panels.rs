@@ -956,6 +956,14 @@ struct CatalogSeats {
     metered_routes: HashSet<RouteId>,
 }
 
+#[derive(Clone)]
+struct CostBlock {
+    refusal: Refusal,
+    /// A covered login could serve after a brief pause. The wire refusal can
+    /// have the same code as a login with no allowance left.
+    returns_soon: bool,
+}
+
 /// What the panels of one task choose from, before the panel's class matters.
 #[derive(Clone)]
 pub(super) struct Field {
@@ -969,7 +977,7 @@ pub(super) struct Field {
     /// Routes that cost nothing.
     free: HashSet<RouteId>,
     alias_subscriptions: striatum_core::RouteSet,
-    cost_blocks: HashMap<RouteId, Refusal>,
+    cost_blocks: HashMap<RouteId, CostBlock>,
 }
 
 fn canonical_id<'a>(
@@ -1246,7 +1254,10 @@ fn field(
             if let Some(block) = blocks.get(&route as &dyn RouteLookup) {
                 cost_blocks.insert(
                     route.to_owned_id(),
-                    restricted_cost::account_refusal(block, None, now),
+                    CostBlock {
+                        refusal: restricted_cost::account_refusal(block, None, now),
+                        returns_soon: block.returns_soon,
+                    },
                 );
             } else if available.contains_exact(route) {
                 walls.open_for_covered(&mut snapshot, fact);
@@ -1644,12 +1655,12 @@ fn candidates_with_inputs(
     // Let the scorer apply exclusions before reporting that a route has no
     // covered login ready. Keep the facts so the quality bar is unchanged.
     let mut availability_rejections = striatum_core::AvailabilityRejections::default();
-    for (route, refusal) in &cost_blocks {
+    for (route, block) in &cost_blocks {
         snapshot
             .route_state_or_default(route.as_view())
             .statically_routable
             .get_or_insert(true);
-        availability_rejections.insert_row(route.as_view(), refusal.code.as_str().to_owned());
+        availability_rejections.insert_row(route.as_view(), block.refusal.code.as_str().to_owned());
     }
     let mut panel = scoring::select_panel_with_availability(
         scoring::SelectPanelInput {
@@ -1717,14 +1728,15 @@ fn candidates_with_inputs(
     rejected.extend(scored_out.map(|cause| {
         if cause.reason == scoring::PanelCauseReason::Unavailable {
             if let PanelSubject::Route(route) = &cause.subject {
-                if let Some(refusal) = cost_blocks.get(route) {
+                if let Some(block) = cost_blocks.get(route) {
+                    let refusal = &block.refusal;
                     let mut candidate = PanelRejectedCandidate::new(cause.subject.legacy_model(), refusal.code.as_str());
                     candidate.reset_at_ms = refusal.detail.get("reset_at_ms").and_then(Value::as_u64);
                     candidate.detail = Some(json!(refusal));
                     return Rejected {
                         cause: candidate,
                         refillable: false,
-                        returns_soon: false,
+                        returns_soon: block.returns_soon,
                         out_of_quota: super::settings_simulate::out_of_quota(refusal),
                     };
                 }

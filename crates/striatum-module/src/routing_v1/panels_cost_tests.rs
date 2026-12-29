@@ -13,6 +13,68 @@ use subc_protocol::FrameType;
 const NOW: u64 = 1_800_000_000_000;
 const RESET: u64 = NOW + 600_000;
 
+const PAUSED_MODEL: &str = "fixture-paused";
+const MARKED_MODEL: &str = "fixture-marked";
+const ORIGINAL_MODEL: &str = "fixture-original";
+const SPARE_PLAN: &str = "fixture-spare-plan";
+
+fn availability_panel() -> Arc<Harness> {
+    let harness = Harness::new("covered-panel-availability");
+    let mut catalog = fixture::catalog();
+    let template = catalog
+        .models
+        .iter()
+        .find(|model| model.provider == fixture::SUBSCRIPTION_PROVIDER)
+        .unwrap()
+        .clone();
+    catalog.models = [
+        (fixture::SUBSCRIPTION_PROVIDER, PAUSED_MODEL, "claude", 95),
+        (SPARE_PLAN, MARKED_MODEL, "gpt", 90),
+        (SPARE_PLAN, ORIGINAL_MODEL, "gemini", 99),
+    ]
+    .map(|(provider, id, family, iq)| {
+        let mut model = template.clone();
+        model.provider = provider.into();
+        model.model = id.into();
+        model.family = Some(family.into());
+        model.iq = iq;
+        model
+    })
+    .into();
+    let login = catalog
+        .accounts
+        .iter()
+        .find(|account| account.provider == fixture::SUBSCRIPTION_PROVIDER)
+        .unwrap()
+        .clone();
+    let mut spare_login = login.clone();
+    spare_login.provider = SPARE_PLAN.into();
+    spare_login.serves = vec![SPARE_PLAN.into()];
+    spare_login.account_id = "spare-plan-account".into();
+    spare_login.credential_id = "spare-plan-login".into();
+    catalog.accounts = vec![login, spare_login];
+    catalog
+        .runners
+        .retain(|runner| runner.route_keys.contains(&template.route_key()));
+    for runner in &mut catalog.runners {
+        runner.route_keys = catalog
+            .models
+            .iter()
+            .map(|model| model.route_key())
+            .collect();
+    }
+    install_catalog(&harness, &catalog);
+    install_panel_families(&harness, &catalog);
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+        config["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal","workload":"reason"});
+        for provider in [fixture::SUBSCRIPTION_PROVIDER, SPARE_PLAN] {
+            config["providers"][provider]["pin_only"] = json!(false);
+        }
+    });
+    harness
+}
+
 fn configured(size: usize) -> Arc<Harness> {
     configured_with_families(size, ["alpha", "beta", "gamma", "delta"])
 }
@@ -314,6 +376,149 @@ fn stored_panel(harness: &Harness, id: &str) -> String {
 
 fn replacement(panel_id: &str, slot: u64) -> Value {
     json!({"replace":{"panel_id":panel_id,"slot":slot}})
+}
+
+fn availability_request(estimate: bool, restricted: bool, include_original: bool) -> Value {
+    let mut body = request(estimate);
+    let mut routes = vec![
+        format!("{}/{PAUSED_MODEL}", fixture::SUBSCRIPTION_PROVIDER),
+        format!("{SPARE_PLAN}/{MARKED_MODEL}"),
+    ];
+    if include_original {
+        routes.push(format!("{SPARE_PLAN}/{ORIGINAL_MODEL}"));
+    }
+    body["available_routes"] = json!(routes);
+    if restricted {
+        body["cost"] = json!("nothing_extra");
+    }
+    body
+}
+
+fn mark_spare(harness: &Harness) {
+    let mut efforts = striatum_store::CatalogEfforts::default();
+    efforts
+        .workloads
+        .entry("reason".into())
+        .or_default()
+        .excluded = true;
+    crate::routing_v1::efforts::seed_for_test(
+        harness.store_path(),
+        &format!("{SPARE_PLAN}/{MARKED_MODEL}"),
+        efforts,
+    );
+}
+
+const PAUSE_END: u64 = NOW + 30_000;
+
+async fn pause_unmarked_login(harness: &Arc<Harness>, caller: &Route) {
+    let choice = result(
+        caller,
+        "route.select",
+        &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":0},"cost":"nothing_extra",
+            "pin":format!("{}/{PAUSED_MODEL}", fixture::SUBSCRIPTION_PROVIDER)}),
+    )
+    .await;
+    assert_eq!(choice["route"]["model"], PAUSED_MODEL, "{choice}");
+    let (runner, _) = admit(harness, &choice, "panel-pause-source").await;
+    result(
+        &runner,
+        "route.account_observe",
+        &json!({"event_id":"panel-pause","kind":"transient_backoff",
+            "admission_id":"panel-pause-source","retry_at_ms":PAUSE_END}),
+    )
+    .await;
+}
+
+async fn keeps_workload_mark_during_a_covered_login_pause(estimate: bool) {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = availability_panel();
+    mark_spare(&harness);
+    let caller = harness.bind(reserved("prefrontal"), None).await;
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        pause_unmarked_login(&harness, &caller).await;
+        let ordinary = panel(&caller, &availability_request(estimate, false, false)).await;
+        assert_eq!(ordinary["seats"], json!([]), "ordinary: {ordinary}");
+        let causes = ordinary["shortfall"]["detail"]["causes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            causes.iter().any(|cause| {
+                cause["model"] == format!("{}/{PAUSED_MODEL}", fixture::SUBSCRIPTION_PROVIDER)
+                    && cause["reason"] == "quota_exhausted"
+                    && cause["reset_at_ms"] == PAUSE_END
+            }),
+            "ordinary: {ordinary}"
+        );
+        assert!(
+            causes.iter().any(|cause| {
+                cause["model"] == format!("{SPARE_PLAN}/{MARKED_MODEL}")
+                    && cause["reason"] == "workload_excluded"
+            }),
+            "ordinary: {ordinary}"
+        );
+
+        let mut restricted = availability_request(estimate, true, false);
+        restricted["exclude"] =
+            json!([format!("{}/{PAUSED_MODEL}", fixture::SUBSCRIPTION_PROVIDER)]);
+        let only_spare = panel(&caller, &restricted).await;
+        assert_eq!(
+            only_spare["seats"][0]["answer"]["route"]["model"], MARKED_MODEL,
+            "{only_spare}"
+        );
+        restricted.as_object_mut().unwrap().remove("exclude");
+        let covered = panel(&caller, &restricted).await;
+        assert_eq!(covered["cost"], "nothing_extra", "{covered}");
+        assert_eq!(
+            covered["seats"], ordinary["seats"],
+            "covered: {covered}; ordinary: {ordinary}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn covered_live_panel_keeps_workload_mark_during_a_login_pause() {
+    keeps_workload_mark_during_a_covered_login_pause(false).await;
+}
+
+#[tokio::test]
+async fn covered_panel_estimate_keeps_workload_mark_during_a_login_pause() {
+    keeps_workload_mark_during_a_covered_login_pause(true).await;
+}
+
+#[tokio::test]
+async fn covered_panel_replacement_keeps_workload_mark_during_a_login_pause() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = availability_panel();
+    mark_spare(&harness);
+    let caller = harness.bind(reserved("prefrontal"), None).await;
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let mut panels = Vec::new();
+        for restricted in [false, true] {
+            let original = panel(&caller, &availability_request(false, restricted, true)).await;
+            assert_eq!(
+                original["seats"][0]["answer"]["route"]["model"], ORIGINAL_MODEL,
+                "{original}"
+            );
+            panels.push(original["panel_id"].as_str().unwrap().to_owned());
+        }
+        pause_unmarked_login(&harness, &caller).await;
+        let before = stored_panel(&harness, &panels[0]);
+        let ordinary = panel(&caller, &replacement(&panels[0], 0)).await;
+        assert_eq!(ordinary["cause"], "no_candidate", "ordinary: {ordinary}");
+        assert!(ordinary.get("seat").is_none(), "ordinary: {ordinary}");
+        assert_eq!(stored_panel(&harness, &panels[0]), before);
+
+        let before = stored_panel(&harness, &panels[1]);
+        let covered = panel(&caller, &replacement(&panels[1], 0)).await;
+        assert_eq!(
+            covered["cause"], ordinary["cause"],
+            "covered: {covered}; ordinary: {ordinary}"
+        );
+        assert!(covered.get("seat").is_none(), "covered: {covered}");
+        assert_eq!(stored_panel(&harness, &panels[1]), before);
+    })
+    .await;
 }
 
 #[tokio::test]
