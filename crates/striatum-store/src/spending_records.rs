@@ -122,6 +122,9 @@ impl AccountTx<'_> {
     /// a working state. Live requests use the records already in memory.
     pub fn load_spending_records(&self) -> RouteStateResult<SpendingRecords> {
         #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::spending_records::load_spending_records");
+        #[cfg(any(test, feature = "test-support"))]
         if historical_fixture_has_no_spending_tables(self.conn).map_err(err)? {
             return Ok(SpendingRecords::default());
         }

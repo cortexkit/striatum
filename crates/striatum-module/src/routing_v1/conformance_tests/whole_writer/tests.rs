@@ -671,11 +671,9 @@ fn assert_all_producers_driven(trace: &striatum_store::writer_entry_trace::Trace
             "stale or duplicate non-writer exclusion: {name}"
         );
     }
-    let observed: BTreeSet<_> = trace
-        .entries()
-        .into_iter()
-        .map(|entry| entry.name.to_owned())
-        .collect();
+    let entries = trace.entries();
+    read_only::assert_spending_loads_read_only(&entries);
+    let observed: BTreeSet<_> = entries.iter().map(|entry| entry.name.to_owned()).collect();
     producer_catalogue::require_focused_transfer(&mut expected, &observed);
     let missing = expected.difference(&observed).collect::<Vec<_>>();
     assert!(

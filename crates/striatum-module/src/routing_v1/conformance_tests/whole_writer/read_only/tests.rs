@@ -219,6 +219,30 @@ pub(super) fn entries() -> impl Iterator<Item = &'static (&'static str, &'static
     READ_ONLY.iter().chain(ADDITIONAL_READ_ONLY)
 }
 
+pub(super) fn assert_spending_loads_read_only(
+    entries: &[striatum_store::writer_entry_trace::Entry],
+) {
+    // The full-state reloads must enter both readers. Keep them in the census
+    // so the absence of a reader cannot pass the zero-write check.
+    for name in [
+        "account_tx::model_spend_state::continuation_card_history",
+        "account_tx::spending_records::load_spending_records",
+    ] {
+        let mut reads = entries.iter().filter(|entry| entry.name == name).peekable();
+        assert!(
+            reads.peek().is_some(),
+            "the state load did not enter {name}"
+        );
+        for read in reads {
+            assert_eq!(
+                read.account_rows_written,
+                Some(0),
+                "the state loader wrote durable account rows through {name}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn reviewed_fork_selectors_remain_non_writing_on_real_rows() {
     use super::*;

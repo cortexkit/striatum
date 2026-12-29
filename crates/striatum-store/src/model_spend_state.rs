@@ -46,6 +46,10 @@ impl AccountTx<'_> {
     /// restriction. Closed runs' saved replies still need resolution markers
     /// if another admission resolves the same card.
     pub fn continuation_card_history(&self) -> RouteStateResult<Vec<ContinuationCardRecord>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::model_spend_state::continuation_card_history",
+        );
         let mut stmt = self
             .conn
             .prepare(

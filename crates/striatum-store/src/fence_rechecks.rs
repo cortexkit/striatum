@@ -2271,6 +2271,10 @@ impl AccountTx<'_> {
         now: i64,
         owner: Option<&str>,
     ) -> RouteStateResult<Option<PreparedProbeClaim>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::fence_rechecks::prepare_admission_probe_claim",
+        );
         sync_on(self, now).map_err(err)?;
         let blocks = self.working_blocks()?;
         prepare_claim(self.conn, blocks.as_deref(), origins, now, owner).map_err(err)
@@ -2285,7 +2289,7 @@ impl AccountTx<'_> {
     ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::fence_rechecks::claim_fence_rechecks_for_authorized_admission",
+            "account_tx::fence_rechecks::apply_admission_probe_claim",
         );
         apply_claim(self.conn, claim, now, owner, None, Some(admission)).map_err(err)
     }

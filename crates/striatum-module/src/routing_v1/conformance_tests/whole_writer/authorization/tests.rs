@@ -31,6 +31,7 @@ impl World {
             &["account_tx::fence_rechecks::bind_decision_probe"],
         );
         self.assert_selected_probe(&fixture, &origin, &decision);
+        self.admit_selected_probe(&fixture, &decision).await;
         self.release_authorization_probe(&fixture, &decision, None);
         self.restore_authorization_credential(fixture);
     }
@@ -82,6 +83,41 @@ impl World {
             )
             .await;
         selected["decision_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn admit_selected_probe(&mut self, fixture: &ProbeFixture, decision: &str) {
+        let id = format!("selected-probe-admission-{}", self.sequence);
+        let first_entry = self.trace.entries().len();
+        let admitted = self
+            .ok(
+                Caller::Runner,
+                "route.account_for",
+                json!({
+                    "provider":fixture::SUBSCRIPTION_PROVIDER,"model":"model-c",
+                    "admission_id":id,"conversation_key":id,"decision_id":decision
+                }),
+            )
+            .await;
+        assert_eq!(admitted["account"]["credential_id"], fixture.credential);
+        assert_eq!(admitted["reason"]["code"], "credential_fence_probe");
+
+        let entries = self.trace.entries();
+        let step = &entries[first_entry..];
+        let applied = step
+            .iter()
+            .position(|entry| {
+                entry.name == "account_tx::fence_rechecks::apply_admission_probe_claim"
+                    && entry.account_rows_written.is_some_and(|rows| rows > 0)
+            })
+            .unwrap_or_else(|| panic!("the admission did not write its probe claim: {step:?}"));
+        // A synchronized clock need not change in prepare; apply consumes the claim.
+        assert!(
+            step[..applied].iter().any(|entry| {
+                entry.name == "account_tx::fence_rechecks::prepare_admission_probe_claim"
+                    && entry.account_rows_written.is_some()
+            }),
+            "the admission did not prepare before applying its probe claim: {step:?}"
+        );
     }
 
     fn place_due_credential_fence(
@@ -246,10 +282,11 @@ impl World {
         decision: &str,
     ) {
         self.assert_probe_identity(decision, Some(fixture));
-        let (kind, key, decision) = (
+        let (kind, key, decision, credential) = (
             origin.kind.clone(),
             origin.origin_key.clone(),
             decision.to_owned(),
+            fixture.credential.clone(),
         );
         let now = self.now as i64;
         self.command("authorization/decision owns the exact origin", move |tx| {
@@ -271,6 +308,7 @@ impl World {
             assert_eq!(Some(proof.claimed_at), clock.last_claimed_at);
             assert_eq!(proof.evidence, clock.evidence);
             assert_eq!(proof.evidence_at, clock.evidence_at);
+            assert!(tx.probe_authorization_names_credential(&decision, &credential, "model-c")?);
             Ok(())
         });
     }
@@ -284,12 +322,12 @@ impl World {
         let provider = fixture::SUBSCRIPTION_PROVIDER;
         let credential = &fixture.credential;
         let now = self.now as i64;
-        let (d, c) = (decision.to_owned(), credential.clone());
-        assert!(
-            self.command("authorization/selected credential is named", move |tx| tx
-                .probe_authorization_names_credential(&d, &c, "model-c"))
-        );
         if reload.is_some() {
+            let (d, c) = (decision.to_owned(), credential.clone());
+            assert!(
+                self.command("authorization/selected credential is named", move |tx| tx
+                    .probe_authorization_names_credential(&d, &c, "model-c"))
+            );
             let (d, c) = (decision.to_owned(), format!("not-{credential}"));
             assert!(
                 !self.command("authorization/another credential is not named", move |tx| {
