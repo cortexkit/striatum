@@ -89,7 +89,9 @@ pub fn choose<'a>(input: ChooseInput<'a>) -> Result<Selection<'a>, NoChoice> {
                 .project
                 .and_then(|project| project.summary)
                 .or(input.profile.summary);
-            match order {
+            // An empty override removes the inherited models. Apply the default
+            // only after resolving the order, never by falling through to it.
+            match order.filter(|order| !order.is_empty()) {
                 Some(order) => inventory.choose_order(order.iter().copied()),
                 None => inventory.choose_chat(ChoiceSource::Chat),
             }
@@ -101,7 +103,7 @@ pub fn choose<'a>(input: ChooseInput<'a>) -> Result<Selection<'a>, NoChoice> {
                 .or_else(|| input.profile.nightly_tasks.get(task).copied())
                 .or_else(|| input.project.and_then(|project| project.dream))
                 .or(input.profile.dream);
-            match order {
+            match order.filter(|order| !order.is_empty()) {
                 Some(order) => {
                     inventory.choose_order(order.iter().copied().map(SummaryChoice::Model))
                 }

@@ -288,7 +288,11 @@ fn project_orders_replace_only_the_same_consumer_and_task_orders_are_complete() 
     let profile = ApprovedOrders {
         summary: Some(&[SummaryChoice::Model(SUMMARY)]),
         dream: Some(&[SUMMARY]),
-        nightly_tasks: BTreeMap::from([("keep", task_order), ("replace", task_order)]),
+        nightly_tasks: BTreeMap::from([
+            ("keep", task_order),
+            ("replace", task_order),
+            ("disabled", empty_order),
+        ]),
     };
     let project = ApprovedOrders {
         dream: Some(&[FALLBACK]),
@@ -304,7 +308,8 @@ fn project_orders_replace_only_the_same_consumer_and_task_orders_are_complete() 
         .map(|selection| selection.identity.model)
     };
     assert_eq!(choose_nightly("keep"), Ok(NIGHTLY));
-    assert_eq!(choose_nightly("replace"), Err(NoChoice::NotRunnable));
+    assert_eq!(choose_nightly("disabled"), Err(NoChoice::CostUnknown));
+    assert_eq!(choose_nightly("replace"), Err(NoChoice::CostUnknown));
     assert_eq!(choose_nightly("other"), Ok(FALLBACK));
     assert_eq!(
         choose(ChooseInput {
@@ -319,19 +324,29 @@ fn project_orders_replace_only_the_same_consumer_and_task_orders_are_complete() 
 
     let project = ApprovedOrders {
         summary: Some(&[]),
+        dream: Some(&[]),
         ..Default::default()
     };
     let chat = ChoiceIdentity {
-        model: SUMMARY,
-        sign_in: PRIMARY_SIGN_IN,
+        model: FALLBACK,
+        sign_in: SECONDARY_SIGN_IN,
     };
     assert_eq!(
         choose(ChooseInput {
             chat: Some(chat),
             project: Some(&project),
             ..request(&inventory, &profile)
+        })
+        .map(|selected| (selected.source, selected.identity)),
+        Ok((ChoiceSource::Chat, chat))
+    );
+    assert_eq!(
+        choose(ChooseInput {
+            consumer: Consumer::Nightly { task: "other" },
+            project: Some(&project),
+            ..request(&inventory, &profile)
         }),
-        Err(NoChoice::NotRunnable)
+        Err(NoChoice::CostUnknown)
     );
 }
 
