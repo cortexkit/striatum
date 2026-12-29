@@ -10,7 +10,24 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const WATCH_BACKSTOP: Duration = Duration::from_secs(15 * 60);
-const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(15);
+
+struct Backoff(Duration);
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self(FIRST_RETRY)
+    }
+}
+
+impl Backoff {
+    fn next_deadline(&mut self) -> Instant {
+        let deadline = Instant::now() + self.0;
+        self.0 = (self.0 * 2).min(MAX_RETRY);
+        deadline
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Health {
@@ -86,6 +103,7 @@ struct Inventory {
     tracker: WatchTracker,
     pending: bool,
     confirmed: bool,
+    read_while_live: bool,
     latest_view: Option<String>,
 }
 
@@ -95,6 +113,7 @@ impl Default for Inventory {
             tracker: WatchTracker::default(),
             pending: true,
             confirmed: false,
+            read_while_live: false,
             latest_view: None,
         }
     }
@@ -115,7 +134,7 @@ impl Inventory {
             } => {
                 // A list read can get ahead of the coalesced notice. When that
                 // notice catches up, it confirms the already-applied digest.
-                self.confirmed = true;
+                self.confirmed = self.read_while_live;
             }
             _ => {}
         }
@@ -127,20 +146,29 @@ impl Inventory {
 
     fn applied(&mut self, view: &str, live: bool) {
         self.tracker.inventory_read(view);
+        self.read_while_live = live;
         self.confirmed = live && self.latest_view.as_deref() == Some(view);
     }
 
     fn closed(&mut self, outcome: ScopedWatchOutcome) -> WatchAction {
         self.confirmed = false;
-        // A watch can outlive the age limit of its last read. On loss, renew
-        // the listing immediately, not at the next polling tick.
-        self.pending = true;
-        match outcome {
+        self.read_while_live = false;
+        let action = match outcome {
             ScopedWatchOutcome::Unsupported => self.tracker.unknown_method(),
-            ScopedWatchOutcome::Refused(_) | ScopedWatchOutcome::Stopped => self.tracker.refused(),
+            ScopedWatchOutcome::Refused(ref error) => {
+                self.tracker.refused();
+                WatchAction::after_refusal(error)
+            }
+            ScopedWatchOutcome::Stopped => self.tracker.refused(),
             ScopedWatchOutcome::Ended | ScopedWatchOutcome::NotAccepting => self.tracker.closed(),
             _ => self.tracker.route_lost(),
+        };
+        // Renew the listing on real loss, but don't reread it on every
+        // transient rejection of a subscription while Vault is locked.
+        if action != WatchAction::RetryLater {
+            self.pending = true;
         }
+        action
     }
 }
 
@@ -183,7 +211,12 @@ pub(super) async fn run<F, A>(
     let mut opening: Option<Opening> = None;
     let mut reading: Option<Read> = None;
     let mut reconnect = Some(Instant::now());
+    let mut watch_backoff = Backoff::default();
     let mut next_poll = Instant::now();
+    let mut initial_live_confirmed = false;
+    let mut list_backoff = Backoff::default();
+    let mut list_retry_at: Option<Instant> = None;
+    let mut reading_retry = false;
     let mut confirming_close = false;
     let mut source = None;
     let wake = credentials
@@ -194,6 +227,16 @@ pub(super) async fn run<F, A>(
     loop {
         let interval = cadence(health.live);
         health.listing_poll_secs = interval.as_secs();
+        if inventory.confirmed && !initial_live_confirmed {
+            initial_live_confirmed = true;
+            if list_retry_at.take().is_some() {
+                // A notice caught up to the view we already applied while
+                // waiting to retry; it has confirmed that read instead.
+                inventory.pending = false;
+                next_poll = Instant::now() + interval;
+            }
+            list_backoff = Backoff::default();
+        }
         if source != Some(health.live) {
             // An operator line, like the quota and multiplier source lines:
             // production's log filter drops plain info events.
@@ -219,7 +262,13 @@ pub(super) async fn run<F, A>(
             &state,
             &credentials,
         );
-        if reading.is_none() && inventory.take_pending() {
+        // Collect notices during the retry delay. A single read can confirm
+        // the latest digest instead of restarting the backoff for each notice.
+        if reading.is_none()
+            && list_retry_at.is_none_or(|at| at <= Instant::now())
+            && inventory.take_pending()
+        {
+            reading_retry = list_retry_at.take().is_some();
             let (route, apply) = (Arc::clone(&route), apply.clone());
             reading = Some(Box::pin(async move {
                 let listing = route.list().await;
@@ -245,16 +294,24 @@ pub(super) async fn run<F, A>(
                         let action = if error.code() == "unknown_method" {
                             inventory.tracker.unknown_method()
                         } else {
-                            inventory.tracker.route_lost()
+                            inventory.tracker.refused();
+                            WatchAction::after_refusal(&error)
                         };
-                        health.state = if action == WatchAction::Fallback { "unsupported" } else { "reconnecting" };
-                        reconnect = (action != WatchAction::Fallback).then(|| Instant::now() + ACCOUNT_REFRESH_INTERVAL);
+                        health.state = match action {
+                            WatchAction::Fallback => "unsupported",
+                            WatchAction::Stop => "refused",
+                            _ => "reconnecting",
+                        };
+                        reconnect = (action == WatchAction::RetryLater).then(|| watch_backoff.next_deadline());
                     }
                 }
             }
             event = async { stream.as_mut().unwrap().event().await }, if stream.is_some() => {
                 match event {
                     Ok(notice) => {
+                        if !health.live {
+                            watch_backoff = Backoff::default();
+                        }
                         health.live = true;
                         health.state = "live";
                         health.epoch = Some(notice.epoch.clone());
@@ -263,8 +320,17 @@ pub(super) async fn run<F, A>(
                     }
                     Err(outcome) => {
                         stream = None;
-                        health.live = false;
+                        let was_live = std::mem::replace(&mut health.live, false);
                         let action = inventory.closed(outcome);
+                        if was_live {
+                            // A previously confirmed listing may be older than
+                            // the fallback freshness limit once the stream is lost.
+                            inventory.pending = true;
+                        }
+                        initial_live_confirmed = false;
+                        list_retry_at = None;
+                        list_backoff = Backoff::default();
+                        reading_retry = false;
                         confirming_close = action == WatchAction::ReadListOnce;
                         health.state = match action {
                             WatchAction::Fallback => "unsupported",
@@ -272,7 +338,9 @@ pub(super) async fn run<F, A>(
                             _ => "reconnecting",
                         };
                         reconnect = match action {
-                            WatchAction::ResubscribeAndReread | WatchAction::ReconnectAndReread => Some(Instant::now() + RECONNECT_DELAY),
+                            WatchAction::RetryLater | WatchAction::ResubscribeAndReread | WatchAction::ReconnectAndReread => {
+                                Some(watch_backoff.next_deadline())
+                            }
                             _ => None,
                         };
                     }
@@ -283,6 +351,11 @@ pub(super) async fn run<F, A>(
                 health.last_reread_at_ms = Some(super::now_ms());
                 if let Some(view) = view {
                     inventory.applied(&view, health.live);
+                    if reading_retry && inventory.confirmed {
+                        // The retry already read the digest reported by notices
+                        // that arrived while it was in flight.
+                        inventory.pending = false;
+                    }
                     if confirming_close {
                         if inventory.tracker.list_result(true) == WatchAction::RetryLater {
                             reconnect = Some(Instant::now() + ACCOUNT_REFRESH_INTERVAL);
@@ -298,9 +371,12 @@ pub(super) async fn run<F, A>(
                         reconnect = Some(Instant::now() + ACCOUNT_REFRESH_INTERVAL);
                     }
                 }
+                if health.live && !initial_live_confirmed && !inventory.confirmed {
+                    list_retry_at = Some(list_backoff.next_deadline());
+                }
                 confirming_close = false;
             }
-            _ = tokio::time::sleep_until(next_poll), if reading.is_none() => {
+            _ = tokio::time::sleep_until(list_retry_at.unwrap_or(next_poll)), if reading.is_none() => {
                 inventory.pending = true;
             }
             _ = wake.notified() => {

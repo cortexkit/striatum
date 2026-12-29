@@ -797,3 +797,253 @@ async fn startup_healthy_watch_sees_the_first_key_before_the_runner_lists_arrive
     startup.assert_platform_model();
     startup.no_requests();
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_transient_watch_open_errors_without_restarting_inventory_polling() {
+    let mut startup = Startup::new();
+    startup.open_at(0).await.send(Err(locked())).unwrap();
+    startup.list_reply_at(0, Err(locked())).await;
+    assert_eq!(startup.health().state, "reconnecting");
+    startup
+        .open_at(1)
+        .await
+        .send(Err(CredentialResolverError::transport(
+            "opening route closed",
+        )))
+        .unwrap();
+
+    let events = startup.open_stream_at(3).await;
+    startup.at(59).await;
+    startup.no_requests();
+    assert_eq!(startup.health().state, "awaiting_notice");
+    startup
+        .list_reply_at(
+            60,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    startup.at(61).await;
+    events
+        .send(Ok(notice("epoch-a", 1, PLATFORM_VIEW)))
+        .unwrap();
+    startup.list_reply_at(61, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    assert!(startup.health().live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_locked_startup_until_the_watch_notices_the_first_key() {
+    let mut startup = Startup::new();
+    let mut events = startup.locked_without_notices().await;
+    for (at, next) in [(0, 1), (1, 3), (3, 7), (7, 15)] {
+        events
+            .send(Err(ScopedWatchOutcome::Refused(locked())))
+            .unwrap();
+        startup.at(at).await;
+        startup.no_requests();
+        assert_eq!(startup.health().state, "reconnecting");
+        events = startup.open_stream_at(next).await;
+    }
+
+    // The first notice after unlock requires a fresh list even though the
+    // digest matches the restored gateway listing and that poll is not due.
+    events.send(Ok(notice("epoch-a", 1, GATEWAY_VIEW))).unwrap();
+    startup
+        .list_reply_at(
+            15,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    startup.list_reply_at(16, Ok(startup_listing(false))).await;
+    startup.at(20).await;
+    events
+        .send(Ok(notice("epoch-a", 2, PLATFORM_VIEW)))
+        .unwrap();
+    startup.list_reply_at(20, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    assert!(startup.health().live);
+    startup.at(51).await;
+    startup.publish_runner_list(&[FIRST]);
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    startup.assert_platform_model();
+    startup.no_requests();
+
+    // The first live notice reset the watch backoff: this real loss reopens
+    // after one second, not at the cap reached during the locked startup.
+    events
+        .send(Err(ScopedWatchOutcome::TransportLost(
+            CredentialResolverError::transport("watch route closed"),
+        )))
+        .unwrap();
+    startup.list_reply_at(62, Ok(startup_listing(true))).await;
+    let _events = startup.open_stream_at(63).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_unchanging_locked_watch_at_the_cap_without_extra_list_reads() {
+    let mut startup = Startup::new();
+    let mut events = startup.locked_without_notices().await;
+    for (at, next) in [
+        (0, 1),
+        (1, 3),
+        (3, 7),
+        (7, 15),
+        (15, 30),
+        (30, 45),
+        (45, 60),
+    ] {
+        events
+            .send(Err(ScopedWatchOutcome::Refused(locked())))
+            .unwrap();
+        startup.at(at).await;
+        startup.no_requests();
+        events = startup.open_stream_at(next).await;
+    }
+    startup.list_reply_at(60, Err(locked())).await;
+    events
+        .send(Err(ScopedWatchOutcome::Refused(locked())))
+        .unwrap();
+    startup.at(60).await;
+    startup.at(74).await;
+    startup.no_requests();
+    let _events = startup.open_stream_at(75).await;
+    assert_eq!(startup.view(), GATEWAY_VIEW);
+    assert!(!startup.health().live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_first_live_listing_at_the_cap_and_coalesce_notices() {
+    let mut startup = Startup::new();
+    let events = startup.locked_without_notices().await;
+    startup.at(10).await;
+    events.send(Ok(notice("epoch-a", 1, GATEWAY_VIEW))).unwrap();
+    for at in [10, 11, 13, 17] {
+        startup
+            .list_reply_at(
+                at,
+                Err(CredentialResolverError::transport("stale listing route")),
+            )
+            .await;
+    }
+    startup.at(20).await;
+    events
+        .send(Ok(notice("epoch-a", 2, PLATFORM_VIEW)))
+        .unwrap();
+    startup.at(24).await;
+    startup.no_requests();
+
+    startup
+        .list_reply_at(
+            25,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    startup
+        .list_reply_at(
+            40,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    let retry = startup.list_at(55).await;
+    startup.at(56).await;
+    let mut current = startup_listing(true);
+    current.view = "platform-updated".into();
+    events
+        .send(Ok(notice("epoch-a", 3, &current.view)))
+        .unwrap();
+    startup.at(57).await;
+    assert_eq!(startup.health().last_seq, Some(3));
+    retry.send(Ok(current)).unwrap();
+    startup.at(57).await;
+    startup.no_requests();
+    assert_eq!(startup.view(), "platform-updated");
+    assert!(startup
+        .credentials
+        .lock()
+        .unwrap()
+        .listing_is_fresh(u64::MAX));
+    startup.at(62).await;
+    startup.publish_runner_list(&[FIRST, SECOND]);
+    startup.assert_platform_model();
+    startup.at(118).await;
+    startup.no_requests();
+    assert_eq!(startup.health().listing_poll_secs, 900);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_first_live_listing_returns_to_poll_cadence_on_disconnect() {
+    let mut startup = Startup::new();
+    let events = startup.locked_without_notices().await;
+    startup.at(10).await;
+    events.send(Ok(notice("epoch-a", 1, GATEWAY_VIEW))).unwrap();
+    startup.list_reply_at(10, Err(locked())).await;
+    events
+        .send(Err(ScopedWatchOutcome::TransportLost(
+            CredentialResolverError::transport("watch route closed"),
+        )))
+        .unwrap();
+    startup
+        .list_reply_at(
+            10,
+            Err(CredentialResolverError::transport("stale listing route")),
+        )
+        .await;
+    let _events = startup.open_stream_at(11).await;
+    startup.at(69).await;
+    startup.no_requests();
+    startup.list_reply_at(70, Ok(startup_listing(true))).await;
+    assert_eq!(startup.view(), PLATFORM_VIEW);
+    assert_eq!(startup.health().listing_poll_secs, 60);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_first_live_listing_is_cancelled_when_a_notice_confirms_the_view() {
+    let mut startup = Startup::new();
+    let events = startup.locked_without_notices().await;
+    startup.at(20).await;
+    events.send(Ok(notice("epoch-a", 1, GATEWAY_VIEW))).unwrap();
+    startup.list_reply_at(20, Ok(startup_listing(true))).await;
+    assert!(!startup
+        .credentials
+        .lock()
+        .unwrap()
+        .listing_is_fresh(u64::MAX));
+
+    events
+        .send(Ok(notice("epoch-a", 2, PLATFORM_VIEW)))
+        .unwrap();
+    startup.at(20).await;
+    assert!(startup
+        .credentials
+        .lock()
+        .unwrap()
+        .listing_is_fresh(u64::MAX));
+    startup.at(22).await;
+    startup.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_does_not_restart_refused_or_unsupported_watches() {
+    for (outcome, state) in [
+        (
+            ScopedWatchOutcome::Refused(CredentialResolverError::new(
+                cortexkit_claustrum_client::CredentialErrorClass::Permanent,
+                "watch not allowed",
+            )),
+            "refused",
+        ),
+        (ScopedWatchOutcome::Unsupported, "unsupported"),
+    ] {
+        let mut startup = Startup::new();
+        let events = startup.locked_without_notices().await;
+        events.send(Err(outcome)).unwrap();
+        startup.list_reply_at(0, Err(locked())).await;
+        assert_eq!(startup.health().state, state);
+        startup.at(59).await;
+        startup.no_requests();
+        startup.list_reply_at(60, Ok(startup_listing(true))).await;
+        startup.no_requests();
+        assert_eq!(startup.health().state, state);
+    }
+}
