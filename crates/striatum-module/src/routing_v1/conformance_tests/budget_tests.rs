@@ -40,7 +40,7 @@ const EXPIRES: u64 = 1_900_000_000_000;
 
 type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
 
-pub(super) struct Provider {
+pub(in crate::routing_v1) struct Provider {
     pub(super) calls: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
     warm_ups: Arc<Mutex<Vec<Value>>>,
@@ -77,7 +77,7 @@ async fn send_reply_bytes(stream: &mut TcpStream, request: &Frame, ty: FrameType
 }
 
 impl Provider {
-    pub(super) async fn register(
+    pub(in crate::routing_v1) async fn register(
         harness: &Harness,
         modules: Value,
         answers: Vec<Option<Value>>,
@@ -91,6 +91,21 @@ impl Provider {
                 .collect(),
         )
         .await
+    }
+
+    pub(in crate::routing_v1) async fn wait_for_startup_status(&self) {
+        transport_tests::wait_for_warm_ups(self, 1).await;
+        self.assert_only_startup_status();
+    }
+
+    pub(in crate::routing_v1) fn assert_only_startup_status(&self) {
+        let calls = self.calls.lock().unwrap();
+        let warm_ups = self.warm_ups.lock().unwrap();
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(
+            *warm_ups,
+            [json!({"method":"spend.limits.status","params":{}})]
+        );
     }
 
     async fn script(harness: &Harness, modules: Value, answers: Vec<Reply>) -> Self {
@@ -353,7 +368,7 @@ enum Reply {
     RefuseWire(&'static [u8]),
 }
 
-pub(super) fn running_owner() -> Value {
+pub(in crate::routing_v1) fn running_owner() -> Value {
     json!([{"module_id":BUDGET_MODULE,"state":"running","capabilities":{"provides":["budget/v1"]},"roles":[],"control_ops":[]}])
 }
 

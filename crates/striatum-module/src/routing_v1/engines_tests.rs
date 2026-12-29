@@ -33,6 +33,9 @@ mod other_key_grant;
 #[path = "media_other_key_lifecycle_tests.rs"]
 pub(in crate::routing_v1) mod other_key_lifecycle;
 
+#[path = "media_other_key_declaration_tests.rs"]
+mod other_key_declaration;
+
 #[path = "attributed_agent_tests.rs"]
 mod attributed_agent;
 

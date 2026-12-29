@@ -55,7 +55,7 @@ static NEXT_HARNESS: AtomicU64 = AtomicU64::new(0);
 mod admission_cost_tests;
 mod billing_kit_tests;
 mod broca_complete_tests;
-mod budget_tests;
+pub(in crate::routing_v1) mod budget_tests;
 #[path = "conformance_tests/case_shards/tests.rs"]
 pub(super) mod case_shards;
 mod catalog_trust_tests;

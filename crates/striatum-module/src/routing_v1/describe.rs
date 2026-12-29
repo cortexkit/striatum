@@ -25,6 +25,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     SELECT_WORKLOAD,
     cortexkit_role_routing::capabilities::SELECT_KIND,
     cortexkit_role_routing::capabilities::SELECT_MEDIA,
+    cortexkit_role_routing::capabilities::MEDIA_OTHER_KEY,
     cortexkit_role_routing::capabilities::SELECT_MEDIA_PREFERRED,
     cortexkit_role_routing::capabilities::SELECT_SEARCH,
     "select_engine",

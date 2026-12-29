@@ -31,7 +31,7 @@ mod preview;
 mod contract;
 
 #[path = "media_samples_tests.rs"]
-mod samples;
+pub(in crate::routing_v1) mod samples;
 
 #[path = "media_preferred_tests.rs"]
 mod preferred;
