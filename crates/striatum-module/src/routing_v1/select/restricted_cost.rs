@@ -9,11 +9,14 @@ use striatum_store::CostRestriction;
 #[path = "restricted_cost_tests.rs"]
 pub(super) mod tests;
 
-pub(super) type Blocks = HashMap<RouteId, PreflightRefusal>;
+pub(in crate::routing_v1) type Blocks = HashMap<RouteId, PreflightRefusal>;
 
 const NO_COVERAGE: &str = "none_without_extra_cost";
 
-pub(super) fn check_group(params: &Value, capabilities: &[&str]) -> Result<(), Refusal> {
+pub(in crate::routing_v1) fn check_group(
+    params: &Value,
+    capabilities: &[&str],
+) -> Result<(), Refusal> {
     if params.get("cost").is_some() && !capabilities.contains(&COST_NOTHING_EXTRA) {
         return Err(Refusal::invalid_request(
             "cost",
@@ -59,13 +62,13 @@ pub(super) fn keyless(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_candidates(
+pub(in crate::routing_v1) fn check_candidates(
     cost: Option<Cost>,
     deps: &Deps<'_>,
     live: &config_overrides::LiveConfig,
     operator: &config_overrides::LiveConfig,
     classes: Option<&account_selection::ClassContext>,
-    evaluation: Option<&Evaluation<'_>>,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
     facts: &[ModelFact],
     available: &RouteSet,
     keyless: &HashSet<RouteId>,
@@ -75,9 +78,6 @@ pub(super) fn check_candidates(
     if cost.is_none() {
         return Blocks::new();
     }
-    let private = evaluation
-        .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
-        .map(|view| view.accounts.state());
     let mut context = account_selection::Ctx {
         store: deps.store,
         accounts: crate::ACCOUNT_QUOTA.get(),
@@ -99,12 +99,7 @@ pub(super) fn check_candidates(
                 })
             } else {
                 context.policy = operator.allocator_policy_ref(&fact.provider_id);
-                admission::preflight_without_extra_cost(
-                    &context,
-                    fact,
-                    priced_per_token,
-                    private.as_ref(),
-                )
+                admission::preflight_without_extra_cost(&context, fact, priced_per_token, private)
             };
             result.err().map(|refusal| (route.to_owned_id(), refusal))
         })
@@ -182,7 +177,11 @@ fn future_reset(block: &PreflightRefusal, now: f64) -> Option<u64> {
         .filter(|at| *at as f64 > now)
 }
 
-fn account_refusal(block: &PreflightRefusal, pin: Option<&str>, now: f64) -> Refusal {
+pub(in crate::routing_v1) fn account_refusal(
+    block: &PreflightRefusal,
+    pin: Option<&str>,
+    now: f64,
+) -> Refusal {
     let reset = future_reset(block, now);
     match (pin, block.code.as_str()) {
         (Some(pin), NO_COVERAGE) => {

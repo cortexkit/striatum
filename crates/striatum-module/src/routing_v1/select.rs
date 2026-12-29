@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod attempt;
+pub(super) use attempt::ReadingWalls;
 mod catalog_input;
 mod choose;
 #[cfg(test)]
@@ -73,7 +74,7 @@ mod priced_routes;
 pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
-mod restricted_cost;
+pub(super) mod restricted_cost;
 #[cfg(test)]
 pub(super) use restricted_cost::tests::{
     key_readings, readings_by_provider, select_typed_with_fallback,
@@ -2082,6 +2083,7 @@ async fn select_at_tier_attempt(
                 "rejected": selected.rejected, "score": selected.score, "reasoning": catalog_choice,
             }));
             selection.project_settings = tier_trace.project_settings.clone();
+            selection.cost = request.cost.map(|cost| cost.as_str().to_owned());
             preview["selection"] = serde_json::to_value(selection).map_err(store_refusal)?;
         }
         return Ok(SelectionAttempt::Selected(preview));

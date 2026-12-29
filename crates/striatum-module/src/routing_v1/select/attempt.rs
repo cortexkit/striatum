@@ -40,7 +40,7 @@ pub(super) fn take_classes(
 /// provider. The account allocator knows more: another sign-in without usable
 /// figures, or an API key that this request may pay with. While it has an
 /// account for the route, the readings only weigh in on the ranking.
-struct ReadingWalls<'a> {
+pub(in crate::routing_v1) struct ReadingWalls<'a> {
     deps: &'a Deps<'a>,
     config: &'a crate::config_overrides::LiveConfig,
     now: f64,
@@ -49,7 +49,44 @@ struct ReadingWalls<'a> {
     windows: std::cell::OnceCell<Vec<striatum_core::ProviderUsage>>,
 }
 
-impl ReadingWalls<'_> {
+impl<'a> ReadingWalls<'a> {
+    pub(in crate::routing_v1) fn new(
+        deps: &'a Deps<'a>,
+        config: &'a config_overrides::LiveConfig,
+        operator: &'a config_overrides::LiveConfig,
+        now: f64,
+        listed: Option<&'a str>,
+    ) -> Self {
+        Self {
+            deps,
+            config,
+            now,
+            purchased_credit: purchased_credit::Rule {
+                config: operator,
+                credentials: deps.broca_credentials,
+                listed,
+                view: Default::default(),
+            },
+            reported: Default::default(),
+            windows: Default::default(),
+        }
+    }
+
+    pub(in crate::routing_v1) fn open_for_covered(
+        &self,
+        snapshot: &mut ModelRouteStateSnapshot,
+        fact: &ModelFact,
+    ) {
+        // Preflight tested the covered logins, rather than the fallback
+        // class's combined credential status.
+        if let Some(state) = snapshot.capacity_state_mut(*fact.route_id().capacity()) {
+            state.credential_refusal = None;
+        }
+        if self.stand(snapshot, fact) {
+            self.open(snapshot, fact, true);
+        }
+    }
+
     /// Whether anything closes the route, so that it's worth looking further.
     fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
         snapshot
@@ -547,13 +584,18 @@ pub(super) fn prepare(
         })
         .collect();
     let mut account_blocks = HashMap::new();
+    let private = evaluation
+        .filter(|view| {
+            request.cost.is_some() && (view.task.is_some() || view.accounts.assumes_limits())
+        })
+        .map(|view| view.accounts.state());
     let cost_blocks = restricted_cost::check_candidates(
         request.cost,
         deps,
         live_config,
         operator_config,
         priced.classes.as_ref(),
-        evaluation,
+        private.as_ref(),
         &facts,
         &available,
         &keyless_routes,
@@ -568,19 +610,13 @@ pub(super) fn prepare(
     }
     usable.retain(|route| !cost_blocks.contains_key(&route as &dyn RouteLookup));
     if let Some(classes) = &priced.classes {
-        let walls = ReadingWalls {
+        let walls = ReadingWalls::new(
             deps,
-            config: live_config,
+            live_config,
+            operator_config,
             now,
-            purchased_credit: purchased_credit::Rule {
-                config: operator_config,
-                credentials: deps.broca_credentials,
-                listed: inputs.purchased_credit_provider.as_deref(),
-                view: Default::default(),
-            },
-            reported: Default::default(),
-            windows: Default::default(),
-        };
+            inputs.purchased_credit_provider.as_deref(),
+        );
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup) {
@@ -591,14 +627,7 @@ pub(super) fn prepare(
                 if available.contains_exact(route)
                     && !cost_blocks.contains_key(&route as &dyn RouteLookup)
                 {
-                    // Preflight tested the covered logins, rather than the
-                    // fallback class's combined credential status.
-                    if let Some(state) = snapshot.capacity_state_mut(*route.capacity()) {
-                        state.credential_refusal = None;
-                    }
-                    if walls.stand(&snapshot, fact) {
-                        walls.open(&mut snapshot, fact, true);
-                    }
+                    walls.open_for_covered(&mut snapshot, fact);
                 }
                 continue;
             }
