@@ -1,9 +1,5 @@
 //! Compare paid terms, not authorization. The digest is never persisted.
 
-// The request boundary only replays recorded answers for a supplied choice.
-// A new grant will need both matching terms and a fresh spending authorization.
-#![allow(dead_code)]
-
 use cortexkit_role_routing::errors::SpendingChoice;
 use sha2::{Digest, Sha256};
 
@@ -69,13 +65,31 @@ pub(super) struct Scope<'a> {
     pub(super) project: Option<&'a str>,
 }
 
+#[derive(Clone)]
+pub(super) struct PriceWindow {
+    multiplier: Option<f64>,
+    active: Vec<String>,
+}
+
+impl PriceWindow {
+    pub(super) fn at(proposal: &Proposal, at_ms: u64) -> Self {
+        let (multiplier, active) = proposal
+            .time_windows
+            .effective_windows_at(i64::try_from(at_ms).unwrap_or(i64::MAX));
+        Self {
+            multiplier,
+            active: active.into_iter().map(str::to_owned).collect(),
+        }
+    }
+}
+
 pub(super) fn choice(
     identity: Identity<'_>,
     scope: Scope<'_>,
     proposal: &Proposal,
     quote: Quote,
     form: AmountForm,
-    at_ms: u64,
+    window: &PriceWindow,
 ) -> SpendingChoice {
     let mut hash = Sha256::new();
     text(&mut hash, "striatum/spending-choice/v1");
@@ -151,12 +165,9 @@ pub(super) fn choice(
     optional_number(&mut hash, quote.output_tokens.map(float_bits));
     optional_number(&mut hash, quote.task_usd.map(float_bits));
 
-    let (multiplier, windows) = proposal
-        .time_windows
-        .effective_windows_at(i64::try_from(at_ms).unwrap_or(i64::MAX));
-    optional_number(&mut hash, multiplier.map(float_bits));
-    number(&mut hash, windows.len() as u64);
-    for window in windows {
+    optional_number(&mut hash, window.multiplier.map(float_bits));
+    number(&mut hash, window.active.len() as u64);
+    for window in &window.active {
         text(&mut hash, window);
     }
 

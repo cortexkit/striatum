@@ -17,11 +17,13 @@ use tokio::time::{timeout, timeout_at, Instant};
 
 use super::model_spend::{self, Learning, ModelSpend, Question};
 
+mod unsettled_channel;
 mod withdrawal;
 
 const DEADLINE: Duration = Duration::from_millis(300);
 /// The reason when the owner turns down the strict form of a placement.
 const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement";
+const INCONSISTENT_LIMITS: &str = "owner_limits_require_strict_placement";
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How long a request that starts asking now may wait for its answers.
@@ -78,6 +80,7 @@ struct State {
     consumer: Option<Arc<SubcConsumer>>,
     warming: bool,
     warm_pending: bool,
+    unsettled_warm: unsettled_channel::Warm,
     model_spend: ModelSpend,
     withdrawal_issuers: withdrawal::Issuers,
     #[cfg(test)]
@@ -148,6 +151,7 @@ pub(super) struct Observation {
 
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
+    pub(super) spending_unsettled: bool,
     pub(super) can_send: &'a (dyn Fn(&str, &VerdictRequest) -> bool + Sync),
     pub(super) stamp_approval:
         &'a (dyn Fn(&str, &str) -> Option<super::approval_resolution::Stamp> + Sync),
@@ -166,6 +170,10 @@ pub(super) struct SentQuestion {
 }
 
 impl Observation {
+    pub(super) fn requires_tracker_update(&self) -> bool {
+        self.unavailable.as_deref() == Some(INCONSISTENT_LIMITS)
+    }
+
     pub(super) async fn wait_for_final_save(&mut self, deadline: Instant) {
         if self.learning.tightening {
             if let Some(save) = self.learning.save.take() {
@@ -296,6 +304,10 @@ impl Endpoint {
         options
     }
 
+    pub(super) fn omits_estimate_for_all_placements(&self) -> bool {
+        self.owner.unpriced && self.owner.unpriced_extend
+    }
+
     /// Whether this Spending Tracker accepts `request` without its estimate.
     /// The contract demands one beside a maximum cost and for media.
     fn accepts_without_estimate(&self, request: &VerdictRequest) -> bool {
@@ -375,16 +387,13 @@ impl Endpoint {
         if left.is_zero() {
             return Err(Refused::new("timed_out"));
         }
-        let Some(stamp) = transport.send_context(self, observation.expected_generation) else {
-            observation.superseded_before_send = true;
-            return Err(Refused::new("selected_owner_changed"));
+        let reply = if hooks.spending_unsettled {
+            self.dispatch_opted_in(transport, request, body, ask, deadline, observation, hooks)
+                .await?
+        } else {
+            let stamp = self.stamp_send(transport, request, ask, observation, hooks)?;
+            self.send(body, left, stamp.declares_limits).await
         };
-        if !(hooks.can_send)(self.module(), request) {
-            return Err(Refused::new("approval_issuer_changed"));
-        }
-        observation.approval_stamp = (hooks.stamp_approval)(self.module(), &request.request_id);
-        observation.question = Some(SentQuestion { stamp, ask });
-        let reply = self.send(body, left, stamp.declares_limits).await;
         if reply.as_ref().is_err_and(never_forwarded) {
             observation.question = None;
         }
@@ -439,6 +448,32 @@ impl Endpoint {
                 .model_spend
                 .learn(self.module(), stamp, &decoded.verdict, limits);
         Ok(decoded)
+    }
+
+    fn stamp_send(
+        &self,
+        transport: &Transport,
+        request: &VerdictRequest,
+        ask: VerdictAsk,
+        observation: &mut Observation,
+        hooks: VerdictHooks<'_>,
+    ) -> Result<Question, Refused> {
+        let stamp = transport
+            .send_context(
+                self,
+                observation.expected_generation,
+                hooks.spending_unsettled && !super::moves::only_looks_for_hold(request),
+            )
+            .map_err(|reason| {
+                observation.superseded_before_send = reason == "selected_owner_changed";
+                Refused::new(reason)
+            })?;
+        if !(hooks.can_send)(self.module(), request) {
+            return Err(Refused::new("approval_issuer_changed"));
+        }
+        observation.approval_stamp = (hooks.stamp_approval)(self.module(), &request.request_id);
+        observation.question = Some(SentQuestion { stamp, ask });
+        Ok(stamp)
     }
 }
 
@@ -565,19 +600,29 @@ impl Transport {
         &self,
         endpoint: &Endpoint,
         expected_generation: Option<u64>,
-    ) -> Option<Question> {
+        requires_consistent_limits: bool,
+    ) -> Result<Question, &'static str> {
         // A catalog refresh can land between a hold lookup and an extension.
         // Check the selected route and generation when stamping the send.
         // Reachability can move to another module while both remain installed.
         let state = self.0.lock().unwrap();
         let current = state.still_routes_to(endpoint);
         if expected_generation.is_some() && !current {
-            return None;
+            return Err("selected_owner_changed");
         }
         let limits_known = current && state.owner.as_ref().is_some_and(|owner| owner.limits_known);
+        if requires_consistent_limits
+            && current
+            && state.owner.as_ref().is_some_and(|owner| {
+                !owner.strict_placement && (limits_known || endpoint.owner.strict_placement)
+            })
+        {
+            return Err(INCONSISTENT_LIMITS);
+        }
         state
             .model_spend
             .question_for(expected_generation, limits_known)
+            .ok_or("selected_owner_changed")
     }
 
     pub(super) fn replace_catalog(
@@ -604,8 +649,10 @@ impl Transport {
         state.consumer = Some(Arc::clone(consumer));
         if state.owner.is_none() {
             state.warm_pending = false;
+            state.unsettled_warm.pending = false;
         } else if changed {
             self.queue_warm_up(&mut state);
+            self.queue_unsettled_warm_up(&mut state);
         }
     }
 
@@ -613,6 +660,7 @@ impl Transport {
         let mut state = self.0.lock().unwrap();
         state.consumer = None;
         state.warm_pending = false;
+        state.unsettled_warm.pending = false;
     }
 
     fn queue_warm_up(&self, state: &mut State) {
@@ -678,6 +726,7 @@ impl Transport {
             unchanged,
             expected_generation,
             VerdictHooks {
+                spending_unsettled: false,
                 can_send: &|_, _| true,
                 stamp_approval: &|_, _| None,
                 read_reply: &|_, _, _| Ok(None),
@@ -763,6 +812,10 @@ impl Transport {
                         }
                     }
                     self.queue_warm_up(&mut state);
+                }
+                if hooks.spending_unsettled && endpoint.is_ok() {
+                    state.unsettled_warm.needed = true;
+                    self.queue_unsettled_warm_up(&mut state);
                 }
                 observation.unavailable = Some(reason);
                 (

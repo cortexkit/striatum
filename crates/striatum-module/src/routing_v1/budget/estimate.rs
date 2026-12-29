@@ -82,8 +82,6 @@ impl Proposal {
         })
     }
 
-    // The existing spending path still needs only the rounded whole-run price.
-    #[allow(dead_code)]
     pub(super) fn whole_run_quote(&self, now_ms: u64) -> Option<Quote> {
         let estimate = self.whole_run_estimate(now_ms)?;
         let rates = self.standard_rates().rates;
@@ -238,12 +236,12 @@ impl Proposal {
 }
 
 impl Budget {
-    pub(super) fn step_estimate<'a>(
+    pub(super) fn step_quote<'a>(
         &self,
         proposal: &'a Proposal,
         now_ms: u64,
-    ) -> Result<Estimate, &'a str> {
-        proposal.step_estimate(now_ms, || {
+    ) -> Result<Quote, &'a str> {
+        proposal.step_quote(now_ms, || {
             let route = proposal.fact.as_ref().map_or_else(
                 || ("unknown".into(), "unknown".into()),
                 |fact| (fact.provider_id.clone(), fact.model_id.clone()),

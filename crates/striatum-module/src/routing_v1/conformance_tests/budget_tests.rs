@@ -17,6 +17,7 @@ mod cause_tests;
 mod charge_basis_tests;
 mod choice_boundary_tests;
 mod credit_conversation_tests;
+mod first_wait_tests;
 mod kept_question_tests;
 mod owner_reply_fixtures_tests;
 mod paid_move_tests;
@@ -34,6 +35,7 @@ mod transport_tests;
 mod unpriced_tests;
 mod unused_grant_tests;
 mod wait_answer_tests;
+mod wait_terms_tests;
 mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
@@ -41,6 +43,8 @@ const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
 
 type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
+type OpenGate =
+    tokio::sync::mpsc::UnboundedSender<(Value, (u16, u32), tokio::sync::oneshot::Sender<()>)>;
 
 pub(super) struct Provider {
     pub(super) calls: Arc<Mutex<Vec<Value>>>,
@@ -115,6 +119,16 @@ impl Provider {
         answers: Vec<Reply>,
         binding_trace: Option<BindingTrace>,
     ) -> Self {
+        Self::script_with_open_gate(harness, modules, answers, binding_trace, None).await
+    }
+
+    async fn script_with_open_gate(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Reply>,
+        binding_trace: Option<BindingTrace>,
+        open_gate: Option<OpenGate>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let module = modules[0]["module_id"]
             .as_str()
@@ -165,6 +179,7 @@ impl Provider {
                         let warm_captured = warm_captured.clone();
                         let warm_notify = warm_notify.clone();
                         let binding_trace = binding_trace.clone();
+                        let open_gate = open_gate.clone();
                         let module = module.clone();
                         let targets = targets.clone();
                         connections.spawn(async move {
@@ -203,6 +218,13 @@ impl Provider {
                                         } else {
                                             7
                                         };
+                                        if let Some(gate) = &open_gate {
+                                            if body["consumer_capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER)) {
+                                                let (resume, paused) = tokio::sync::oneshot::channel();
+                                                gate.send((body, (channel, route_epoch), resume)).unwrap();
+                                                paused.await.unwrap();
+                                            }
+                                        }
                                         respond(&mut stream, &frame, json!({
                                             "op":"route.open","route_channel":channel,"route_epoch":route_epoch
                                         })).await;

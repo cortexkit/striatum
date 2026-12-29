@@ -35,6 +35,7 @@ fn terms(id: &str) -> QuestionTerms {
             rule: "fixture-test",
             nanos: Some(1),
         },
+        paid: None,
         recovery: false,
     }
 }

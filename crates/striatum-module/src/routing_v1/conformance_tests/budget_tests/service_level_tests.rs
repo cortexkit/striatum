@@ -121,6 +121,7 @@ async fn synthetic_admit(
                 selection: None,
                 on_pin: false,
                 continuation_question: None,
+                params: &Value::Null,
                 original: (caller.principal.clone(), tier.to_owned()),
                 caller: &caller,
                 card: None,

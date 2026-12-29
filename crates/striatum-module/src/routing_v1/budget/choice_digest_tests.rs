@@ -14,6 +14,24 @@ const SCOPE: Scope<'static> = Scope {
     project: Some("fixture-project"),
 };
 
+fn choice(
+    identity: Identity<'_>,
+    scope: Scope<'_>,
+    proposal: &Proposal,
+    quote: Quote,
+    form: AmountForm,
+    at_ms: u64,
+) -> SpendingChoice {
+    super::choice(
+        identity,
+        scope,
+        proposal,
+        quote,
+        form,
+        &PriceWindow::at(proposal, at_ms),
+    )
+}
+
 fn proposal() -> Proposal {
     Proposal {
         requires_verdict: true,

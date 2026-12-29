@@ -14,6 +14,7 @@ pub(crate) use approvals::execute_continuation;
 mod dispute_tests;
 mod disputes;
 mod estimate;
+mod first_wait;
 mod kept_questions;
 #[cfg(test)]
 mod key_tests;
@@ -203,6 +204,7 @@ struct QuestionTerms {
     /// The question went out without the estimate that `request` holds.
     unpriced: bool,
     estimate: Estimate,
+    paid: Option<first_wait::PaidTerms>,
     /// A recovery lookup can find the run's hold but cannot authorize a move
     /// to another login. A card already open for the old login cannot either.
     recovery: bool,
@@ -402,6 +404,8 @@ pub(crate) struct Question<'a> {
     /// Renewals, reassignments and continuations can share a live run's hold.
     pub(crate) on_pin: bool,
     pub(crate) continuation_question: Option<&'a ContinueRequest>,
+    /// The request with any echoed spending choice removed.
+    pub(crate) params: &'a Value,
     pub(crate) caller: &'a Caller,
     /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
     /// Spending Tracker to refuse at the limit instead of opening an approval
@@ -461,27 +465,27 @@ impl Proposal {
 }
 
 impl Proposal {
-    /// Whether the earlier question covers this proposal under budget/v1's
-    /// strict-placement rules. Compare amounts in the earlier question's
-    /// form: for a step or a whole run, or absent when no price was known.
-    fn is_covered_by(
+    /// Quote the live proposal if the earlier strict question covers it.
+    /// Compare amounts in the earlier question's form: for a step or a whole
+    /// run, or absent when no price was known.
+    fn covered_quote(
         &self,
         card: &QuestionTerms,
         agent_id: Option<&str>,
         project_id: Option<&str>,
         now: u64,
-    ) -> Result<bool, &str> {
+    ) -> Result<Option<estimate::Quote>, &str> {
         let whole_run = card
             .request
             .est_covers
             .as_ref()
-            .and_then(|_| self.whole_run_estimate(now));
+            .and_then(|_| self.whole_run_quote(now));
         let covers_run = whole_run.is_some();
-        let nanos = match whole_run {
-            Some(estimate) => estimate,
-            None => self.step_estimate(now, || {})?,
-        }
-        .nanos;
+        let quote = match whole_run {
+            Some(quote) => quote,
+            None => self.step_quote(now, || {})?,
+        };
+        let nanos = quote.estimate.nanos;
         // A tracker that needs an amount was sent the minimum in place of an
         // unknown price. A price that is still unknown is compared the same way.
         let named_minimum = !card.unpriced
@@ -505,7 +509,8 @@ impl Proposal {
                 .strict_placement_is_covered_by(Some(&transport::as_sent(
                     &card.request,
                     card.unpriced,
-                ))),
+                )))
+                .then_some(quote),
         )
     }
 }
@@ -1931,11 +1936,16 @@ impl Budget {
             selection,
             on_pin,
             continuation_question,
+            params,
             caller,
             card,
             settings,
         } = question;
         let continuation = surface == Surface::Continuation;
+        let spending_unsettled = caller.spending_unsettled
+            && !caller
+                .attested_module()
+                .is_some_and(super::consumers::is_media_provider);
         let kept_scope = (!continuation || continuation_question.is_some()).then_some(KeptScope {
             original: &original,
             continuation: continuation_question,
@@ -2268,6 +2278,7 @@ impl Budget {
                     .is_some_and(|run| self.hold_owner_changed(store, run, &original, issuer))
         };
         let hooks = transport::VerdictHooks {
+            spending_unsettled,
             can_send: &|issuer, request| {
                 check_send(issuer)
                     && watched_run.is_none_or(|run| {
@@ -2434,34 +2445,38 @@ impl Budget {
                     "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
             )));
         }
-        if let (true, Some(card), Some(live)) = (strict, strict_card, live.as_ref()) {
-            match live.is_covered_by(card, agent_id, project_id, now) {
-                Ok(true) => {
-                    // The hold stays under the id of the run that was asked about.
-                    proposal = Proposal {
-                        decision_id: proposal.decision_id,
-                        run: proposal.run,
-                        ..live.clone()
-                    };
+        let covered_quote =
+            if let (true, Some(card), Some(live)) = (strict, strict_card, live.as_ref()) {
+                match live.covered_quote(card, agent_id, project_id, now) {
+                    Ok(Some(quote)) => {
+                        // The hold stays under the id of the run that was asked about.
+                        proposal = Proposal {
+                            decision_id: proposal.decision_id,
+                            run: proposal.run,
+                            ..live.clone()
+                        };
+                        Some(quote)
+                    }
+                    Ok(None) => {
+                        return self.refuse_placement(
+                            &original,
+                            &card.request,
+                            card_owner.as_deref().or_else(|| {
+                                endpoint.as_ref().ok().map(transport::Endpoint::module)
+                            }),
+                            moving.is_some(),
+                            proposal.decision_id,
+                            continuation,
+                            allocate,
+                        );
+                    }
+                    Err(tier) => return Attempt::Answered(R::refused(missing_quote(tier))),
                 }
-                Ok(false) => {
-                    return self.refuse_placement(
-                        &original,
-                        &card.request,
-                        card_owner
-                            .as_deref()
-                            .or_else(|| endpoint.as_ref().ok().map(transport::Endpoint::module)),
-                        moving.is_some(),
-                        proposal.decision_id,
-                        continuation,
-                        allocate,
-                    );
-                }
-                Err(tier) => return Attempt::Answered(R::refused(missing_quote(tier))),
-            }
-        }
-        let (mut request, mut unpriced, mut estimate) = match replay {
-            Some(prior) => (prior.request.clone(), prior.unpriced, prior.estimate),
+            } else {
+                None
+            };
+        let (mut request, mut unpriced, mut estimate, new_quote) = match replay {
+            Some(prior) => (prior.request.clone(), prior.unpriced, prior.estimate, None),
             _ => {
                 // Budget matches priced spend to the original run id. Under
                 // budget/v1's repeat rule, a no-hold allow is checked again, but
@@ -2494,13 +2509,11 @@ impl Budget {
                         // Recheck the same scope when settings changed during the call.
                         |prior| prior.asked.est_covers.is_some(),
                     );
-                let quote = quote_run
-                    .then(|| proposal.whole_run_estimate(now))
-                    .flatten();
-                let (estimate, whole_run) = match quote {
-                    Some(estimate) => (estimate, true),
-                    None => match self.step_estimate(&proposal, now) {
-                        Ok(estimate) => (estimate, false),
+                let quote = quote_run.then(|| proposal.whole_run_quote(now)).flatten();
+                let (quote, whole_run) = match quote {
+                    Some(quote) => (quote, true),
+                    None => match self.step_quote(&proposal, now) {
+                        Ok(quote) => (quote, false),
                         Err(tier) => {
                             let refusal = missing_quote(tier);
                             settle_unused!(self.release_unused(store, &turn, &original, allowed));
@@ -2508,6 +2521,7 @@ impl Budget {
                         }
                     },
                 };
+                let estimate = quote.estimate;
                 let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
                 let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
                 if whole_run {
@@ -2526,9 +2540,51 @@ impl Budget {
                 request.project_id = project_id.map(str::to_owned);
                 request.hold_id = extended;
                 request.card = card;
-                (request, estimate.nanos.is_none(), estimate)
+                (request, estimate.nanos.is_none(), estimate, Some(quote))
             }
         };
+        // A replay can come back on a route with a different declaration set.
+        // Capture the paid terms even if this caller cannot receive a choice.
+        let mut paid = replay
+            .filter(|prior| prior.request.strict_placement.is_none())
+            .and_then(|prior| prior.paid.clone())
+            .or_else(|| {
+                let quote = new_quote.or(covered_quote).or_else(|| {
+                    request
+                        .est_covers
+                        .as_ref()
+                        .and_then(|_| proposal.whole_run_quote(now))
+                        .or_else(|| proposal.step_quote(now, || {}).ok())
+                })?;
+                Some(first_wait::PaidTerms::new(
+                    &proposal,
+                    quote,
+                    now,
+                    choice_digest::Scope {
+                        agent: request.agent_id.as_deref(),
+                        project: request.project_id.as_deref(),
+                    },
+                    endpoint
+                        .as_ref()
+                        .is_ok_and(transport::Endpoint::omits_estimate_for_all_placements),
+                ))
+            });
+        let wait_refusal =
+            |terms: Option<&first_wait::PaidTerms>, retry_after_ms, lookup, unpriced| {
+                terms
+                    .filter(|_| spending_unsettled)
+                    .and_then(|terms| {
+                        terms.refusal(
+                            &original,
+                            params,
+                            selection,
+                            lookup,
+                            unpriced,
+                            retry_after_ms,
+                        )
+                    })
+                    .unwrap_or_else(|| self.approval_owner_changed(&original, caller))
+            };
 
         // An answer under the run's own id can be about an older key, so look
         // for the hold first and let a question of its own check the new key.
@@ -2537,13 +2593,14 @@ impl Budget {
         let mut pending = None;
         if let Some((run, _)) = moving.as_ref().filter(|_| recovering) {
             let expected = binding.lock().unwrap().clone();
-            let (question, mut unpriced_question) = match previous
-                .as_ref()
-                .filter(|prior| expected.effective.is_none() || only_looks_for_hold(&prior.request))
-            {
+            let repeated_lookup = previous.as_ref().filter(|prior| {
+                expected.effective.is_none() || only_looks_for_hold(&prior.request)
+            });
+            let (question, mut unpriced_question) = match repeated_lookup {
                 Some(prior) => (prior.request.clone(), prior.unpriced),
                 None => (recovery_question(&run.1, &request), false),
             };
+            let lookup_paid = repeated_lookup.and_then(|prior| prior.paid.as_ref());
             let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &question.hold_id) {
                 let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
                     return Attempt::Answered(R::refused(
@@ -2566,6 +2623,19 @@ impl Budget {
                     hooks,
                 )
                 .await;
+            if let Some(Verdict::Wait { retry_after_ms, .. }) =
+                reply.as_ref().map(|reply| &reply.verdict)
+            {
+                observation.wait_for_final_save(deadline).await;
+                self.sync_kept_generation();
+                self.forget_kept(kept_scope);
+                return Attempt::Answered(R::refused(wait_refusal(
+                    lookup_paid.or(paid.as_ref()),
+                    *retry_after_ms,
+                    only_looks_for_hold(&question),
+                    unpriced_question,
+                )));
+            }
             pending = observation.approval.take();
             let lookup_allow = matches!(
                 reply.as_ref().map(|reply| &reply.verdict),
@@ -2783,6 +2853,9 @@ impl Budget {
                     }
                 }
                 Err(unanswered) => {
+                    if let Some(prior) = lookup_paid {
+                        paid = Some(prior.clone());
+                    }
                     request = question;
                     unpriced = unpriced_question;
                     recovered = Some(unanswered);
@@ -2901,6 +2974,27 @@ impl Budget {
                     .await
             }
         };
+        if let Some(Verdict::Wait { retry_after_ms, .. }) =
+            reply.as_ref().map(|reply| &reply.verdict)
+        {
+            observation.wait_for_final_save(deadline).await;
+            self.sync_kept_generation();
+            self.forget_kept(kept_scope);
+            return Attempt::Answered(R::refused(wait_refusal(
+                paid.as_ref(),
+                *retry_after_ms,
+                false,
+                unpriced,
+            )));
+        }
+        if observation.requires_tracker_update() {
+            return self.wait_for_update(
+                Outdated::SpendingTracker,
+                continuation,
+                proposal,
+                allocate,
+            );
+        }
         // A reply about a resolved card is not permission to proceed without a verdict.
         if observation.resolved_approval {
             return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
@@ -3272,6 +3366,7 @@ impl Budget {
                         request,
                         unpriced,
                         estimate: quoted_estimate,
+                        paid,
                         recovery: recovering,
                     },
                     kept_watch.as_ref(),
@@ -3531,6 +3626,7 @@ impl Budget {
                                     request,
                                     unpriced,
                                     estimate: quoted_estimate,
+                                    paid,
                                     recovery: recovering,
                                 },
                                 owner,
@@ -3583,6 +3679,7 @@ impl Budget {
                             request,
                             unpriced,
                             estimate,
+                            paid,
                             recovery: recovering,
                         },
                         owner,
@@ -3616,6 +3713,7 @@ impl Budget {
                                 request,
                                 unpriced,
                                 estimate,
+                                paid,
                                 recovery: recovering,
                             },
                             owner,
@@ -3669,6 +3767,7 @@ impl Budget {
                                     request,
                                     unpriced,
                                     estimate,
+                                    paid,
                                     recovery: recovering,
                                 },
                                 owner: owner.to_owned(),
@@ -3724,6 +3823,7 @@ impl Budget {
                             request,
                             unpriced,
                             estimate,
+                            paid,
                             recovery: recovering,
                         },
                         owner,
@@ -3778,6 +3878,7 @@ impl Budget {
                         request,
                         unpriced,
                         estimate: quoted_estimate,
+                        paid,
                         recovery: recovering,
                     },
                     kept_watch.as_ref(),

@@ -99,6 +99,43 @@ fn seed_binding(subject: &KitSubject, inherited: bool) {
 }
 
 #[tokio::test]
+async fn a_wait_from_before_a_binding_change_keeps_its_delay_and_the_new_binding() {
+    use super::super::first_wait_tests::{choice, opted_in, wait};
+
+    let (subject, _) = setup(true, false).await;
+    let runner = opted_in(&subject).await;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let a = owner(
+        &subject,
+        BUDGET_MODULE,
+        vec![Reply::Now(allow()), Reply::Wait(receive)],
+    )
+    .await;
+    let first = started(&runner).await;
+    seed_binding(&subject, false);
+    let id = "fixture-stale-wait";
+    let renewal = under_pin(id, "renew", &first);
+    let (reply, ()) = tokio::join!(runner.call("route.account_for", &renewal), async {
+        sees(&a, 2).await;
+        crate::account_writer::execute(
+            subject.harness().store(),
+            striatum_store::AccountCommandKind::Repair,
+            |tx| {
+                let expected = tx.run_binding(&(principal(), RUN.into())).unwrap().row;
+                assert!(tx.replace_recovered_run_hold(&expected, Some(H2.into()), false)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        send.send(wait(json!(1731))).unwrap();
+    });
+    choice(reply, Some(1731));
+    bound(&subject, RUN, Some(H2), false);
+    no_admission(&subject, id);
+    assert_eq!(calls(&a).len(), 2);
+}
+
+#[tokio::test]
 async fn bound_hold_stale_renewal_cannot_refill_a_cleared_binding() {
     use crate::account_selection::admission::after_roster_prepared;
 

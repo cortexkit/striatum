@@ -61,7 +61,7 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
     assert!(generation.is_some());
     assert!(
         transport
-            .send_context(endpoint.as_ref().unwrap(), generation)
+            .send_context(endpoint.as_ref().unwrap(), generation, false)
             .unwrap()
             .declares_limits
     );
@@ -76,8 +76,8 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
         .still_routes_to(endpoint.as_ref().unwrap()));
     assert!(
         transport
-            .send_context(endpoint.as_ref().unwrap(), generation)
-            .is_none(),
+            .send_context(endpoint.as_ref().unwrap(), generation, false)
+            .is_err(),
         "a preflight before owner replacement cannot authorize a later send"
     );
     let (owner, reply, observation) = transport
@@ -116,7 +116,7 @@ async fn an_obsolete_endpoint_is_not_sent_a_verdict_at_the_same_generation() {
     assert_eq!(replacement.unwrap().module(), B);
     assert_eq!(current_generation, generation, "A is still installed");
     let legacy = transport
-        .send_context(endpoint.as_ref().unwrap(), None)
+        .send_context(endpoint.as_ref().unwrap(), None, false)
         .unwrap();
     assert!(
         !legacy.declares_limits,

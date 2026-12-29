@@ -798,6 +798,7 @@ async fn answer_account_request(
                     selection: None,
                     on_pin: matches!(params["mode"].as_str(), Some("renew" | "reassign")),
                     continuation_question: None,
+                    params,
                     caller,
                     card: routing_v1::accounts::requested_card(params),
                     settings: &settings,

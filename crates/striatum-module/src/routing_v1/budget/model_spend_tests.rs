@@ -305,6 +305,28 @@ fn repeated_set_blocks_every_older_none_even_when_the_fact_does_not_change() {
 }
 
 #[test]
+fn wait_tightens_only_the_owners_word_and_blocks_an_older_none() {
+    let spend = ModelSpend::new(confirmed_none(), None);
+    let old = spend.question(true);
+    let wait = Verdict::wait(1731);
+    let deferred = spend.learn(A, spend.question(false), &wait, None);
+    assert!(deferred.tightening);
+    assert!(!spend.may_go_on());
+    allow(&spend, A, old, Limits::None);
+    assert_eq!(wanted(&spend).limits, ModelSpendLimits::Set);
+
+    let outstanding = spend.question(true);
+    spend.observe_catalog(&json!([provider(B, "running")]), Some(true));
+    allow(&spend, B, spend.question(true), Limits::None);
+    assert!(spend.may_go_on());
+    let late = spend.learn(A, outstanding, &wait, None);
+    assert!(late.superseded);
+    assert_eq!(wanted(&spend).owner_module_id.as_deref(), Some(B));
+    assert_eq!(wanted(&spend).limits, ModelSpendLimits::None);
+    assert!(spend.may_go_on());
+}
+
+#[test]
 fn partial_sightings_cannot_unmask_another_owner_even_after_reopen() {
     let scratch = ScratchDir::new("model-spend-owner-checkpoint");
     let descriptor = striatum_store::dev_descriptor(

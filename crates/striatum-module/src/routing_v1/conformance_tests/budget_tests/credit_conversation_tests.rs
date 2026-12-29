@@ -198,6 +198,37 @@ async fn a_refused_credit_moves_the_run_to_a_plan_before_it_stops() {
 }
 
 #[tokio::test]
+async fn a_credit_wait_does_not_move_to_a_plan_with_room() {
+    use super::first_wait_tests::{choice, opted_in, wait};
+
+    let (subject, _) = setup(false, false).await;
+    let runner = opted_in(&subject).await;
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        wait_answer_tests::capable(),
+        vec![Reply::Now(allow()), Reply::Now(wait(json!(1731)))],
+    )
+    .await;
+    readings(100.0);
+    let first = placed(&runner, "first-run").await;
+    assert_eq!(first["account"]["account_id"], CREDIT_ACCOUNT, "{first}");
+    observe(&runner, "admission_started", "first-run").await;
+    readings(10.0);
+    let id = "fixture-credit-deferred";
+    choice(
+        runner.call("route.account_for", &step(id)).await,
+        Some(1731),
+    );
+    no_admission(&subject, id);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1]["params"]["credential_id"],
+        first["account"]["credential_id"]
+    );
+}
+
+#[tokio::test]
 async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
     use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
 

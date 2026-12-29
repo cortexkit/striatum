@@ -328,7 +328,9 @@ impl ModelSpend {
         let says_none = matches!(verdict, Verdict::Allow { .. }) && limits == Some(Limits::None);
         let tightening_own_word =
             !says_none && facts.wanted.owner_module_id.as_deref() == Some(module);
-        if question.declares_limits
+        // A wait asserts that the owner must check spending even if its
+        // catalog entry did not declare support for reporting limits.
+        if (question.declares_limits || matches!(verdict, Verdict::Wait { .. }))
             && !matches!(verdict, Verdict::PlacementMismatch)
             && (!superseded || tightening_own_word)
         {
