@@ -178,7 +178,9 @@ fn allocator<'a>(
 
 #[path = "restricted.rs"]
 mod restricted;
-pub use restricted::{decide_without_extra_cost, CostRefusal};
+pub use restricted::{
+    decide_without_extra_cost, decide_without_extra_cost_with_timing, CostRefusal, CoveredDecision,
+};
 
 fn refuse(explanation: Explanation, code: RefusalCode, retry_after_s: Option<u64>) -> Decision {
     let retryable = matches!(

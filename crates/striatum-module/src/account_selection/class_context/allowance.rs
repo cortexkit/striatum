@@ -19,6 +19,19 @@ pub(in crate::account_selection) struct AllowanceBlocks<'a> {
     pub continuation_wall: Option<(&'a str, Option<i64>)>,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::account_selection) struct LoginAllowance {
+    pub state: AllowanceState,
+    /// Kept separate from quota evidence: a pause can be rechecked without a provider reset.
+    pub transient_pause: Option<TransientPause>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::account_selection) struct TransientPause {
+    pub retry_at_ms: i64,
+    pub scoped: bool,
+}
+
 impl ClassContext {
     /// Ask about the allowance of one already-covered serving login before
     /// merging account views. Ordinary eligibility and the allocator's final
@@ -49,6 +62,7 @@ impl ClassContext {
                 continuation_wall: None,
             },
         )
+        .state
     }
 
     pub(in crate::account_selection) fn nothing_extra_allowance_with(
@@ -58,7 +72,7 @@ impl ClassContext {
         pool: Option<&str>,
         allocation: &AllocationContext,
         standing: &AllowanceBlocks<'_>,
-    ) -> AllowanceState {
+    ) -> LoginAllowance {
         let provider = &fact.provider_id;
         let model = &fact.model_id;
         let account = self.account_id(row);
@@ -135,6 +149,7 @@ impl ClassContext {
                 && striatum_core::accounts::block_end(fence, reading.as_ref(), self.now_ms, policy)
                     .is_some()
         });
+        let mut transient_pause = None;
         for origin in standing.rechecks {
             // Account quota blocks are represented by the fences above.
             if origin.kind == "account"
@@ -159,6 +174,16 @@ impl ClassContext {
                 cleared_quota = true;
                 continue;
             }
+            if !origin.quota && matches!(origin.kind.as_str(), "observation" | "transient_route") {
+                let retry_at = origin.due_at();
+                if retry_at > self.now_ms {
+                    transient_pause = transient_pause.max(Some(TransientPause {
+                        retry_at_ms: retry_at,
+                        scoped: origin.kind == "transient_route",
+                    }));
+                    continue;
+                }
+            }
             blocks.push(origin.reset_check_at.filter(|_| origin.quota));
         }
         // A saved-reset opening carries no evidence of recovery on its own.
@@ -168,11 +193,16 @@ impl ClassContext {
         {
             blocks.push(None);
         }
-        AllowanceEvidence {
+        let state = AllowanceEvidence {
             other_blocks: &blocks,
             ..allowance
         }
-        .evaluate(self.now_ms, policy)
+        .evaluate(self.now_ms, policy);
+        LoginAllowance {
+            // A recheck cannot promise a provider reset when another blocker also stands.
+            state: transient_pause.map_or(state, |_| AllowanceState::Blocked { reset_at_ms: None }),
+            transient_pause: transient_pause.filter(|_| state == AllowanceState::Eligible),
+        }
     }
 }
 
