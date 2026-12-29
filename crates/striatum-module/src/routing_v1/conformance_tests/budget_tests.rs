@@ -43,6 +43,7 @@ type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
 
 pub(super) struct Provider {
     pub(super) calls: Arc<Mutex<Vec<Value>>>,
+    call_targets: Arc<Mutex<Vec<String>>>,
     received: Arc<tokio::sync::Notify>,
     warm_ups: Arc<Mutex<Vec<Value>>>,
     warm_received: Arc<tokio::sync::Notify>,
@@ -118,6 +119,12 @@ impl Provider {
             .as_str()
             .unwrap_or(BUDGET_MODULE)
             .to_owned();
+        let targets = modules
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
         let path = harness.dir.join(format!("{module}-connection.json"));
         let key = [7_u8; 32];
         let daemon = [0_u8; 16];
@@ -132,6 +139,8 @@ impl Provider {
         }
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = calls.clone();
+        let call_targets = Arc::new(Mutex::new(Vec::new()));
+        let captured_targets = call_targets.clone();
         let received = Arc::new(tokio::sync::Notify::new());
         let notify = received.clone();
         let warm_ups = Arc::new(Mutex::new(Vec::new()));
@@ -149,12 +158,14 @@ impl Provider {
                     incoming = listener.accept() => {
                         let (mut stream, _) = incoming.unwrap();
                         let captured = captured.clone();
+                        let captured_targets = captured_targets.clone();
                         let answers = answers.clone();
                         let notify = notify.clone();
                         let warm_captured = warm_captured.clone();
                         let warm_notify = warm_notify.clone();
                         let binding_trace = binding_trace.clone();
                         let module = module.clone();
+                        let targets = targets.clone();
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
@@ -175,7 +186,8 @@ impl Provider {
                                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                                 match body["op"].as_str() {
                                     Some("route.open") => {
-                                        assert_eq!(body["target"]["module_id"], module, "{body}");
+                                        let target = body["target"]["module_id"].as_str().unwrap();
+                                        assert!(targets.iter().any(|id| id == target), "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
                                         if binding_trace.is_none() {
@@ -185,7 +197,7 @@ impl Provider {
                                         // Distinct live bindings cannot share a channel, even with different epochs.
                                         let channel = if binding_trace.is_some() {
                                             let channel = u16::try_from(route_epoch).unwrap() + 4;
-                                            bindings.insert((channel, route_epoch), body["consumer_capabilities"].clone());
+                                            bindings.insert((channel, route_epoch), (body["consumer_capabilities"].clone(), target.to_owned()));
                                             channel
                                         } else {
                                             7
@@ -196,23 +208,27 @@ impl Provider {
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
-                                        if let Some(trace) = &binding_trace {
+                                        let target = if let Some(trace) = &binding_trace {
                                             let key = (frame.header.channel, frame.header.epoch);
+                                            let (capabilities, target) = &bindings[&key];
                                             trace.lock().unwrap().push((
                                                 body["method"].as_str().unwrap().to_owned(),
                                                 key,
-                                                bindings[&key].clone(),
+                                                capabilities.clone(),
                                             ));
+                                            target.clone()
                                         } else {
                                             assert_eq!(frame.header.channel, 7);
                                             assert_eq!(frame.header.epoch, route_epoch);
-                                        }
+                                            module.clone()
+                                        };
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
                                             respond(&mut stream, &frame, json!({"result":{}})).await;
                                             warm_notify.notify_one();
                                             continue;
                                         }
+                                        captured_targets.lock().unwrap().push(target);
                                         captured.lock().unwrap().push(body);
                                         notify.notify_one();
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
@@ -288,6 +304,7 @@ impl Provider {
             .replace_catalog(&modules, &consumer);
         Self {
             calls,
+            call_targets,
             received,
             warm_ups,
             warm_received,

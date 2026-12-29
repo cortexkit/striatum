@@ -1,12 +1,12 @@
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    decode_verdict_reply_with_approval, decode_verdict_reply_with_limits, decode_withdraw_reply,
-    ReleaseRequest, ReplyDecodeError, UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply,
-    VerdictRequest, WithdrawReply, WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY,
-    BUDGET_STRICT_PLACEMENT_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
+    decode_verdict_reply_with_approval, decode_verdict_reply_with_limits, ReleaseRequest,
+    ReplyDecodeError, UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply, VerdictRequest,
+    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
     BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, LIMITS_KNOWN_CONSUMER, MALFORMED,
     OPEN_SPEND_LIMIT_CONSUMER,
 };
@@ -17,6 +17,8 @@ use tokio::time::{timeout, timeout_at, Instant};
 
 use super::model_spend::{self, Learning, ModelSpend, Question};
 
+mod withdrawal;
+
 const DEADLINE: Duration = Duration::from_millis(300);
 /// The reason when the owner turns down the strict form of a placement.
 const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement";
@@ -25,6 +27,35 @@ const WARM_DEADLINE: Duration = Duration::from_secs(2);
 /// How long a request that starts asking now may wait for its answers.
 pub(super) fn verdict_deadline() -> Instant {
     Instant::now() + DEADLINE
+}
+
+/// Shared by the lookup and paid question, but not by a settings restart.
+pub(super) struct VerdictWindow {
+    pub(super) deadline: Instant,
+    waited_for_record: bool,
+}
+
+impl VerdictWindow {
+    pub(super) fn start() -> Self {
+        Self {
+            deadline: verdict_deadline(),
+            waited_for_record: false,
+        }
+    }
+
+    pub(super) async fn save<T>(&mut self, write: impl Future<Output = T>) -> T {
+        // The writer must settle even if the remaining time for a verdict runs out.
+        self.waited_for_record = true;
+        write.await
+    }
+
+    pub(super) fn failed_after_save(&self, observation: &Observation) -> bool {
+        self.waited_for_record
+            && observation
+                .unavailable
+                .as_deref()
+                .is_some_and(|reason| observation.question.is_none() || reason == "timed_out")
+    }
 }
 
 #[derive(Clone, Default)]
@@ -44,8 +75,11 @@ struct State {
     warming: bool,
     warm_pending: bool,
     model_spend: ModelSpend,
+    withdrawal_issuers: withdrawal::Issuers,
     #[cfg(test)]
     before_final_send: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    before_withdrawal_send: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// The Spending Tracker as the service's module list describes it. An update
@@ -412,7 +446,14 @@ fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
 
 fn catalog_owner(modules: &Value) -> Option<Owner> {
     // budget/v1 has one owner; route.open decides if it can answer during a restart.
-    modules.as_array()?.iter().find_map(|module| {
+    modules
+        .as_array()?
+        .iter()
+        .find_map(Owner::from_catalog_entry)
+}
+
+impl Owner {
+    fn from_catalog_entry(module: &Value) -> Option<Self> {
         let provides = |capability: &str| {
             module["capabilities"]["provides"]
                 .as_array()
@@ -429,7 +470,7 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
             strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
             limits_known: model_spend::provides_limits(module),
         })
-    })
+    }
 }
 
 impl Transport {
@@ -520,6 +561,7 @@ impl Transport {
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, consumer));
         state.owner = owner;
+        state.withdrawal_issuers = withdrawal::Issuers::from_catalog(modules);
         state.consumer = Some(Arc::clone(consumer));
         if state.owner.is_none() {
             state.warm_pending = false;
@@ -736,43 +778,6 @@ impl Transport {
             .endpoint()
             .ok()
             .filter(|endpoint| endpoint.module() == module)
-    }
-
-    pub(super) async fn withdraw(
-        &self,
-        owner: &str,
-        request_id: String,
-        expires_at_ms: Option<u64>,
-    ) -> Option<WithdrawReply> {
-        let request = WithdrawRequest::new(request_id);
-        // Try once more after a transport failure; the owner's card expiry is the backstop.
-        for _ in 0..2 {
-            if expires_at_ms.is_some_and(|at| at <= crate::now_ms()) {
-                return None;
-            }
-            let Some(endpoint) = self.endpoint_for(owner) else {
-                continue;
-            };
-            match timeout(
-                DEADLINE,
-                endpoint.call(self, "budget.withdraw", &request, DEADLINE),
-            )
-            .await
-            {
-                Ok(Ok(reply)) => return decode_withdraw_reply(&reply).ok(),
-                Err(_) => {}
-                Ok(Err(error))
-                    if matches!(
-                        error,
-                        CallError::NotSent(_)
-                            | CallError::OutcomeUnknown(_)
-                            | CallError::RouteDead(_)
-                            | CallError::StaleRouteHandle(_)
-                    ) && error.not_sent_cause() != Some(NotSentCause::InvalidResponse) => {}
-                Ok(Err(_)) => return None,
-            }
-        }
-        None
     }
 }
 

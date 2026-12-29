@@ -677,9 +677,10 @@ fn spending_owner_changed(spend_check_wait: bool) -> Refusal {
             "Routing could not check the spending limit. Retry the same account request.",
         )
     } else {
-        Refusal::new(
+        Refusal::with(
             RefusalCode::AccountSelectionUnavailable,
             "Routing cannot check this run with its spending tracker.",
+            &json!({"cause":"spending_owner_changed"}),
         )
     }
 }
@@ -1350,6 +1351,7 @@ impl Budget {
     }
 
     pub(super) fn catalog_unavailable(&self) {
+        self.1.forget_withdrawal_issuers();
         self.1.model_spend().retry_save();
     }
 
@@ -1382,6 +1384,11 @@ impl Budget {
     #[cfg(test)]
     pub(super) fn before_final_send_for_test(&self, action: impl FnOnce() + Send + 'static) {
         self.1.set_before_final_send(action);
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_withdrawal_send_for_test(&self, action: impl FnOnce() + Send + 'static) {
+        self.1.set_before_withdrawal_send(action);
     }
 
     pub(super) fn clear_consumer(&self) {
@@ -2180,7 +2187,8 @@ impl Budget {
                 })
             })
             .flatten();
-        let deadline = transport::verdict_deadline();
+        let mut verdict_window = transport::VerdictWindow::start();
+        let deadline = verdict_window.deadline;
         // A known hold is extended, unless the answer that is already here asked
         // under the run's own id.
         let extended = if continuation {
@@ -2657,6 +2665,7 @@ impl Budget {
         observation.wait_for_final_save(deadline).await;
         let readable =
             observation.learning.accepted_generation.is_some() || observation.learning.superseded;
+        let failed_after_save = reply.is_none() && verdict_window.failed_after_save(&observation);
         if readable {
             self.sync_kept_generation();
         }
@@ -2778,7 +2787,10 @@ impl Budget {
             .as_ref()
             .filter(|_| !continuation || change || unexpected_card)
         {
-            if let Err(error) = self.save_card(store, &turn, save).await {
+            if let Err(error) = verdict_window
+                .save(self.save_card(store, &turn, save))
+                .await
+            {
                 return Attempt::Answered(R::refused(self.release_refusal(
                     &original,
                     caller,
@@ -2801,6 +2813,7 @@ impl Budget {
             }
         }
         if change
+            && !failed_after_save
             && !matches!(
                 reply.as_ref().map(|reply| &reply.verdict),
                 Some(Verdict::Pending { .. } | Verdict::Ask { .. })
@@ -2863,6 +2876,33 @@ impl Budget {
                 continuation,
                 allocate,
             );
+        }
+        if failed_after_save {
+            if let (false, Some(scope), Some(sent)) = (
+                readable,
+                kept_scope.filter(|_| caller.spend_check_wait),
+                &observation.question,
+            ) {
+                self.keep_unanswered(
+                    scope,
+                    sent,
+                    QuestionTerms {
+                        proposal,
+                        request,
+                        unpriced,
+                        estimate: quoted_estimate,
+                        recovery: recovering,
+                    },
+                    kept_watch.as_ref(),
+                );
+            }
+            return Attempt::Answered(R::refused(self.release_refusal(
+                &original,
+                caller,
+                Some(striatum_core::route_state_store::RouteStateStoreError::other(
+                    "spending verdict did not settle within the time left after saving spending state",
+                )),
+            )));
         }
         // An older tracker that took over during the call can't have checked
         // the placement. That isn't the silence of an absent one.
@@ -3035,7 +3075,10 @@ impl Budget {
                             Some(save.clone()),
                         ),
                     });
-                    if let Err(error) = self.save_card(store, &turn, save).await {
+                    if let Err(error) = verdict_window
+                        .save(self.save_card(store, &turn, save))
+                        .await
+                    {
                         return Attempt::Answered(R::refused(self.release_refusal(
                             &original,
                             caller,

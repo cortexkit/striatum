@@ -121,7 +121,12 @@ impl Approvals {
             .collect()
     }
 
-    fn unique_card(&self, principal: &str, issuer: &str, request: &str) -> Option<String> {
+    pub(super) fn unique_card(
+        &self,
+        principal: &str,
+        issuer: &str,
+        request: &str,
+    ) -> Option<String> {
         let rows = self.by_principal.get(principal)?;
         let mut cards = rows
             .values()
@@ -559,18 +564,14 @@ impl Budget {
         request: &str,
         expires_at_ms: Option<u64>,
     ) -> bool {
-        let card = self
-            .0
-            .lock()
-            .unwrap()
-            .approvals
-            .unique_card(principal, issuer, request);
-        if !self
+        let Some((reply, card)) = self
             .1
-            .withdraw(issuer, request.to_owned(), expires_at_ms)
+            .withdraw(self, principal, issuer, request, expires_at_ms)
             .await
-            .is_some_and(|reply| reply.withdrawn)
-        {
+        else {
+            return false;
+        };
+        if !reply.withdrawn {
             return false;
         }
         let Some(card) = card else {

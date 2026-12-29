@@ -143,6 +143,56 @@ async fn an_obsolete_endpoint_is_not_sent_a_verdict_at_the_same_generation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_save_can_exhaust_a_verdict_window_but_not_its_settings_restart() {
+    let mut attempt = VerdictWindow::start();
+    let deadline = attempt.deadline;
+    let before = Observation {
+        unavailable: Some("timed_out".into()),
+        ..Observation::default()
+    };
+    assert!(!attempt.failed_after_save(&before));
+
+    let committed = attempt
+        .save(async {
+            tokio::time::advance(DEADLINE + Duration::from_millis(1)).await;
+            true
+        })
+        .await;
+    assert!(committed);
+    assert_eq!(deadline, attempt.deadline);
+    assert!(Instant::now() > deadline);
+    let unsent = Observation {
+        unavailable: Some("timed_out".into()),
+        ..Observation::default()
+    };
+    assert!(
+        attempt.failed_after_save(&unsent),
+        "the unsent question was not owner silence"
+    );
+
+    let spend = ModelSpend::default();
+    let mut sent = Observation {
+        question: Some(SentQuestion {
+            stamp: spend.question(false),
+            ask: VerdictAsk::Priced(VerdictRequest::new("after-save", Kind::Model, 1)),
+        }),
+        unavailable: Some("timed_out".into()),
+        ..Observation::default()
+    };
+    assert!(attempt.failed_after_save(&sent));
+    assert!(
+        sent.question.is_some(),
+        "a timeout must retain the send evidence"
+    );
+    sent.unavailable = Some("unreadable_answer".into());
+    assert!(!attempt.failed_after_save(&sent));
+
+    let restarted = VerdictWindow::start();
+    assert_eq!(restarted.deadline, Instant::now() + DEADLINE);
+    assert!(!restarted.failed_after_save(&unsent));
+}
+
+#[tokio::test(start_paused = true)]
 async fn final_tightening_wait_uses_the_original_attempt_deadline() {
     let initial = ModelSpendState {
         catalog: Some(ModelSpendCatalog::LimitsKnown),
