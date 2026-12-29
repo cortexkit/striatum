@@ -10,6 +10,7 @@ use striatum_core::{
 };
 
 mod allowance;
+pub(super) use allowance::AllowanceBlocks;
 mod bought_credit;
 mod continuation_credit;
 mod coverage_identity;
@@ -18,6 +19,7 @@ pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
 
 pub(super) enum RosterPayment<'a> {
+    NothingExtra,
     Ordinary,
     QuotaContinuation(&'a continuation::Inputs),
     BillingContinuation,
@@ -3197,10 +3199,43 @@ impl ClassContext {
         BTreeMap<String, i64>,
         Option<IndexedRouteClass>,
     ) {
-        let fact = self.fact_for(provider, model);
+        self.build_roster_for_fact(
+            self.fact_for(provider, model),
+            provider,
+            model,
+            priced_per_token,
+            include_conditioned,
+            payment,
+        )
+    }
+
+    pub(super) fn build_roster_for_fact(
+        &self,
+        fact: Option<&striatum_core::ModelFact>,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        include_conditioned: bool,
+        payment: RosterPayment<'_>,
+    ) -> (
+        RosterBuild,
+        BTreeMap<String, i64>,
+        Option<IndexedRouteClass>,
+    ) {
+        let restricted = matches!(payment, RosterPayment::NothingExtra);
+        let covered = fact
+            .filter(|_| restricted)
+            .map(|fact| self.nothing_extra_allocation_class(fact, priced_per_token));
         let fenced = self.route_fenced_accounts(provider, model);
         let class = fact.and_then(|fact| match &payment {
-            RosterPayment::Ordinary => Some(self.indexed_class(fact, priced_per_token)),
+            RosterPayment::NothingExtra
+                if covered.as_ref().is_some_and(|class| !class.rows.is_empty()) =>
+            {
+                None
+            }
+            RosterPayment::Ordinary | RosterPayment::NothingExtra => {
+                Some(self.indexed_class(fact, priced_per_token))
+            }
             RosterPayment::QuotaContinuation(input) => {
                 self.indexed_quota_continuation_class(fact, priced_per_token, input)
             }
@@ -3209,19 +3244,30 @@ impl ClassContext {
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
-            let rows = match &class {
-                Some(original) => original.reborrow(self).rows,
-                None if matches!(payment, RosterPayment::BillingContinuation) => {
+            let rows = match (&covered, &class) {
+                (Some(covered), _) if !covered.rows.is_empty() => covered.rows.clone(),
+                (_, Some(original)) => original.reborrow(self).rows,
+                (_, None) if matches!(payment, RosterPayment::BillingContinuation) => {
                     self.billing_continuation_rows(fact, priced_per_token)
                 }
-                None => Vec::new(),
+                _ => Vec::new(),
             };
             for row in rows.into_iter().filter(|row| {
                 (include_conditioned || row.condition.is_none())
-                    && self.eligible_without_login_condition(row, fact)
+                    && if covered.as_ref().is_some_and(|class| !class.rows.is_empty()) {
+                        // Keep standing blocks for the allowance check, which
+                        // can report actual provider resets without probing.
+                        !self.withheld_credit.contains_key(&row.id)
+                            && self.service_tier_allows(fact.route_id().capacity(), &row.id)
+                    } else {
+                        self.eligible_without_login_condition(row, fact)
+                    }
             }) {
-                let view = self.view(row, fact);
-                if let Some(until) = fenced.get(&view.account_id) {
+                let mut view = self.view(row, fact);
+                if restricted && row.state != "active" {
+                    view.credentials[0].needs_reauth = true;
+                }
+                if let Some(until) = fenced.get(&view.account_id).filter(|_| !restricted) {
                     skipped.insert(view.account_id.clone(), *until);
                 }
                 if let Some(existing) = accounts.get_mut(&view.account_id) {
@@ -3243,7 +3289,7 @@ impl ClassContext {
                 },
             },
             skipped,
-            class,
+            if restricted { None } else { class },
         )
     }
 

@@ -504,6 +504,9 @@ pub(crate) struct AccountForParams {
     /// this request found none.
     #[serde(skip)]
     pub(crate) opened: saved_reset::Opened,
+    /// Effective policy established by the caller of admission, not wire input.
+    #[serde(skip)]
+    pub(crate) cost_restriction: Option<striatum_store::CostRestriction>,
     /// The decision named by `model_decision_id`, as it was read for the whole
     /// request.
     #[serde(skip)]
@@ -663,6 +666,7 @@ impl AccountForParams {
             call: None,
             budget: None,
             opened: Default::default(),
+            cost_restriction: None,
             decision: RequestDecision::default(),
             service_tier: request.service_tier,
             service_tier_chosen: None,
@@ -906,6 +910,20 @@ pub(super) fn account_for(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     decision: &RequestDecision,
 ) -> OpReply {
+    account_for_with_restriction(params, principal, ctx, call, budget, limits, decision, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn account_for_with_restriction(
+    params: &Value,
+    principal: &str,
+    ctx: &Ctx<'_>,
+    call: Option<call_log::AccountCall>,
+    budget: Option<crate::routing_v1::budget::Pass>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &RequestDecision,
+    cost_restriction: Option<striatum_store::CostRestriction>,
+) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
         Ok(parsed) => parsed,
@@ -913,6 +931,7 @@ pub(super) fn account_for(
     };
     parsed.call = call;
     parsed.decision = decision.clone();
+    parsed.cost_restriction = cost_restriction;
     if let Some(refusal) = budget
         .as_ref()
         .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
@@ -938,6 +957,7 @@ pub(super) fn account_for(
         again.call.clone_from(&parsed_call);
         again.budget.clone_from(&parsed_budget);
         again.decision = decision.clone();
+        again.cost_restriction = cost_restriction;
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
@@ -1295,6 +1315,7 @@ fn prepare_and_admit(
         Err(reply) => return Err(reply),
     };
     let check_held_test = |params: &AccountForParams, reply| match &ctx.classes {
+        _ if params.cost_restriction.is_some() => reply,
         Some(classes) => classes.account_test_check_refusal(
             params,
             &provider,
@@ -1815,6 +1836,11 @@ fn prepare_roster_for_payment(
     payment: RosterPayment<'_>,
     capture: impl FnOnce(PreparedRouteClass),
 ) -> Result<PreparedRoster, OpReply> {
+    let payment = if parsed.cost_restriction.is_some() {
+        RosterPayment::NothingExtra
+    } else {
+        payment
+    };
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
     let mut route_fenced = BTreeMap::new();
@@ -1913,12 +1939,62 @@ pub(crate) fn preflight_model_for_class_with_reset(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
+    preflight_account(ctx, provider, model, priced_per_token, private, None)
+}
+
+/// A read-only check for the exact route of a restricted selection. It shares
+/// the same per-login gate as the writer but never reserves a recovery test.
+pub(crate) fn preflight_without_extra_cost(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+) -> Result<(), PreflightRefusal> {
+    preflight_account(
+        ctx,
+        &fact.provider_id,
+        &fact.model_id,
+        priced_per_token,
+        private,
+        Some(fact),
+    )
+}
+
+fn preflight_account(
+    ctx: &Ctx<'_>,
+    provider: &str,
+    model: &str,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    restricted_fact: Option<&striatum_core::ModelFact>,
+) -> Result<(), PreflightRefusal> {
     if !ctx.flags.enabled {
+        if restricted_fact.is_some() {
+            return Err(PreflightRefusal {
+                code: "account_selection_unavailable".into(),
+                message: "account allocation is disabled".into(),
+                reset_at_ms: None,
+            });
+        }
         return Ok(());
     }
     let roster = ctx.classes.as_ref().map_or_else(
         || roster_for_model(ctx, provider, Some(model)),
-        |classes| classes.roster_for(provider, model, priced_per_token),
+        |classes| match restricted_fact {
+            Some(fact) => {
+                classes
+                    .build_roster_for_fact(
+                        Some(fact),
+                        provider,
+                        model,
+                        priced_per_token,
+                        false,
+                        RosterPayment::NothingExtra,
+                    )
+                    .0
+            }
+            None => classes.roster_for(provider, model, priced_per_token),
+        },
     );
     // Providers outside the account allocator retain their normal credential admission.
     if roster
@@ -1934,13 +2010,18 @@ pub(crate) fn preflight_model_for_class_with_reset(
                     make_capacity_key(provider, model)
                 ),
                 reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
+                    if restricted_fact.is_some() {
+                        return None;
+                    }
                     classes
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
                 }),
             });
         }
-        return Ok(());
+        if restricted_fact.is_none() {
+            return Ok(());
+        }
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
     let policy = ctx.provider_policy(provider);
@@ -2009,20 +2090,43 @@ pub(crate) fn preflight_model_for_class_with_reset(
         }),
     }
     .map_err(unavailable)?;
-    let decision = striatum_core::accounts::decide_with_context(
-        &request,
-        &AllocatorState {
-            roster: roster.roster.clone(),
-            affinity: None,
-            fences: fences.clone(),
-            principal_exclusions: Vec::new(),
-            admissions,
-            operator_override: None,
-            policy: policy.clone(),
-        },
-        ctx.now_ms,
-        &inputs,
-    );
+    let allocator_state = AllocatorState {
+        roster: roster.roster.clone(),
+        affinity: None,
+        fences: fences.clone(),
+        principal_exclusions: Vec::new(),
+        admissions,
+        operator_override: None,
+        policy: policy.clone(),
+    };
+    let decision = if let Some(fact) = restricted_fact {
+        let classes = ctx.classes.as_ref();
+        let logins = restricted_allocation::Logins::new(
+            classes,
+            Some(fact),
+            priced_per_token,
+            request.pool.as_deref(),
+            &inputs,
+            class_context::AllowanceBlocks {
+                fences: &fences,
+                rechecks: classes.map_or(&[], |classes| classes.rechecks.as_slice()),
+                principal: None,
+                admission_id: None,
+                size_class: None,
+                at_limit_opened_at: classes.and_then(|classes| classes.opened.at_limit_opened_at),
+            },
+        );
+        logins
+            .decide(&request, &allocator_state, ctx.now_ms, &inputs)
+            .map_err(restricted_allocation::select_refusal)?
+    } else {
+        striatum_core::accounts::decide_with_context(
+            &request,
+            &allocator_state,
+            ctx.now_ms,
+            &inputs,
+        )
+    };
     match decision.outcome {
         Outcome::Admit(_) => Ok(()),
         Outcome::Hold(hold) => Err(PreflightRefusal {
@@ -2097,11 +2201,15 @@ pub(crate) fn preflight_model_for_class_with_reset(
             Err(PreflightRefusal {
                 message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
-                reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
-                    classes
-                        .blocked_reset(provider, model, priced_per_token)
-                        .flatten()
-                }),
+                reset_at_ms: ctx
+                    .classes
+                    .as_ref()
+                    .filter(|_| restricted_fact.is_none())
+                    .map_or(reset_at_ms, |classes| {
+                        classes
+                            .blocked_reset(provider, model, priced_per_token)
+                            .flatten()
+                    }),
             })
         }
     }
@@ -2342,6 +2450,7 @@ pub(super) fn serve_with_details(
     }
     checking("admission_transaction");
     let now = ctx.now_ms;
+    let restricted = params.cost_restriction.is_some();
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
@@ -2398,11 +2507,14 @@ pub(super) fn serve_with_details(
             None => reply.clone(),
         });
     }
-    let paid_roster = details.paid_candidates.map(|candidates| {
-        let mut roster = roster.clone();
-        candidates.retain(&mut roster);
-        roster
-    });
+    let paid_roster = details
+        .paid_candidates
+        .filter(|_| !restricted)
+        .map(|candidates| {
+            let mut roster = roster.clone();
+            candidates.retain(&mut roster);
+            roster
+        });
     let roster = paid_roster.as_ref().unwrap_or(roster);
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
@@ -2413,7 +2525,8 @@ pub(super) fn serve_with_details(
         .filter(|_| {
             // Billing needs the wait for each eligible key. The account-wide
             // pause can combine clocks belonging to other keys on the account.
-            details.paid_candidates.is_none()
+            !restricted
+                && details.paid_candidates.is_none()
                 && !established
                 && params.offered().is_none()
                 && !params.keeps_login()
@@ -2484,6 +2597,7 @@ pub(super) fn serve_with_details(
     let blocks = load_blocks(tx, provider)?;
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
+    let standing_origins = restricted.then(|| origins.clone());
     if details.paid_candidates.is_some() {
         origins.retain(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"));
     }
@@ -2520,16 +2634,19 @@ pub(super) fn serve_with_details(
             || passive_capacity_quota(origin)
             || direct_cooldown(origin)
     });
-    let fork_retry = fork_parent.as_mut().and_then(|parent| {
-        // The decision's own exact claim permits the fork to test its source.
-        // Keep the passive capacity wall for a different or unnamed decision.
-        let blocking: Vec<_> = origins
-            .iter()
-            .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
-            .cloned()
-            .collect();
-        fork::apply_blocking_origins(parent, &blocking, provider, params, now)
-    });
+    let fork_retry = fork_parent
+        .as_mut()
+        .filter(|_| !restricted)
+        .and_then(|parent| {
+            // The decision's own exact claim permits the fork to test its source.
+            // Keep the passive capacity wall for a different or unnamed decision.
+            let blocking: Vec<_> = origins
+                .iter()
+                .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
+                .cloned()
+                .collect();
+            fork::apply_blocking_origins(parent, &blocking, provider, params, now)
+        });
     inputs.fork_parent = fork_parent;
     origins.retain(|origin| {
         origin.kind != "account"
@@ -2652,7 +2769,8 @@ pub(super) fn serve_with_details(
         }
     }
     let quota_due = |account: &str, credential: &str| {
-        details.paid_candidates.is_none()
+        !restricted
+            && details.paid_candidates.is_none()
             && striatum_store::FenceRecheck::quota_group_due(
                 origins.iter().filter(|origin| {
                     targets(origin, account, credential)
@@ -2776,6 +2894,26 @@ pub(super) fn serve_with_details(
         }
     }
     let request = params.request(principal, affinity_row.is_none());
+    let restricted_allocation = standing_origins.as_ref().map(|origins| {
+        let classes = ctx.classes.as_ref();
+        restricted_allocation::Logins::new(
+            classes,
+            classes.and_then(|classes| classes.fact_for(provider, &params.model)),
+            roster.context["priced_per_token"]
+                .as_bool()
+                .unwrap_or(false),
+            bound_pool.as_deref(),
+            &inputs,
+            class_context::AllowanceBlocks {
+                fences: &block_fences,
+                rechecks: origins,
+                principal: Some(principal),
+                admission_id: Some(&params.admission_id),
+                size_class: Some(size),
+                at_limit_opened_at: params.opened.at_limit_opened_at,
+            },
+        )
+    });
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::<String, i64>::new();
     let mut note_lost_probe = |account: &str, until: i64| {
@@ -2792,7 +2930,33 @@ pub(super) fn serve_with_details(
     };
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
+    let mut full_covered = None;
     let decision = loop {
+        if let Some(logins) = &restricted_allocation {
+            let decision = match logins.decide(&request, &state, now, &inputs) {
+                Ok(decision) => decision,
+                Err(refusal) => match full_covered.take() {
+                    Some(_) if gate.exhausted(&mut state) => continue,
+                    Some(decision) => break decision,
+                    None => return Ok(restricted_allocation::admission_refusal(refusal, now)),
+                },
+            };
+            // Restricted work never claims a recovery test, including when a
+            // saved-reset retry reaches this same allocating pass.
+            match decision.outcome {
+                Outcome::Admit(_) => match gate.check(
+                    tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+                ) {
+                    concurrency_gate::Check::Next if !renewal => {
+                        full_covered = Some(decision);
+                        continue;
+                    }
+                    _ => break decision,
+                },
+                _ if gate.exhausted(&mut state) && !renewal => continue,
+                _ => break decision,
+            }
+        }
         let mut decision = details.paid_candidates.map_or_else(
             || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
             |candidates| candidates.decide(&request, &state, now, &inputs),
@@ -3123,7 +3287,8 @@ pub(super) fn serve_with_details(
             return Ok(final_refusal(reply.clone()));
         }
     }
-    let prepared_refusal = if details.paid_candidates.is_none()
+    let prepared_refusal = if !restricted
+        && details.paid_candidates.is_none()
         && (!matches!(decision.outcome, Outcome::Admit(_))
             || matches!(
                 decision.explanation.affinity,
@@ -3194,7 +3359,8 @@ pub(super) fn serve_with_details(
     };
     // An account the class context left out because another selection holds
     // its probe reserved is a lost race as well.
-    if details.paid_candidates.is_none()
+    if !restricted
+        && details.paid_candidates.is_none()
         && !params.keeps_login()
         && !matches!(decision.outcome, Outcome::Admit(_))
     {
@@ -3988,3 +4154,4 @@ pub(super) fn synthetic_request(provider: &str, model: &str, key: String) -> Acc
         pool: request_pool(None, provider, model),
     }
 }
+mod restricted_allocation;

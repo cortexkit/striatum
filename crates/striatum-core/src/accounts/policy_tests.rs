@@ -75,6 +75,142 @@ fn chosen(decision: Decision) -> String {
 }
 
 #[test]
+fn restricted_allocation_binds_the_covered_sibling_in_either_row_order() {
+    use allowance::AllowanceState;
+
+    for reverse in [false, true] {
+        let mut state = state(&["a"]);
+        state.policy.strategy = AccountStrategy::Ordered;
+        let records = &mut state.roster.as_mut().unwrap().accounts[0].credentials;
+        records.push(CredentialRecord {
+            credential_id: "covered".into(),
+            default_record: false,
+            shared_copy: true,
+            needs_reauth: false,
+        });
+        if reverse {
+            records.reverse();
+        }
+        let allowance = |_: &str, id: &str| (id == "covered").then_some(AllowanceState::Eligible);
+        let mut exact = request();
+        exact.requested_account = Some(AccountRef::CredentialId("credential-a".into()));
+        for request in [request(), exact] {
+            let ordinary = decide(&request, &state, NOW);
+            assert_eq!(ordinary.admission().unwrap().credential_id, "credential-a");
+            let result = decide_without_extra_cost(
+                &request,
+                &state,
+                NOW,
+                &AllocationContext::default(),
+                allowance,
+            )
+            .unwrap();
+            let grant = result.admission().unwrap();
+            assert_eq!(grant.credential_id, "covered");
+            assert!(!grant.uses_paid_credits);
+        }
+
+        state.affinity = Some(affinity());
+        let retained = decide_without_extra_cost(
+            &request(),
+            &state,
+            NOW,
+            &AllocationContext::default(),
+            allowance,
+        )
+        .unwrap();
+        assert_eq!(retained.admission().unwrap().credential_id, "covered");
+        let renewal = AllocationContext {
+            renewal: true,
+            ..Default::default()
+        };
+        let fork = AllocationContext {
+            fork_parent: Some(policy::ForkParent {
+                admission_id: "parent".into(),
+                account_id: "a".into(),
+                credential_id: "credential-a".into(),
+                pin_id: "pin".into(),
+                pin_generation: 1,
+                blocked_until_ms: None,
+            }),
+            ..Default::default()
+        };
+        for bound in [&renewal, &fork] {
+            assert_eq!(
+                decide_with_context(&request(), &state, NOW, bound)
+                    .admission()
+                    .unwrap()
+                    .credential_id,
+                "credential-a"
+            );
+            assert_eq!(
+                decide_without_extra_cost(&request(), &state, NOW, bound, allowance).unwrap_err(),
+                CostRefusal::NoCoverage
+            );
+        }
+
+        let mut pinned = affinity();
+        pinned.credential_id = "covered".into();
+        state.affinity = Some(pinned);
+        assert_eq!(
+            decide(&request(), &state, NOW)
+                .admission()
+                .unwrap()
+                .credential_id,
+            "credential-a",
+            "ordinary retained work prefers the local copy"
+        );
+        let result = decide_without_extra_cost(
+            &request(),
+            &state,
+            NOW,
+            &AllocationContext::default(),
+            allowance,
+        )
+        .unwrap();
+        assert_eq!(result.admission().unwrap().credential_id, "covered");
+    }
+}
+
+#[test]
+fn restricted_allocation_does_not_count_an_uncovered_or_inaccessible_reset() {
+    use allowance::AllowanceState::*;
+
+    let mut state = state(&["a", "b", "paid"]);
+    let allocator = AllocationContext::default();
+    let allowance = |_: &str, id: &str| match id {
+        "credential-a" => Some(Blocked {
+            reset_at_ms: Some(NOW + 60_000),
+        }),
+        "credential-b" => Some(Blocked {
+            reset_at_ms: Some(NOW + 30_000),
+        }),
+        _ => None,
+    };
+    let pick = |state: &AllocatorState| {
+        decide_without_extra_cost(&request(), state, NOW, &allocator, allowance).unwrap_err()
+    };
+    assert_eq!(
+        pick(&state),
+        CostRefusal::Allowance {
+            reset_at_ms: Some(NOW + 30_000)
+        }
+    );
+    state.operator_override = Some(OperatorOverride {
+        target: AccountRef::CredentialId("credential-a".into()),
+    });
+    assert_eq!(
+        pick(&state),
+        CostRefusal::Allowance {
+            reset_at_ms: Some(NOW + 60_000)
+        }
+    );
+    state.operator_override.as_mut().unwrap().target =
+        AccountRef::CredentialId("credential-paid".into());
+    assert_eq!(pick(&state), CostRefusal::NoCoverage);
+}
+
+#[test]
 fn stale_partial_full_window_blocks_the_allowance_of_new_and_pinned_work() {
     use allowance::{AllowanceEvidence, AllowanceState};
 

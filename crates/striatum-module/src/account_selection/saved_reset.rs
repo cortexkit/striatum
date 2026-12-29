@@ -18,6 +18,7 @@ use striatum_core::accounts::{GeneralWindow, PoolFloor, PoolKey};
 pub(crate) struct Opened {
     pub(super) last_percent: BTreeSet<String>,
     pub(super) at_limit: BTreeSet<String>,
+    pub(super) at_limit_opened_at: Option<i64>,
     /// The place that this request holds as the one let through: the provider
     /// in Usage Limits' name and the credential.
     place: Option<(String, String)>,
@@ -145,22 +146,26 @@ fn route<'a>(
     fact: &striatum_core::ModelFact,
     policy: &AllocatorPolicy,
     priced: bool,
+    restricted: bool,
     size: Option<u32>,
     just_refused: Option<&str>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Route<'a> {
     Route {
         model: fact.model_id.clone(),
-        logins: classes
-            .class(fact, priced)
-            .rows
-            .into_iter()
-            .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
-            .map(|row| {
-                let refused = just_refused == Some(classes.account_id(row));
-                login(classes, fact, policy, row, refused)
-            })
-            .collect(),
+        logins: if restricted {
+            classes.nothing_extra_class(fact, priced)
+        } else {
+            classes.class(fact, priced)
+        }
+        .rows
+        .into_iter()
+        .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
+        .map(|row| {
+            let refused = just_refused == Some(classes.account_id(row));
+            login(classes, fact, policy, row, refused)
+        })
+        .collect(),
     }
 }
 
@@ -173,7 +178,7 @@ pub(crate) fn route_for_selection<'a>(
 ) -> Route<'a> {
     let route_id = fact.route_id();
     let policy = classes.config.allocator_policy_ref(&fact.provider_id);
-    route(classes, fact, policy, priced, None, None, |row| {
+    route(classes, fact, policy, priced, false, None, None, |row| {
         classes.service_tier_allows(route_id.capacity(), &row.id)
     })
 }
@@ -211,6 +216,7 @@ pub(super) fn next(
             fact,
             &policy,
             priced,
+            params.cost_restriction.is_some(),
             Some(size),
             asker.refused_account,
             |row| {
@@ -395,6 +401,7 @@ pub(crate) fn next_for<'a>(
             Next::Retry(Opened {
                 last_percent: BTreeSet::new(),
                 at_limit: BTreeSet::from([account]),
+                at_limit_opened_at: Some(classes.now_ms),
                 place: asker.owner.map(|_| (provider, credential)),
             })
         }
@@ -615,7 +622,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
             // A model that routing picked by itself isn't the only one that
             // could do the work: its caller selects again.
             may_ask: wanted && (!bound || head || params.decision.model_was_named()),
-            may_be_let_through: wanted,
+            may_be_let_through: wanted && params.cost_restriction.is_none(),
             refused_account: None,
         },
         |_| true,

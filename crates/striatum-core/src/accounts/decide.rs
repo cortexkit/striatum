@@ -83,6 +83,29 @@ fn decide_internal(
     context: &AllocationContext,
     kept_share_probe: Option<(f64, &std::cell::Cell<bool>)>,
 ) -> Decision {
+    let allocator = allocator(request, state, now, context, kept_share_probe);
+    if context.fork_parent.is_none()
+        && !context.renewal
+        && !context.renewal_without_run
+        && state.roster.is_some()
+        && allocator.views.is_empty()
+    {
+        return refuse(
+            allocator.explanation,
+            RefusalCode::AccountSelectionUnsupported,
+            None,
+        );
+    }
+    allocator.run()
+}
+
+fn allocator<'a>(
+    request: &'a AccountRequest,
+    state: &'a AllocatorState,
+    now: EpochMs,
+    context: &'a AllocationContext,
+    kept_share_probe: Option<(f64, &'a std::cell::Cell<bool>)>,
+) -> Allocator<'a> {
     let policy = &state.policy;
     let provider = normalize_provider(&request.provider);
     // Model names arrive in the catalog's spelling and are compared exactly.
@@ -135,14 +158,6 @@ fn decide_internal(
         .flat_map(|roster| roster.accounts.iter())
         .filter(|view| view.routing_provider == provider)
         .collect();
-    if context.fork_parent.is_none()
-        && !context.renewal
-        && !context.renewal_without_run
-        && state.roster.is_some()
-        && views.is_empty()
-    {
-        return refuse(explanation, RefusalCode::AccountSelectionUnsupported, None);
-    }
     Allocator {
         request,
         state,
@@ -159,8 +174,11 @@ fn decide_internal(
         views,
         explanation,
     }
-    .run()
 }
+
+#[path = "restricted.rs"]
+mod restricted;
+pub use restricted::{decide_without_extra_cost, CostRefusal};
 
 fn refuse(explanation: Explanation, code: RefusalCode, retry_after_s: Option<u64>) -> Decision {
     let retryable = matches!(

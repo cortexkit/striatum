@@ -1,5 +1,6 @@
 use super::*;
-use crate::account_selection::{rfc3339, AccountSelectionFlags};
+use crate::account_selection::admission::{self, AccountForParams};
+use crate::account_selection::{rfc3339, AccountSelectionFlags, OpReply};
 use crate::broca_credentials::SharedBrocaCredentials;
 use crate::config_overrides::{live_config, LiveConfig};
 use cortexkit_claustrum_client::ScopedCredentialListing;
@@ -105,7 +106,10 @@ impl Fixture {
     }
 
     fn wall(&self, index: usize, pool: PoolKey) {
-        let observed_at_ms = NOW - 1000;
+        self.wall_observed_at(index, pool, NOW - 1_000);
+    }
+
+    fn wall_observed_at(&self, index: usize, pool: PoolKey, observed_at_ms: i64) {
         let fence = Fence {
             account_id: account(index),
             pool: Some(pool.clone()),
@@ -194,6 +198,161 @@ fn subscription(index: usize) -> ListedCredential {
 fn weekly(reset: i64, percent: u8) -> Value {
     json!({"windowMinutes": 10_080, "windowKind": "weekly", "resetsAt": rfc3339(reset),
         "usedPercent": percent})
+}
+
+fn restricted_params(admission_id: &str) -> AccountForParams {
+    let mut params = admission::parse_account_for(&json!({
+        "provider": PROVIDER, "model": MODEL, "caller": {"runner": "fixture-runner"},
+        "admission_id": admission_id, "conversation_key": "fixture-thread"
+    }))
+    .unwrap();
+    params.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+    params
+}
+
+fn grant(fixture: &Fixture, params: AccountForParams) -> OpReply {
+    let mut ctx = fixture.context(NOW);
+    ctx.flags.enabled = true;
+    admission::account_for_parsed(params, "fixture-runner", ctx, None, None)
+}
+
+#[test]
+fn restricted_allocation_checks_retained_and_renewed_logins_not_only_new_ones() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::new(0);
+    fixture.listing.view = "single-login".into();
+    fixture.listing.credentials = vec![subscription(1)];
+    fixture.publish_listing();
+    fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 20));
+    let first = match grant(&fixture, restricted_params("first")) {
+        OpReply::Result(result) => result,
+        refusal => panic!("expected a covered grant, got {refusal:?}"),
+    };
+    assert_eq!(first["account"]["credential_id"], subscription(1).id);
+
+    fixture.set_reading(1, |entry| {
+        entry["fetchedAt"] = json!(rfc3339(NOW - 60 * 60_000));
+        entry["usage"]["secondary"] = weekly(RESET, 100);
+    });
+    assert_eq!(
+        grant(&fixture, restricted_params("retained")).code(),
+        Some("account_pool_exhausted")
+    );
+    let mut renewal = admission::parse_account_for(&json!({
+        "provider": PROVIDER, "model": MODEL, "caller": {"runner": "fixture-runner"},
+        "admission_id": "renew", "conversation_key": "fixture-thread", "mode": "renew",
+        "expected_pin": {"id": first["pin"]["id"], "generation": first["pin"]["generation"]}
+    }))
+    .unwrap();
+    renewal.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+    let refused = grant(&fixture, renewal);
+    assert_eq!(
+        refused.code(),
+        Some("account_pool_exhausted"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn restricted_allocation_never_uses_an_opened_probe_and_keeps_real_reset_times() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::new(0);
+    fixture.listing.view = "single-login".into();
+    fixture.listing.credentials = vec![subscription(1)];
+    fixture.publish_listing();
+    let wall_at = NOW - 1_000_000;
+    fixture.set_reading(1, |entry| {
+        entry["fetchedAt"] = json!(rfc3339(wall_at - 1_000));
+        entry["usage"]["secondary"] = weekly(RESET, 20);
+        entry["spend"] =
+            json!([{"id":"credits","remaining":{"minor":100,"exponent":0,"unit":"credit"}}]);
+    });
+    fixture.wall_observed_at(1, PoolKey::general(GeneralWindow::SevenDay), wall_at);
+    let before = fixture.store.fence_rechecks().unwrap();
+    assert!(before
+        .iter()
+        .any(|origin| origin.quota && origin.due_at() <= NOW));
+
+    let mut ctx = fixture.context(NOW);
+    ctx.flags.enabled = true;
+    let preflight = admission::preflight_without_extra_cost(&ctx, &fixture.fact, false, None)
+        .err()
+        .expect("an older reading cannot clear the quota wall");
+    assert_eq!(preflight.code, "quota_exhausted");
+    assert_eq!(preflight.reset_at_ms, Some(RESET + 20_000));
+
+    let mut opened = restricted_params("opened");
+    opened.opened.at_limit.insert(account(1));
+    opened.opened.at_limit_opened_at = Some(wall_at);
+    assert_eq!(
+        grant(&fixture, restricted_params("blocked")).code(),
+        Some("account_pool_exhausted")
+    );
+    assert!(matches!(
+        grant(&fixture, opened.clone()),
+        OpReply::Error { .. }
+    ));
+    assert_eq!(fixture.store.fence_rechecks().unwrap(), before);
+
+    fixture.set_reading(1, |entry| entry["fetchedAt"] = json!(rfc3339(NOW)));
+    assert!(
+        matches!(grant(&fixture, opened), OpReply::Result(_)),
+        "new current headroom clears the quota-only block"
+    );
+}
+
+#[test]
+fn restricted_allocation_does_not_clear_a_credential_refusal_with_quota() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::new(0);
+    let blocked = subscription(1);
+    fixture.listing.view = "single-login".into();
+    fixture.listing.credentials = vec![blocked.clone()];
+    fixture.publish_listing();
+    let id = blocked.id.clone();
+    let fingerprint = crate::broca_credentials::refusal_fingerprint_of(&blocked);
+    crate::account_writer::repair(&fixture.store, move |tx| {
+        tx.record_credential_refusal(
+            &striatum_core::route_state_store::CredentialRefusal {
+                provider_id: PROVIDER.into(),
+                credential_id: id.clone(),
+                code: cortexkit_role_routing::account_continue::BILLING_EXHAUSTED.into(),
+            },
+            Some(&fingerprint),
+            None,
+            NOW - 2 * 3_600_000,
+        )
+    })
+    .unwrap();
+    let before = fixture.store.fence_rechecks().unwrap();
+    fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 20));
+    let mut ctx = fixture.context(NOW);
+    ctx.flags.enabled = true;
+    assert!(ctx
+        .classes
+        .as_ref()
+        .unwrap()
+        .probe_eligible(PROVIDER, MODEL, &blocked.id));
+    let preview = admission::preflight_without_extra_cost(&ctx, &fixture.fact, false, None)
+        .err()
+        .expect("billing refusal still stands");
+    assert_eq!(preview.reset_at_ms, None);
+    assert_eq!(
+        grant(&fixture, restricted_params("billing-block")).code(),
+        Some("account_unservable")
+    );
+
+    fixture.listing.view = "two-logins".into();
+    fixture.listing.credentials.push(subscription(2));
+    fixture.publish_listing();
+    fixture.set_reading(2, |entry| entry["usage"]["secondary"] = weekly(RESET, 20));
+    match grant(&fixture, restricted_params("billing-alternate")) {
+        OpReply::Result(result) => {
+            assert_eq!(result["account"]["credential_id"], subscription(2).id)
+        }
+        refusal => panic!("expected the other covered login, got {refusal:?}"),
+    }
+    assert_eq!(fixture.store.fence_rechecks().unwrap(), before);
 }
 
 #[test]

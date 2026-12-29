@@ -31,7 +31,7 @@ pub mod unmetered;
 #[cfg(test)]
 mod policy_tests;
 
-pub use decide::{decide, decide_with_context};
+pub use decide::{decide, decide_with_context, decide_without_extra_cost, CostRefusal};
 pub use decision::{
     AccountNote, Admission, AdmitReason, AffinityNote, AffinityOutcome, AgeBand, ApplicableWindow,
     CreditExpiry, Decision, ExclusionReason, ExclusionTier, Explanation, Hold, HoldBasis,
