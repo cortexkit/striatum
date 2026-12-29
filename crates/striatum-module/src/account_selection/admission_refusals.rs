@@ -357,13 +357,10 @@ fn restricted_tier_logins(
         .into_iter()
         .filter(|row| {
             offered.contains(&(classes.account_id(row), row.id.as_str()))
-                && classes.nothing_extra_allowance_with(
-                    row,
-                    fact,
-                    pool.as_deref(),
-                    &inputs,
-                    &blocks,
-                ) == AllowanceState::Eligible
+                && classes
+                    .nothing_extra_allowance_with(row, fact, pool.as_deref(), &inputs, &blocks)
+                    .state
+                    == AllowanceState::Eligible
         })
         .map(|row| row.id.clone())
         .collect()
