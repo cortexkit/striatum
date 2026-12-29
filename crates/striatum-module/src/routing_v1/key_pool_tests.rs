@@ -478,6 +478,60 @@ fn select(consumer: &str) -> Value {
     json!({ "consumer": consumer, "requirements": { "iq": 30 } })
 }
 
+#[tokio::test]
+async fn inventory_fails_if_a_pool_view_cannot_be_read() {
+    use super::{source_inventory::SourceInventory, Deps};
+
+    let harness = harness();
+    crate::account_state::initialize(harness.store()).unwrap();
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let caller = route.caller_for_test();
+    let creds = harness.credentials();
+    let quota = Default::default();
+    let deps = Deps {
+        store: harness.store(),
+        settings: crate::request_settings::RequestSettings::read(&harness.config_path_for_test()),
+        quota_cache: &quota,
+        broca_credentials: &creds,
+    };
+    let layers = Default::default();
+    let injected = striatum_core::RouteStateStoreError::other("injected pool read failure");
+    let mut failed_reads = 0;
+    let result = SourceInventory::prepare_with_pool_reader(
+        "mason",
+        &caller,
+        &deps,
+        &layers,
+        |pool, target, now, blocks| {
+            if pool == POOL {
+                assert_eq!(target, POOL_VENDOR);
+                failed_reads += 1;
+                Err(injected.clone())
+            } else {
+                deps.store.read_pool_key_view(pool, target, now, blocks)
+            }
+        },
+    )
+    .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a pool without its lease view produced an inventory"),
+    };
+    assert_eq!(failed_reads, 1);
+    let expected = super::store_refusal(injected);
+    assert_eq!(error.code, expected.code);
+    assert_eq!(error.message, expected.message);
+    assert_eq!(error.detail, expected.detail);
+
+    let source = SourceInventory::prepare("mason", &caller, &deps, &layers)
+        .await
+        .unwrap();
+    assert!(source
+        .candidates()
+        .iter()
+        .any(|row| row.id.provider() == POOL));
+}
+
 fn answered_route(reply: &(FrameType, Value)) -> String {
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
     let route = &reply.1["result"]["route"];

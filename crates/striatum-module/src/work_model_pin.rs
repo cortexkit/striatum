@@ -39,13 +39,22 @@ pub(crate) fn split_model_and_variant<'a, 'f>(
     requested_model: &'a str,
     facts: impl IntoIterator<Item = &'f ModelFact>,
 ) -> (&'a str, Option<&'a str>) {
+    split_model_and_variant_with(provider, requested_model, |capacity| {
+        facts
+            .into_iter()
+            .any(|fact| matches_capacity(fact, capacity))
+    })
+}
+
+pub(crate) fn split_model_and_variant_with<'a>(
+    provider: &str,
+    requested_model: &'a str,
+    has_model: impl FnOnce(CapacityId<&str>) -> bool,
+) -> (&'a str, Option<&'a str>) {
     let Some((id, tier)) = requested_model.rsplit_once(':') else {
         return (requested_model, None);
     };
-    if facts
-        .into_iter()
-        .any(|fact| matches_capacity(fact, CapacityId::from_parts(provider, requested_model)))
-    {
+    if has_model(CapacityId::from_parts(provider, requested_model)) {
         (requested_model, None)
     } else {
         (id, Some(tier))
