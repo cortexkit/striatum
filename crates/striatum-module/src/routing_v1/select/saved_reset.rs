@@ -116,7 +116,7 @@ impl Selection<'_> {
         let asker = Asker {
             owner: None,
             may_ask: wanted,
-            may_be_let_through: wanted,
+            may_be_let_through: wanted && self.request.cost.is_none(),
             refused_account: None,
         };
         match next_for(classes, || routes, opened, &asker) {
@@ -144,7 +144,10 @@ impl Selection<'_> {
                 .pin
                 .as_deref()
                 .or(self.slot_pin)
-                .filter(|_| self.request.pin_fallback != Some(PinFallback::Route))
+                .filter(|_| {
+                    self.request.cost.is_some()
+                        || self.request.pin_fallback != Some(PinFallback::Route)
+                })
                 .or(self.fallback_pin)
                 .or(self.project_pin)?;
             let parsed = work_model_pin::parse_pin(pin, self.facts)?;
@@ -276,11 +279,19 @@ impl Selection<'_> {
                     .keyless_routes
                     .contains(&fact.route_id() as &dyn RouteLookup) =>
                 {
-                    return Err(OtherReason)
+                    if self.request.cost.is_some() {
+                        continue;
+                    }
+                    return Err(OtherReason);
                 }
                 None => {}
             }
-            let route = route_for_selection(classes, fact, self.priced_per_token);
+            let route = route_for_selection(
+                classes,
+                fact,
+                self.priced_per_token,
+                self.request.cost.is_some(),
+            );
             if !route.is_lost() {
                 good.push((id.to_owned_id(), route));
             }

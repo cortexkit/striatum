@@ -73,6 +73,9 @@ mod priced_routes;
 pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
+mod restricted_cost;
+#[cfg(test)]
+pub(super) use restricted_cost::tests::key_readings;
 pub(super) mod route_keys;
 mod saved_reset;
 #[cfg(test)]
@@ -93,6 +96,7 @@ use refusals::*;
 
 /// The members a v1 select may carry.
 const MEMBERS: &[&str] = &[
+    "cost",
     "settings",
     "pin_slot",
     "available_routes",
@@ -175,6 +179,7 @@ pub(super) async fn select(
 ) -> Result<Value, Refusal> {
     super::consumers::record_select("routing/v1", params, &super::operator_config(deps));
     let capabilities = super::describe::capabilities();
+    restricted_cost::check_group(params, &capabilities)?;
     if capabilities.contains(&"select_kind") && capabilities.contains(&"select_media") {
         let config = super::operator_config(deps);
         let consumers = super::consumers::effective(&config);
@@ -212,6 +217,7 @@ pub(super) async fn select(
             sent,
         )?;
         if kind != "llm" {
+            restricted_cost::refuse_engine_cost(params)?;
             let mut resolved = params.clone();
             resolved
                 .as_object_mut()
@@ -390,6 +396,7 @@ pub(super) async fn select_with_profile_lookup(
 }
 
 fn validate_select_shape(params: &Value) -> Result<(), Refusal> {
+    restricted_cost::check_group(params, &super::describe::capabilities())?;
     super::refuse_unknown_members(params, MEMBERS)?;
     if super::shapes::NEW_SELECT
         .iter()
@@ -1332,7 +1339,7 @@ async fn prepare_selection(
         .priced
         .classes
         .as_mut()
-        .filter(|_| evaluation.is_none())
+        .filter(|_| evaluation.is_none() && request.cost.is_none())
     {
         let keyless_models = keyless::models_without_logins(&facts, &registry, &runners);
         classes
@@ -1485,8 +1492,11 @@ async fn select_at_tier_attempt(
         operator_config_path: deps.settings.path(),
         catalog_targets,
     };
-    let shares_attempt =
-        panel_seat && evaluation.is_some() && service_tier.is_none() && unpriceable.is_empty();
+    let shares_attempt = panel_seat
+        && evaluation.is_some()
+        && service_tier.is_none()
+        && inputs.request.cost.is_none()
+        && unpriceable.is_empty();
     let common = inputs.common.clone().filter(|_| shares_attempt);
     let mut prepare = || {
         #[cfg(test)]
@@ -1541,6 +1551,7 @@ async fn select_at_tier_attempt(
         rejections,
         runtime_unavailable,
         account_blocks,
+        cost_blocks,
         subscription_keys,
         key_plan_covered,
         paid_over_cap,
@@ -1827,6 +1838,7 @@ async fn select_at_tier_attempt(
         runtime_unavailable,
         recovery_available,
         account_blocks,
+        cost_blocks,
         routing_config: &priced.routing_config,
         slots: slots.as_ref(),
         min_band: live_config.min_band(),
@@ -1932,6 +1944,9 @@ async fn select_at_tier_attempt(
     }
     let (catalog_choice, selected_fact) =
         selection.catalog_choice(&selected, basis, explicit_variant.as_deref());
+    if request.cost.is_some() {
+        selection.restricted_account_check(&selected.route_id)?;
+    }
     catalog_choice.apply_selection(&mut selected);
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
     let chosen_tier =
@@ -2131,7 +2146,12 @@ async fn select_at_tier_attempt(
     }
     let decision_id = striatum_store::new_decision_id();
     decision.decision_id = Some(decision_id.clone());
-    let probe_identity = if let Some(classes) = priced.classes.as_ref().filter(|_| !keyless) {
+    let restriction = restricted_cost::stored(request.cost);
+    let probe_identity = if let Some(classes) = priced
+        .classes
+        .as_ref()
+        .filter(|_| !keyless && restriction.is_none())
+    {
         match classes
             .bind_selected_route_probe(
                 deps.store,
@@ -2225,28 +2245,32 @@ async fn select_at_tier_attempt(
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
         if !runner_admits_keys {
-            let allowed_credentials = priced
-                .classes
-                .as_ref()
-                .map(|classes| {
-                    let class = classes.class(selected_fact, priced_per_token);
-                    // A legacy runner skips account admission and the Spending
-                    // Tracker. Do not hand it a plan key that would use bought credit.
-                    let withhold_credit = class.subscription
-                        || (inputs.purchased_credit_provider.as_deref()
-                            != Some(route.provider.as_str())
-                            && operator_config.limits_purchased_credit(&route.provider));
-                    class
-                        .rows
-                        .into_iter()
-                        .filter(|row| {
-                            !withhold_credit
-                                || !classes.spends_bought_credit(&row.id, selected_fact)
-                        })
-                        .map(|row| row.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let allowed_credentials = if restriction.is_some() {
+                selection.restricted_pool_logins(selected_fact)?
+            } else {
+                priced
+                    .classes
+                    .as_ref()
+                    .map(|classes| {
+                        let class = classes.class(selected_fact, priced_per_token);
+                        // A legacy runner skips account admission and credit tracking.
+                        // Do not hand it a plan key that would use bought credit.
+                        let withhold_credit = class.subscription
+                            || (inputs.purchased_credit_provider.as_deref()
+                                != Some(route.provider.as_str())
+                                && operator_config.limits_purchased_credit(&route.provider));
+                        class
+                            .rows
+                            .into_iter()
+                            .filter(|row| {
+                                !withhold_credit
+                                    || !classes.spends_bought_credit(&row.id, selected_fact)
+                            })
+                            .map(|row| row.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             let session = format!(
                 "v1:{}:{}:{}",
                 caller.principal.len(),
@@ -2273,6 +2297,7 @@ async fn select_at_tier_attempt(
                 &session,
                 Some(&allowed_credentials),
                 Some(selected.route_id.as_view()),
+                restriction,
             )
             .map_err(|refusal| {
                 let pin = match basis {
@@ -2282,7 +2307,11 @@ async fn select_at_tier_attempt(
                     Basis::ProjectPin => project_pin,
                     _ => None,
                 };
-                pool_select_refusal(refusal, pin, now as u64)
+                if restriction.is_some() {
+                    restricted_cost::pool_refusal(refusal, pin, now)
+                } else {
+                    pool_select_refusal(refusal, pin, now as u64)
+                }
             })?;
             auth.credential_id = Some(grant.credential_id);
         }
@@ -2324,7 +2353,7 @@ async fn select_at_tier_attempt(
                 .unwrap_or_default(),
         }),
         login_not_required: keyless,
-        cost_restriction: None,
+        cost_restriction: restriction,
         respects_keep_free,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
@@ -2338,6 +2367,9 @@ async fn select_at_tier_attempt(
     };
     if let Some(price) = price {
         answer = answer.with_price(price);
+    }
+    if let Some(cost) = request.cost {
+        answer = answer.with_cost(cost);
     }
     let mut detail = (request.detail == Some(true)).then(|| {
         json!({
@@ -2523,6 +2555,7 @@ struct Selection<'a> {
     runtime_unavailable: &'a RouteSet,
     recovery_available: RouteSet,
     account_blocks: &'a HashMap<RouteId, AccountBlock>,
+    cost_blocks: &'a restricted_cost::Blocks,
     routing_config: &'a RoutingConfig,
     slots: Option<&'a ConcurrencySlots>,
     min_band: Option<f64>,
@@ -2915,6 +2948,9 @@ impl<'a> Selection<'a> {
         pinned: bool,
         recovery_key: Option<&select_policy::RouteTarget>,
     ) -> HashMap<RouteId, AccountBlock> {
+        if self.request.cost.is_some() {
+            return HashMap::new();
+        }
         // Every route reads the same recovery view: building it clones
         // the whole class context, so it is built at most once per
         // refusal, and only when a route needs it.
@@ -3032,6 +3068,9 @@ impl<'a> Selection<'a> {
             .unwrap_or(&self.recovery_available)
             .clone();
         recovery_available.retain(|route| {
+            if self.cost_blocks.contains_key(&route as &dyn RouteLookup) {
+                return false;
+            }
             let key = &route.legacy_route_key();
             self.sources
                 .operator_config
@@ -3246,7 +3285,11 @@ impl<'a> Selection<'a> {
             self.runners,
             self.consumer_policy.runner.as_deref(),
             route,
-            self.runs,
+            |runner, route| {
+                (self.runs)(runner, route)
+                    && (self.request.cost.is_none()
+                        || !restricted_cost::keyless(self.registry, runner, route))
+            },
         )?;
         let keyless = self
             .registry
@@ -3465,6 +3508,9 @@ impl<'a> Selection<'a> {
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
+            if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, code) {
+                return refusal;
+            }
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
                     classes.login_condition_detail(
@@ -3523,7 +3569,10 @@ impl<'a> Selection<'a> {
                 }
             }
             let pause_until = reset;
-            if reason == PinUnavailableReason::QuotaExhausted && quota_time {
+            if self.request.cost.is_none()
+                && reason == PinUnavailableReason::QuotaExhausted
+                && quota_time
+            {
                 reset = super::quota_retry_hint(reset, self.now as u64);
             }
             if reason == PinUnavailableReason::QuotaExhausted
@@ -3617,6 +3666,9 @@ impl<'a> Selection<'a> {
         selected.score = priced.score;
         selected.priced_with_basket = priced.priced_with_basket;
         selected.explanation.extend(priced.explanation);
+        if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, "admitted") {
+            return Err(refusal);
+        }
         if let Err(refusal) = self.account_check(&selected) {
             if refusal.code.as_str() != "account_hold" {
                 let block = self.classes.and_then(|classes| {
@@ -3778,6 +3830,9 @@ impl<'a> Selection<'a> {
     }
 
     fn account_check(&self, selected: &SelectedModelRoute) -> Result<(), Refusal> {
+        if self.request.cost.is_some() {
+            return self.restricted_account_check(&selected.route_id);
+        }
         if self.keyless_routes.contains(&selected.route_id) {
             return Ok(());
         }

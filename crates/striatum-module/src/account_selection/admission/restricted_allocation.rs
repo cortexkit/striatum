@@ -82,6 +82,31 @@ impl Logins {
                 .and_then(|(bound, allowance)| (bound == account).then_some(*allowance))
         })
     }
+
+    pub(super) fn admissible_pool_logins(
+        &self,
+        request: &AccountRequest,
+        state: &AllocatorState,
+        now: i64,
+        inputs: &AllocationContext,
+    ) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, (_, allowance))| *allowance == AllowanceState::Eligible)
+            .filter_map(|(id, (account_id, _))| {
+                let mut exact = state.clone();
+                let roster = exact.roster.as_mut()?;
+                roster
+                    .accounts
+                    .retain(|view| view.account_id == *account_id);
+                let account = roster.accounts.first_mut()?;
+                account.credentials.retain(|row| row.credential_id == *id);
+                let decision = self.decide(request, &exact, now, inputs).ok()?;
+                let grant = decision.admission()?;
+                (grant.credential_id == *id).then(|| id.clone())
+            })
+            .collect()
+    }
 }
 
 pub(super) fn admission_refusal(refusal: CostRefusal, now: i64) -> OpReply {

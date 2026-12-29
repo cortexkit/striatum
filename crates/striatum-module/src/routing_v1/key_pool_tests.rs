@@ -24,6 +24,7 @@ use crate::broca_credentials::BrocaCredentials;
 
 mod block_reads_tests;
 mod credential_refused_tests;
+mod restricted_cost_tests;
 
 mod account_writer {
     use super::*;
@@ -871,6 +872,9 @@ pub(super) fn before_select_lease(
     provider: &str,
     now: i64,
 ) {
+    if provider == POOL {
+        restricted_cost_tests::due_before_acquire(store, now);
+    }
     let wall = provider == POOL
         && WALL_ON_ACQUIRE
             .lock()

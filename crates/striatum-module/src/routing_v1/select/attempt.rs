@@ -20,6 +20,7 @@ pub(super) struct Attempt {
     pub rejections: AvailabilityRejections,
     pub runtime_unavailable: RouteSet,
     pub account_blocks: HashMap<RouteId, AccountBlock>,
+    pub cost_blocks: restricted_cost::Blocks,
     pub subscription_keys: RouteSet,
     pub key_plan_covered: RouteSet,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
@@ -247,6 +248,9 @@ pub(super) fn prepare(
         },
     };
     let classifier = crate::routing_v1::classifier::matches_consumer(consumer);
+    if let Some(classes) = &mut priced.classes {
+        classes.restricted_selection = request.cost.is_some();
+    }
     let tier_consumer = tier_consumer(params, request);
     if !inputs.opened.is_empty() {
         if let Some(classes) = &mut priced.classes {
@@ -310,7 +314,16 @@ pub(super) fn prepare(
         runners,
         consumer_policy.runner.as_deref(),
         &runs,
-    );
+    )
+    .into_iter()
+    .filter(|route| {
+        request.cost.is_none()
+            || !runners.iter().any(|runner| {
+                runs(runner, route.as_view())
+                    && !restricted_cost::keyless(registry, runner, route.as_view())
+            })
+    })
+    .collect();
     keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
     let available_capacities = request
         .available_routes
@@ -534,6 +547,26 @@ pub(super) fn prepare(
         })
         .collect();
     let mut account_blocks = HashMap::new();
+    let cost_blocks = restricted_cost::check_candidates(
+        request.cost,
+        deps,
+        live_config,
+        operator_config,
+        priced.classes.as_ref(),
+        evaluation,
+        &facts,
+        &available,
+        &keyless_routes,
+        priced_per_token,
+        now,
+    );
+    for route in cost_blocks.keys().map(RouteId::as_view) {
+        if usable.contains_exact(route) && rejections.exact_reason(route).is_none() {
+            // Removing a login does not lower the quality floor for another model.
+            runtime_unavailable.insert_row(route);
+        }
+    }
+    usable.retain(|route| !cost_blocks.contains_key(&route as &dyn RouteLookup));
     if let Some(classes) = &priced.classes {
         let walls = ReadingWalls {
             deps,
@@ -551,6 +584,22 @@ pub(super) fn prepare(
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup) {
+                continue;
+            }
+            if request.cost.is_some() {
+                let route = fact.route_id();
+                if available.contains_exact(route)
+                    && !cost_blocks.contains_key(&route as &dyn RouteLookup)
+                {
+                    // Preflight tested the covered logins, rather than the
+                    // fallback class's combined credential status.
+                    if let Some(state) = snapshot.capacity_state_mut(*route.capacity()) {
+                        state.credential_refusal = None;
+                    }
+                    if walls.stand(&snapshot, fact) {
+                        walls.open(&mut snapshot, fact, true);
+                    }
+                }
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
@@ -636,6 +685,7 @@ pub(super) fn prepare(
         rejections,
         runtime_unavailable,
         account_blocks,
+        cost_blocks,
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
         paid_over_cap,

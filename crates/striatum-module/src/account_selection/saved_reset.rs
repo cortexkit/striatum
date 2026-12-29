@@ -175,12 +175,23 @@ pub(crate) fn route_for_selection<'a>(
     classes: &'a ClassContext,
     fact: &striatum_core::ModelFact,
     priced: bool,
+    restricted: bool,
 ) -> Route<'a> {
     let route_id = fact.route_id();
     let policy = classes.config.allocator_policy_ref(&fact.provider_id);
-    route(classes, fact, policy, priced, false, None, None, |row| {
-        classes.service_tier_allows(route_id.capacity(), &row.id)
-    })
+    route(
+        classes,
+        fact,
+        policy,
+        priced,
+        restricted,
+        None,
+        None,
+        |row| {
+            classes.service_tier_allows(route_id.capacity(), &row.id)
+                && (!restricted || row.condition.is_none())
+        },
+    )
 }
 
 /// The request for `params` got no account. `usable` says which of the route's

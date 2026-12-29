@@ -1975,7 +1975,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
-    preflight_account(ctx, provider, model, priced_per_token, private, None)
+    preflight_account(ctx, provider, model, priced_per_token, private, None, false).map(drop)
 }
 
 /// A read-only check for the exact route of a restricted selection. It shares
@@ -1986,6 +1986,26 @@ pub(crate) fn preflight_without_extra_cost(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
+    preflight_restricted(ctx, fact, priced_per_token, private, false).map(drop)
+}
+
+/// A legacy key pool can lease any allowed member, not only the allocator's
+/// first pick. Each allowed ID must itself be an admissible, covered login.
+pub(crate) fn pool_logins_without_extra_cost(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+) -> Result<Vec<String>, PreflightRefusal> {
+    preflight_restricted(ctx, fact, priced_per_token, None, true)
+}
+
+fn preflight_restricted(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    all_logins: bool,
+) -> Result<Vec<String>, PreflightRefusal> {
     preflight_account(
         ctx,
         &fact.provider_id,
@@ -1993,6 +2013,7 @@ pub(crate) fn preflight_without_extra_cost(
         priced_per_token,
         private,
         Some(fact),
+        all_logins,
     )
 }
 
@@ -2003,7 +2024,8 @@ fn preflight_account(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
     restricted_fact: Option<&striatum_core::ModelFact>,
-) -> Result<(), PreflightRefusal> {
+    all_logins: bool,
+) -> Result<Vec<String>, PreflightRefusal> {
     if !ctx.flags.enabled {
         if restricted_fact.is_some() {
             return Err(PreflightRefusal {
@@ -2012,7 +2034,7 @@ fn preflight_account(
                 reset_at_ms: None,
             });
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
     let roster = ctx.classes.as_ref().map_or_else(
         || roster_for_model(ctx, provider, Some(model)),
@@ -2063,7 +2085,7 @@ fn preflight_account(
                 });
             }
         } else if restricted_fact.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
@@ -2158,9 +2180,18 @@ fn preflight_account(
                 at_limit_opened_at: classes.and_then(|classes| classes.opened.at_limit_opened_at),
             },
         );
-        logins
+        let decision = logins
             .decide(&request, &allocator_state, ctx.now_ms, &inputs)
-            .map_err(restricted_allocation::select_refusal)?
+            .map_err(restricted_allocation::select_refusal)?;
+        if all_logins && decision.admission().is_some() {
+            return Ok(logins.admissible_pool_logins(
+                &request,
+                &allocator_state,
+                ctx.now_ms,
+                &inputs,
+            ));
+        }
+        decision
     } else {
         striatum_core::accounts::decide_with_context(
             &request,
@@ -2170,7 +2201,7 @@ fn preflight_account(
         )
     };
     match &decision.outcome {
-        Outcome::Admit(_) => Ok(()),
+        Outcome::Admit(_) => Ok(Vec::new()),
         Outcome::Hold(hold) => Err(PreflightRefusal {
             code: "quota_exhausted".into(),
             message: format!(

@@ -100,6 +100,8 @@ pub(crate) struct ClassContext {
     pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
     pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
+    /// Set only while building a tier-specific selection for a restricted request.
+    pub(crate) restricted_selection: bool,
     pub(super) continuation_credential: Option<String>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
@@ -1049,14 +1051,21 @@ impl ClassContext {
                 self.tier_accounts = None;
                 if tier.is_standard() {
                     let route = fact.route_id();
-                    accounts.insert(
-                        route.capacity().to_owned_id(),
-                        self.class(fact, priced)
-                            .rows
-                            .iter()
-                            .map(|row| row.id.clone())
-                            .collect(),
-                    );
+                    let mut ids: Vec<_> = self
+                        .class(fact, priced)
+                        .rows
+                        .iter()
+                        .map(|row| row.id.clone())
+                        .collect();
+                    if self.restricted_selection {
+                        ids.extend(
+                            self.nothing_extra_allocation_class(fact, priced)
+                                .rows
+                                .iter()
+                                .map(|row| row.id.clone()),
+                        );
+                    }
+                    accounts.insert(route.capacity().to_owned_id(), ids);
                     if requested.is_some() {
                         chosen.insert(route.capacity().to_owned_id(), tier);
                     }
@@ -1139,7 +1148,12 @@ impl ClassContext {
         for fact in facts {
             let capacity = fact.route_id().capacity().to_owned_id();
             let key = capacity.legacy_capacity_key();
-            let class = self.class(fact, priced);
+            let covered_class = self
+                .restricted_selection
+                .then(|| self.nothing_extra_allocation_class(fact, priced));
+            let class = covered_class
+                .filter(|class| !class.rows.is_empty())
+                .unwrap_or_else(|| self.class(fact, priced));
             let mut candidates = Vec::new();
             let last_run = match own {
                 OwnLogin::LastRun(id) => class.rows.iter().copied().find(|row| row.id == id),
@@ -1208,7 +1222,9 @@ impl ClassContext {
                         }
                         _ => false,
                     };
-                    if only_own || !(keep_used_up || on_credits.is_some()) {
+                    if only_own
+                        || !(keep_used_up || self.restricted_selection || on_credits.is_some())
+                    {
                         rejections.push(reject("account", Some(row)));
                         continue;
                     }
@@ -1683,6 +1699,7 @@ impl ClassContext {
             catalog,
             engine_fact: None,
             tier_accounts: None,
+            restricted_selection: false,
             continuation_credential: None,
             media_route: false,
             probe_scope,

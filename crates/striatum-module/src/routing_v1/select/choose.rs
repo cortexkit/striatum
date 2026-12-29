@@ -328,7 +328,7 @@ impl Selection<'_> {
             .or_else(|| self.slot_pin.map(str::to_owned));
         let mut pin_reason = None;
         if request.pin_slot.is_some() && request_pin.is_none() {
-            if request.pin_fallback == Some(PinFallback::Route) {
+            if request.cost.is_none() && request.pin_fallback == Some(PinFallback::Route) {
                 pin_reason = Some("unknown_slot".into());
             } else {
                 let refusal = Refusal::pin_unavailable(
@@ -344,7 +344,7 @@ impl Selection<'_> {
                 }));
             }
         }
-        if request.pin_fallback == Some(PinFallback::Route) {
+        if request.cost.is_none() && request.pin_fallback == Some(PinFallback::Route) {
             if let Some(Err(refusal)) = request_pin
                 .as_deref()
                 .map(|pin| self.pin(pin, available, request_pin_exempt, false))
@@ -370,9 +370,12 @@ impl Selection<'_> {
             let mut fallback_hold = None;
             let mut ledger_rejected = Vec::new();
             for entry in self.ladder.iter().flatten() {
-                let Some(step) = self.ladder_step(entry) else {
+                let Some(mut step) = self.ladder_step(entry) else {
                     continue;
                 };
+                if request.cost.is_some() {
+                    step.routes.retain(|route| usable.contains_exact(route));
+                }
                 let variant = entry.variant();
                 let scored =
                     self.score_ladder(&step.routes, consumer_policy, variant, Some(step.target));
@@ -1059,6 +1062,9 @@ impl Selection<'_> {
             Undecided::Instead(instead) => return instead.refusal(),
             Undecided::Score(cause, no_route) => (cause, no_route),
         };
+        if let Some(refusal) = self.restricted_score_refusal(&cause, &no_route) {
+            return refusal;
+        }
         let refusal = match &cause {
             ScoreRefusal::LoginConditions(conditions) => {
                 let refusal = Refusal::with(
