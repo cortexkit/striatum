@@ -16,7 +16,8 @@ jobs:
   test:
     name: Test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # GitHub's Intel Macs build this at about half the speed of its newer ones.
+    timeout-minutes: ${{ matrix.minutes || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +34,7 @@ jobs:
             runner: macos-15
           - platform: macOS 15 Intel
             runner: macos-15-intel
+            minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
