@@ -2,7 +2,29 @@
 
 use super::*;
 
+pub(super) struct PinChoice {
+    pub selected: SelectedModelRoute,
+    pub account_held: bool,
+}
+
+pub(super) struct PinRefusal {
+    pub refusal: Refusal,
+    pub priced: Option<(RouteId, bool)>,
+}
+
+impl From<Refusal> for PinRefusal {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            priced: None,
+        }
+    }
+}
+
 impl Selection<'_> {
+    pub(super) fn pin_is_classifier(&self) -> bool {
+        self.classifier_order.is_some() || self.asked.is_some()
+    }
     /// The panel's hard pin already names a model and effort independently of
     /// how the pin is spelled. Other pins are resolved against the catalog.
     pub(super) fn pin_parts<'p>(&'p self, pin: &'p str) -> Option<RouteId<&'p str>> {
@@ -48,7 +70,10 @@ impl Selection<'_> {
             available,
             keep_free_exempt,
             answer,
+            None,
         )
+        .map(|choice| choice.selected)
+        .map_err(|error| error.refusal)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -61,7 +86,8 @@ impl Selection<'_> {
         available: &RouteSet,
         keep_free_exempt: bool,
         answer: bool,
-    ) -> Result<SelectedModelRoute, Refusal> {
+        recovery_view: Option<&account_selection::recovery_view::RecoveryView>,
+    ) -> Result<PinChoice, PinRefusal> {
         use crate::causes::selection as facts;
 
         let variant = requested.variant();
@@ -72,7 +98,8 @@ impl Selection<'_> {
                 pin,
                 PinUnavailableReason::parse("decommissioned"),
                 None,
-            ));
+            )
+            .into());
         }
         if self
             .exclude
@@ -84,30 +111,30 @@ impl Selection<'_> {
                 true,
             )
         {
-            return Err(Refusal::pin_unavailable(
-                pin,
-                PinUnavailableReason::Excluded,
-                None,
-            ));
+            return Err(Refusal::pin_unavailable(pin, PinUnavailableReason::Excluded, None).into());
         }
         let pin_id = work_model_pin::resolve_route_keys(requested, rows.iter().copied());
         if let Some(refused) = self.unpriceable.get(&pin_id as &dyn RouteLookup) {
-            return Err(refused.refusal());
+            return Err(refused.refusal().into());
         }
-        let (snapshot, available) = pin_inputs(
-            self.snapshot,
-            available,
-            pin_id,
-            rows.iter().map(|fact| fact.route_id()).chain([requested]),
-        );
-        let mut snapshot = snapshot;
         let attempt = if keep_free_exempt {
             ScoreAttempt::ExemptPin
         } else {
             ScoreAttempt::Pin
         };
-        let keep_free_exempt =
-            keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
+        // The scorer owns its inputs. Build each from just this pin's states
+        // instead of cloning either the catalog snapshot or a previous input.
+        let overlay = || {
+            let (mut snapshot, available) = pin_inputs(
+                self.snapshot,
+                available,
+                pin_id,
+                rows.iter().map(|fact| fact.route_id()).chain([requested]),
+            );
+            let lifted =
+                keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
+            (snapshot, available, lifted)
+        };
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
@@ -129,6 +156,7 @@ impl Selection<'_> {
             }
             let reserve_limited =
                 code == "subscription_reserve" || cause.as_deref() == Some("subscription_reserve");
+            let (snapshot, available, _) = overlay();
             let (mut reason, mut reset) = pin_reason(code, &snapshot, pin_id, self.now);
             let mut window = self
                 .account_blocks
@@ -153,8 +181,15 @@ impl Selection<'_> {
                     )
                     || reserve_limited)
             {
-                let recovery =
-                    self.pin_account_recovery(pin_id, variant, rows, &available, &snapshot);
+                let recovery = self.pin_account_recovery(
+                    pin_id,
+                    variant,
+                    rows,
+                    &available,
+                    &snapshot,
+                    recovery_view,
+                    || overlay().0,
+                );
                 if let Some(block) = recovery {
                     reason = account_block_pin_reason(&block);
                     quota_time = block.lifetime == striatum_core::blocks::LifetimeClass::Quota;
@@ -168,7 +203,12 @@ impl Selection<'_> {
                 }
             }
             let pause_until = reset;
-            if reason == PinUnavailableReason::QuotaExhausted && quota_time {
+            if reason == PinUnavailableReason::QuotaExhausted
+                && quota_time
+                && !account_recovery
+                    .as_ref()
+                    .is_some_and(|block| block.due_probe)
+            {
                 reset = crate::routing_v1::quota_retry_hint(reset, self.now as u64);
             }
             if reason == PinUnavailableReason::QuotaExhausted
@@ -200,19 +240,19 @@ impl Selection<'_> {
             })
         };
         let catalog = self.reasoning_catalog();
+        let (snapshot, available, keep_free_exempt) = overlay();
         let mut selected = work_model_pin::select_resolved(
             pin,
             requested,
             known_provider,
             source,
-            self.pass()
-                .pin_input(available.clone(), snapshot.clone(), Vec::new()),
+            self.pass().pin_input(available, snapshot, Vec::new()),
             self.routing_config,
             self.slots,
             catalog.as_deref(),
             self.sources.catalog_targets,
             self.rejections,
-            self.classifier_order.is_some(),
+            self.pin_is_classifier(),
             self.request.requirements.tools == Some(ToolsRequirement::Required),
         )
         .map_err(|refusal| {
@@ -226,9 +266,8 @@ impl Selection<'_> {
             .expect("pin admission selected a catalog fact")
             .clone();
         fact.variant = selected.route_id.variant().map(str::to_owned);
-        let mut input = self
-            .pass()
-            .pin_input(available.clone(), snapshot.clone(), vec![fact]);
+        let (snapshot, available, _) = overlay();
+        let mut input = self.pass().pin_input(available, snapshot, vec![fact]);
         input.requirements = ModelRequirements { iq: 0.0, eq: 0.0 };
         input
             .required_capabilities
@@ -261,6 +300,7 @@ impl Selection<'_> {
         selected.score = priced.score;
         selected.priced_with_basket = priced.priced_with_basket;
         selected.explanation.extend(priced.explanation);
+        let mut account_held = false;
         if let Err(refusal) = self.account_check(&selected) {
             if refusal.code.as_str() != "account_hold" {
                 let block = self.classes.and_then(|classes| {
@@ -270,23 +310,34 @@ impl Selection<'_> {
                         self.priced_per_token,
                     )
                 });
-                return Err(self.pin_account_refusal(
-                    pin,
-                    refusal,
-                    block.as_ref(),
-                    &selected.model.provider_id,
-                    answer,
-                ));
+                return Err(PinRefusal {
+                    refusal: self.pin_account_refusal(
+                        pin,
+                        refusal,
+                        block.as_ref(),
+                        &selected.model.provider_id,
+                        answer,
+                    ),
+                    priced: Some((
+                        selected.route_id,
+                        selected.score.objective.subscription_covered,
+                    )),
+                });
             }
+            account_held = true;
         }
         if keep_free_exempt {
             selected
                 .explanation
                 .push(PINNED_KEEP_FREE_EXPLANATION.into());
         }
-        Ok(selected)
+        Ok(PinChoice {
+            selected,
+            account_held,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pin_account_recovery(
         &self,
         pin_id: striatum_core::RouteId<&str>,
@@ -294,6 +345,8 @@ impl Selection<'_> {
         rows: &[&ModelFact],
         available: &RouteSet,
         snapshot: &ModelRouteStateSnapshot,
+        recovery_view: Option<&account_selection::recovery_view::RecoveryView>,
+        overlay: impl FnOnce() -> ModelRouteStateSnapshot,
     ) -> Option<AccountBlock> {
         if !available.contains(pin_id) && !self.runtime_unavailable.contains(pin_id) {
             return None;
@@ -307,9 +360,7 @@ impl Selection<'_> {
         if let Some(variant) = variant {
             fact.variant = Some(variant.into());
         }
-        let mut input =
-            self.pass()
-                .pin_input(available.clone(), snapshot.clone(), vec![fact.clone()]);
+        let target_is_head = self.sources.operator_config.is_head_agent(self.consumer);
         let keep_free = [
             snapshot.route_state(pin_id),
             snapshot.capacity_state(*pin_id.capacity()),
@@ -317,28 +368,43 @@ impl Selection<'_> {
         .into_iter()
         .flatten()
         .find_map(|state| state.subscription_pool.as_ref())
-        .filter(|pool| !pool.available(pool.keep_free_percent, input.target_is_head))
+        .filter(|pool| !pool.available(pool.keep_free_percent, target_is_head))
         .map_or(0.0, |pool| {
-            if input.target_is_head {
+            if target_is_head {
                 0.0
             } else {
                 pool.keep_free_percent
             }
         });
-        let account_recovery = self.classes.and_then(|classes| {
-            classes.account_recovery_with_keep_free(
+        let captured = self.account_blocks.get(&pin_id as &dyn RouteLookup);
+        let account_recovery = if let Some(block) = captured.filter(|block| block.due_probe) {
+            Some(block.clone())
+        } else if let Some(view) = recovery_view {
+            view.account_recovery(
                 &fact.provider_id,
                 &fact.model_id,
                 self.priced_per_token,
                 keep_free,
             )
-        });
-        let mut block = account_recovery.clone().or_else(|| {
-            self.account_blocks
-                .get(&pin_id as &dyn RouteLookup)
-                .cloned()
-        })?;
-        let reset = block.retry_at_ms()?;
+        } else {
+            self.classes.and_then(|classes| {
+                classes.account_recovery_with_keep_free(
+                    &fact.provider_id,
+                    &fact.model_id,
+                    self.priced_per_token,
+                    keep_free,
+                )
+            })
+        };
+        let mut block = account_recovery.clone().or_else(|| captured.cloned())?;
+        let Some(reset) = block.retry_at_ms() else {
+            // A due probe still explains why an account cannot serve, but it
+            // supplies no time at which this request can safely retry.
+            return recovery_view.is_some().then_some(block);
+        };
+        let mut input = self
+            .pass()
+            .pin_input(available.clone(), overlay(), vec![fact]);
         if account_recovery.is_some() {
             let snapshot = input.runtime_snapshot.as_mut()?;
             for state in snapshot
@@ -375,7 +441,7 @@ impl Selection<'_> {
             &[],
             self.rejections,
             &account_resets,
-            self.classifier_order.is_some(),
+            self.pin_is_classifier(),
         );
         block.reset_at_ms = reset.map(|reset| reset as i64);
         block.reset_at_ms.map(|_| block)
@@ -384,7 +450,7 @@ impl Selection<'_> {
 
 /// Keep typed state and exact-spelling restrictions separate, as in the shared
 /// snapshot. A synthesized effort may have state even without its own fact.
-fn pin_inputs<'a>(
+pub(super) fn pin_inputs<'a>(
     snapshot: &ModelRouteStateSnapshot,
     available: &RouteSet,
     pin: RouteId<&'a str>,

@@ -177,12 +177,23 @@ pub(super) fn pick_billing(
     selected: &SelectedModelRoute,
     keyless: bool,
 ) -> Value {
-    let billing = if keyless {
+    json!(billing_for_priced_fact(
+        fact,
+        selected.score.objective.subscription_covered,
+        keyless
+    ))
+}
+
+pub(super) fn billing_for_priced_fact(
+    fact: &ModelFact,
+    subscription: bool,
+    keyless: bool,
+) -> RouteBilling {
+    if keyless {
         RouteBilling::Free
     } else {
-        RouteBilling::from_priced_fact(fact, selected.score.objective.subscription_covered)
-    };
-    json!(billing)
+        RouteBilling::from_priced_fact(fact, subscription)
+    }
 }
 
 #[derive(Deserialize)]

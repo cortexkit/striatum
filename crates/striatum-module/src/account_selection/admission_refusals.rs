@@ -831,9 +831,9 @@ fn empty_roster_refusal_scoped(
             exclusions.push(exclusion);
             continue;
         }
-        if let Some(until) = classes.reserved_probe_retry_at(provider, model, row) {
+        if let Some(until) = classes.probe_hold_retry(provider, model, row) {
             fenced_cause = true;
-            row_resets.push(Some(until));
+            row_resets.push(until);
             let code = classes
                 .refusals
                 .iter()

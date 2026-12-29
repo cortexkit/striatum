@@ -97,6 +97,16 @@ pub(crate) struct SavedResets {
 }
 
 impl SavedResets {
+    pub(crate) fn snapshot(&self) -> SavedResetSnapshot {
+        SavedResetSnapshot {
+            providers: PROVIDERS
+                .iter()
+                .copied()
+                .filter(|provider| self.used_when_work_stops(provider))
+                .collect(),
+            progress: self.asker.get().map(|_| self.progress().clone()),
+        }
+    }
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
         self.progress
             .lock()
@@ -214,5 +224,32 @@ impl SavedResets {
             &Answer::decode(reply),
             now_ms,
         );
+    }
+}
+
+pub(crate) struct SavedResetSnapshot {
+    providers: std::collections::BTreeSet<&'static str>,
+    progress: Option<Progress>,
+}
+
+impl SavedResetSnapshot {
+    pub(crate) fn used_when_work_stops(&self, provider: &str) -> bool {
+        self.providers.contains(provider)
+    }
+
+    pub(crate) fn can_help(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
+    pub(crate) fn wait(&self, candidates: &[Candidate], now: i64) -> Option<Help> {
+        let progress = self.progress.as_ref()?;
+        for candidate in candidates {
+            match progress.observe(candidate, now) {
+                progress::Observed::Pass => {}
+                progress::Observed::Help(help) => return Some(help),
+                progress::Observed::NeedsReset => return None,
+            }
+        }
+        None
     }
 }

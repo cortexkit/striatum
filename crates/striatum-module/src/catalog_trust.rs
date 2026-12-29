@@ -601,6 +601,29 @@ pub(crate) async fn check(
     })
 }
 
+/// A read-only catalog request must judge the locally recorded trust without
+/// asking the catalog service or waking a rebind.
+pub(crate) fn check_on_record(
+    method: &str,
+    params: &Value,
+    credentials: &BrocaCredentials,
+) -> Result<(), Refusal> {
+    let finding = credentials.catalog_trust.on_record().unwrap_or_else(|| {
+        if credentials.catalog_trust.known().withdrawn {
+            Finding::StillWithdrawn
+        } else {
+            Finding::Unanswered
+        }
+    });
+    verdict(&finding, &credentials.loaded_trust()).map_err(|refused| {
+        let mut reply = refusal(refused, method, params);
+        if crate::routing_v1::early_cause_allowed(method, params) {
+            causes::attach_to_fields(&mut reply.detail, refused.typed_causes().as_ref());
+        }
+        reply
+    })
+}
+
 /// Whether the loaded catalog may be used, with the credentials it was judged
 /// with.
 async fn judge(

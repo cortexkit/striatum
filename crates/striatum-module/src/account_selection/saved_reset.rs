@@ -311,15 +311,28 @@ pub(crate) fn next_for<'a>(
     opened: &Opened,
     asker: &Asker<'_>,
 ) -> Next {
+    next_for_with_snapshot(classes, routes, opened, asker, None)
+}
+
+pub(crate) fn next_for_with_snapshot<'a>(
+    classes: &'a ClassContext,
+    routes: impl FnOnce() -> Vec<Route<'a>>,
+    opened: &Opened,
+    asker: &Asker<'_>,
+    captured: Option<&crate::saved_resets::SavedResetSnapshot>,
+) -> Next {
     let resets = &classes.quota.saved_resets;
     if let Some((provider, credential, owner)) = opened
         .place
         .as_ref()
         .and_then(|(provider, credential)| Some((provider, credential, asker.owner?)))
+        .filter(|_| captured.is_none())
     {
         resets.not_sent(provider, credential, owner);
     }
-    if !opened.at_limit.is_empty() || !resets.can_help() {
+    if !opened.at_limit.is_empty()
+        || !captured.map_or_else(|| resets.can_help(), |snapshot| snapshot.can_help())
+    {
         // Let through, and still no account: something else is in the way.
         return Next::Refuse;
     }
@@ -331,7 +344,12 @@ pub(crate) fn next_for<'a>(
             .iter()
             .filter_map(|login| {
                 crate::credential_fences::latest_reading_for_account(&classes.quota, login.account)
-                    .filter(|reading| resets.used_when_work_stops(&reading.provider))
+                    .filter(|reading| {
+                        captured.map_or_else(
+                            || resets.used_when_work_stops(&reading.provider),
+                            |snapshot| snapshot.used_when_work_stops(&reading.provider),
+                        )
+                    })
                     .map(|reading| (login.account, reading))
             })
             .collect();
@@ -381,7 +399,11 @@ pub(crate) fn next_for<'a>(
         return Next::Refuse;
     }
     let candidates: Vec<_> = groups.iter().map(|group| group.candidate(asker)).collect();
-    match resets.help(&candidates, asker.owner, classes.now_ms) {
+    let help = match captured {
+        Some(snapshot) => snapshot.wait(&candidates, classes.now_ms),
+        None => resets.help(&candidates, asker.owner, classes.now_ms),
+    };
+    match help {
         None => Next::Refuse,
         Some(Help::Wait(wait)) => Next::Wait(wait.retry_at_ms),
         Some(Help::LetThrough(credential)) => {

@@ -437,6 +437,7 @@ impl ClassContext {
             media_route,
             probe_scope,
             probe_owner,
+            holds_due_probes: _, // Each sweep fixes its policy before sharing answers.
         } = self;
         AnswerInputs {
             credentials: credentials.snapshot(),

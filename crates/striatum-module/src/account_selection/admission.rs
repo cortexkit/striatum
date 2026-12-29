@@ -1830,13 +1830,18 @@ pub(crate) fn preflight_model_for_class_with_reset(
     // Fences come from the same published state as the demand, so one
     // decision never mixes two generations.
     let fences = match &state {
-        Some(state) if private.is_some() || state.blocks.enabled() => load_fences(
-            &crate::account_state::Published::State {
-                state: std::sync::Arc::clone(state),
-                now_ms: ctx.now_ms,
-            },
-            provider,
-        ),
+        Some(state)
+            if classes.is_some_and(|classes| classes.holds_due_probes)
+                || state.blocks.enabled() =>
+        {
+            load_fences(
+                &crate::account_state::Published::State {
+                    state: std::sync::Arc::clone(state),
+                    now_ms: ctx.now_ms,
+                },
+                provider,
+            )
+        }
         _ => crate::account_state::published(ctx.store, ctx.now_ms)
             .and_then(|blocks| load_fences(&blocks, provider)),
     }

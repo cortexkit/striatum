@@ -995,6 +995,52 @@ async fn a_covered_legacy_pick_does_not_reuse_an_affinity_lease_on_a_metered_sib
 }
 
 #[tokio::test]
+async fn captured_pool_uses_a_free_key_but_not_one_that_needs_a_probe() {
+    use super::select::pin_trials::tests::trial_for;
+    use striatum_core::route_state_store::CredentialRefusal;
+    const NOW: u64 = 1_800_000_000_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    let sibling = key("apikey:pool-vendor:second", &[POOL], &[POOL_VENDOR]);
+    let harness = harness_with_pool_keys(None, &[sibling]);
+    let credentials = harness.credentials();
+    let fence = |credential: &str| {
+        crate::credential_fences::record(
+            harness.store(),
+            &credentials,
+            &CredentialRefusal {
+                provider_id: POOL.into(),
+                credential_id: credential.into(),
+                code: "ENTITLEMENT_ERROR".into(),
+            },
+            NOW as i64 - 7_200_000,
+        )
+        .unwrap();
+    };
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let pin = striatum_core::RouteId::from_parts(POOL, POOL_MODEL_SHORT, None);
+    fence("apikey:pool-vendor:main");
+    let usable = trial_for(&harness, &caller, "mason", pin).await.unwrap();
+    assert_eq!(usable.route.as_view(), pin);
+    assert_eq!(
+        usable.billing,
+        striatum_core::billing::RouteBilling::PayPerToken
+    );
+    fence("apikey:pool-vendor:second");
+    let blocked = trial_for(&harness, &caller, "mason", pin)
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.refusal.code.as_str(), "pin_unavailable");
+    assert!(!blocked.refusal.detail.contains_key("reset_at_ms"));
+    let live = caller
+        .call(
+            "route.select",
+            &json!({"consumer":"mason","pin":pin.legacy_pin(),"requirements":{"iq":0}}),
+        )
+        .await;
+    assert_eq!(answered_route(&live), pin.legacy_pin());
+}
+
+#[tokio::test]
 async fn pooled_pins_skip_a_fenced_key_but_refuse_when_every_key_is_fenced() {
     use striatum_core::route_state_store::CredentialRefusal;
     const NOW: u64 = 1_800_000_000_000;

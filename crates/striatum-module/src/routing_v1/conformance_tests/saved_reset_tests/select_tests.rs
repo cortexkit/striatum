@@ -40,6 +40,32 @@ impl Rig {
     }
 }
 
+#[tokio::test]
+async fn a_pin_trial_does_not_open_an_account_at_its_saved_reset_margin() {
+    use crate::routing_v1::select::pin_trials::tests::trial_for;
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = Rig::selecting(&[FIRST], |_| ()).await;
+    let mut reading = Reading::new(FIRST, NOW - 1_000, 20.0);
+    reading.week = json!({"usedPercent":99.4});
+    rig.read(reading);
+    let _pools = rig.pools();
+    rig.switch("when_work_stops");
+    let route = striatum_core::RouteId::from_parts(PROVIDER, MODEL, None);
+    let blocked = trial_for(&rig.harness, &rig.owner, fixture::SUMMARY, route)
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.refusal.code.as_str(), "pin_unavailable");
+    assert_eq!(blocked.refusal.detail["reason"], "quota_exhausted");
+    assert!(!blocked.refusal.detail.contains_key("waiting_for"));
+    rig.no_question();
+    chosen(
+        &rig.select(json!({"pin":route.legacy_pin(),"requirements":{"iq":0}}))
+            .await,
+        PROVIDER,
+    );
+    rig.no_question();
+}
+
 fn chosen(reply: &(FrameType, Value), provider: &str) {
     assert_eq!(reply.0, FrameType::Response, "{reply:?}");
     assert_eq!(
@@ -179,6 +205,34 @@ async fn a_pin_and_a_ladder_wait_like_an_automatic_choice() {
         config["consumers"][fixture::SUMMARY]["ladder"] = json!([route]);
     });
     waits(&rig.work().await);
+    rig.no_question();
+}
+
+#[tokio::test]
+async fn a_pin_trial_observes_an_in_progress_reset_but_never_starts_it() {
+    use crate::routing_v1::select::pin_trials::tests::trial_for;
+    let _clock = crate::InjectedClock::set(NOW);
+    let route = striatum_core::RouteId::from_parts(PROVIDER, MODEL, None);
+    let mut rig = Rig::selecting(&[FIRST], |_| ()).await;
+    rig.use_up_all().await;
+    let before = trial_for(&rig.harness, &rig.owner, fixture::SUMMARY, route)
+        .await
+        .unwrap_err();
+    assert!(!before.refusal.detail.contains_key("waiting_for"));
+    rig.no_question();
+
+    let live = rig
+        .select(json!({"pin":route.legacy_pin(),"requirements":{"iq":0}}))
+        .await;
+    waits(&live);
+    rig.question();
+    let held = trial_for(&rig.harness, &rig.owner, fixture::SUMMARY, route)
+        .await
+        .unwrap_err();
+    assert_eq!(held.refusal.code.as_str(), "no_route");
+    assert_eq!(held.refusal.detail["reason"], "concurrency_full");
+    assert_eq!(held.refusal.detail["waiting_for"], "saved_reset");
+    assert_eq!(json!(held.refusal.detail), live.1["detail"]);
     rig.no_question();
 }
 

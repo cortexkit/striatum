@@ -192,13 +192,6 @@ impl Ctx<'_> {
             reply_limits: None,
         }
     }
-
-    fn provider_policy(&self, provider: &str) -> AllocatorPolicy {
-        self.classes.as_ref().map_or_else(
-            || self.policy.clone(),
-            |classes| seated_policy(classes, provider),
-        )
-    }
 }
 
 /// The provider's allocator policy, with the vault workspace of each seat so an

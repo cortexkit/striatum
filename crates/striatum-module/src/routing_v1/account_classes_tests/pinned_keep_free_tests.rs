@@ -395,6 +395,35 @@ async fn enrolled_user_pin_spends_below_keep_free() {
 }
 
 #[tokio::test]
+async fn captured_pins_respect_the_caller_and_exact_configured_effort() {
+    use crate::routing_v1::select::pin_trials::tests::trial_for;
+    let _clock = crate::InjectedClock::set(NOW);
+    let id = striatum_core::RouteId::from_parts("synthetic", "model", None);
+    for (module, configured, succeeds) in [
+        (USER_PIN_CALLER, None, true),
+        (OWNER, None, false),
+        (OWNER, Some(json!({"model":MODEL})), true),
+        (OWNER, Some(json!({"model":MODEL,"variant":"high"})), false),
+    ] {
+        let (harness, _pools) = user_pin_fixture(85.0, module);
+        if let Some(configured) = configured {
+            harness
+                .edit_config(|config| config["consumers"][USER_PIN_CONSUMER]["pin"] = configured);
+        }
+        let caller = harness.bind(reserved(module), None).await;
+        let trial = trial_for(&harness, &caller, USER_PIN_CONSUMER, id).await;
+        assert_eq!(trial.is_ok(), succeeds, "{trial:?}");
+        let live = caller.call("route.select", &user_pin_request()).await;
+        assert_eq!(live.0 == FrameType::Response, succeeds, "{live:?}");
+        if let Err(blocked) = trial {
+            assert_eq!(blocked.refusal.code.as_str(), "pin_unavailable");
+            assert_eq!(blocked.refusal.detail["reason"], "quota_exhausted");
+            assert_eq!(json!(blocked.refusal.detail), live.1["detail"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn unenrolled_user_pin_keeps_the_reserve() {
     let _clock = crate::InjectedClock::set(NOW);
     for module in ["prefrontal-other", "other-prefrontal", "prefrontal.child"] {

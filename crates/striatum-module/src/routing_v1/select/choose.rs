@@ -211,7 +211,14 @@ impl Selection<'_> {
             block
                 .map(account_block_pin_reason)
                 .unwrap_or(PinUnavailableReason::NotAvailable),
-            refusal.wait_until_ms(),
+            if let Some(block) = block.filter(|block| block.due_probe) {
+                block
+                    .reset_at_ms
+                    .and_then(|at| u64::try_from(at).ok())
+                    .filter(|at| *at > self.now as u64)
+            } else {
+                refusal.wait_until_ms()
+            },
         );
         pin_refusal.message = "No account can serve the pinned route right now. \
              The detail gives the reason and, when known, the time to retry."
@@ -555,14 +562,7 @@ impl Selection<'_> {
             }
             _ => false,
         };
-        if (concurrency_failure && crate::select_concurrency::head(operator_config, self.consumer))
-            || (!self
-                .sources
-                .live_config
-                .concurrency_caps()
-                .enforcement_enabled
-                && self.use_concurrency.get())
-        {
+        if self.retries_without_caps(concurrency_failure) {
             if concurrency_failure
                 && provenance.is_some()
                 && !crate::select_concurrency::head(operator_config, self.consumer)
@@ -606,6 +606,17 @@ impl Selection<'_> {
             choice.past_plan_limit = hold_preferred_paid;
         }
         Ok(choice)
+    }
+
+    pub(super) fn retries_without_caps(&self, concurrency_failure: bool) -> bool {
+        (concurrency_failure
+            && crate::select_concurrency::head(self.sources.operator_config, self.consumer))
+            || (!self
+                .sources
+                .live_config
+                .concurrency_caps()
+                .enforcement_enabled
+                && self.use_concurrency.get())
     }
 
     /// Choose a route for this selection's demand. `provenance` is present for a

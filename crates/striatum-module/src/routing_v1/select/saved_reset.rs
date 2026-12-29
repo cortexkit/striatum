@@ -107,7 +107,7 @@ impl Selection<'_> {
         let mut routes = Vec::new();
         let mut seen = HashSet::new();
         for step in &steps {
-            routes.extend(self.good_routes(step, classes, &mut seen).ok()?);
+            routes.extend(self.good_routes(step, classes, &mut seen, None).ok()?);
         }
         let wanted = account_selection::call_log::is_wanted_work(
             self.sources.operator_config,
@@ -123,6 +123,71 @@ impl Selection<'_> {
             Next::Refuse => None,
             Next::Retry(opened) => Some(Instead::Open(opened)),
             Next::Wait(retry_at_ms) => Some(Instead::Wait { retry_at_ms }),
+        }
+    }
+
+    pub(super) fn waiting_on_saved_reset(
+        &self,
+        refusal: &Refusal,
+        requested: RouteId<&str>,
+        rows: &[&ModelFact],
+        captured: &crate::saved_resets::SavedResetSnapshot,
+    ) -> Option<Refusal> {
+        let classes = self.classes.filter(|_| captured.can_help())?;
+        if !matches!(
+            refusal.detail.get("reason").and_then(Value::as_str),
+            Some("quota_exhausted" | "not_available")
+        ) {
+            return None;
+        }
+        self.valid_variant(
+            requested.capacity().provider(),
+            requested.capacity().model(),
+            requested.variant(),
+        )?;
+        let id = work_model_pin::resolve_route_keys(requested, rows.iter().copied());
+        let (_, available) = pin::pin_inputs(
+            &Default::default(),
+            self.available,
+            id,
+            rows.iter().map(|fact| fact.route_id()),
+        );
+        let local: Vec<_> = rows.iter().map(|fact| (*fact).clone()).collect();
+        let step = Step {
+            routes: select_policy::routes_matching(
+                &available,
+                &local,
+                &select_policy::RouteTarget::Automatic(id.to_owned_id()),
+            ),
+            named: true,
+            pin: true,
+            variant: requested.variant().map(str::to_owned),
+            key: Some(select_policy::RouteTarget::Capacity(
+                id.capacity().to_owned_id(),
+            )),
+        };
+        let routes = self
+            .good_routes(&step, classes, &mut HashSet::new(), Some((id, rows)))
+            .ok()?;
+        let wanted = account_selection::call_log::is_wanted_work(
+            self.sources.operator_config,
+            self.consumer,
+        );
+        let asker = Asker {
+            owner: None,
+            may_ask: wanted,
+            may_be_let_through: wanted,
+            refused_account: None,
+        };
+        match account_selection::saved_reset::next_for_with_snapshot(
+            classes,
+            || routes,
+            &Opened::default(),
+            &asker,
+            Some(captured),
+        ) {
+            Next::Wait(retry_at_ms) => Some(Instead::Wait { retry_at_ms }.refusal()),
+            Next::Retry(_) | Next::Refuse => None,
         }
     }
 
@@ -232,6 +297,7 @@ impl Selection<'_> {
         step: &Step,
         classes: &'c account_selection::ClassContext,
         seen: &mut HashSet<RouteId>,
+        pin_rows: Option<(RouteId<&str>, &[&ModelFact])>,
     ) -> Result<Vec<Route<'c>>, OtherReason> {
         let (named, variant, key) = (step.named, step.variant.as_deref(), step.key.as_ref());
         let permitted = self.names_model(named, key);
@@ -243,15 +309,30 @@ impl Selection<'_> {
                 permitted,
             )
         });
-        let mut snapshot = clone_scoring_snapshot(self.snapshot);
+        let local_facts;
+        let (mut snapshot, facts) = if let Some((id, rows)) = pin_rows {
+            local_facts = rows.iter().map(|fact| (*fact).clone()).collect::<Vec<_>>();
+            (
+                pin::pin_inputs(
+                    self.snapshot,
+                    &allowed,
+                    id,
+                    rows.iter().map(|fact| fact.route_id()),
+                )
+                .0,
+                local_facts.as_slice(),
+            )
+        } else {
+            (clone_scoring_snapshot(self.snapshot), self.facts)
+        };
         lift_quota_walls(
             &mut snapshot,
             false,
-            self.facts
+            facts
                 .iter()
                 .filter(|fact| allowed.contains_exact(fact.route_id())),
         );
-        let input = self.attempt_input(&allowed, snapshot, named, key);
+        let input = self.attempt_input_from(&allowed, snapshot, named, key, facts);
         let scoring = Scoring::of_input(self, input, named, variant, key);
         let routes = &scoring.routes;
         let rejected: HashMap<_, _> = routes
@@ -260,7 +341,7 @@ impl Selection<'_> {
             .map(|row| (row.route_id.as_view(), row.reason.as_str()))
             .collect();
         let mut good = Vec::new();
-        for fact in self.facts {
+        for fact in facts {
             let id = fact.route_id();
             if !allowed.contains_exact(id)
                 || seen.contains(&id as &dyn RouteLookup)

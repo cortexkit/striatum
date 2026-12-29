@@ -58,7 +58,7 @@ pub(crate) enum Help {
 }
 
 /// The accounts of a question that was answered with "an account has room".
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Room {
     accounts: Vec<String>,
     /// The end of the first question's wait. Until then other requests wait for
@@ -73,6 +73,12 @@ pub(super) enum Step {
     Refuse,
     Wait(Wait),
     Ask { wait: Wait, asked: Asked },
+}
+
+pub(super) enum Observed {
+    Pass,
+    Help(Help),
+    NeedsReset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +118,7 @@ impl Answer {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Sent {
     /// The question with this number has no answer yet.
     Running(u64),
@@ -122,7 +128,7 @@ enum Sent {
     Used,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Phase {
     Waiting {
         until_ms: i64,
@@ -140,13 +146,74 @@ enum Phase {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Progress {
     providers: BTreeMap<String, Phase>,
     last_number: u64,
 }
 
 impl Progress {
+    pub(super) fn observe(&self, candidate: &Candidate, now_ms: i64) -> Observed {
+        let may_ask = candidate.may_ask && candidate.has_saved_reset;
+        match self.providers.get(&candidate.question.provider) {
+            Some(Phase::Waiting {
+                until_ms,
+                accounts,
+                sent,
+                ..
+            }) if now_ms < *until_ms => {
+                if !Self::waiting_applies(candidate, accounts) {
+                    return Observed::Pass;
+                }
+                if matches!(sent, Sent::Lost { sent_at_ms }
+                    if may_ask && now_ms.saturating_sub(*sent_at_ms) >= RETRY_MS)
+                {
+                    return Observed::NeedsReset;
+                }
+                Observed::Help(Help::Wait(Wait {
+                    retry_at_ms: now_ms.saturating_add(RETRY_MS),
+                }))
+            }
+            Some(Phase::Waiting {
+                until_ms,
+                sent,
+                states,
+                ..
+            }) if now_ms < until_ms.saturating_add(REST_MS)
+                && (matches!(sent, Sent::Used) || !changed(states, &candidate.states)) =>
+            {
+                Observed::Pass
+            }
+            Some(Phase::Resting {
+                until_ms,
+                states,
+                room,
+                ..
+            }) if now_ms < *until_ms => {
+                if may_ask
+                    && states
+                        .as_ref()
+                        .is_some_and(|states| changed(states, &candidate.states))
+                {
+                    Observed::NeedsReset
+                } else {
+                    room.as_ref()
+                        .and_then(|room| Self::room_help(room, candidate, None, now_ms))
+                        .map_or(Observed::Pass, Observed::Help)
+                }
+            }
+            _ if may_ask => Observed::NeedsReset,
+            _ => Observed::Pass,
+        }
+    }
+
+    fn waiting_applies(candidate: &Candidate, accounts: &[String]) -> bool {
+        candidate.has_saved_reset
+            || accounts
+                .iter()
+                .any(|account| candidate.states.contains_key(account))
+    }
+
     pub(super) fn step(&mut self, candidate: &Candidate, now_ms: i64) -> Step {
         let provider = &candidate.question.provider;
         self.end_wait(provider, now_ms);
@@ -163,11 +230,7 @@ impl Progress {
                 // The reading after a use can show the reset gone before it
                 // shows the limit back. Its own account keeps waiting then,
                 // also when a new question would leave it out for others.
-                if !candidate.has_saved_reset
-                    && !accounts
-                        .iter()
-                        .any(|account| candidate.states.contains_key(account))
-                {
+                if !Self::waiting_applies(candidate, accounts) {
                     return Step::Refuse;
                 }
                 match sent {
@@ -312,6 +375,20 @@ impl Progress {
         if now_ms >= *until_ms {
             return None;
         }
+        let help = Self::room_help(room, candidate, owner, now_ms)?;
+        if let (Help::LetThrough(account), Some(owner)) = (&help, owner) {
+            room.let_through
+                .insert(account.clone(), (owner.to_owned(), now_ms));
+        }
+        Some(help)
+    }
+
+    fn room_help(
+        room: &Room,
+        candidate: &Candidate,
+        owner: Option<&str>,
+        now_ms: i64,
+    ) -> Option<Help> {
         let mut waiting = false;
         for account in &candidate.unconfirmed {
             if !room.accounts.contains(account) {
@@ -324,10 +401,6 @@ impl Progress {
                     waiting = true;
                 }
                 _ => {
-                    if let Some(owner) = owner {
-                        room.let_through
-                            .insert(account.clone(), (owner.to_owned(), now_ms));
-                    }
                     return Some(Help::LetThrough(account.clone()));
                 }
             }

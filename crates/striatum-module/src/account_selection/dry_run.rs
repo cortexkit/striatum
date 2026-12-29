@@ -19,6 +19,8 @@ pub(crate) struct Sweep {
     pub(super) shared: Option<Arc<shared_answers::SharedAnswers>>,
     /// Set once this copy holds limits that nobody reported.
     assumed: AtomicBool,
+    /// Pin trials can observe a block but cannot take its recovery probe.
+    pub(super) holds_due_probes: bool,
     #[cfg(test)]
     pub(super) oracle: Option<Arc<SqliteRouteStateStore>>,
 }
@@ -31,6 +33,7 @@ impl Sweep {
             shared: None,
             initial,
             assumed: AtomicBool::new(false),
+            holds_due_probes: false,
             #[cfg(test)]
             oracle: if std::env::var_os("STRIATUM_SWEEP_SQL_ORACLE").is_some() {
                 Some(Arc::new(store.private_account_copy_for_test(
@@ -40,6 +43,31 @@ impl Sweep {
                 None
             },
         })
+    }
+
+    pub(crate) fn capture_for_pin_trials(
+        store: &SqliteRouteStateStore,
+        now: i64,
+        quota: Arc<AccountQuotaState>,
+        credentials: &crate::SharedBrocaCredentials,
+    ) -> RouteStateResult<Self> {
+        let mut initial = crate::account_state::captured_snapshot(store)?;
+        if initial.blocks.has_future_times(now) {
+            Arc::make_mut(&mut initial)
+                .blocks
+                .pull_back_future_times(now)?;
+        }
+        let initial = initial.as_of(now);
+        Ok(Self {
+            state: Mutex::new(initial.clone()),
+            initial,
+            shared: None,
+            assumed: AtomicBool::new(false),
+            holds_due_probes: true,
+            #[cfg(test)]
+            oracle: None,
+        }
+        .sharing_answers_at(now, quota, credentials))
     }
 
     /// Let the tasks evaluated on this copy and its forks share the account
@@ -95,6 +123,7 @@ impl Sweep {
             state: Mutex::new(self.state.lock().unwrap().clone()),
             shared: self.shared.clone(),
             assumed: AtomicBool::new(self.assumes_limits()),
+            holds_due_probes: self.holds_due_probes,
             #[cfg(test)]
             oracle: self.oracle.clone(),
         }

@@ -944,6 +944,42 @@ pub(crate) fn overlay(
     overlay_economics(&economics, snapshot, facts, now, pricing);
 }
 
+pub(crate) struct CapturedEconomics {
+    economics: Arc<EconomicsCache>,
+    pools: HashMap<String, SubscriptionPool>,
+}
+
+impl CapturedEconomics {
+    pub(crate) fn read(
+        pricing: &RoutePricing,
+    ) -> Result<Self, crate::storage_answers::StoreFailure> {
+        let economics = cache()
+            .lock()
+            .map_err(crate::storage_answers::StoreFailure::from)?
+            .economics
+            .clone();
+        let pools = priced_pools(&economics, pricing);
+        Ok(Self { economics, pools })
+    }
+
+    pub(crate) fn overlay(
+        &self,
+        snapshot: &mut ModelRouteStateSnapshot,
+        facts: &[ModelFact],
+        now: i64,
+        pricing: &RoutePricing,
+    ) {
+        overlay_pools_with_values(
+            self.pools.clone(),
+            &self.economics.plan_values,
+            snapshot,
+            facts,
+            now,
+            pricing,
+        );
+    }
+}
+
 fn overlay_economics(
     economics: &EconomicsCache,
     snapshot: &mut ModelRouteStateSnapshot,
@@ -951,6 +987,20 @@ fn overlay_economics(
     now: i64,
     pricing: &RoutePricing,
 ) {
+    overlay_pools_with_values(
+        priced_pools(economics, pricing),
+        &economics.plan_values,
+        snapshot,
+        facts,
+        now,
+        pricing,
+    );
+}
+
+fn priced_pools(
+    economics: &EconomicsCache,
+    pricing: &RoutePricing,
+) -> HashMap<String, SubscriptionPool> {
     let mut pools = economics.pools.clone();
     for (provider, name) in &economics.saved_reset_providers {
         if let Some(pool) = pools.get_mut(provider) {
@@ -959,7 +1009,7 @@ fn overlay_economics(
                 || economics.saved_resets.used_when_work_stops(name);
         }
     }
-    overlay_pools_with_values(pools, &economics.plan_values, snapshot, facts, now, pricing);
+    pools
 }
 
 #[cfg(test)]

@@ -5,6 +5,78 @@ use super::*;
 use cortexkit_role_routing::service_tier::ServiceTier;
 use striatum_core::model_identity::CapacityLookup;
 
+pub(super) fn demand_policy(
+    request: &SelectRequest,
+    operator: &config_overrides::LiveConfig,
+) -> impl Fn(f64, Option<f64>) -> ModelRequirements + use<> {
+    let classifier = crate::routing_v1::classifier::matches_consumer(&request.consumer);
+    // Keep fractional operator score targets out of the integer-only request parser.
+    let policy =
+        operator.consumer_policy(&request.consumer, &Default::default(), &Default::default());
+    let (iq_override, eq_override) = (policy.iq, policy.eq);
+    let eq_default = f64::from(request.requirements.eq.unwrap_or(0));
+    move |iq, eq| {
+        if classifier {
+            // Classifier order precedes scoring, so the scorer only admits, at zero demand.
+            ModelRequirements { iq: 0.0, eq: 0.0 }
+        } else {
+            ModelRequirements {
+                iq: iq_override.unwrap_or(iq),
+                eq: eq_override.or(eq).unwrap_or(eq_default),
+            }
+        }
+    }
+}
+
+pub(super) fn scoring_demand(
+    request: &SelectRequest,
+    evaluation: Option<&Evaluation<'_>>,
+    demand_for: &impl Fn(f64, Option<f64>) -> ModelRequirements,
+) -> (
+    ModelRequirements,
+    Option<ModelRequirements>,
+    Option<RequiredCapabilities>,
+) {
+    let requirements = &request.requirements;
+    let asked = ModelRequirements {
+        iq: f64::from(requirements.iq),
+        eq: f64::from(requirements.eq.unwrap_or(0)),
+    };
+    if crate::routing_v1::classifier::matches_consumer(&request.consumer) {
+        return (
+            ModelRequirements { iq: 0.0, eq: 0.0 },
+            Some(asked),
+            Some(RequiredCapabilities {
+                vision: None,
+                min_context: Some(0.0),
+            }),
+        );
+    }
+    let demand = demand_for(
+        evaluation.map_or(asked.iq, |view| view.iq),
+        evaluation.and_then(|view| view.eq),
+    );
+    let vision = requirements
+        .modalities
+        .as_deref()
+        .unwrap_or_default()
+        .contains(&Modality::Image);
+    let capabilities = match (vision, requirements.context_window) {
+        (false, None)
+            if (demand.iq > 0.0 || demand.eq > 0.0)
+                && evaluation.is_none_or(|view| view.task.is_none()) =>
+        {
+            None
+        }
+        // A zero context floor lets the scorer accept zero demand without adding a constraint.
+        (vision, context) => Some(RequiredCapabilities {
+            vision: vision.then_some(true),
+            min_context: Some(context.map_or(0.0, |floor| floor as f64)),
+        }),
+    };
+    (demand, None, capabilities)
+}
+
 pub(super) struct Attempt {
     pub facts: Vec<ModelFact>,
     pub snapshot: ModelRouteStateSnapshot,
@@ -26,6 +98,9 @@ pub(super) struct Attempt {
     pub free_routes: HashSet<RouteId>,
     /// The caller's cap excluded every model that costs something.
     pub paid_over_cap: bool,
+    /// Preparation found nothing reachable. A refusal must name the trial's pin.
+    pub empty_reachable: bool,
+    pub early_refusal: Option<Refusal>,
 }
 
 /// Give back the account view that a live attempt took from its selection.
@@ -43,6 +118,7 @@ struct ReadingWalls<'a> {
     deps: &'a Deps<'a>,
     config: &'a crate::config_overrides::LiveConfig,
     now: f64,
+    captured: Option<&'a ModelRouteStateSnapshot>,
     purchased_credit: purchased_credit::Rule<'a>,
     reported: std::cell::OnceCell<Option<ModelRouteStateSnapshot>>,
     windows: std::cell::OnceCell<Vec<striatum_core::ProviderUsage>>,
@@ -93,13 +169,16 @@ impl ReadingWalls<'_> {
     }
 
     fn reported(&self, capacity: striatum_core::CapacityId<&str>) -> bool {
-        self.reported
-            .get_or_init(|| {
-                crate::account_state::published(self.deps.store, self.now as i64)
-                    .and_then(|state| state.route_state_snapshot(self.now))
-                    .ok()
+        self.captured
+            .or_else(|| {
+                self.reported
+                    .get_or_init(|| {
+                        crate::account_state::published(self.deps.store, self.now as i64)
+                            .and_then(|state| state.route_state_snapshot(self.now))
+                            .ok()
+                    })
+                    .as_ref()
             })
-            .as_ref()
             .is_none_or(|reported| {
                 reported.capacity_state(capacity).is_some_and(|state| {
                     state
@@ -178,6 +257,19 @@ impl<'a> AtTier<'a> {
     }
 
     pub fn runs(&self, runner: &RunnerPolicy, route: RouteId<&str>) -> bool {
+        self.runs_using(runner, route, || {
+            self.catalog
+                .get_or_init(|| tier_catalog::TierCatalog::new(self.facts))
+                .get(route.capacity())
+        })
+    }
+
+    pub(super) fn runs_using(
+        &self,
+        runner: &RunnerPolicy,
+        route: RouteId<&str>,
+        fact: impl FnOnce() -> Option<&'a ModelFact>,
+    ) -> bool {
         self.registry.runs(runner, route) && {
             let capacity = route.capacity();
             self.service_tier
@@ -189,15 +281,12 @@ impl<'a> AtTier<'a> {
                 .filter(|tier| !tier.is_standard())
                 .is_none_or(|tier| {
                     self.classes.is_some_and(|classes| {
-                        self.catalog
-                            .get_or_init(|| tier_catalog::TierCatalog::new(self.facts))
-                            .get(capacity)
-                            .is_some_and(|fact| {
-                                self.registry.get(runner).is_some_and(|runner| {
-                                    !runner.keyless(route)
-                                        && classes.tier_runner_serves(runner, fact, tier.as_str())
-                                })
+                        fact().is_some_and(|fact| {
+                            self.registry.get(runner).is_some_and(|runner| {
+                                !runner.keyless(route)
+                                    && classes.tier_runner_serves(runner, fact, tier.as_str())
                             })
+                        })
                     })
                 })
         }
@@ -217,6 +306,7 @@ pub(super) fn prepare(
     shared: &RequestInputs,
     inputs: &mut SelectionInputs,
     unpriceable: &price_answer::Unpriceable,
+    captured: Option<&ModelRouteStateSnapshot>,
 ) -> Result<Attempt, Refusal> {
     let live_config = &shared.live_config;
     let operator_config = &shared.operator_config;
@@ -416,11 +506,20 @@ pub(super) fn prepare(
             },
         )?;
     }
-    if capable.is_empty() && !reachable.is_empty() {
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
-    }
-    if capable.is_empty() && runner_rejections.is_empty() && !eligible_catalog_empty {
-        if !classifier && !unconfirmable && !audio && !pdf && requirements.questions.is_none() {
+    let no_reachable =
+        capable.is_empty() && runner_rejections.is_empty() && !eligible_catalog_empty;
+    let empty_reachable = no_reachable
+        && reachable.is_empty()
+        && !classifier
+        && !unconfirmable
+        && !audio
+        && !pdf
+        && requirements.questions.is_none();
+    if captured.is_none() {
+        if capable.is_empty() && !reachable.is_empty() {
+            return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
+        }
+        if empty_reachable {
             let credentials = deps
                 .broca_credentials
                 .lock()
@@ -452,7 +551,9 @@ pub(super) fn prepare(
                 now as u64,
             ));
         }
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
+        if no_reachable {
+            return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
+        }
     }
 
     // A route served on a different harness can explain why the requested
@@ -481,13 +582,16 @@ pub(super) fn prepare(
                 .then_some(route)
         })
         .collect();
-    if available.is_empty()
-        && runner_rejections.is_empty()
-        && !eligible_catalog_empty
-        && other_harness_routes.is_empty()
-    {
+    let missing_capability = (capable.is_empty() && !reachable.is_empty())
+        || (available.is_empty()
+            && runner_rejections.is_empty()
+            && !eligible_catalog_empty
+            && other_harness_routes.is_empty());
+    if missing_capability && captured.is_none() {
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
+    let early_refusal = (missing_capability && !empty_reachable)
+        .then(|| Refusal::no_route(NoRouteReason::MissingCapability, None));
     if let Some(classes) = &priced.classes {
         classes.apply_eligibility(
             &mut snapshot,
@@ -539,6 +643,7 @@ pub(super) fn prepare(
             deps,
             config: live_config,
             now,
+            captured,
             purchased_credit: purchased_credit::Rule {
                 config: operator_config,
                 credentials: deps.broca_credentials,
@@ -591,7 +696,7 @@ pub(super) fn prepare(
     }
 
     // An evaluation records nothing.
-    if evaluation.is_none() {
+    if evaluation.is_none() && captured.is_none() {
         // V1 keeps account walls out of scoring so pinned and ladder requests can
         // still inspect holds. Its ledger must nevertheless record the same timed
         // account exclusions that removed routes from automatic selection.
@@ -639,5 +744,7 @@ pub(super) fn prepare(
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
         paid_over_cap,
+        empty_reachable,
+        early_refusal,
     })
 }

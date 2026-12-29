@@ -93,6 +93,7 @@ pub(crate) struct ClassContext {
     pub(super) probe_scope:
         std::sync::Weak<std::sync::Mutex<crate::broca_credentials::BrocaCredentials>>,
     pub(super) probe_owner: Option<String>,
+    pub(super) holds_due_probes: bool,
     pub(super) selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
     /// Only in an evaluation of several tasks.
     pub(super) shared_answers: Option<std::sync::Arc<shared_answers::SharedAnswers>>,
@@ -117,6 +118,8 @@ pub(crate) struct AccountBlock {
     /// isn't quota, so its time is the next test and not a quota recheck.
     pub account_limit: bool,
     pub credential_code: Option<String>,
+    /// Selection may not take this due probe. Only provider reset evidence can date it.
+    pub due_probe: bool,
 }
 
 impl AccountBlock {
@@ -165,7 +168,7 @@ pub(super) type ClassMemo = std::collections::HashMap<
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ClassRowInputs {
-    serving: bool,
+    index: usize,
     covered: bool,
     metered: bool,
     usable: bool,
@@ -1657,6 +1660,7 @@ impl ClassContext {
             media_route: false,
             probe_scope,
             probe_owner: None,
+            holds_due_probes: sweep.is_some_and(|sweep| sweep.holds_due_probes),
             opened: Default::default(),
             selection_probes: None,
             shared_answers,
@@ -2077,25 +2081,30 @@ impl ClassContext {
                 Outcome::Admit(admission) if admission.account_id == self.account_id(&rows[row.index])
             )
         };
-        let mut inputs: Vec<_> = rows
-            .iter()
-            .map(|row| ClassRowInputs {
-                serving: self.media_route && media_credential_serves(row, &fact.provider_id),
-                covered: false,
-                metered: false,
-                usable: false,
-            })
-            .collect();
-        if !self.media_route {
-            for row in &serving {
-                inputs[row.index] = ClassRowInputs {
-                    serving: true,
+        let mut inputs: Vec<_> = if self.media_route {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| media_credential_serves(row, &fact.provider_id))
+                .map(|(index, _)| ClassRowInputs {
+                    index,
+                    covered: false,
+                    metered: false,
+                    usable: false,
+                })
+                .collect()
+        } else {
+            serving
+                .iter()
+                .map(|row| ClassRowInputs {
+                    index: row.index,
                     covered: row.covered,
                     metered: row.metered,
                     usable: fallback && usable(row),
-                };
-            }
-        }
+                })
+                .collect()
+        };
+        // Keep vault order, including for serving indexes built in route order.
+        inputs.sort_unstable_by_key(|row| row.index);
         let slot = usize::from(priced_per_token) + 2 * usize::from(self.media_route);
         let mut memo = self.class_memo.lock().unwrap();
         let cached = memo
@@ -2108,26 +2117,18 @@ impl ClassContext {
                 subscription: entry.subscription,
             };
         }
-        let can_fallback = fallback
-            && inputs
-                .iter()
-                .any(|row| row.serving && !row.covered && row.usable);
+        let can_fallback = fallback && inputs.iter().any(|row| !row.covered && row.usable);
         let subscription = !self.media_route
             && !priced_per_token
-            && inputs.iter().any(|row| row.serving && row.covered)
-            && (!can_fallback
-                || inputs
-                    .iter()
-                    .any(|row| row.serving && row.covered && row.usable));
+            && inputs.iter().any(|row| row.covered)
+            && (!can_fallback || inputs.iter().any(|row| row.covered && row.usable));
         let indices: Vec<_> = inputs
             .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                row.serving
-                    && (self.media_route
-                        || (row.covered == subscription && (!priced_per_token || row.metered)))
+            .filter(|row| {
+                self.media_route
+                    || (row.covered == subscription && (!priced_per_token || row.metered))
             })
-            .map(|(i, _)| i)
+            .map(|row| row.index)
             .collect();
         let resolved = RouteClass {
             rows: indices.iter().map(|&i| &rows[i]).collect(),
@@ -2145,6 +2146,35 @@ impl ClassContext {
             .entry(fact.model_id.clone())
             .or_insert_with(|| std::array::from_fn(|_| None))[slot] = Some(entry);
         resolved
+    }
+
+    /// Ways to pay that the vault listing and consumer allow, before any
+    /// account availability checks. A plan and an enabled metered fallback
+    /// give no single answer until scoring chooses a payer.
+    pub(crate) fn standing_pin_billing(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> Option<striatum_core::billing::RouteBilling> {
+        use striatum_core::billing::RouteBilling;
+        let entry = self.serving_index.fact(
+            &self.config,
+            &self.credentials,
+            fact,
+            &self.catalog.auth,
+            &self.catalog.targets,
+        );
+        let covered = !priced_per_token && entry.selection.iter().any(|row| row.covered);
+        let metered = (!covered || self.config.metered_fallback(&fact.provider_id))
+            && entry
+                .selection
+                .iter()
+                .any(|row| !row.covered && (!priced_per_token || row.metered));
+        match (covered, metered) {
+            (true, false) => Some(RouteBilling::Subscription),
+            (false, true) => Some(RouteBilling::from_priced_fact(fact, false)),
+            _ => None,
+        }
     }
 
     /// Read the chosen login's plan coverage from the same serving rows that
@@ -2404,10 +2434,7 @@ impl ClassContext {
                     || self.indexed_origin_due(origin, self.account_id(row), &fact.model_id),
                 )
             })
-            && (!self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
-                || self
-                    .probe_reserved_until(&fact.provider_id, &row.id)
-                    .is_none())
+            && !self.probe_held_for(&fact.provider_id, &fact.model_id, &row.id)
             && self.service_tier_allows(fact.route_id().capacity(), &row.id)
             && !self
                 .block_index()
@@ -2436,11 +2463,45 @@ impl ClassContext {
         model: &str,
         row: &cortexkit_claustrum_client::ListedCredential,
     ) -> Option<i64> {
+        self.probe_hold_retry(provider, model, row).flatten()
+    }
+
+    pub(super) fn probe_held_for(&self, provider: &str, model: &str, credential: &str) -> bool {
+        self.probe_eligible(provider, model, credential)
+            && (self.holds_due_probes || self.probe_reserved_until(provider, credential).is_some())
+    }
+
+    // The outer option denotes a held probe, the inner an actual later time.
+    pub(super) fn probe_hold_retry(
+        &self,
+        provider: &str,
+        model: &str,
+        row: &cortexkit_claustrum_client::ListedCredential,
+    ) -> Option<Option<i64>> {
+        if self.holds_due_probes {
+            if !self.probe_eligible(provider, model, &row.id) {
+                return None;
+            }
+            let account = self.account_id(row);
+            return Some(
+                self.indexed_origins(provider, account, &row.id, model)
+                    .filter(|origin| self.origin_applies(origin, provider, account, &row.id, model))
+                    .filter_map(|origin| {
+                        if self.origin_due(origin, account, model) {
+                            origin.reset_check_at
+                        } else {
+                            Some(self.recheck_at(origin, account, model))
+                        }
+                    })
+                    .filter(|at| *at > self.now_ms)
+                    .max(),
+            );
+        }
         let until = self
             .probe_eligible(provider, model, &row.id)
             .then(|| self.probe_reserved_until(provider, &row.id))
             .flatten()?;
-        Some(
+        Some(Some(
             self.rechecks
                 .iter()
                 .filter(|origin| {
@@ -2450,7 +2511,7 @@ impl ClassContext {
                 .map(|origin| self.recheck_hint(origin, self.account_id(row), model))
                 .max()
                 .map_or(until, |at| at.max(until)),
-        )
+        ))
     }
 
     /// The accounts a request may use that the class context left out of
