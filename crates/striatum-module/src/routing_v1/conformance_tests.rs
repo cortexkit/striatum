@@ -64,6 +64,7 @@ mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
 mod new_customer_tests;
+mod nothing_extra_kit_tests;
 mod pinned_platform_key_tests;
 mod plans_before_keys_tests;
 mod pool_reset_kit_tests;
@@ -101,11 +102,13 @@ pub(super) struct Harness {
     subscription_pools: Mutex<Option<Box<dyn Send + Sync>>>,
     settings_connection: Mutex<Option<crate::managed_settings::test_daemon::Connection>>,
     kit_template: Option<Arc<cortexkit_test_support::ScratchDir>>,
-    kit_spend: budget_tests::spend_kit_tests::Fixture,
+    kit_spend: Arc<budget_tests::spend_kit_tests::Fixture>,
+    kit_paid_overage: Mutex<BTreeMap<String, Value>>,
+    kit_restarted: tokio::sync::RwLock<bool>,
     kit_request_now_ms: Mutex<Option<u64>>,
     kit_selection_probes: Mutex<Option<account_selection::ClassContext>>,
     // Keep the test directory until the SQLite connections above are dropped.
-    _scratch: cortexkit_test_support::ScratchDir,
+    _scratch: Arc<cortexkit_test_support::ScratchDir>,
 }
 
 impl Harness {
@@ -190,7 +193,26 @@ impl Harness {
                 )
                 .unwrap();
         }
-        let harness = Arc::new(Self {
+        let harness = Arc::new(Self::with_store(scratch, store));
+        if write_settings {
+            harness.edit_config(|config| {
+                for policy in config["consumers"].as_object_mut().unwrap().values_mut() {
+                    policy["owner"] = json!(fixture::CONSUMER.trim_start_matches("reserved:"));
+                }
+            });
+        }
+        // The allocator reads the process-wide account state the module's
+        // vault and quota loops keep; a fresh harness starts it empty.
+        *crate::ACCOUNT_QUOTA
+            .get_or_init(|| Arc::new(Mutex::new(AccountQuotaState::default())))
+            .lock()
+            .unwrap() = AccountQuotaState::default();
+        harness
+    }
+
+    fn with_store(scratch: cortexkit_test_support::ScratchDir, store: SharedStore) -> Self {
+        let dir = scratch.path().to_owned();
+        Self {
             store,
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             broca_credentials: Mutex::new(Arc::new(Mutex::new(
@@ -207,25 +229,13 @@ impl Harness {
             settings_connection: Default::default(),
             kit_template: None,
             kit_spend: Default::default(),
+            kit_paid_overage: Default::default(),
+            kit_restarted: Default::default(),
             kit_request_now_ms: Default::default(),
             kit_selection_probes: Default::default(),
             dir,
-            _scratch: scratch,
-        });
-        if write_settings {
-            harness.edit_config(|config| {
-                for policy in config["consumers"].as_object_mut().unwrap().values_mut() {
-                    policy["owner"] = json!(fixture::CONSUMER.trim_start_matches("reserved:"));
-                }
-            });
+            _scratch: Arc::new(scratch),
         }
-        // The allocator reads the process-wide account state the module's
-        // vault and quota loops keep; a fresh harness starts it empty.
-        *crate::ACCOUNT_QUOTA
-            .get_or_init(|| Arc::new(Mutex::new(AccountQuotaState::default())))
-            .lock()
-            .unwrap() = AccountQuotaState::default();
-        harness
     }
 
     pub(super) fn store(&self) -> &SharedStore {
@@ -1416,6 +1426,10 @@ struct KitRoute {
 #[async_trait]
 impl RoutingRoute for KitRoute {
     async fn request(&self, method: &str, params: &Value) -> Result<Reply, RouteFailure> {
+        let restarted = self.route.harness.kit_restarted.read().await;
+        if *restarted {
+            return Err(RouteFailure::new("route was closed by a router restart"));
+        }
         let _clock = self
             .route
             .harness
@@ -1766,6 +1780,16 @@ impl RoutingSubject for KitSubject {
         pool_reset_kit_tests::prepare(self, fixture).await.map(Some)
     }
 
+    async fn configure_paid_overage(&self, credential: &str) -> Result<bool, String> {
+        nothing_extra_kit_tests::configure_paid_overage(&self.harness(), credential)?;
+        Ok(true)
+    }
+
+    async fn restart_for_spending_limits(&self) -> Result<bool, String> {
+        nothing_extra_kit_tests::restart(self).await?;
+        Ok(true)
+    }
+
     async fn configure_continue_credentials(
         &self,
         credentials: &[cortexkit_role_routing_conformance::ContinueCredential],
@@ -1791,6 +1815,7 @@ impl RoutingSubject for KitSubject {
             .map(|credential| credential.account.clone())
             .collect();
         install_verified_catalog(&harness, &catalog);
+        nothing_extra_kit_tests::restore_paid_overage(&harness, &catalog)?;
         if let Some((budget, path)) = spend_connection {
             // The refresh changes the roster, not the owner or the holds it
             // already issued. The fixture's catalog installer replaces both.

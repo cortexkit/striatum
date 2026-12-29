@@ -8,7 +8,7 @@ pub(in super::super) const OWNER: &str = BUDGET_MODULE;
 #[derive(Default)]
 pub(in super::super) struct Fixture {
     catalog: Mutex<Option<Catalog>>,
-    owner: tokio::sync::Mutex<Option<Provider>>,
+    owner: tokio::sync::Mutex<Option<(Provider, Arc<cortexkit_test_support::ScratchDir>)>>,
     response: Arc<Mutex<SpendResponse>>,
     questions: Arc<Mutex<Vec<SpendingQuestion>>>,
 }
@@ -92,7 +92,24 @@ impl Fixture {
             }))],
         )
         .await;
-        *slot = Some(owner);
+        // The daemon's connection file must outlive a restarted router.
+        *slot = Some((owner, harness._scratch.clone()));
+        Ok(())
+    }
+
+    pub(in super::super) async fn reconnect_owner(&self, harness: &Harness) -> Result<(), String> {
+        let slot = self.owner.lock().await;
+        let Some((owner, _)) = slot.as_ref() else {
+            return Ok(());
+        };
+        let store = Arc::clone(harness.store());
+        let budget =
+            tokio::task::spawn_blocking(move || crate::routing_v1::budget::Budget::restore(&store))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        budget.replace_catalog(&wait_answer_tests::capable(), &owner.consumer);
+        harness.credentials().lock().unwrap().spending_tracker = budget;
         Ok(())
     }
 
