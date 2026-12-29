@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,6 +42,7 @@ pub(crate) fn tier_view_unknown(credentials: &BrocaCredentials, module: &str, no
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_describe(
     consumer: &SubcConsumer,
     _connection_file: &Path,
@@ -52,6 +54,26 @@ pub(crate) async fn fetch_describe(
         .await
         .ok()
         .flatten()
+        .map(|describe| describe.value)
+}
+
+pub(super) struct RunnerDescribe {
+    pub(super) value: Value,
+    pub(super) attested: Option<super::enrollment::Identity>,
+    pub(super) expected: Option<super::enrollment::Identity>,
+}
+
+impl RunnerDescribe {
+    pub(super) fn observe_attested(
+        &self,
+        module: &str,
+        credentials: &mut BrocaCredentials,
+        now: i64,
+    ) {
+        if let Some(identity) = &self.attested {
+            super::decision_accounts::observe(credentials, module, identity, &self.value, now);
+        }
+    }
 }
 
 pub(super) async fn fetch_describe_result(
@@ -59,8 +81,12 @@ pub(super) async fn fetch_describe_result(
     module: &str,
     settings: &[crate::config_policy::RunnerPolicy],
     credentials: &crate::SharedBrocaCredentials,
-) -> Result<Option<Value>, super::enrollment::DescribeError> {
-    super::enrollment::describe(
+) -> Result<Option<RunnerDescribe>, super::enrollment::DescribeError> {
+    let expected = credentials
+        .lock()
+        .ok()
+        .and_then(|credentials| credentials.runner_describe_identities.get(module).cloned());
+    super::enrollment::describe_with_identity(
         consumer,
         module,
         subc_protocol::BindIdentity::new(crate::DEFAULT_MODULE_ID, "runner-service-tiers"),
@@ -73,7 +99,15 @@ pub(super) async fn fetch_describe_result(
         credentials,
     )
     .await
-    .map(|bytes| serde_json::from_slice(&bytes).ok())
+    .map(|reply| {
+        serde_json::from_slice(&reply.bytes)
+            .ok()
+            .map(|value| RunnerDescribe {
+                value,
+                attested: reply.attested,
+                expected,
+            })
+    })
 }
 
 /// Poll unknown tier views before admission. A cold cache cannot establish
@@ -105,14 +139,15 @@ pub(crate) async fn refresh_admission_tiers(
         let consumer = SubcConsumer::connect(&path, ConsumerOptions::default())
             .await
             .ok()?;
-        fetch_describe(
+        fetch_describe_result(
             &consumer,
-            &path,
             module,
             &super::super::operator_config(deps).v1_runners(),
             deps.broca_credentials,
         )
         .await
+        .ok()
+        .flatten()
     })
     .await;
 }
@@ -122,7 +157,7 @@ async fn refresh_admission_describe<F>(
     credentials: &crate::SharedBrocaCredentials,
     describe: impl FnOnce(std::path::PathBuf) -> F,
 ) where
-    F: std::future::Future<Output = Option<Value>>,
+    F: std::future::Future<Output = Option<RunnerDescribe>>,
 {
     let Some(flights) = credentials
         .lock()
@@ -155,12 +190,16 @@ async fn refresh_admission_describe<F>(
         .ok()
         .flatten();
     if let Ok(mut credentials) = credentials.lock() {
+        let now = crate::now_ms() as i64;
         let accepted = DescribeCache::default().reply(
             module,
-            describe.as_ref(),
+            describe.as_ref().map(|describe| &describe.value),
             &mut credentials,
-            crate::now_ms() as i64,
+            now,
         );
+        if let Some(describe) = describe {
+            describe.observe_attested(module, &mut credentials, now);
+        }
         *retry_at = (!accepted).then(|| tokio::time::Instant::now() + DESCRIBE_RETRY_DELAY);
     }
 }

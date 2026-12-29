@@ -36,6 +36,9 @@ mod watch_tests;
 pub(crate) use admission::fetch_describe;
 pub(crate) use admission::{refresh_admission_tiers, tier_view_unknown, AdmissionDescribes};
 use catalog_attestations::CatalogAttestations;
+#[cfg(test)]
+pub(crate) use decision_accounts::fixture_role as fixture_decision_role;
+pub(crate) use decision_accounts::DecisionAccounts;
 pub(in crate::routing_v1) use decision_accounts::{pooled_api_key_route, POOL_LOGIN_METHOD};
 pub(crate) use describe_cache::DescribeCache;
 pub(crate) use harness_facts::RunnerDeclaration;
@@ -1326,6 +1329,7 @@ pub(crate) async fn refresh_loop(
                     classifiers: &mut classifiers,
                     targets: BTreeSet::new(),
                     retries: BTreeMap::new(),
+                    confirmations: decision_accounts::Confirmations::default(),
                 };
                 loop {
                     let revision = changes.borrow_and_update().revision;
@@ -1554,6 +1558,7 @@ struct Discovery<'a> {
     /// Everything the last pass asked.
     targets: BTreeSet<DescribeTarget>,
     retries: BTreeMap<DescribeTarget, DescribeRetry>,
+    confirmations: decision_accounts::Confirmations,
 }
 
 impl Discovery<'_> {
@@ -1724,28 +1729,43 @@ impl Discovery<'_> {
                     // advertised. Re-read the catalog before sending a describe.
                     return false;
                 }
-                self.credentials
-                    .lock()
-                    .map_or(Some(RetryCause::Failed), |mut credentials| {
-                        let success = self.cache.reply(
-                            module,
-                            describe.as_ref().ok().and_then(Option::as_ref),
-                            &mut credentials,
-                            crate::now_ms() as i64,
-                        );
-                        if !success {
-                            return Some(RetryCause::Failed);
-                        }
-                        let declared = credentials
-                            .runner_declarations
-                            .get(module)
-                            .and_then(|declaration| declaration.harnesses.as_deref());
-                        credentials
-                            .runner_serves
-                            .get(module)
-                            .is_some_and(|serves| serves.awaits_list(declared))
-                            .then_some(RetryCause::ListsNotReady)
-                    })
+                let describe = describe.ok().flatten();
+                let retry =
+                    self.credentials
+                        .lock()
+                        .map_or(Some(RetryCause::Failed), |mut credentials| {
+                            let now = crate::now_ms() as i64;
+                            let success = self.cache.reply(
+                                module,
+                                describe.as_ref().map(|describe| &describe.value),
+                                &mut credentials,
+                                now,
+                            );
+                            if let Some(describe) = &describe {
+                                describe.observe_attested(module, &mut credentials, now);
+                            }
+                            if !success {
+                                return Some(RetryCause::Failed);
+                            }
+                            let declared = credentials
+                                .runner_declarations
+                                .get(module)
+                                .and_then(|declaration| declaration.harnesses.as_deref());
+                            credentials
+                                .runner_serves
+                                .get(module)
+                                .is_some_and(|serves| serves.awaits_list(declared))
+                                .then_some(RetryCause::ListsNotReady)
+                        });
+                if let Some(describe) = describe.filter(|describe| describe.attested.is_none()) {
+                    self.confirmations.managed_reply(
+                        self.consumer,
+                        self.credentials,
+                        module,
+                        describe,
+                    );
+                }
+                retry
             }
         };
         // Only a catalog exchange failure replaces the shared consumer. A
