@@ -1462,22 +1462,14 @@ impl Budget {
                 if hold.is_some() {
                     state.holds.remove(&original);
                 }
-                let returned = hold.or_else(|| {
+                // Keep a known hold that the runner was told about. A later
+                // unused end may name the same hold, which the runner owns.
+                hold.or_else(|| {
                     state
                         .take_unannounced(&original, end.named())
                         .map(|ended| ended.hold)
-                });
-                if let Some(ended) = state.holds.remove(&original).filter(|_| returned.is_some()) {
-                    if let Some(heir) = state
-                        .holds
-                        .values_mut()
-                        .find(|heir| same_hold(&heir.hold, &ended.hold))
-                    {
-                        heir.placed_by = heir.placed_by.take().or(ended.placed_by);
-                        heir.run_owned = true;
-                    }
-                }
-                returned.map(|hold| (hold, true))
+                })
+                .map(|hold| (hold, true))
             };
             let superseded = superseded
                 .into_iter()
