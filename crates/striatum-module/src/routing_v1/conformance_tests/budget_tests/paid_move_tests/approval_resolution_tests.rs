@@ -114,6 +114,61 @@ async fn paid_renewal_allow_resolves_card_instead_of_inheriting_it() {
 }
 
 #[tokio::test]
+async fn a_resolved_card_reply_cannot_admit_the_next_reassignment() {
+    for wait in [false, true] {
+        let (subject, _) = three_keys().await;
+        let mut no_hold = no_hold();
+        if wait {
+            no_hold["limits"] = json!("none");
+        }
+        // The second hold lookup resolves the known card. The next question
+        // then gets a contradictory pending reply for that same card.
+        let script = [no_hold.clone(), no_hold.clone(), card(), no_hold, card()]
+            .map(Reply::Now)
+            .into();
+        let (runner, owner) = if wait {
+            let owner =
+                Provider::script_tracking_bindings(&subject.harness(), capable(), script).await;
+            (opted_in(&subject, true).await, owner)
+        } else {
+            strict_pair(&subject, script).await
+        };
+        let (first, params) = start(&runner, Reassign).await;
+        assert_eq!(
+            refused(&runner, Reassign, &params).await["card_id"],
+            "fixture-card"
+        );
+        assert_eq!(approvals(&subject).len(), 1);
+        let carded = calls(&owner)[2]["params"]["credential_id"].clone();
+        withdraw_credential(&subject, carded.as_str().unwrap());
+
+        let id = "fixture-moved-again";
+        let next = under_pin(id, "reassign", &first);
+        let (ty, answer) = runner.call("route.account_for", &next).await;
+        if wait {
+            assert!(tracked(&subject).may_go_on_without_verdict());
+            assert_wait((ty, answer));
+        } else {
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+            assert_eq!(
+                answer["detail"]["cause"], "spending_owner_changed",
+                "{answer}"
+            );
+        }
+        no_admission(&subject, id);
+        assert!(approvals(&subject).is_empty(), "the card is still resolved");
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 5, "{asked:?}");
+        looks_for_hold(&asked[1]);
+        looks_for_hold(&asked[3]);
+        checks_new_key(&asked[4], &first);
+        assert_eq!(asked[4]["params"]["request_id"], RUN);
+        assert_ne!(asked[4]["params"]["credential_id"], carded, "{asked:?}");
+    }
+}
+
+#[tokio::test]
 async fn paid_fork_allow_excluded_in_writer_does_not_resolve_or_allocate() {
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;

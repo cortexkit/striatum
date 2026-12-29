@@ -136,6 +136,7 @@ pub(super) struct Observation {
     pub(super) superseded_before_send: bool,
     pub(super) unavailable: Option<Cow<'static, str>>,
     pub(super) approval: Option<super::approvals::PendingSave>,
+    pub(super) resolved_approval: bool,
     pub(super) approval_stamp: Option<super::approval_resolution::Stamp>,
     pub(super) explicit_card: Option<String>,
     expected_generation: Option<u64>,
@@ -393,8 +394,11 @@ impl Endpoint {
             }
             _ => Refused::new("unreadable_answer"),
         })?;
-        observation.approval = (hooks.read_reply)(self.module(), request, &decoded)
-            .map_err(|()| Refused::new("resolved_approval"))?;
+        observation.approval =
+            (hooks.read_reply)(self.module(), request, &decoded).map_err(|()| {
+                observation.resolved_approval = true;
+                Refused::new("resolved_approval")
+            })?;
         // The verdict decoder has accepted the answer. Card metadata on a
         // definitive reply, when supplied, names its card rather than guessing
         // from the request ID. Invalid metadata can't resolve any card.

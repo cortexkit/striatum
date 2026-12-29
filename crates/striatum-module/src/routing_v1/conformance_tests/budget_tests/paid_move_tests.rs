@@ -968,11 +968,16 @@ async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
     }
 }
 
-/// A second reassignment of the run gets the card that the first one opened for
-/// another key, because both ask under the run's id.
+/// A different card already filed under the run ID may have been opened
+/// for another key. Its approval cannot replace the new key's own check.
 #[tokio::test]
 async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
     let (subject, _) = three_keys().await;
+    // The second lookup resolves the earlier approval. The next pending
+    // question must therefore have its own card, even under the same run ID.
+    let mut next_card = card();
+    next_card["card_id"] = json!("fixture-next-card");
+    next_card["card_expires_at_ms"] = json!(EXPIRES);
     let (runner, owner) = strict_pair(
         &subject,
         [
@@ -980,7 +985,7 @@ async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
             no_hold(),
             card(),
             no_hold(),
-            card(),
+            next_card,
             allow(),
             refuse(),
         ]

@@ -2712,6 +2712,10 @@ impl Budget {
                     .await
             }
         };
+        // A reply about a resolved card is not permission to proceed without a verdict.
+        if observation.resolved_approval {
+            return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
+        }
         if pending.is_none() {
             pending = observation.approval.take();
         }
@@ -2875,8 +2879,10 @@ impl Budget {
                     )))
                 }
                 Ok(false) => {
-                    reply = None;
-                    pending = None;
+                    // The card resolved while its pending reply waited for the writer.
+                    return Attempt::Answered(R::refused(
+                        self.release_refusal(&original, caller, None),
+                    ));
                 }
                 Ok(true) => change |= save.owner_refusal().is_some(),
             }
