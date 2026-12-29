@@ -2,6 +2,71 @@ use super::*;
 use crate::routing_v1::conformance_tests::Harness;
 use striatum_store::{AccountAdmissionRow, AccountAffinityRow, AccountCommandKind, AccountPinRow};
 
+#[test]
+fn only_object_grants_provide_admission_evidence() {
+    let body = json!({"decision_id": "historical-decision", "provider": "media-vendor"});
+    let answer = json!({"admission": {"id": "historical-admission", "state": "reserved"}});
+    let grant = V1Recorded {
+        body_json: body.to_string(),
+        answer_json: answer.to_string(),
+    };
+    assert_eq!(granted_admission_body(&grant), Some(body));
+    assert_eq!(
+        standing_answer(grant.clone(), &grant.body_json).unwrap(),
+        answer
+    );
+
+    for invalid in ["{", "null", "[]", "\"text\"", "true", "1"] {
+        let bad_answer = V1Recorded {
+            answer_json: invalid.into(),
+            ..grant.clone()
+        };
+        assert_eq!(
+            granted_admission_body(&bad_answer),
+            None,
+            "answer: {invalid}"
+        );
+        let bad_body = V1Recorded {
+            body_json: invalid.into(),
+            ..grant.clone()
+        };
+        assert_eq!(granted_admission_body(&bad_body), None, "body: {invalid}");
+    }
+
+    for marker in [Value::Null, json!(false), json!({"message": "no key"})] {
+        let refusal = V1Recorded {
+            answer_json: json!({(STORED_NO_OTHER_KEY): marker}).to_string(),
+            ..grant.clone()
+        };
+        assert_eq!(granted_admission_body(&refusal), None, "marker: {marker}");
+    }
+}
+
+#[test]
+fn malformed_stored_keys_exhausted_is_not_an_unflagged_refusal() {
+    for invalid in [
+        Value::Null,
+        json!(false),
+        json!("true"),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        let row = V1Recorded {
+            body_json: "{}".into(),
+            answer_json:
+                json!({(STORED_NO_OTHER_KEY): {"message": "no key", "keys_exhausted": invalid}})
+                    .to_string(),
+        };
+        let refusal = standing_answer(row, "{}").unwrap_err();
+        assert_eq!(
+            refusal.code,
+            RefusalCode::AccountSelectionUnavailable,
+            "keys_exhausted: {invalid}"
+        );
+    }
+}
+
 const PRINCIPAL: &str = "reserved:example-media";
 const NOW: i64 = 1_800_000_000_000;
 const MESSAGE: &str = "There is no other key for this media job.";

@@ -1394,14 +1394,15 @@ fn no_other_key(message: String, exhausted: bool) -> Refusal {
     refusal
 }
 
-/// A durable refusal reserves the request ID, but grants no admission authority.
+/// A durable refusal reserves the request ID, but neither a refusal nor an
+/// unreadable record is evidence of an admission.
 pub(crate) fn granted_admission_body(first: &V1Recorded) -> Option<Value> {
-    if serde_json::from_str::<Value>(&first.answer_json)
-        .is_ok_and(|answer| answer.get(STORED_NO_OTHER_KEY).is_some())
-    {
+    let answer: Value = serde_json::from_str(&first.answer_json).ok()?;
+    if answer.as_object()?.contains_key(STORED_NO_OTHER_KEY) {
         return None;
     }
-    Some(serde_json::from_str(&first.body_json).unwrap_or(Value::Null))
+    let body: Value = serde_json::from_str(&first.body_json).ok()?;
+    body.is_object().then_some(body)
 }
 
 /// The first admission's answer when `body_json` is the same body, and
@@ -1425,7 +1426,16 @@ fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal>
         let message = stored["message"]
             .as_str()
             .ok_or_else(|| store_unavailable("stored no_other_key has no message"))?;
-        return Err(no_other_key(message.into(), keys_exhausted(stored)));
+        let exhausted = match stored.get("keys_exhausted") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => {
+                return Err(store_unavailable(
+                    "stored no_other_key has invalid keys_exhausted",
+                ))
+            }
+        };
+        return Err(no_other_key(message.into(), exhausted));
     }
     super::budget::hold_in(&answer).map_err(store_unavailable)?;
     Ok(answer)
