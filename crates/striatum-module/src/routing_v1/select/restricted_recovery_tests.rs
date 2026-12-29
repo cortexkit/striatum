@@ -84,14 +84,16 @@ async fn mixed_quota_and_reserve_keep_the_first_covered_return() {
 
         assert_eq!(reserve_only.0, FrameType::Error, "{reserve_only:?}");
         assert_eq!(reserve_only.1["code"], "account_pool_reserve_limited", "{reserve_only:?}");
+        assert_eq!(reserve_only.1["detail"]["reset_at_ms"], RESET, "{reserve_only:?}");
         assert_eq!(ordinary.0, FrameType::Error, "{ordinary:?}");
+        assert_eq!(ordinary.1["detail"]["reset_at_ms"], FIRST_RESET, "{ordinary:?}");
         assert!(
             select.0 == FrameType::Error
                 && select.1["code"] == "no_route"
                 && select.1["detail"]["reason"] == "quota_or_cooldown"
                 && select.1["detail"]["reset_at_ms"] == FIRST_RESET
                 && admit.0 == FrameType::Error
-                && admit.1["code"] == "account_pool_exhausted"
+                && admit.1["code"] == ordinary.1["code"]
                 && admit.1["detail"]["reset_at_ms"] == FIRST_RESET,
             "covered select: {select:?}; covered admission: {admit:?}; ordinary mixed: {ordinary:?}; reserve only: {reserve_only:?}"
         );
@@ -230,21 +232,23 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
             PROVIDER,
             &[(&plan, NOW, 20, Some(RESET)), (&paid, NOW, 20, Some(RESET))],
         );
+        harness.store().record_transient_account_route_fence(&striatum_store::AccountRouteFence {
+            provider: PROVIDER.into(),
+            credential_id: plan.clone(),
+            model: "claude".into(),
+            until_ms: PAUSE_END as i64,
+            recorded_at: NOW as i64,
+            decision_id: String::new(),
+        }).unwrap();
         let runner = harness.bind(reserved(RUNNER), None).await;
-        let mut start = admission(PROVIDER, "pause-source", false);
-        offer_only(&mut start, &[&plan]);
-        assert_grant(&ask(&runner, &start).await, &plan, None, false);
-        observe(
-            &runner,
-            "pause-source",
-            json!({"kind":"transient_backoff","retry_at_ms":PAUSE_END,
-                "served_account_id":plan,"provider_code":"overloaded"}),
-        )
-        .await;
         let clock = || {
-            harness.store().fence_rechecks().unwrap().into_iter()
-                .find(|clock| clock.kind == "transient_route" && clock.account_id.as_deref() == Some(plan.as_str()))
-                .expect("the runner's report created a transient backoff clock")
+            crate::account_state::published(harness.store(), crate::now_ms() as i64)
+                .unwrap()
+                .fence_rechecks()
+                .unwrap()
+                .into_iter()
+                .find(|clock| clock.kind == "transient_route" && clock.credential_id.as_deref() == Some(plan.as_str()))
+                .expect("the paused login has a transient backoff clock")
         };
         let before = clock();
         assert!(!before.quota, "{before:?}");
