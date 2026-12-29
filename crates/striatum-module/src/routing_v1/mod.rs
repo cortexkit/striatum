@@ -493,7 +493,16 @@ pub(crate) async fn serve(
         &parsed["params"],
         deps.store,
     );
-    serve_request(frame, route_epoch, request, caller, writer, deps, &decision).await
+    Box::pin(serve_request(
+        frame,
+        route_epoch,
+        request,
+        caller,
+        writer,
+        deps,
+        &decision,
+    ))
+    .await
 }
 
 pub(crate) async fn serve_request(
@@ -555,7 +564,7 @@ pub(crate) async fn serve_request(
                 let reply = if method == ops::ROUTE_POOL_BLOCK {
                     pool_block::read(&frame.body, &caller, deps)
                 } else {
-                    answer_with(&method, &params, &caller, deps, decision).await
+                    Box::pin(answer_with(&method, &params, &caller, deps, decision)).await
                 };
                 #[cfg(test)]
                 if let (Some((injected, expected)), Some(before)) = (probe, before) {
