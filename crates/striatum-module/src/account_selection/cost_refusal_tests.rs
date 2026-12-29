@@ -156,7 +156,7 @@ fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_return
         recorded_at: NOW,
     };
     fixture
-        .store()
+        .store
         .record_transient_account_route_fence(&pause(plan.id))
         .unwrap();
     let paused = preview(&fixture);
@@ -171,7 +171,7 @@ fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_return
     fixture.listing.credentials = vec![paid.clone()];
     fixture.publish_listing();
     fixture
-        .store()
+        .store
         .record_transient_account_route_fence(&pause(paid.id))
         .unwrap();
     assert!(!preview(&fixture).returns_soon);
