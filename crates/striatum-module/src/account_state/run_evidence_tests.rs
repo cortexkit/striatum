@@ -5,6 +5,8 @@ use serde_json::json;
 use striatum_core::route_state_store::CredentialRefusal;
 use striatum_store::{AccountCommandKind, BillingContinuationMarker, ObservationEvidence};
 
+mod dormant_tests;
+
 const PRINCIPAL: &str = "runner-a";
 const RUN: &str = "run-a";
 const KEY: &str = "key-a";
