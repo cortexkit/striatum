@@ -71,6 +71,7 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+mod pinnable_models;
 #[cfg(test)]
 mod readiness_tests;
 mod reads;
@@ -80,6 +81,7 @@ pub(crate) mod request_cpu_bench;
 pub(crate) mod resolved_limits;
 #[cfg(test)]
 mod resolved_limits_samples_tests;
+mod row_details;
 pub(crate) mod runners;
 #[cfg(test)]
 mod search_tests;

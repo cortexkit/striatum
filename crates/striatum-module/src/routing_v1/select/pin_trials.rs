@@ -1,8 +1,8 @@
 //! Request-local preparation and side-effect-free exact pin trials.
 
-#![expect(
-    dead_code,
-    reason = "the inventory and search engine will call this private boundary"
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the search engine is not exposed yet")
 )]
 
 use super::*;
