@@ -1957,7 +1957,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
             Err(PreflightRefusal {
                 message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
-                reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
+                reset_at_ms: classes.map_or(reset_at_ms, |classes| {
                     classes
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
