@@ -38,16 +38,20 @@ pub fn decide_without_extra_cost(
     let mut has_blocked = false;
     let mut has_uncovered = false;
     let mut earliest = None;
+    let kept_login = context
+        .fork_parent
+        .as_ref()
+        .map(|parent| (parent.account_id.as_str(), parent.credential_id.as_str()))
+        .or_else(|| {
+            state
+                .affinity
+                .as_ref()
+                .filter(|_| context.renewal || context.renewal_without_run)
+                .map(|pin| (pin.account_id.as_str(), pin.credential_id.as_str()))
+        });
     let in_scope = |account: &str, credential: &str| {
-        if let Some(parent) = &context.fork_parent {
-            return account == parent.account_id && credential == parent.credential_id;
-        }
-        if let Some(pin) = state
-            .affinity
-            .as_ref()
-            .filter(|_| context.renewal || context.renewal_without_run)
-        {
-            return account == pin.account_id && credential == pin.credential_id;
+        if let Some(kept) = kept_login {
+            return (account, credential) == kept;
         }
         state
             .operator_override
@@ -60,10 +64,38 @@ pub fn decide_without_extra_cost(
     let applicable = |account: &str, credential: &str| {
         in_scope(account, credential) && allocator.runner_lists(account, credential)
     };
+    if let Some((account, credential)) = kept_login {
+        if let Some(view) = allocator.views.iter().copied().find(|view| {
+            view.account_id == account
+                && view
+                    .credentials
+                    .iter()
+                    .any(|row| row.credential_id == credential)
+        }) {
+            // Keeping a grant skips the checks for placing new work, but a
+            // login the request cannot use must not be reported as a cost refusal.
+            let hard = allocator.hard_filters(view, Some(credential));
+            let code = if !hard.reaches {
+                Some(RefusalCode::AccountSelectionUnsupported)
+            } else if !hard.runner_listed {
+                Some(RefusalCode::AccountSelectionUnavailable)
+            } else if allocator.principal_excluded(credential) {
+                Some(RefusalCode::AccountNotAuthorized)
+            } else {
+                None
+            };
+            if let Some(code) = code {
+                return Ok(refuse(allocator.explanation, code, None));
+            }
+        }
+    }
     for view in &allocator.views {
+        if !allocator.hard_filters(view, None).reaches {
+            continue;
+        }
         for record in &view.credentials {
             let id = record.credential_id.as_str();
-            if !applicable(&view.account_id, id) || !view.model_reach.reaches(&allocator.model) {
+            if !applicable(&view.account_id, id) {
                 continue;
             }
             let answer = allowance(&view.account_id, id);

@@ -590,11 +590,33 @@ pub(crate) fn wait_reply(retry_at_ms: i64, now_ms: i64) -> OpReply {
     )
 }
 
+pub(super) type ForkLoginSlot = std::sync::Arc<std::sync::Mutex<Option<CandidateRef>>>;
+
 /// The check for `route.account_for`, with the request as it was refused.
 pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next {
     // A renewal starts nothing, so no saved reset is worth spending on it.
     if params.mode == RequestMode::Renew {
         return Next::Refuse;
+    }
+    let parent = params
+        .call
+        .as_ref()
+        .and_then(|call| call.fork_reset_login())
+        .or_else(|| {
+            params
+                .fork_reset_login
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap().clone())
+        });
+    if params.fork_of.is_some() && params.cost_restriction.is_some() && parent.is_none() {
+        // The failure may have happened before the writer resolved the parent.
+        // Keep that refusal rather than asking about another login.
+        return Next::Refuse;
+    }
+    if parent.is_some() {
+        // The writer records the parent account and credential only for a
+        // restricted fork. The reparsed body may not state an inherited rule.
+        params.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
     }
     let Some(classes) = &ctx.classes else {
         return Next::Refuse;
@@ -625,7 +647,11 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
             may_be_let_through: wanted && params.cost_restriction.is_none(),
             refused_account: None,
         },
-        |_| true,
+        |row| {
+            parent.as_ref().is_none_or(|login| {
+                login.account_id == classes.account_id(row) && login.credential_id == row.id
+            })
+        },
     )
 }
 

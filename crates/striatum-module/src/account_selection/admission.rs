@@ -507,6 +507,10 @@ pub(crate) struct AccountForParams {
     /// Effective policy established by the caller of admission, not wire input.
     #[serde(skip)]
     pub(crate) cost_restriction: Option<striatum_store::CostRestriction>,
+    /// Holds the resolved parent login across saved-reset retries when there
+    /// is no call record to share it.
+    #[serde(skip)]
+    pub(super) fork_reset_login: Option<saved_reset::ForkLoginSlot>,
     /// The decision named by `model_decision_id`, as it was read for the whole
     /// request.
     #[serde(skip)]
@@ -667,6 +671,7 @@ impl AccountForParams {
             budget: None,
             opened: Default::default(),
             cost_restriction: None,
+            fork_reset_login: None,
             decision: RequestDecision::default(),
             service_tier: request.service_tier,
             service_tier_chosen: None,
@@ -940,6 +945,9 @@ pub(super) fn account_for_with_restriction(
     }
     parsed.budget = budget;
     let (parsed_call, parsed_budget) = (parsed.call.clone(), parsed.budget.clone());
+    let fork_reset_login =
+        (parsed_call.is_none() && parsed.fork_of.is_some()).then(std::sync::Arc::default);
+    parsed.fork_reset_login.clone_from(&fork_reset_login);
     // Legacy callers keep their context; admission sets this request's probe
     // owner on its own copy.
     let own_ctx = || Ctx {
@@ -958,6 +966,7 @@ pub(super) fn account_for_with_restriction(
         again.budget.clone_from(&parsed_budget);
         again.decision = decision.clone();
         again.cost_restriction = cost_restriction;
+        again.fork_reset_login.clone_from(&fork_reset_login);
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
@@ -1005,6 +1014,12 @@ pub(crate) fn account_for_parsed(
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> OpReply {
+    if let Some(call) = &parsed.call {
+        call.clear_fork_reset_login();
+    }
+    if let Some(slot) = &parsed.fork_reset_login {
+        *slot.lock().unwrap() = None;
+    }
     if !ctx.flags.enabled {
         return OpReply::typed(
             DISABLED_CODE,
@@ -1884,12 +1899,33 @@ fn prepare_roster_for_payment(
                 .request_input_tokens
                 .unwrap_or_else(|| parsed.initial_input_bytes.div_ceil(4)),
         );
-        let detail = classes.filter_login_conditions(&mut roster, |account, credential| {
+        let offered = |account: &str, credential: &str| {
             parsed.offered().is_none_or(|candidates| {
                 candidates.accounts.iter().any(|candidate| {
                     candidate.account_id == account && candidate.credential_id == credential
                 })
             })
+        };
+        let covered = if parsed.cost_restriction.is_some()
+            && classes
+                .credentials
+                .listed_credentials()
+                .iter()
+                .any(|row| row.condition.is_some())
+        {
+            restricted_allocation::covered_offers(
+                classes,
+                &provider,
+                &parsed.model,
+                class,
+                &roster,
+                offered,
+            )
+        } else {
+            BTreeSet::new()
+        };
+        let detail = classes.filter_login_conditions(&mut roster, |account, credential| {
+            offered(account, credential) && (covered.is_empty() || covered.contains(credential))
         });
         if let Some(detail) = detail.filter(|_| route_fenced.is_empty()) {
             return Err(because("login_condition", OpReply::typed(
@@ -1996,35 +2032,41 @@ fn preflight_account(
             None => classes.roster_for(provider, model, priced_per_token),
         },
     );
-    // Providers outside the account allocator retain their normal credential admission.
-    if roster
+    let policy = ctx.provider_policy(provider);
+    // Providers outside the account allocator retain their normal credential
+    // admission. Restricted preflight lets the allocator diagnose a stale
+    // roster before interpreting an empty list as absent credentials.
+    if let Some(empty) = roster
         .roster
         .as_ref()
-        .is_some_and(|roster| roster.accounts.is_empty())
+        .filter(|roster| roster.accounts.is_empty())
     {
         if ctx.classes.is_some() {
-            return Err(PreflightRefusal {
-                code: "no_eligible_account".into(),
-                message: format!(
-                    "{}: no eligible account",
-                    make_capacity_key(provider, model)
-                ),
-                reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
-                    if restricted_fact.is_some() {
-                        return None;
-                    }
-                    classes
-                        .blocked_reset(provider, model, priced_per_token)
-                        .flatten()
-                }),
-            });
-        }
-        if restricted_fact.is_none() {
+            if restricted_fact.is_none()
+                || ctx.now_ms - empty.fetched_at_ms < policy.roster_max_age_ms
+            {
+                return Err(PreflightRefusal {
+                    code: "no_eligible_account".into(),
+                    message: format!(
+                        "{}: no eligible account",
+                        make_capacity_key(provider, model)
+                    ),
+                    reset_at_ms: ctx
+                        .classes
+                        .as_ref()
+                        .filter(|_| restricted_fact.is_none())
+                        .and_then(|classes| {
+                            classes
+                                .blocked_reset(provider, model, priced_per_token)
+                                .flatten()
+                        }),
+                });
+            }
+        } else if restricted_fact.is_none() {
             return Ok(());
         }
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
-    let policy = ctx.provider_policy(provider);
     let inputs = ctx
         .classes
         .as_ref()
@@ -2127,7 +2169,7 @@ fn preflight_account(
             &inputs,
         )
     };
-    match decision.outcome {
+    match &decision.outcome {
         Outcome::Admit(_) => Ok(()),
         Outcome::Hold(hold) => Err(PreflightRefusal {
             code: "quota_exhausted".into(),
@@ -2140,6 +2182,33 @@ fn preflight_account(
         }),
         Outcome::Refuse(refusal) => {
             let code = refusal_code(refusal.code).to_string();
+            let timed = matches!(
+                refusal.code,
+                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
+            );
+            if restricted_fact.is_some() {
+                // Only windows that blocked a login in this decision can
+                // supply a return time.
+                let reset_at_ms = timed
+                    .then(|| {
+                        pool_recovery(
+                            &decision,
+                            roster.roster.as_ref(),
+                            &fences,
+                            &policy,
+                            model,
+                            ctx.now_ms,
+                            false,
+                        )
+                        .future_reset_at
+                    })
+                    .flatten();
+                return Err(PreflightRefusal {
+                    message: format!("{}: {code}", make_capacity_key(provider, model)),
+                    code,
+                    reset_at_ms,
+                });
+            }
             // A retry includes jitter/margin and is not itself a provider reset.
             // Name the published reset only for quota refusals with dated evidence.
             let family = ctx.policy.family_for_model(model);
@@ -2180,18 +2249,12 @@ fn preflight_account(
                         })
                         .filter_map(|fence| fence.reset.at_ms()),
                 );
-            let reset_at_ms = if matches!(
-                refusal.code,
-                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
-            ) {
+            let reset_at_ms = if timed {
                 resets.filter(|date| *date > ctx.now_ms).min()
             } else {
                 None
             };
-            let clearing = if matches!(
-                refusal.code,
-                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
-            ) {
+            let clearing = if timed {
                 reset_at_ms
                     .map(|date| format!(" until {}", rfc3339(date)))
                     .unwrap_or_else(|| "; clearing time unknown".into())
@@ -2201,15 +2264,11 @@ fn preflight_account(
             Err(PreflightRefusal {
                 message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
-                reset_at_ms: ctx
-                    .classes
-                    .as_ref()
-                    .filter(|_| restricted_fact.is_none())
-                    .map_or(reset_at_ms, |classes| {
-                        classes
-                            .blocked_reset(provider, model, priced_per_token)
-                            .flatten()
-                    }),
+                reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
+                    classes
+                        .blocked_reset(provider, model, priced_per_token)
+                        .flatten()
+                }),
             })
         }
     }
@@ -2448,6 +2507,9 @@ pub(super) fn serve_with_details(
     if let Some(call) = &params.call {
         call.reset();
     }
+    if let Some(slot) = &params.fork_reset_login {
+        *slot.lock().unwrap() = None;
+    }
     checking("admission_transaction");
     let now = ctx.now_ms;
     let restricted = params.cost_restriction.is_some();
@@ -2486,6 +2548,17 @@ pub(super) fn serve_with_details(
         .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
     {
         return Ok(refusal);
+    }
+    if let Some(parent) = fork_parent.as_ref().filter(|_| restricted) {
+        let login = CandidateRef {
+            account_id: parent.account_id.clone(),
+            credential_id: parent.credential_id.clone(),
+        };
+        if let Some(call) = &params.call {
+            call.note_fork_reset_login(login);
+        } else if let Some(slot) = &params.fork_reset_login {
+            *slot.lock().unwrap() = Some(login);
+        }
     }
     let established = match affinity_row.as_ref() {
         Some(affinity) => tx.pin_has_started(affinity)?,
@@ -3311,10 +3384,14 @@ pub(super) fn serve_with_details(
     };
     // Credit was held back for a paused account with free quota, which can come
     // back before any quota resets.
-    let prepared_until = prepared_reset(prepared_refusal.as_ref(), now)
-        .into_iter()
-        .chain(decision.explanation.free_again_at_ms)
-        .min();
+    let prepared_until = (!restricted)
+        .then(|| {
+            prepared_reset(prepared_refusal.as_ref(), now)
+                .into_iter()
+                .chain(decision.explanation.free_again_at_ms)
+                .min()
+        })
+        .flatten();
     if details.paid_candidates.is_some() && !matches!(decision.outcome, Outcome::Admit(_)) {
         // The returned code may describe a full account or just one short
         // hold. Keep other eligible keys' clocks, including quota walls that
@@ -3739,9 +3816,9 @@ pub(super) fn serve_with_details(
                 now,
                 explain_quota,
             );
-            // A billing move does not schedule another probe for a quota
-            // window that has already ended.
-            let reset = if details.paid_candidates.is_some() {
+            // Restricted work and moves onto a paid login do not report
+            // a quota recheck as a provider reset.
+            let reset = if restricted || details.paid_candidates.is_some() {
                 recovery.future_reset_at
             } else {
                 recovery.retry_at

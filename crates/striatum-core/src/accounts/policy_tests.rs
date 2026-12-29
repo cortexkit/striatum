@@ -211,6 +211,92 @@ fn restricted_allocation_does_not_count_an_uncovered_or_inaccessible_reset() {
 }
 
 #[test]
+fn cost_refusal_does_not_move_an_override_to_another_login() {
+    let mut state = state(&["paid", "covered"]);
+    state.operator_override = Some(OperatorOverride {
+        target: AccountRef::CredentialId("credential-paid".into()),
+    });
+    let allowance = |_: &str, id: &str| {
+        (id == "credential-covered").then_some(allowance::AllowanceState::Eligible)
+    };
+    assert_eq!(
+        decide_without_extra_cost(
+            &request(),
+            &state,
+            NOW,
+            &AllocationContext::default(),
+            allowance
+        )
+        .unwrap_err(),
+        CostRefusal::NoCoverage
+    );
+}
+
+#[test]
+fn cost_refusal_for_renewal_preserves_the_pins_principal_exclusion() {
+    let mut state = state(&["a", "alternate"]);
+    state.affinity = Some(affinity());
+    state.principal_exclusions.push(PrincipalExclusion {
+        principal: "runner".into(),
+        credential_id: "credential-a".into(),
+        roster_view_digest: "vault".into(),
+        runner_view_digest: "runner-view".into(),
+        recorded_at_ms: NOW,
+    });
+    let inputs = AllocationContext {
+        renewal: true,
+        ..Default::default()
+    };
+    let decision = decide_without_extra_cost(&request(), &state, NOW, &inputs, |_, _| {
+        Some(allowance::AllowanceState::Eligible)
+    })
+    .expect("a principal exclusion is not a cost refusal");
+    assert!(
+        matches!(decision.outcome, Outcome::Refuse(refusal) if refusal.code == RefusalCode::AccountNotAuthorized)
+    );
+}
+
+#[test]
+fn cost_refusal_preserves_roster_reach_and_principal_refusals() {
+    let mut state = state(&["covered", "paid"]);
+    let allocation = AllocationContext::default();
+    let allowance = |_: &str, id: &str| {
+        (id == "credential-covered").then_some(allowance::AllowanceState::Unknown)
+    };
+    let check = |state: &AllocatorState, code, retry| {
+        let decision = decide_without_extra_cost(&request(), state, NOW, &allocation, allowance)
+            .expect("an ordinary refusal must not be relabeled as a cost refusal");
+        let Outcome::Refuse(refusal) = decision.outcome else {
+            panic!("expected a refusal, got {:?}", decision.outcome);
+        };
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.retry_after_s, retry);
+    };
+    let fresh = state.roster.clone().unwrap();
+    state.roster = None;
+    check(&state, RefusalCode::AccountSelectionUnavailable, Some(3));
+    state.roster = Some(fresh.clone());
+    state.roster.as_mut().unwrap().fetched_at_ms = NOW - state.policy.roster_max_age_ms;
+    check(&state, RefusalCode::AccountSelectionUnavailable, Some(3));
+
+    state.roster = Some(fresh.clone());
+    for account in &mut state.roster.as_mut().unwrap().accounts {
+        account.model_reach = ModelReach::Only(Vec::new());
+    }
+    check(&state, RefusalCode::AccountSelectionUnsupported, None);
+
+    state.roster = Some(fresh);
+    state.principal_exclusions.push(PrincipalExclusion {
+        principal: "runner".into(),
+        credential_id: "credential-covered".into(),
+        roster_view_digest: "vault".into(),
+        runner_view_digest: "runner-view".into(),
+        recorded_at_ms: NOW,
+    });
+    check(&state, RefusalCode::AccountNotAuthorized, None);
+}
+
+#[test]
 fn stale_partial_full_window_blocks_the_allowance_of_new_and_pinned_work() {
     use allowance::{AllowanceEvidence, AllowanceState};
 

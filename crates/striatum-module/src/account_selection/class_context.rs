@@ -3228,11 +3228,6 @@ impl ClassContext {
             .map(|fact| self.nothing_extra_allocation_class(fact, priced_per_token));
         let fenced = self.route_fenced_accounts(provider, model);
         let class = fact.and_then(|fact| match &payment {
-            RosterPayment::NothingExtra
-                if covered.as_ref().is_some_and(|class| !class.rows.is_empty()) =>
-            {
-                None
-            }
             RosterPayment::Ordinary | RosterPayment::NothingExtra => {
                 Some(self.indexed_class(fact, priced_per_token))
             }
@@ -3244,19 +3239,28 @@ impl ClassContext {
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
-            let rows = match (&covered, &class) {
-                (Some(covered), _) if !covered.rows.is_empty() => covered.rows.clone(),
-                (_, Some(original)) => original.reborrow(self).rows,
-                (_, None) if matches!(payment, RosterPayment::BillingContinuation) => {
+            let rows = match &class {
+                Some(original) => original.reborrow(self).rows,
+                None if matches!(payment, RosterPayment::BillingContinuation) => {
                     self.billing_continuation_rows(fact, priced_per_token)
                 }
                 _ => Vec::new(),
             };
-            for row in rows.into_iter().filter(|row| {
-                (include_conditioned || row.condition.is_none())
-                    && if covered.as_ref().is_some_and(|class| !class.rows.is_empty()) {
-                        // Keep standing blocks for the allowance check, which
-                        // can report actual provider resets without probing.
+            let covered_rows = covered.iter().flat_map(|class| class.rows.iter().copied());
+            let covered_ids: BTreeSet<_> = covered_rows.clone().map(|row| &row.id).collect();
+            // Keep the ordinary fallback for diagnostics until the allocator
+            // knows which credentials this request may use. A covered login
+            // that the runner did not offer cannot stand in for a metered one.
+            let rows = covered_rows.map(|row| (row, true)).chain(
+                rows.into_iter()
+                    .filter(|row| !covered_ids.contains(&row.id))
+                    .map(|row| (row, false)),
+            );
+            for (row, _) in rows.filter(|(row, covered)| {
+                (include_conditioned || *covered || row.condition.is_none())
+                    && if *covered {
+                        // Keep existing blocks so the allowance check can name
+                        // the provider's reset without reserving a probe.
                         !self.withheld_credit.contains_key(&row.id)
                             && self.service_tier_allows(fact.route_id().capacity(), &row.id)
                     } else {
@@ -3264,7 +3268,7 @@ impl ClassContext {
                     }
             }) {
                 let mut view = self.view(row, fact);
-                if restricted && row.state != "active" {
+                if restricted && (row.state != "active" || row.condition.is_some()) {
                     view.credentials[0].needs_reauth = true;
                 }
                 if let Some(until) = fenced.get(&view.account_id).filter(|_| !restricted) {

@@ -1,9 +1,40 @@
 use super::*;
 use class_context::AllowanceBlocks;
 use striatum_core::accounts::{
-    allowance::AllowanceState, decide_without_extra_cost, AllocationContext, CostRefusal,
+    allowance::AllowanceState, decide_without_extra_cost, AllocationContext, AllowedAccountClass,
+    CostRefusal,
 };
 use striatum_core::ModelFact;
+
+/// A metered login with no sign-in condition cannot hide a condition on every
+/// covered login the runner offered.
+pub(super) fn covered_offers(
+    classes: &ClassContext,
+    provider: &str,
+    model: &str,
+    class: AllowedAccountClass,
+    roster: &RosterBuild,
+    offered: impl Fn(&str, &str) -> bool,
+) -> BTreeSet<String> {
+    let Some(fact) = classes.fact_for(provider, model) else {
+        return BTreeSet::new();
+    };
+    let coverage = classes
+        .nothing_extra_allocation_class(fact, class == AllowedAccountClass::PricedPerTokenOnly);
+    let ids: BTreeSet<_> = coverage
+        .rows
+        .into_iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    let mut covered = BTreeSet::new();
+    for view in roster.roster.iter().flat_map(|roster| &roster.accounts) {
+        covered.extend(view.credentials.iter().filter_map(|record| {
+            let id = &record.credential_id;
+            (ids.contains(id.as_str()) && offered(&view.account_id, id)).then(|| id.clone())
+        }));
+    }
+    covered
+}
 
 #[derive(Default)]
 pub(super) struct Logins(BTreeMap<String, (String, AllowanceState)>);

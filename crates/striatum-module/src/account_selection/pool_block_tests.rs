@@ -216,6 +216,9 @@ fn grant(fixture: &Fixture, params: AccountForParams) -> OpReply {
     admission::account_for_parsed(params, "fixture-runner", ctx, None, None)
 }
 
+#[path = "cost_refusal_tests.rs"]
+mod cost_refusal_tests;
+
 #[test]
 fn restricted_allocation_checks_retained_and_renewed_logins_not_only_new_ones() {
     let _clock = crate::InjectedClock::set(NOW as u64);
