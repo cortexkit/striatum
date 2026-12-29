@@ -9,6 +9,7 @@ use striatum_core::{
     blocks::QuotaWindows, make_capacity_key, model_identity::CapacityLookup, CapacityId,
 };
 
+mod allowance;
 mod bought_credit;
 mod continuation_credit;
 mod coverage_identity;
@@ -2265,24 +2266,20 @@ impl ClassContext {
         self.view_with_usage(row, fact, false).0
     }
 
-    /// Also return the selected source's pool labels and timestamps. Display
-    /// evidence still needs the reading when a due probe bypasses it for scoring.
-    pub(super) fn view_with_usage<'a>(
+    fn latest_route_reading<'a>(
         &'a self,
         row: &'a cortexkit_claustrum_client::ListedCredential,
         fact: &'a striatum_core::ModelFact,
-        keep_due_readings: bool,
-    ) -> (AccountView, Option<&'a striatum_core::quota::Usage>) {
-        let account_id = self.account_id(row).to_owned();
-        let capacity = fact.route_id().capacity().legacy_capacity_key();
-        let model_pools = self.config.quota_model_pools();
-        let index = self.reading_index();
-        let reading = self
-            .account_readings(row, fact)
+        capacity: &str,
+        matches_login: impl Fn(&ReadingRecord) -> bool,
+    ) -> Option<&'a ReadingRecord> {
+        let account_id = self.account_id(row);
+        self.account_readings(row, fact)
+            .filter(|reading| matches_login(reading))
             .filter(|reading| {
                 let reading = &reading.reading;
                 let vendor = reading.routing_provider();
-                let reason = if !self.quota_serves(reading, row, fact, &capacity) {
+                let reason = if !self.quota_serves(reading, row, fact, capacity) {
                     if vendor.is_none() {
                         "vendorless"
                     } else {
@@ -2307,6 +2304,22 @@ impl ClassContext {
                 false
             })
             .max_by_key(|reading| reading.fetched)
+    }
+
+    /// Also return the selected source's pool labels and timestamps. Display
+    /// evidence still needs the reading when a due probe bypasses it for scoring.
+    pub(super) fn view_with_usage<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        fact: &'a striatum_core::ModelFact,
+        keep_due_readings: bool,
+    ) -> (AccountView, Option<&'a striatum_core::quota::Usage>) {
+        let account_id = self.account_id(row).to_owned();
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
+        let model_pools = self.config.quota_model_pools();
+        let index = self.reading_index();
+        let reading = self
+            .latest_route_reading(row, fact, &capacity, |_| true)
             // When the Usage Limits module is known to be absent, a reading too
             // old to use counts as no reading, since nothing will ever refresh it.
             .filter(|reading| !self.leftover_reading(reading, &fact.provider_id));
@@ -4296,10 +4309,19 @@ fn add_credit_inputs(
     account: &str,
     entry: &Value,
 ) {
-    use striatum_core::accounts::CreditReading;
     let Some(credit) = open_credit(entry) else {
         return;
     };
+    add_credit_reading(context, account, entry, credit);
+}
+
+fn add_credit_reading(
+    context: &mut striatum_core::accounts::AllocationContext,
+    account: &str,
+    entry: &Value,
+    credit: OpenCredit,
+) {
+    use striatum_core::accounts::CreditReading;
     let read_at = entry
         .get("fetchedAt")
         .and_then(Value::as_str)
@@ -4333,11 +4355,16 @@ pub(super) struct OpenCredit {
 }
 
 pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
+    read_credit_pools(entry).0
+}
+
+fn read_credit_pools(entry: &Value) -> (Option<OpenCredit>, bool) {
     // A reading may list both credit pools: prepaid `credits` and metered
     // `extra_usage`. Merge them, so their order can't decide the account's
     // reading: it can spend when either pool can, and counts as prepaid when a
     // spendable pool is the prepaid one.
     let mut credit: Option<OpenCredit> = None;
+    let mut unreadable_pool = false;
     for pool in entry
         .get("spend")
         .and_then(Value::as_array)
@@ -4356,6 +4383,7 @@ pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
             .map(|balance| balance.minor as f64 * 10_f64.powi(-balance.exponent))
             .filter(|amount| amount.is_finite())
         else {
+            unreadable_pool = true;
             continue;
         };
         let spendable =
@@ -4365,7 +4393,7 @@ pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
         merged.spendable |= spendable;
         merged.prepaid |= prepaid;
     }
-    credit
+    (credit, unreadable_pool)
 }
 
 #[cfg(test)]

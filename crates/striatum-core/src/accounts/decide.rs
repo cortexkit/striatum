@@ -933,9 +933,10 @@ impl<'a> Allocator<'a> {
 
     /// The account's bought credit, when a recent reading says that it can pay.
     fn spendable_credit(&self, account: &str) -> Option<&super::policy::CreditReading> {
-        self.context.credits.get(account).filter(|credit| {
-            credit.spendable && (0..15 * 60_000).contains(&(self.now - credit.observed_at_ms))
-        })
+        self.context
+            .credits
+            .get(account)
+            .filter(|credit| credit.spendable && credit.is_recent_at(self.now))
     }
 
     /// The account passes every hard filter, but its reading keeps it from
@@ -1146,17 +1147,7 @@ impl<'a> Allocator<'a> {
     /// A full-band reading routing can trust: no entry-level error, a valid
     /// timestamp under the full-band age, and a covered `stale.class`.
     fn fresh_full(&self, reading: &QuotaReading) -> bool {
-        let stale_ok = reading
-            .stale
-            .as_ref()
-            .and_then(|stale| stale.class.as_deref())
-            .is_none_or(|class| class == "upstream_failed");
-        reading.error_class.is_none()
-            && stale_ok
-            && matches!(
-                age_band(reading.observed_at_ms, self.now, self.policy),
-                Ok((super::decision::AgeBand::Full, _, _))
-            )
+        super::quota_now::fresh_full(reading, self.now, self.policy)
     }
 
     /// Step 2: retain the affinity unless an invalidation rule applies. A

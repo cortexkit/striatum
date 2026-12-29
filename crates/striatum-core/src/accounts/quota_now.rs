@@ -239,6 +239,22 @@ pub(super) fn reset_over(resets_at: ResetTime, now: EpochMs) -> bool {
     matches!(resets_at, ResetTime::At(reset) if reset <= now)
 }
 
+/// A full-band reading routing can trust: no entry-level error, a valid
+/// timestamp under the full-band age, and a covered `stale.class`.
+pub(super) fn fresh_full(reading: &QuotaReading, now: EpochMs, policy: &AllocatorPolicy) -> bool {
+    let stale_ok = reading
+        .stale
+        .as_ref()
+        .and_then(|stale| stale.class.as_deref())
+        .is_none_or(|class| class == "upstream_failed");
+    reading.error_class.is_none()
+        && stale_ok
+        && matches!(
+            age_band(reading.observed_at_ms, now, policy),
+            Ok((AgeBand::Full, _, _))
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

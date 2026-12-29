@@ -1,0 +1,124 @@
+use cortexkit_claustrum_client::ListedCredential;
+use serde_json::Value;
+use striatum_core::accounts::allowance::{AllowanceEvidence, AllowanceState};
+use striatum_core::accounts::AllocationContext;
+use striatum_core::{quota_extract, ModelFact};
+
+use super::{add_credit_reading, quota_reading_from_entry, read_credit_pools, ClassContext};
+
+impl ClassContext {
+    /// Ask about the allowance of one already-covered serving login before
+    /// merging account views. Ordinary eligibility and the allocator's final
+    /// paid-credit flag still have to be checked.
+    pub(crate) fn nothing_extra_allowance(
+        &self,
+        row: &ListedCredential,
+        fact: &ModelFact,
+        pool: Option<&str>,
+        allocation: &AllocationContext,
+    ) -> AllowanceState {
+        let provider = &fact.provider_id;
+        let model = &fact.model_id;
+        let account = self.account_id(row);
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
+        let policy = self.config.allocator_policy_ref(provider);
+        let model_pools = self.config.quota_model_pools_ref();
+        // An explicitly credential-bound reading cannot speak for its sibling.
+        // A catalog alias also cannot borrow a different provider's reading.
+        // Keep old readings here: a full window can outlive its reading's age.
+        let source = self.latest_route_reading(row, fact, &capacity, |reading| {
+            let entry = &reading.reading.entry;
+            entry
+                .get("credentialRef")
+                .is_none_or(|value| value.is_null() || value.as_str() == Some(row.id.as_str()))
+                && reading
+                    .reading
+                    .routing_provider()
+                    .is_none_or(|vendor| vendor == provider)
+        });
+        let entry = source.and_then(|source| source.decoded.as_ref());
+        let reading = entry.and_then(|entry| {
+            quota_reading_from_entry(entry, account, Some(&capacity), model_pools)
+        });
+        let topology_complete = entry
+            .and_then(|entry| entry.usage.as_ref())
+            .is_some_and(|usage| {
+                quota_extract::account_pool_windows_complete(usage, &capacity, model_pools)
+            });
+        let credit = allowance_credit(account, source.map(|source| &source.reading.entry));
+        let allowance = AllowanceEvidence {
+            account_id: account,
+            model,
+            pool: pool.or_else(|| quota_extract::antigravity_pool_for_capacity(&capacity)),
+            reading: reading.as_ref(),
+            topology_complete,
+            credit: &credit,
+            // These are the original fences, not the allocator's list after
+            // due probes have been let through.
+            fences: self.fences.get(provider).map_or(&[], Vec::as_slice),
+            other_blocks: &[],
+        };
+        let mut blocks = Vec::new();
+        let login = (provider.clone(), row.id.clone());
+        let index = self.block_index();
+        if row.condition.is_some()
+            || index.refusals.contains(&login)
+            || index
+                .eligibility
+                .get(&login)
+                .into_iter()
+                .flatten()
+                .any(|&i| {
+                    let entry = &self.eligibility[i];
+                    entry.model.is_empty() || entry.model == *model
+                })
+            || allocation.at_limit.contains(account)
+        {
+            blocks.push(None);
+        }
+        for origin in self.indexed_origins(provider, account, &row.id, model) {
+            // Account quota blocks are represented by the fences above.
+            if origin.kind == "account"
+                || !origin.applies_to_probe_route(Some(fact.route_id()))
+                || !self.origin_applies(origin, provider, account, &row.id, model)
+            {
+                continue;
+            }
+            // Passing the probe deadline does not recover the login. For a
+            // quota origin, require both the existing clearing rule and a
+            // current reading of this login that is newer than the block.
+            if origin.quota
+                && reading
+                    .as_ref()
+                    .and_then(|reading| reading.observed_at_ms)
+                    .is_some_and(|observed| observed > origin.evidence_at)
+                && allowance.has_current_room(self.now_ms, policy)
+                && self.origin_recovered(origin, account)
+            {
+                continue;
+            }
+            blocks.push(origin.reset_check_at.filter(|_| origin.quota));
+        }
+        AllowanceEvidence {
+            other_blocks: &blocks,
+            ..allowance
+        }
+        .evaluate(self.now_ms, policy)
+    }
+}
+
+fn allowance_credit(account: &str, entry: Option<&Value>) -> AllocationContext {
+    let mut context = AllocationContext::default();
+    if let Some(entry) = entry {
+        let (credit, unreadable_pool) = read_credit_pools(entry);
+        // A known-off pool cannot prove that another unreadable pool is off.
+        if let Some(credit) = credit.filter(|credit| credit.spendable || !unreadable_pool) {
+            add_credit_reading(&mut context, account, entry, credit);
+        }
+    }
+    context
+}
+
+#[cfg(test)]
+#[path = "allowance_tests.rs"]
+mod tests;

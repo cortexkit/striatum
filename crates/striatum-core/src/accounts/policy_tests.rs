@@ -74,6 +74,68 @@ fn chosen(decision: Decision) -> String {
     }
 }
 
+#[test]
+fn stale_partial_full_window_blocks_the_allowance_of_new_and_pinned_work() {
+    use allowance::{AllowanceEvidence, AllowanceState};
+
+    let reset = NOW + 60_000;
+    let reading: QuotaReading = serde_json::from_value(serde_json::json!({
+        "observed_at_ms": NOW - 60 * 60_000,
+        "five_hour": {"used_percent": 100.0, "resets_at": {"kind": "at", "at_ms": reset},
+            "window_minutes": 300, "source": "poll"},
+        "scoped": {"kind": "missing"}
+    }))
+    .unwrap();
+    for (pinned, renewal) in [(false, false), (true, false), (true, true)] {
+        let mut state = state(&["a"]);
+        state.affinity = pinned.then(affinity);
+        let view = &mut state.roster.as_mut().unwrap().accounts[0];
+        view.quota = Some(reading.clone());
+        let context = AllocationContext {
+            renewal,
+            credits: [(
+                "a".into(),
+                CreditReading {
+                    observed_at_ms: NOW,
+                    spendable: false,
+                    prepaid: false,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        if pinned {
+            assert_eq!(
+                chosen(decide_with_context(&request(), &state, NOW, &context)),
+                "a"
+            );
+        }
+        let view = &state.roster.as_ref().unwrap().accounts[0];
+        let allowance = |reading: &QuotaReading| {
+            AllowanceEvidence {
+                account_id: &view.account_id,
+                model: "model",
+                pool: None,
+                reading: Some(reading),
+                topology_complete: false,
+                credit: &context,
+                fences: &[],
+                other_blocks: &[],
+            }
+            .evaluate(NOW, &state.policy)
+        };
+        assert_eq!(
+            allowance(view.quota.as_ref().unwrap()),
+            AllowanceState::Blocked {
+                reset_at_ms: Some(reset)
+            }
+        );
+        let mut room = reading.clone();
+        room.five_hour.as_mut().unwrap().used_percent = 50.0;
+        assert_eq!(allowance(&room), AllowanceState::Eligible);
+    }
+}
+
 /// Bought credit pays for running work whose plan is used up. A signed-out login
 /// of the same account that stands first in the list must not hide that, or the
 /// spending limit isn't asked.

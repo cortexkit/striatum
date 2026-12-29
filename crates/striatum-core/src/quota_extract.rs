@@ -436,6 +436,57 @@ pub fn account_rate_windows(
     .collect()
 }
 
+/// Whether the pooled topology has a reading for every window this account's
+/// model draws on. The capacity's family pool has a fixed topology; an
+/// additional model pool can have a window on one plan and not on another.
+/// Only require those additional windows if the account declares them.
+pub fn account_pool_windows_complete(
+    usage: &crate::quota::Usage,
+    capacity_key: &str,
+    model_pools: &[ModelPool],
+) -> bool {
+    let extra: &[ExtraWindow] = usage.extra_rate_windows.as_deref().unwrap_or_default();
+    if !requires_account_pool(capacity_key) && !extra.iter().any(is_account_pool_window) {
+        return true;
+    }
+    let family_pool = antigravity_pool_for_capacity(capacity_key);
+    if requires_account_pool(capacity_key)
+        && family_pool.is_none()
+        && account_rate_windows(usage, Some(capacity_key), model_pools).is_empty()
+        && !usage.unmetered_pools.iter().flatten().any(|entry| {
+            entry.included()
+                && antigravity_capacity_draws_on_pool(capacity_key, &entry.id, model_pools)
+        })
+    {
+        // A pooled route with no known family or matching reading is not a
+        // plan that explicitly has no windows.
+        return false;
+    }
+    let included_unmetered = |pool| {
+        usage
+            .unmetered_pools
+            .iter()
+            .flatten()
+            .any(|entry| entry.id == pool && entry.included())
+    };
+    ANTIGRAVITY_POOL_WINDOW_IDS
+        .iter()
+        .all(|&(id, pool, period)| {
+            if !antigravity_capacity_draws_on_pool(capacity_key, pool, model_pools)
+                || included_unmetered(pool)
+            {
+                return true;
+            }
+            let declared = extra.iter().filter(|item| item.id.as_deref() == Some(id));
+            if declared.clone().next().is_none() {
+                return family_pool != Some(pool);
+            }
+            declared.into_iter().all(|item| {
+                antigravity_pool_window(item) == Some((pool, period)) && item.window.is_some()
+            })
+        })
+}
+
 /// A pool window's rate window, its period filling in a length or kind the
 /// producer left out.
 fn pool_rate_window(extra: &ExtraWindow, period: PoolPeriod) -> Option<RateWindow> {

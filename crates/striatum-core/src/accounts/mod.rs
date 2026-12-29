@@ -15,6 +15,7 @@
 //! - [`evidence::hold_until`] and [`evidence::retry_after_with_jitter`] are
 //!   the hold rule's reset check and the reference's jitter.
 
+pub mod allowance;
 pub mod decide;
 pub mod decision;
 pub mod eligibility;
