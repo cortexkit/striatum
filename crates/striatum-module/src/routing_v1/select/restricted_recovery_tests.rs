@@ -214,6 +214,78 @@ async fn observe(runner: &Route, admission_id: &str, observation: Value) {
     assert_eq!(body["result"]["observation"]["bound"], true, "{body}");
 }
 
+#[tokio::test]
+async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
+    const PAUSE_END: u64 = NOW + 30_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        let plan = credential("apikey", COVERED);
+        let paid = credential("apikey", METERED);
+        relist(&harness, "fixture-paused-plan", |rows| {
+            rows.retain(|row| row.id == plan || row.id == paid);
+        });
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[(&plan, NOW, 20, Some(RESET)), (&paid, NOW, 20, Some(RESET))],
+        );
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let mut start = admission(PROVIDER, "pause-source", false);
+        offer_only(&mut start, &[&plan]);
+        assert_grant(&ask(&runner, &start).await, &plan, None, false);
+        observe(
+            &runner,
+            "pause-source",
+            json!({"kind":"transient_backoff","retry_at_ms":PAUSE_END,
+                "served_account_id":plan,"provider_code":"overloaded"}),
+        )
+        .await;
+        let clock = || {
+            harness.store().fence_rechecks().unwrap().into_iter()
+                .find(|clock| clock.kind == "transient_route" && clock.account_id.as_deref() == Some(plan.as_str()))
+                .expect("the runner's report created a transient backoff clock")
+        };
+        let before = clock();
+        assert!(!before.quota, "{before:?}");
+        assert_eq!(before.next_recheck_at, PAUSE_END as i64, "{before:?}");
+        assert_eq!(before.reset_check_at, None, "{before:?}");
+        let mut paused = admission(PROVIDER, "ordinary-paused", false);
+        offer_only(&mut paused, &[&plan]);
+        let ordinary = runner.call("route.account_for", &paused).await;
+
+        let mut available = admission(PROVIDER, "ordinary-paid-spare", false);
+        offer_only(&mut available, &[&plan, &paid]);
+        assert_grant(&ask(&runner, &available).await, &paid, None, false);
+
+        let mut covered = restricted(&admission(PROVIDER, "covered-paused", false));
+        offer_only(&mut covered, &[&plan, &paid]);
+        let restricted = runner.call("route.account_for", &covered).await;
+        assert_eq!(clock(), before);
+
+        let _later = crate::InjectedClock::set(PAUSE_END + 1);
+        covered["admission_id"] = json!("covered-probe-due");
+        let due = runner.call("route.account_for", &covered).await;
+        let after_due = clock();
+        // A probe that is due is not proof of recovery, even with quota room.
+        assert_eq!(due.0, FrameType::Error, "{due:?}");
+        assert!(due.1["detail"]["reset_at_ms"].is_null(), "{due:?}");
+        assert_eq!(after_due, before);
+
+        assert_eq!(ordinary.0, FrameType::Error, "{ordinary:?}");
+        assert_eq!(ordinary.1["detail"]["retry_after_s"], 30, "{ordinary:?}");
+        assert!(
+            restricted.0 == FrameType::Error
+                && restricted.1["code"] == ordinary.1["code"]
+                && restricted.1["detail"]["retry_after_s"] == ordinary.1["detail"]["retry_after_s"]
+                && restricted.1["detail"]["reset_at_ms"] == ordinary.1["detail"]["reset_at_ms"]
+                && restricted.1["detail"]["limit_window"].is_null(),
+            "covered pause: {restricted:?}; ordinary pause: {ordinary:?}; covered probe due: {due:?}"
+        );
+    })
+    .await;
+}
+
 fn renew(run: &str, id: &str, grant: &Value) -> Value {
     let mut request = admission(PROVIDER, id, false);
     request["conversation_key"] = json!(run);
