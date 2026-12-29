@@ -726,11 +726,32 @@ async fn answer_account_request(
             None,
             None,
             decision,
+            None,
         );
         routing_v1::accounts::cleanup_legacy_budget(method, params, caller, deps, &mut reply).await;
         return reply;
     }
-    let budget = routing_v1::budget::asks_before_answering(params)
+    let (params, echoed) = routing_v1::spending_choice::separate(params);
+    let choice = match routing_v1::spending_choice::parse(echoed, caller) {
+        Ok(choice) => choice,
+        Err(refusal) => {
+            return <account_selection::OpReply as routing_v1::budget::AllocationReply>::refused(
+                refusal,
+            )
+        }
+    };
+    let clean_body;
+    let body = if choice.is_some() {
+        // The legacy handler decodes the body again. Its parser and its logs
+        // must see the same request, without the `choice` field.
+        clean_body = serde_json::to_vec(&json!({"method": method, "params": params.as_ref()}))
+            .expect("a JSON request can be serialized");
+        clean_body.as_slice()
+    } else {
+        body
+    };
+    let params = params.as_ref();
+    let budget = (choice.is_none() && routing_v1::budget::asks_before_answering(params))
         .then(|| Budget::for_account(deps.broca_credentials, deps.store))
         .flatten()
         .zip(params["admission_id"].as_str());
@@ -763,6 +784,7 @@ async fn answer_account_request(
                 pass,
                 Some(&limits),
                 decision,
+                choice.as_ref(),
             )
         };
         let attempt = match &budget {
@@ -1111,6 +1133,7 @@ pub(crate) fn answer_legacy_account(
     budget: Option<routing_v1::budget::Pass>,
     limits: Option<&routing_v1::resolved_limits::CallerBearingLimits>,
     decision: &account_selection::RequestDecision,
+    choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> account_selection::OpReply {
     if method == account_selection::ACCOUNT_OBSERVE_OP
         && params["caller"]["runner"].as_str().is_some_and(|runner| {
@@ -1176,7 +1199,7 @@ pub(crate) fn answer_legacy_account(
                 classes: Some(classes),
             };
             account_selection::handle_with_budget(
-                method, body, principal, &ctx, call, budget, limits, decision,
+                method, body, principal, &ctx, call, budget, limits, decision, choice,
             )
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),

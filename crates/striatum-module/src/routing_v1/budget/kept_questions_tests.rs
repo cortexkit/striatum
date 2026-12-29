@@ -9,6 +9,12 @@ fn terms(id: &str) -> QuestionTerms {
             decision_id: "fixture-decision".into(),
             credential_id: "fixture-login".into(),
             account_id: "fixture-account".into(),
+            route: crate::routing_v1::budget::choice_digest::RouteTerms::new(
+                "fixture-provider",
+                "fixture-model",
+                None,
+                None,
+            ),
             fingerprint: "fixture-fingerprint".into(),
             chosen_tier: None,
             admission_body: None,

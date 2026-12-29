@@ -412,7 +412,9 @@ pub(crate) fn handle_with_call(
 ) -> OpReply {
     let params = decode_params(body).unwrap_or(Value::Null);
     let decision = RequestDecision::of_request(method, &params, ctx.store);
-    handle_with_budget(method, body, principal, ctx, call, None, None, &decision)
+    handle_with_budget(
+        method, body, principal, ctx, call, None, None, &decision, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,6 +427,7 @@ pub(crate) fn handle_with_budget(
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     decision: &RequestDecision,
+    choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> OpReply {
     checking("account_selection_enabled");
     // This query bypasses the serving transactions and answers even while
@@ -448,7 +451,9 @@ pub(crate) fn handle_with_budget(
         Err(reply) => return reply,
     };
     match method {
-        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget, limits, decision),
+        ACCOUNT_FOR_OP => account_for(
+            &params, principal, ctx, call, budget, limits, decision, choice,
+        ),
         ACCOUNT_OBSERVE_OP => observe(&params, principal, ctx),
         ACCOUNT_RELEASE_OP => release(&params, principal, ctx),
         other => OpReply::error("unknown_method", format!("unknown method '{other}'")),

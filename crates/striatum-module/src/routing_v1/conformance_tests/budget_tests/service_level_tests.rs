@@ -134,7 +134,7 @@ async fn synthetic_admit(
                     "service_tier_chosen":tier,
                 });
                 pass.check(&result, "same-input", None, select_task_usd, |_| false, || {
-                    (Some(fact.clone()), 1024, Default::default(), Some(&catalog))
+                    (Some(fact.clone()), 1024, Default::default(), Some(&catalog), (&fact.provider_id, &fact.model_id, None))
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
                 Ok(json!({"budget_hold":pass.hold()}))

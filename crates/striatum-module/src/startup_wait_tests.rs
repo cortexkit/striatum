@@ -216,6 +216,48 @@ fn review_request() -> Value {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_echo_does_not_change_the_startup_refusal_or_its_typed_causes() {
+    let mut service = Service::new(false);
+    service.bind(CHANNEL, 1).await;
+    for caller_bearing in [false, true] {
+        let mut request = account_for();
+        if caller_bearing {
+            request["params"]["caller"] = json!({"runner":"fixture-runner"});
+        }
+        service
+            .send(FrameType::Request, CHANNEL, 1, 200, request.clone())
+            .await;
+        request["params"]["choice"] = json!("fixture-echo");
+        service
+            .send(FrameType::Request, CHANNEL, 1, 201, request)
+            .await;
+        service.ping().await;
+        advance(STARTUP_HOLD_TIME + Duration::from_millis(1)).await;
+        let original = service.recv().await;
+        let repeated = service.recv().await;
+        assert_eq!(
+            (original.header.ty, original.header.corr),
+            (FrameType::Error, 200)
+        );
+        assert_eq!(
+            (repeated.header.ty, repeated.header.corr),
+            (FrameType::Error, 201)
+        );
+        let reply = body(&original);
+        assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+        assert_eq!(
+            reply["detail"]["causes"],
+            json!([{"code":"loading_data", "group":"wait"}]),
+            "{reply}"
+        );
+        assert_eq!(body(&repeated), reply);
+    }
+    service.finish_load();
+    service.finish_background();
+    assert!(service.ended().await.unwrap().held.is_empty());
+}
+
 fn corrs(ready: &Ready<'_, DuplexStream>) -> Vec<u64> {
     ready.held.iter().map(|frame| frame.header.corr).collect()
 }

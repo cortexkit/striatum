@@ -380,7 +380,7 @@ pub(crate) fn continue_account(
 ) -> Result<Value, Refusal> {
     let decision = RequestDecision::read(ctx.store, Some(&request.previous_decision_id));
     continue_account_with_call(
-        request, principal, runner, project, ctx, None, None, None, &decision,
+        request, principal, runner, project, ctx, None, None, None, &decision, None,
     )
 }
 
@@ -396,6 +396,7 @@ pub(crate) fn continue_account_with_call(
     limits: Option<&AccountLimits>,
     // The one that `previous_decision_id` names.
     decision: &RequestDecision,
+    choice: Option<cortexkit_role_routing::errors::SpendingChoice>,
 ) -> Result<Value, Refusal> {
     // Expired offers are released by the command below before it decides
     // (`AccountCommand::release_expired`); this read sends no command.
@@ -682,10 +683,15 @@ pub(crate) fn continue_account_with_call(
         let principal = principal.as_str();
         let runner = runner.as_str();
         let project = project.as_deref();
-        tx.release_expired(ctx.now_ms)?;
-        tx.release_expired_continuations(ctx.now_ms)?;
+        if choice.is_none() {
+            tx.release_expired(ctx.now_ms)?;
+            tx.release_expired_continuations(ctx.now_ms)?;
+        }
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
             return Ok(standing(first, request));
+        }
+        if let Some(choice) = &choice {
+            return Ok(Err(crate::routing_v1::spending_choice::retry(choice)));
         }
         if let Some(refusal) = pending.as_ref().and_then(|pending| pending.owner_refusal()) {
             return Ok(Err(refusal));

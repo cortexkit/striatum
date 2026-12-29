@@ -15,6 +15,7 @@ mod card_policy_tests;
 mod catalog_trust_tests;
 mod cause_tests;
 mod charge_basis_tests;
+mod choice_boundary_tests;
 mod credit_conversation_tests;
 mod kept_question_tests;
 mod owner_reply_fixtures_tests;

@@ -535,6 +535,8 @@ pub(crate) struct AccountForParams {
     pub(super) request_input_tokens: Option<u64>,
     pub(super) provider: String,
     pub(super) model: String,
+    #[serde(skip)]
+    requested_model: Option<String>,
     #[serde(default)]
     pub(super) affinity_model: Option<String>,
     pub(super) conversation_key: String,
@@ -677,6 +679,7 @@ impl AccountForParams {
                 .map_err(|e| invalid(e.to_string()))?,
             provider: request.provider.clone(),
             model: request.model.clone(),
+            requested_model: None,
             affinity_model: request.affinity_model.clone(),
             conversation_key: request.conversation_key.clone(),
             caller: CallerParams { runner },
@@ -786,6 +789,9 @@ impl AccountForParams {
     /// Bring the model names into the catalog's spelling, which every stored
     /// row and every published block uses. All lookups after it are exact.
     pub(super) fn use_catalog_spelling(&mut self, classes: Option<&ClassContext>) {
+        if self.requested_model.is_none() {
+            self.requested_model = Some(self.model.clone());
+        }
         let provider = normalize(&self.provider);
         for name in std::iter::once(&mut self.model).chain(&mut self.affinity_model) {
             *name = classes
@@ -896,6 +902,7 @@ fn fork_invalid() -> OpReply {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn account_for(
     params: &Value,
     principal: &str,
@@ -904,6 +911,7 @@ pub(super) fn account_for(
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     decision: &RequestDecision,
+    choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
@@ -940,10 +948,10 @@ pub(super) fn account_for(
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
-    let reply = account_for_parsed(parsed, principal, own_ctx(), None, limits);
+    let reply = account_for_parsed(parsed, principal, own_ctx(), None, limits, choice);
     let reply = saved_reset::instead_of(
         reply.outcome(),
-        |refusal| refusal.code().is_some_and(saved_reset::concerns),
+        |refusal| choice.is_none() && refusal.code().is_some_and(saved_reset::concerns),
         || {
             ctx.classes
                 .as_ref()
@@ -954,7 +962,9 @@ pub(super) fn account_for(
                 saved_reset::after_refusal(again, ctx)
             })
         },
-        |opened| account_for_parsed(repeat(opened)?, principal, own_ctx(), None, limits).outcome(),
+        |opened| {
+            account_for_parsed(repeat(opened)?, principal, own_ctx(), None, limits, None).outcome()
+        },
         |retry_at_ms| saved_reset::wait_reply(retry_at_ms, ctx.now_ms),
     )
     .unwrap_or_else(|refusal| refusal);
@@ -983,6 +993,7 @@ pub(crate) fn account_for_parsed(
     mut ctx: Ctx<'_>,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> OpReply {
     if !ctx.flags.enabled {
         return OpReply::typed(
@@ -1049,7 +1060,7 @@ pub(crate) fn account_for_parsed(
             return replay_command(
                 ctx,
                 principal,
-                row,
+                ReplaySource::Known(row),
                 &model,
                 request_fingerprint,
                 finish,
@@ -1058,6 +1069,20 @@ pub(crate) fn account_for_parsed(
         }
         Ok(None) => {}
         Err(error) => return store_error(error),
+    }
+    if let Some(choice) = choice {
+        return replay_command(
+            ctx,
+            principal,
+            ReplaySource::Choice {
+                admission_id,
+                choice: choice.clone(),
+            },
+            &model,
+            request_fingerprint,
+            finish,
+            decision_id,
+        );
     }
     if let Some(refusal) = parsed
         .budget
@@ -1085,7 +1110,7 @@ pub(crate) fn account_for_parsed(
                 Ok(Some(row)) => replay_command(
                     ctx,
                     principal,
-                    row,
+                    ReplaySource::Known(row),
                     &model,
                     request_fingerprint,
                     finish,
@@ -1098,13 +1123,20 @@ pub(crate) fn account_for_parsed(
     }
 }
 
-/// Replay `row` in a writer command. An open admission may have moved on
-/// since it was read, so the command reads it again; a closed one never
-/// changes, so its row is used as read.
+enum ReplaySource {
+    Known(AccountAdmissionRow),
+    Choice {
+        admission_id: String,
+        choice: cortexkit_role_routing::errors::SpendingChoice,
+    },
+}
+
+/// A closed admission is immutable. Check any other admission by key in the
+/// writer so this sees every preceding grant, even one in the same batch.
 fn replay_command(
     ctx: &Ctx<'_>,
     principal: &str,
-    row: AccountAdmissionRow,
+    source: ReplaySource,
     model: &str,
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
@@ -1112,18 +1144,58 @@ fn replay_command(
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
-    let same_request = is_same_request(&row, &request_fingerprint, model, ctx.classes.as_ref());
-    let classes = finish.as_ref().and_then(|_| ctx.classes.clone());
+    let (observed_match, model) = match &source {
+        ReplaySource::Known(row) => (
+            Some(is_same_request(
+                row,
+                &request_fingerprint,
+                model,
+                ctx.classes.as_ref(),
+            )),
+            None,
+        ),
+        ReplaySource::Choice { .. } => (None, Some(model.to_owned())),
+    };
+    let classes = if finish.is_some() || model.is_some() {
+        ctx.classes.clone()
+    } else {
+        None
+    };
     crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Replay,
         move |tx| {
-            let row = if matches!(row.state.as_str(), "released" | "finished") {
-                row.clone()
-            } else {
-                tx.admission(&principal, &row.admission_id)?
-                    .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?
+            let row = match &source {
+                ReplaySource::Known(row)
+                    if matches!(row.state.as_str(), "released" | "finished") =>
+                {
+                    row.clone()
+                }
+                ReplaySource::Known(row) => tx
+                    .admission(&principal, &row.admission_id)?
+                    .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?,
+                ReplaySource::Choice {
+                    admission_id,
+                    choice,
+                } => {
+                    let Some(row) = tx.admission(&principal, admission_id)? else {
+                        return Ok(admission_error(
+                            crate::routing_v1::accounts::AdmissionError::Refusal(
+                                crate::routing_v1::spending_choice::retry(choice),
+                            ),
+                        ));
+                    };
+                    row
+                }
             };
+            let same_request = observed_match.unwrap_or_else(|| {
+                is_same_request(
+                    &row,
+                    &request_fingerprint,
+                    model.as_deref().expect("model for choice replay"),
+                    classes.as_ref(),
+                )
+            });
             let (reply, replayed_move) = replay(tx, &principal, row, same_request, now)?;
             let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
             Ok(echo_requested_decision(
@@ -1605,15 +1677,21 @@ pub(super) fn budget_checked(
         || {
             (
                 fact(),
-                params
-                    .request_input_tokens
-                    .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+                crate::routing_v1::budget::proposal_input_tokens(
+                    params.request_input_tokens,
+                    params.initial_input_bytes,
+                ),
                 (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
                 ctx.classes
                     .as_ref()
                     .map(|classes| &classes.credentials.billing_catalog),
+                (
+                    &params.provider,
+                    &params.model,
+                    params.requested_model.as_deref(),
+                ),
             )
         },
     )?;

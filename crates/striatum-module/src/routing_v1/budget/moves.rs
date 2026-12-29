@@ -24,12 +24,12 @@ pub(super) fn normalized_tier(tier: Option<&str>) -> &str {
     tier.unwrap_or("standard")
 }
 
-fn frame(hash: &mut Sha256, part: &[u8]) {
+pub(super) fn frame(hash: &mut Sha256, part: &[u8]) {
     hash.update((part.len() as u64).to_le_bytes());
     hash.update(part);
 }
 
-fn frame_optional(hash: &mut Sha256, part: Option<&[u8]>) {
+pub(super) fn frame_optional(hash: &mut Sha256, part: Option<&[u8]>) {
     frame(hash, &[u8::from(part.is_some())]);
     if let Some(part) = part {
         frame(hash, part);

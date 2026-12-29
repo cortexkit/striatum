@@ -123,7 +123,13 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             None,
             |_| true,
-            || (None, 42, Default::default(), None)
+            || (
+                None,
+                42,
+                Default::default(),
+                None,
+                ("fixture-provider", "fixture-model", None)
+            )
         )
         .is_ok());
     pass.note_paid_credits(true);
@@ -134,7 +140,13 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             None,
             |_| true,
-            || (None, 42, Default::default(), None)
+            || (
+                None,
+                42,
+                Default::default(),
+                None,
+                ("fixture-provider", "fixture-model", None)
+            )
         ),
         Err(AdmissionError::Budget)
     ));
@@ -175,7 +187,13 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             None,
             None,
             |_| false,
-            || (None, 42, Default::default(), None)
+            || (
+                None,
+                42,
+                Default::default(),
+                None,
+                ("fixture-provider", "fixture-model", None)
+            )
         ),
         Err(AdmissionError::Budget)
     ));

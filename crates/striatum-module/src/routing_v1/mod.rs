@@ -53,6 +53,7 @@ pub(crate) mod lapsed_lists;
 mod pool_block;
 #[cfg(test)]
 mod pool_block_tests;
+pub(crate) mod spending_choice;
 #[cfg(test)]
 mod storage_fault_tests;
 #[cfg(test)]

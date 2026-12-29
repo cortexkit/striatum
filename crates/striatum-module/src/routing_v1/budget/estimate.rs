@@ -43,6 +43,27 @@ pub(super) const UNPRICED_MINIMUM_RULE: &str = "unpriced_minimum";
 /// when no price is known.
 pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
 
+#[derive(Clone, Copy)]
+pub(super) struct TokenRates {
+    pub(super) input: f64,
+    pub(super) output: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Quote {
+    pub(super) estimate: Estimate,
+    pub(super) chosen: Option<TokenRates>,
+    pub(super) reserved: Option<TokenRates>,
+    pub(super) output_tokens: Option<f64>,
+    pub(super) task_usd: Option<f64>,
+}
+
+struct StandardRates {
+    rates: Option<TokenRates>,
+    fallback: bool,
+    warn: bool,
+}
+
 impl Proposal {
     fn price_multiplier(&self, now_ms: u64) -> f64 {
         self.time_windows
@@ -61,6 +82,20 @@ impl Proposal {
         })
     }
 
+    // The existing spending path still needs only the rounded whole-run price.
+    #[allow(dead_code)]
+    pub(super) fn whole_run_quote(&self, now_ms: u64) -> Option<Quote> {
+        let estimate = self.whole_run_estimate(now_ms)?;
+        let rates = self.standard_rates().rates;
+        Some(Quote {
+            estimate,
+            chosen: rates,
+            reserved: rates,
+            output_tokens: None,
+            task_usd: self.select_task_usd,
+        })
+    }
+
     /// Estimate the next step from its prompt and the catalog. Name no amount
     /// when no price is known at all.
     ///
@@ -72,6 +107,15 @@ impl Proposal {
         now_ms: u64,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Estimate, &str> {
+        self.step_quote(now_ms, warn_unpriced_rates)
+            .map(|quote| quote.estimate)
+    }
+
+    pub(super) fn step_quote(
+        &self,
+        now_ms: u64,
+        warn_unpriced_rates: impl FnOnce(),
+    ) -> Result<Quote, &str> {
         let multiplier = self.price_multiplier(now_ms);
         let tier = self
             .chosen_tier
@@ -89,18 +133,23 @@ impl Proposal {
                     ..Default::default()
                 },
             )
+            .map(|rates| TokenRates {
+                input: rates.input,
+                output: rates.output,
+            })
         };
         // Flex and Spot need their own quote, but reserve Standard until the
         // provider confirms the level served. A linked task price may already
         // include the discount, so base tiered holds on catalog rates.
-        let rates = match tier {
+        let tier_rates = match tier {
             Some(tier) => {
                 let chosen = published(tier).ok_or(tier)?;
-                Some(if matches!(tier, "flex" | "spot") {
+                let reserved = if matches!(tier, "flex" | "spot") {
                     published("standard").ok_or("standard")?
                 } else {
                     chosen
-                })
+                };
+                Some((chosen, reserved))
             }
             None => None,
         };
@@ -125,17 +174,48 @@ impl Proposal {
                 (reserve as f64, "catalog_rate_with_output_reserve")
             }
         };
-        if let Some(rates) = rates {
-            let cost = rates.input * self.input_tokens as f64 + rates.output * output;
-            return Ok(Estimate {
+        let (chosen, reserved, rule) = if let Some((chosen, reserved)) = tier_rates {
+            (Some(chosen), Some(reserved), rule)
+        } else {
+            let standard = self.standard_rates();
+            if standard.warn {
+                warn_unpriced_rates();
+            }
+            let rule = match (standard.rates, standard.fallback) {
+                (Some(_), true) => "fallback_catalog_rate",
+                (Some(_), false) => rule,
+                (None, _) => "unpriced",
+            };
+            (standard.rates, standard.rates, rule)
+        };
+        Ok(Quote {
+            estimate: Estimate {
                 rule,
-                nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
-            });
-        }
+                nanos: reserved.map(|rates| {
+                    let cost = rates.input * self.input_tokens as f64 + rates.output * output;
+                    nanos(cost * multiplier / 1_000_000.0)
+                }),
+            },
+            chosen,
+            reserved,
+            output_tokens: Some(output),
+            task_usd: None,
+        })
+    }
+
+    fn standard_rates(&self) -> StandardRates {
+        let fact = self.fact.as_ref();
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
         let rate = |key: &str| plane_rate(plane?, key, None, self.input_tokens as f64);
         let input_rate = rate("rate.input");
         let output_rate = rate("rate.output");
+        if let (Some(input), Some(output)) = (input_rate, output_rate) {
+            return StandardRates {
+                rates: Some(TokenRates { input, output }),
+                fallback: false,
+                warn: false,
+            };
+        }
         let highest_rate = plane
             .into_iter()
             .flat_map(|plane| plane.rates.keys().filter_map(|key| plane.rate(key)))
@@ -146,25 +226,14 @@ impl Proposal {
             }))
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .reduce(f64::max);
-        if input_rate.is_none() && output_rate.is_none() {
-            warn_unpriced_rates();
+        StandardRates {
+            rates: highest_rate.map(|fallback| TokenRates {
+                input: input_rate.unwrap_or(fallback),
+                output: output_rate.unwrap_or(fallback),
+            }),
+            fallback: true,
+            warn: input_rate.is_none() && output_rate.is_none(),
         }
-        let cost = input_rate.or(highest_rate).unwrap_or_default() * self.input_tokens as f64
-            + output_rate.or(highest_rate).unwrap_or_default() * output;
-        let rule = match (input_rate, output_rate, highest_rate) {
-            (Some(_), Some(_), _) => rule,
-            (_, _, Some(_)) => "fallback_catalog_rate",
-            _ => {
-                return Ok(Estimate {
-                    rule: "unpriced",
-                    nanos: None,
-                })
-            }
-        };
-        Ok(Estimate {
-            rule,
-            nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
-        })
     }
 }
 

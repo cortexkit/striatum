@@ -164,6 +164,7 @@ impl Handler {
                     None,
                     // Observations and reports act on no decision this way.
                     &Default::default(),
+                    None,
                 );
                 routing_v1::accounts::cleanup_legacy_budget(
                     &fact.op,

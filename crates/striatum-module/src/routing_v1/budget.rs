@@ -5,6 +5,7 @@ mod approval_resolution;
 mod approval_resolution_tests;
 mod approvals;
 mod bound_hold;
+mod choice_digest;
 pub(crate) use approval_resolution::{
     load_card_replays, recorded_card_replay, ApprovalReplays, CardIdentity,
 };
@@ -323,6 +324,7 @@ struct Proposal {
     decision_id: String,
     credential_id: String,
     account_id: String,
+    route: choice_digest::RouteTerms,
     fingerprint: String,
     chosen_tier: Option<String>,
     admission_body: Option<String>,
@@ -382,6 +384,10 @@ pub(crate) struct Estimate {
     /// Absent when the Spending Tracker was asked without an amount, because no
     /// price is known.
     pub(crate) nanos: Option<u64>,
+}
+
+pub(crate) fn proposal_input_tokens(tokens: Option<u64>, bytes: u64) -> u64 {
+    tokens.unwrap_or_else(|| bytes.div_ceil(4))
 }
 
 /// The admission that needs a spending answer, and the settings it runs under.
@@ -1185,6 +1191,7 @@ impl Pass {
             u64,
             RouteTimeWindows,
             Option<&'a PlaneCatalog>,
+            (&'a str, &'a str, Option<&'a str>),
         ),
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
@@ -1224,7 +1231,13 @@ impl Pass {
                 if !probe && !pays {
                     return Ok(());
                 }
-                let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
+                let (
+                    mut fact,
+                    input_tokens,
+                    time_windows,
+                    catalog,
+                    (provider, model, requested_model),
+                ) = price_inputs();
                 let explicitly_free = normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free);
                 if let Some(retry) = approval_retry.as_ref().filter(|retry| retry.offline) {
@@ -1244,6 +1257,7 @@ impl Pass {
                     decision_id: self.decision_id.clone(),
                     credential_id: credential_id.into(),
                     account_id: account_id.into(),
+                    route: choice_digest::RouteTerms::new(provider, model, requested_model, method),
                     fingerprint: fingerprint.into(),
                     chosen_tier: chosen_tier.map(str::to_owned),
                     admission_body: admission_body.get().cloned(),
@@ -1294,7 +1308,13 @@ impl Pass {
                     {
                         Some(price_moved())
                     } else {
-                        let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
+                        let (
+                            mut fact,
+                            input_tokens,
+                            time_windows,
+                            catalog,
+                            (provider, model, requested_model),
+                        ) = price_inputs();
                         if let (Some(tier), Some(fact), Some(catalog)) =
                             (chosen_tier, &mut fact, catalog)
                         {
@@ -1307,6 +1327,12 @@ impl Pass {
                             input_tokens,
                             time_windows,
                             chosen_tier: chosen_tier.map(str::to_owned),
+                            route: choice_digest::RouteTerms::new(
+                                provider,
+                                model,
+                                requested_model,
+                                method,
+                            ),
                             ..proposal.clone()
                         };
                         (free

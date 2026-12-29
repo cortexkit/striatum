@@ -844,6 +844,26 @@ impl RouteTimeWindows {
     pub(crate) fn multiplier_at(&self, at_ms: i64) -> Option<f64> {
         active_multiplier(self.schedules.iter(), &self.provider, &self.model, at_ms)
     }
+
+    /// Only windows that actually price this route contribute to its choice.
+    /// Equal multipliers may overlap; their names form an order-independent set.
+    pub(crate) fn effective_windows_at(&self, at_ms: i64) -> (Option<f64>, BTreeSet<&str>) {
+        let multiplier = self.multiplier_at(at_ms);
+        let windows = self
+            .schedules
+            .iter()
+            .filter_map(|schedule| {
+                (schedule.covers(&self.provider, &self.model)
+                    && schedule.is_active_at(at_ms)
+                    && schedule
+                        .multiplier
+                        .value()
+                        .is_some_and(|value| Some(value) == multiplier))
+                .then_some(schedule.window.as_str())
+            })
+            .collect();
+        (multiplier, windows)
+    }
 }
 
 /// Published atomically by the catalog poller, read without I/O by selection.

@@ -15,6 +15,7 @@ use cortexkit_role_routing::account_continue::parse_continue_request;
 use cortexkit_role_routing::describe::RoleDescribe;
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
+    SpendingChoice,
 };
 use cortexkit_role_routing::limits::ResolvedLimits;
 use cortexkit_role_routing::observe::{
@@ -29,7 +30,7 @@ use super::{
     budget::{Attempt, Question, Reached},
     now_ms, provider_refusal,
     resolved_limits::{project_model_limits, recorded_limits, AccountLimits},
-    Caller, Deps,
+    spending_choice, Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
@@ -394,13 +395,17 @@ pub(super) fn account_for(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
+    let (params, choice) = spending_choice::separate(params);
+    let params = params.as_ref();
     let decision = RequestDecision::of_request("route.account_for", params, deps.store);
     let authority = account_caller(caller, deps).ok();
     let selection = authority
         .as_ref()
         .and_then(|authority| limits_selection(params, caller, authority, &decision));
     let limits = AccountLimits::new(super::operator_config(deps), None, caller);
-    account_for_pass(params, caller, deps, None, &limits, selection, &decision)
+    account_for_pass(
+        params, caller, deps, None, &limits, selection, &decision, choice,
+    )
 }
 
 pub(super) async fn account_for_with_budget(
@@ -409,10 +414,12 @@ pub(super) async fn account_for_with_budget(
     deps: &Deps<'_>,
     decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
+    let (params, choice) = spending_choice::separate(params);
     let mut current = deps.under(deps.settings.clone());
     let mut reached = None;
     loop {
-        let attempt = account_for_under(params, caller, &current, decision, reached.take()).await;
+        let attempt =
+            account_for_under(&params, caller, &current, decision, reached.take(), choice).await;
         match attempt {
             Attempt::Answered(answer) => return answer,
             Attempt::SettingsChanged { settings, verdict } => {
@@ -498,6 +505,8 @@ pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
     if params["mode"] == "continue" {
         return false;
     }
+    let (params, _) = spending_choice::separate(params);
+    let params = params.as_ref();
     if params.get("caller").is_some() {
         return account_selection::admission::parse_account_for(params).is_ok();
     }
@@ -527,6 +536,7 @@ async fn account_for_under(
     deps: &Deps<'_>,
     decision: &RequestDecision,
     reached: Option<Reached>,
+    choice: Option<&Value>,
 ) -> Attempt<Result<Value, Refusal>> {
     let budget = super::budget::Budget::for_account(deps.broca_credentials, deps.store);
     let continuation = params["mode"] == "continue";
@@ -543,6 +553,11 @@ async fn account_for_under(
         .or_else(|| selection.and_then(|selection| selection.project_id.as_deref()));
     let scoped = project_model_limits(deps.settings.path(), project).await;
     let limits = AccountLimits::new(super::operator_config(deps), scoped, caller);
+    if choice.is_some() {
+        return Attempt::Answered(account_for_pass(
+            params, caller, deps, None, &limits, selection, decision, choice,
+        ));
+    }
     if let (Some((budget, connected)), Some(authority), Some(id)) =
         (&budget, authority, params["admission_id"].as_str())
     {
@@ -593,6 +608,7 @@ async fn account_for_under(
                             &limits,
                             selection,
                             decision,
+                            None,
                         )
                     },
                 )
@@ -607,7 +623,7 @@ async fn account_for_under(
         }
     }
     Attempt::Answered(account_for_pass(
-        params, caller, deps, None, &limits, selection, decision,
+        params, caller, deps, None, &limits, selection, decision, None,
     ))
 }
 
@@ -684,6 +700,7 @@ fn limits_selection<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn account_for_pass(
     params: &Value,
     caller: &Caller,
@@ -692,6 +709,7 @@ fn account_for_pass(
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
     decision: &RequestDecision,
+    choice: Option<&Value>,
 ) -> Result<Value, Refusal> {
     let runner = account_caller(caller, deps)
         .ok()
@@ -729,7 +747,7 @@ fn account_for_pass(
         params,
         || {
             account_for_inner(
-                params, caller, deps, &call, budget, limits, selection, decision,
+                params, caller, deps, &call, budget, limits, selection, decision, choice,
             )
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
@@ -775,23 +793,25 @@ fn account_for_inner(
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
     named: &RequestDecision,
+    choice: Option<&Value>,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
     validate_fork_shape(params)?;
+    let media_caller = super::consumers::is_media_provider(authority.module);
     if params["mode"] == "continue" {
-        if super::consumers::is_media_provider(authority.module) {
+        if media_caller {
             return Err(Refusal::invalid_request(
                 "mode",
                 "Media engine jobs don't continue an earlier admission. Admit each job with its own engine decision (mode admit).",
             ));
         }
+        let choice = spending_choice::parse(choice, caller)?;
         return continue_account(
-            params, caller, &authority, deps, call, budget, limits, selection, named,
+            params, caller, &authority, deps, call, budget, limits, selection, named, choice,
         );
     }
     checking("account_for_shape");
     let mut request = parse_admission_request(params)?;
-    let media_caller = super::consumers::is_media_provider(authority.module);
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
     {
@@ -800,6 +820,7 @@ fn account_for_inner(
             "This provider and model aren't a remote engine your module declared in its verified media slot, so routing won't choose an account for it.",
         ));
     }
+    let choice = spending_choice::parse(choice, caller)?;
     if let Some(scope) = authority.session {
         request.conversation_key = scope.reference.clone();
     }
@@ -985,6 +1006,9 @@ fn account_for_inner(
                 .for_engine(&request.provider, &request.model)
                 .map_err(store_unavailable)?;
         }
+        if let Some(choice) = &choice {
+            return Err(spending_choice::retry(choice));
+        }
         if let Some(next) = examine {
             *next = saved_reset::after_refusal(parsed, &ctx);
             return Ok(None);
@@ -1006,6 +1030,7 @@ fn account_for_inner(
             ctx,
             Some(record),
             None,
+            None,
         ) {
             OpReply::Result(result) => Ok(Some(result)),
             error if account_selection::admission::needs_rekey_retry(&error) => Ok(None),
@@ -1021,6 +1046,7 @@ fn account_for_inner(
         admit(saved_reset::Opened::default()),
         |refusal: &Refusal| {
             saved_reset::concerns(refusal.code.as_str())
+                && choice.is_none()
                 && !budget.as_ref().is_some_and(|budget| budget.rolled_back())
         },
         saved_resets_can_help,
@@ -1239,6 +1265,7 @@ fn continue_account(
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
     decision: &RequestDecision,
+    choice: Option<SpendingChoice>,
 ) -> Result<Value, Refusal> {
     checking("continuation_parse");
     super::refuse_unknown_members(
@@ -1306,6 +1333,7 @@ fn continue_account(
         budget,
         Some(limits),
         decision,
+        choice,
     )?;
     super::budget::project_hold(&mut answer, caller);
     Ok(answer)
@@ -1434,6 +1462,9 @@ pub(crate) fn caller_bearing_refusal(
     // Forward them without applying the allocator's detail mapping.
     if code == "spend_limit_reached" {
         return Refusal::with(RefusalCode::SpendLimitReached, message, &detail);
+    }
+    if code == RefusalCode::SpendingUnsettled.as_str() {
+        return account_refusal(code, message, detail.as_ref());
     }
     if let Some(fields) = detail.as_mut().and_then(Value::as_object_mut) {
         // A missing reset lets the adapter derive it from a retry delay. A
@@ -1570,6 +1601,9 @@ fn account_for_answer(
 /// `reset_at_ms`: a wait for a free slot, never an unavailable allocator.
 /// This arm is the backstop.
 fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refusal {
+    if code == RefusalCode::SpendingUnsettled.as_str() {
+        return Refusal::with(RefusalCode::SpendingUnsettled, message, &detail);
+    }
     if let Some(detail) = detail {
         crate::account_refusal_log::allocator_refusal(detail);
     }
