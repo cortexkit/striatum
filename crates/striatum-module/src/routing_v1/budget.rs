@@ -38,6 +38,7 @@ use crate::causes;
 use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
 use crate::request_settings::RequestSettings;
 use crate::route_binding::AttributedAgent;
+use crate::task_profile_refresh::{self, ProfileSnapshot};
 
 pub(crate) type Key = (String, String);
 type Flight = tokio::sync::Mutex<()>;
@@ -360,16 +361,13 @@ impl Proposal {
         agent_id: Option<&str>,
         project_id: Option<&str>,
         now: u64,
+        whole_run: Option<Estimate>,
+        profiles: Option<&ProfileSnapshot>,
     ) -> Result<bool, &str> {
-        let whole_run = card
-            .request
-            .est_covers
-            .as_ref()
-            .and_then(|_| self.whole_run_estimate(now));
         let covers_run = whole_run.is_some();
         let nanos = match whole_run {
             Some(estimate) => estimate,
-            None => self.step_estimate(now, || {})?,
+            None => self.step_estimate(now, profiles, || {})?,
         }
         .nanos;
         // A tracker that needs an amount was sent the minimum in place of an
@@ -964,7 +962,13 @@ impl Pass {
                         };
                         (free
                             || !live
-                                .step_estimate(check.now, || {})
+                                .step_estimate(
+                                    check.now,
+                                    task_profile_refresh::cache()
+                                        .published_snapshot()
+                                        .as_deref(),
+                                    || {},
+                                )
                                 .is_ok_and(|estimate| estimate.nanos == check.nanos))
                         .then(price_moved)
                     }
@@ -1568,26 +1572,70 @@ impl Budget {
                 return self.wait_for_update(outdated, continuation, proposal, allocate);
             }
         }
-        // After a restart a pending card may exist only at the Tracker. Until
-        // login prices arrive, pricing input at the output rate can turn an
-        // unchanged retry into a permanent refusal. A loaded catalog with no
-        // price is different: keep the ordinary unpriced spending check.
-        if strict
-            && !renews
+        let compare_card = strict_card.zip(live.as_ref()).filter(|_| strict);
+        let card_quote = compare_card.and_then(|(card, live)| {
+            card.request
+                .est_covers
+                .as_ref()
+                .and_then(|_| live.whole_run_estimate(now))
+        });
+        let quote_run = replay.is_none()
             && extended.is_none()
-            && (replay.is_none() || strict_card.is_some())
-            && !live.as_ref().unwrap_or(&proposal).login_prices_loaded
-        {
-            self.release_unused(allowed).await;
-            return Attempt::Answered(R::refused(Refusal::with(
-                RefusalCode::AccountSelectionUnavailable,
-                "Routing is loading login prices. Retry the same account request in 3 seconds.",
-                &json!({"code":"account_selection_unavailable", "cause":"prices_pending",
-                    "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
-            )));
+            && allowed.as_ref().map_or_else(
+                || {
+                    !continuation
+                        && proposal.run.is_none()
+                        && endpoint
+                            .as_ref()
+                            .is_ok_and(|owner| owner.accepts_run_estimate())
+                },
+                // Recheck the same scope when settings changed during the call.
+                |prior| prior.asked.est_covers.is_some(),
+            );
+        let quote = quote_run
+            .then(|| {
+                compare_card
+                    .map_or(&proposal, |(_, live)| live)
+                    .whole_run_estimate(now)
+            })
+            .flatten();
+        let prices_step = (compare_card.is_some() && card_quote.is_none())
+            || (replay.is_none() && quote.is_none());
+        let profiles = prices_step
+            .then(|| task_profile_refresh::cache().published_snapshot())
+            .flatten();
+
+        // A pending card can outlive Routing. Quoting before prices or step
+        // history load can turn an unchanged retry into a permanent refusal.
+        if strict && !renews && extended.is_none() && (replay.is_none() || strict_card.is_some()) {
+            let loading = if !live.as_ref().unwrap_or(&proposal).login_prices_loaded {
+                Some(
+                    "Routing is loading login prices. Retry the same account request in 3 seconds.",
+                )
+            } else if prices_step && profiles.is_none() {
+                Some("Routing is loading task profiles for step prices. Retry the same account request in 3 seconds.")
+            } else {
+                None
+            };
+            if let Some(message) = loading {
+                self.release_unused(allowed).await;
+                return Attempt::Answered(R::refused(Refusal::with(
+                    RefusalCode::AccountSelectionUnavailable,
+                    message,
+                    &json!({"code":"account_selection_unavailable", "cause":"prices_pending",
+                        "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
+                )));
+            }
         }
         if let (true, Some(card), Some(live)) = (strict, strict_card, live) {
-            match live.is_covered_by(card, agent_id, project_id, now) {
+            match live.is_covered_by(
+                card,
+                agent_id,
+                project_id,
+                now,
+                card_quote,
+                profiles.as_deref(),
+            ) {
                 Ok(true) => {
                     // The hold stays under the id of the run that was asked about.
                     proposal = Proposal {
@@ -1636,24 +1684,9 @@ impl Budget {
                         "a spending admission id must be 1–128 printable ASCII bytes",
                     )));
                 }
-                let quote_run = extended.is_none()
-                    && allowed.as_ref().map_or_else(
-                        || {
-                            !continuation
-                                && proposal.run.is_none()
-                                && endpoint
-                                    .as_ref()
-                                    .is_ok_and(|owner| owner.accepts_run_estimate())
-                        },
-                        // Recheck the same scope when settings changed during the call.
-                        |prior| prior.asked.est_covers.is_some(),
-                    );
-                let quote = quote_run
-                    .then(|| proposal.whole_run_estimate(now))
-                    .flatten();
                 let (estimate, whole_run) = match quote {
                     Some(estimate) => (estimate, true),
-                    None => match self.step_estimate(&proposal, now) {
+                    None => match self.step_estimate(&proposal, now, profiles.as_deref()) {
                         Ok(estimate) => (estimate, false),
                         Err(tier) => {
                             let refusal = missing_quote(tier);

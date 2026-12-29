@@ -14,6 +14,8 @@ use cortexkit_role_budget::{
 };
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 
+mod profile_restart_tests;
+
 fn mismatch() -> Value {
     json!({"decision":"placement_mismatch"})
 }
