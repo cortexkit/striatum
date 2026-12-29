@@ -1618,6 +1618,9 @@ impl RoutingSubject for KitSubject {
     async fn reset(&self) -> Result<(), String> {
         let mut harness = self.harness.lock().unwrap();
         *harness = harness.fresh_kit_case();
+        // A read-only lookup needs the snapshot normally published at startup.
+        // It must not depend on an earlier account request creating one.
+        crate::account_state::initialize(harness.store()).map_err(|error| error.to_string())?;
         *self.media.lock().unwrap() = Default::default();
         Ok(())
     }
@@ -2447,12 +2450,74 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
+    // Routing doesn't yet name the first reset of a whole pool, nor ask a
+    // runner to wait for the Spending Tracker. Neither has a capability of its
+    // own that the kit could read, so its subject has to offer the cases.
+    "pool_reset_distinct_accounts",
+    "pool_reset_earliest_account",
+    "pool_reset_hold_keeps_recheck",
+    "pool_reset_last_window",
+    "pool_reset_provider_time_only",
+    "pool_reset_quota_only",
+    "pool_reset_refusal_keeps_recheck",
+    "pool_reset_time_needs_window",
+    "pool_reset_unknown_count",
+    "pool_reset_working_sign_ins",
+    "spend_check_admission_not_recorded",
+    "spend_check_continuation_not_recorded",
+    "spend_check_only_opted_in",
+    "spending_unsettled_admission",
+    "spending_unsettled_changed_choice",
+    "spending_unsettled_continuation",
+    "spending_unsettled_opt_in",
+    "spending_unsettled_unanswered_choice",
 ];
 
 // Consumer priority is read for classification. concurrency_full is a refusal
 // reason, not a capability: `route.account_for` serves it only with
 // concurrency enforcement on, and `select` does not serve it yet.
-const PENDING_READERS: &[(&str, &[&str])] = &[];
+const PENDING_READERS: &[(&str, &[&str])] = &[
+    (
+        "account_continue_billing",
+        &[
+            "continue_billing",
+            "continue_billing_asks_for_the_new_key",
+            "continue_billing_chain",
+            "continue_billing_never_returns",
+            "continue_billing_without_another_key",
+        ],
+    ),
+    (
+        "account_for_other_key",
+        &[
+            "key_search_admits_second",
+            "key_search_another_key_limit",
+            "key_search_exhaustion",
+            "key_search_full_list",
+            "key_search_lost_answer",
+            "key_search_older_owner",
+            "key_search_pinned",
+            "key_search_provisional",
+            "key_search_repeat_after_prior_end",
+            "key_search_unknown_or_foreign_admission",
+            "key_search_wider_limit",
+        ],
+    ),
+    (
+        "cost_nothing_extra",
+        &[
+            "nothing_extra_admission",
+            "nothing_extra_continuation",
+            "nothing_extra_panel",
+            "nothing_extra_pinned",
+            "nothing_extra_renewal",
+            "nothing_extra_restart",
+            "nothing_extra_select",
+            "nothing_extra_unknown_decision",
+        ],
+    ),
+    ("media_other_key", &[]),
+];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
 
 fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
@@ -2673,6 +2738,32 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
     let actual: std::collections::BTreeSet<_> = report.not_applicable().into_iter().collect();
     let expected: std::collections::BTreeSet<_> = expected_not_applicable.into_iter().collect();
     assert_eq!(actual, expected, "{}", report.render());
+}
+
+#[tokio::test]
+async fn worker_model_lookup_matches_the_contract() {
+    let subject = KitSubject::for_suite("kit-pinnable");
+    let report = run_suite(&subject).await;
+    for check in [
+        "pinnable_models_valid",
+        "pinnable_models_unknown_consumer",
+        "pinnable_models_unknown_member_refused",
+        "pinnable_models_bad_query_refused",
+        "pinnable_models_bad_limit_refused",
+        "pinnable_models_query_matches",
+        "pinnable_models_without_query",
+        "pinnable_models_paging",
+        "pinnable_models_cursor_query_refused",
+        "pinnable_models_select_agreement",
+        "pinnable_models_read_only",
+    ] {
+        assert_eq!(
+            report.outcome(check),
+            Some(&cortexkit_role_routing_conformance::CheckOutcome::Passed),
+            "{check}: {}",
+            report.render()
+        );
+    }
 }
 
 #[tokio::test]
