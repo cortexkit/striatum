@@ -148,6 +148,7 @@ fn covered_return_waits_for_the_last_allowance_or_reserve_block_on_each_login() 
     ).unwrap();
     fixture.config = live_config(&path);
     let first = subscription(1);
+    fixture.listing.view = "covered-allowance-and-reserve".into();
     fixture.listing.credentials = vec![first.clone(), subscription(2)];
     fixture.publish_listing();
     let (full_reset, other_reset, reserve_reset) = (RESET, RESET + 10_000, RESET + 20_000);
@@ -194,6 +195,7 @@ fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_return
     let mut fixture = fixture_with_fallback();
     let plan = subscription(1);
     let paid = metered(2);
+    fixture.listing.view = "covered-pause-with-metered-fallback".into();
     fixture.listing.credentials = vec![plan.clone(), paid.clone()];
     fixture.publish_listing();
     fixture.set_reading(1, |entry| entry["usage"]["secondary"] = weekly(RESET, 20));
