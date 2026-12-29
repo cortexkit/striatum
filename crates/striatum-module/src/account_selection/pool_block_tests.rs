@@ -206,7 +206,9 @@ fn restricted_params(admission_id: &str) -> AccountForParams {
         "admission_id": admission_id, "conversation_key": "fixture-thread"
     }))
     .unwrap();
-    params.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+    params.cost_restriction = Some(admission::cost::CostFact::explicit(
+        cortexkit_role_routing::cost::Cost::NothingExtra,
+    ));
     params
 }
 
@@ -247,7 +249,9 @@ fn restricted_allocation_checks_retained_and_renewed_logins_not_only_new_ones() 
         "expected_pin": {"id": first["pin"]["id"], "generation": first["pin"]["generation"]}
     }))
     .unwrap();
-    renewal.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+    renewal.cost_restriction = Some(admission::cost::CostFact::explicit(
+        cortexkit_role_routing::cost::Cost::NothingExtra,
+    ));
     let refused = grant(&fixture, renewal);
     assert_eq!(
         refused.code(),

@@ -12,6 +12,7 @@ use cortexkit_role_routing::account::{
     AccountPin, AccountReason, AccountReasonCode, Admission,
 };
 use cortexkit_role_routing::account_continue::parse_continue_request;
+use cortexkit_role_routing::cost::Cost;
 use cortexkit_role_routing::describe::RoleDescribe;
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
@@ -64,6 +65,7 @@ fn internal_unavailable(error: impl std::fmt::Display) -> Refusal {
 
 const FOR_MEMBERS: &[&str] = &[
     "card",
+    "cost",
     "fork_of",
     "provider",
     "model",
@@ -432,6 +434,8 @@ fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
 }
 
 fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal> {
+    let capabilities = super::describe::capabilities();
+    account_selection::admission::cost::check_member(params, &capabilities)?;
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
     super::shapes::closed(params, "expected_pin", &["id", "generation"])?;
     super::shapes::closed(
@@ -453,7 +457,7 @@ fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal>
         refusal
     })?;
     checking("account_for_parse");
-    parse_account_for_request_serving(params, &super::describe::capabilities())
+    parse_account_for_request_serving(params, &capabilities)
 }
 
 pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
@@ -735,6 +739,7 @@ fn account_for_inner(
     selection: Option<&V1Decision>,
     named: &RequestDecision,
 ) -> Result<Value, Refusal> {
+    account_selection::admission::cost::check_member(params, &super::describe::capabilities())?;
     let authority = account_caller(caller, deps)?;
     validate_fork_shape(params)?;
     if params["mode"] == "continue" {
@@ -749,8 +754,14 @@ fn account_for_inner(
         );
     }
     checking("account_for_shape");
-    let mut request = parse_admission_request(params)?;
     let media_caller = super::consumers::is_media_provider(authority.module);
+    if media_caller && params.get("cost").is_some() {
+        return Err(Refusal::invalid_request(
+            "cost",
+            "cost is only served for language models",
+        ));
+    }
+    let mut request = parse_admission_request(params)?;
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
     {
@@ -864,6 +875,13 @@ fn account_for_inner(
                 &request.model,
             )
         {
+            if request.cost.is_some() {
+                return Err(Refusal::account_unservable(
+                    AccountUnservableReason::NoneWithoutExtraCost,
+                    vec![],
+                    vec![],
+                ));
+            }
             return Err(login_not_required());
         }
 
@@ -879,7 +897,7 @@ fn account_for_inner(
         parsed.call = Some(call.clone());
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
-        parsed.decision = named.clone();
+        parsed.set_named_decision(named);
         let config = super::operator_config(deps);
         let flags = config.account_flags();
         let policy = config.allocator_policy(&request.provider);
@@ -1506,6 +1524,10 @@ fn account_for_answer(
     }
     if let Some(limits) = limits {
         answer = answer.with_limits(limits);
+    }
+    if let Some(cost) = result.get("cost") {
+        answer = answer
+            .with_cost(serde_json::from_value::<Cost>(cost.clone()).map_err(store_unavailable)?);
     }
     serde_json::to_value(answer).map_err(internal_unavailable)
 }

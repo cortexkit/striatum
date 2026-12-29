@@ -8,6 +8,8 @@ use cortexkit_claustrum_client::{ChargeBasis, ListedCredential, ScopedCredential
 use std::sync::Arc;
 use subc_protocol::FrameType;
 
+#[path = "restricted_admissions_tests.rs"]
+mod admissions;
 #[path = "restricted_concurrency_tests.rs"]
 mod concurrency;
 

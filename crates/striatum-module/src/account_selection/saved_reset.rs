@@ -624,10 +624,17 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
         // Keep that refusal rather than asking about another login.
         return Next::Refuse;
     }
-    if parent.is_some() {
+    if let Some(fork) = params.fork_of.as_ref().filter(|_| parent.is_some()) {
         // The writer records the parent account and credential only for a
         // restricted fork. The reparsed body may not state an inherited rule.
-        params.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+        params
+            .cost_restriction
+            .get_or_insert_with(|| admission::cost::CostFact {
+                rule: striatum_store::CostRestriction::NothingExtra,
+                source: admission::cost::CostSource::ParentAdmission {
+                    id: fork.admission_id.clone(),
+                },
+            });
     }
     let Some(classes) = &ctx.classes else {
         return Next::Refuse;

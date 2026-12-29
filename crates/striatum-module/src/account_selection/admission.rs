@@ -2,8 +2,12 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
-use cortexkit_role_routing::service_tier::ServiceTier;
+use cortexkit_role_routing::{cost::Cost, service_tier::ServiceTier};
 use striatum_core::make_capacity_key;
+use striatum_store::COST_RESTRICTION_MEMBER;
+
+pub(crate) mod cost;
+use cost::CostFact;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
 /// Each accepted request field is classified here:
@@ -19,6 +23,7 @@ use striatum_core::make_capacity_key;
 /// - `initial_input_bytes`: out; advisory demand estimate may change on retry.
 /// - `initial_input_estimated`: out; describes that advisory estimate.
 /// - `model_decision_id`: out; provenance of model choice, not the chosen model.
+/// - `cost`: in only when the request itself supplied a restriction.
 /// - `candidates` (including `view_digest`, `accounts`, `account_id` and
 ///   `credential_id`): out; the runner's vault/roster view may change on retry.
 /// - `requested_account` (`account_id`, `credential_id`): in as the effective
@@ -73,6 +78,8 @@ pub(super) fn fingerprint(params: &AccountForParams) -> String {
         warm_credential: Option<&'a str>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         head_turn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<Cost>,
     }
     let identity = AdmissionIdentity {
         fork_of: params.fork_of.as_ref(),
@@ -96,6 +103,7 @@ pub(super) fn fingerprint(params: &AccountForParams) -> String {
         service_tier: params.service_tier,
         warm_credential: params.warm_credential.as_deref(),
         head_turn: params.head_turn,
+        cost: params.explicit_cost,
     };
     let encoded = serde_json::to_vec(&identity).expect("admission identity is serializable");
     hex(&Sha256::digest(&encoded))
@@ -504,9 +512,11 @@ pub(crate) struct AccountForParams {
     /// this request found none.
     #[serde(skip)]
     pub(crate) opened: saved_reset::Opened,
-    /// Effective policy established by the caller of admission, not wire input.
+    /// Validated request input, kept apart from the rule inherited from storage.
     #[serde(skip)]
-    pub(crate) cost_restriction: Option<striatum_store::CostRestriction>,
+    explicit_cost: Option<Cost>,
+    #[serde(skip)]
+    pub(super) cost_restriction: Option<CostFact>,
     /// Holds the resolved parent login across saved-reset retries when there
     /// is no call record to share it.
     #[serde(skip)]
@@ -591,8 +601,20 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    pub(crate) fn set_named_decision(&mut self, decision: &RequestDecision) {
+        self.decision = decision.clone();
+        self.cost_restriction = self.explicit_cost.map(CostFact::explicit).or_else(|| {
+            let id = self.model_decision_id.as_deref()?;
+            let rule = decision.if_read()?.facts().cost_restriction?;
+            Some(CostFact::inherited(id, rule))
+        });
+    }
+
     pub(super) fn recorded_decision_json(&self, decision: &Decision) -> Value {
         let mut value = wire(decision);
+        if let (Some(_), Some(fact)) = (decision.admission(), &self.cost_restriction) {
+            value[COST_RESTRICTION_MEMBER] = json!(fact);
+        }
         if let Some(agent) = self
             .call
             .as_ref()
@@ -670,6 +692,7 @@ impl AccountForParams {
             call: None,
             budget: None,
             opened: Default::default(),
+            explicit_cost: request.cost,
             cost_restriction: None,
             fork_reset_login: None,
             decision: RequestDecision::default(),
@@ -882,6 +905,12 @@ impl AccountForParams {
 }
 
 pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
+    let explicit_cost = cost::caller_cost(params, &crate::routing_v1::describe::capabilities())
+        .map_err(|refusal| {
+            admission_error(crate::routing_v1::accounts::AdmissionError::Refusal(
+                refusal,
+            ))
+        })?;
     if !params["card"].is_null() && crate::routing_v1::accounts::requested_card(params).is_none() {
         return Err(OpReply::typed(
             "invalid_request",
@@ -891,6 +920,7 @@ pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpRe
     }
     let mut parsed: AccountForParams = serde_json::from_value(params.clone())
         .map_err(|error| invalid(format!("invalid route.account_for params: {error}")))?;
+    parsed.explicit_cost = explicit_cost;
     if parsed.model_decision_id.is_none() {
         parsed.model_decision_id = parsed.decision_id.clone();
     }
@@ -927,7 +957,7 @@ pub(super) fn account_for_with_restriction(
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     decision: &RequestDecision,
-    cost_restriction: Option<striatum_store::CostRestriction>,
+    inherited_cost: Option<CostFact>,
 ) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
@@ -935,8 +965,10 @@ pub(super) fn account_for_with_restriction(
         Err(reply) => return reply,
     };
     parsed.call = call;
-    parsed.decision = decision.clone();
-    parsed.cost_restriction = cost_restriction;
+    parsed.set_named_decision(decision);
+    if let Some(inherited) = inherited_cost {
+        parsed.cost_restriction.get_or_insert(inherited);
+    }
     if let Some(refusal) = budget
         .as_ref()
         .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
@@ -960,12 +992,14 @@ pub(super) fn account_for_with_restriction(
     };
     let admission_id = parsed.admission_id.clone();
     let mode = parsed.mode;
+    // The raw body cannot recover a rule inherited from a stored decision.
+    let cost_restriction = parsed.cost_restriction.clone();
     let repeat = |opened: saved_reset::Opened| {
         let mut again = parse_account_for(params)?;
         again.call.clone_from(&parsed_call);
         again.budget.clone_from(&parsed_budget);
         again.decision = decision.clone();
-        again.cost_restriction = cost_restriction;
+        again.cost_restriction.clone_from(&cost_restriction);
         again.fork_reset_login.clone_from(&fork_reset_login);
         again.opened = opened;
         Ok::<_, OpReply>(again)
@@ -2597,6 +2631,26 @@ pub(super) fn serve_with_details(
     let salt = tx.salt(now, fresh_salt)?;
     let hash = conversation_hash(&salt, principal, &params.conversation_key);
     let affinity_row = tx.affinity(principal, &hash, provider)?;
+    let current_rule = affinity_row
+        .as_ref()
+        .map(|row| cost::pin_rule(&row.pin_id))
+        .transpose()?
+        .flatten();
+    let effective_rule = params.cost_restriction.as_ref().map(|fact| fact.rule);
+    let check_retained_generation = |decision: &Decision| {
+        if current_rule != effective_rule
+            && decision
+                .admission()
+                .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::Retained { .. }))
+        {
+            // A retained generation already identifies its grants' rule. Do
+            // not claim a probe or write a grant under a different one.
+            return Err(RouteStateStoreError::other(
+                "admission cannot retain a pin generation with a different cost restriction",
+            ));
+        }
+        Ok(())
+    };
     let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
     if params.fork_of.is_some() && fork_parent.is_none() {
         return Ok(fork_invalid());
@@ -3072,6 +3126,7 @@ pub(super) fn serve_with_details(
                     None => return Ok(restricted_allocation::admission_refusal(refusal, now)),
                 },
             };
+            check_retained_generation(&decision)?;
             // Restricted work never claims a recovery test, including when a
             // saved-reset retry reaches this same allocating pass.
             match decision.outcome {
@@ -3092,6 +3147,7 @@ pub(super) fn serve_with_details(
             || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
             |candidates| candidates.decide(&request, &state, now, &inputs),
         );
+        check_retained_generation(&decision)?;
         if renewal {
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
@@ -4000,6 +4056,7 @@ pub(super) fn replay(
             false,
         ));
     }
+    cost::pin_rule(&existing.pin_id)?;
     let mut state = existing.state.clone();
     if state == "reserved" && now >= existing.admission_valid_until {
         tx.mark_admission_expired(principal, &existing.admission_id)?;
@@ -4104,7 +4161,7 @@ fn commit_admission(
             previous,
             pin_generation,
         } => {
-            let pin_id = new_id("pin");
+            let pin_id = cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule));
             tx.insert_pin(&AccountPinRow {
                 pin_id: pin_id.clone(),
                 principal: principal.to_string(),
@@ -4190,6 +4247,9 @@ fn commit_admission(
     });
     if let Some(tier) = params.service_tier_chosen {
         reply["service_tier_chosen"] = json!(tier);
+    }
+    if let Some(cost) = params.explicit_cost {
+        reply["cost"] = json!(cost);
     }
     if let Some(limits) = &ctx.reply_limits {
         // An admit that resumes a moved run reuses the reservation's reply.

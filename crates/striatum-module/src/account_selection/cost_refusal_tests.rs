@@ -39,7 +39,9 @@ fn restricted_with(admission_id: &str, extra: Value) -> AccountForParams {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     let mut params = admission::parse_account_for(&request).unwrap();
-    params.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+    params.cost_restriction = Some(admission::cost::CostFact::explicit(
+        cortexkit_role_routing::cost::Cost::NothingExtra,
+    ));
     params
 }
 
