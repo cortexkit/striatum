@@ -8,6 +8,7 @@ use crate::saved_resets::Asked;
 mod billing_replacement_tests;
 mod forbidden_tests;
 mod limit_tests;
+mod paid_quota_class_tests;
 mod run_tests;
 mod samples_tests;
 mod select_tests;
