@@ -1059,6 +1059,15 @@ pub(crate) fn account_for_parsed(
         Ok(None) => {}
         Err(error) => return store_error(error),
     }
+    if let Some(refusal) = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.retry_approval())
+    {
+        return admission_error(crate::routing_v1::accounts::AdmissionError::Refusal(
+            refusal,
+        ));
+    }
     let mut finish = finish;
     let attempt = prepare_and_admit(
         parsed,
@@ -1211,6 +1220,28 @@ pub(super) fn prepare_and_admit(
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
     if parsed.mode == RequestMode::Renew {
         parsed.renewed_run = renewal::renewed_run(&parsed, principal, ctx, &provider, &published);
+    }
+    if let Some(pass) = &parsed.budget {
+        let run = if parsed.mode == RequestMode::Reassign {
+            parsed.expected_pin.as_ref().and_then(|pin| {
+                published
+                    .run_on_pin(principal, &provider, (&pin.id, pin.generation), |salt| {
+                        conversation_hash(salt, principal, &parsed.conversation_key)
+                    })?
+                    .running
+            })
+        } else {
+            parsed.renewed_run.running().map(str::to_owned)
+        };
+        if let Some(refusal) = run.and_then(|key| {
+            pass.retry_approval_for(&crate::routing_v1::accounts::sent_admission_id(
+                principal, key,
+            ))
+        }) {
+            return Err(admission_error(
+                crate::routing_v1::accounts::AdmissionError::Refusal(refusal),
+            ));
+        }
     }
     if !parsed.extends_running_work()
         && published
@@ -1514,7 +1545,7 @@ pub(super) fn prepare_and_admit(
 }
 
 pub(super) fn budget_checked(
-    tx: &crate::account_state::AccountCommand<'_>,
+    tx: &mut crate::account_state::AccountCommand<'_>,
     reply: OpReply,
     params: &AccountForParams,
     ctx: &CommandContext,
@@ -1530,6 +1561,11 @@ pub(super) fn budget_checked(
     };
     if result["reason"]["decision_id"] == pass.decision_id() {
         pass.check_exclusion(tx)?;
+        if let Some(refusal) = pass.retry_approval() {
+            return Err(crate::routing_v1::accounts::AdmissionError::Refusal(
+                refusal,
+            ));
+        }
     }
     let route = std::cell::LazyCell::new(|| {
         let classes = ctx.classes.as_ref()?;
@@ -1576,6 +1612,9 @@ pub(super) fn budget_checked(
             )
         },
     )?;
+    if result["reason"]["decision_id"] == pass.decision_id() {
+        pass.check_approvals(tx)?;
+    }
     Ok(reply)
 }
 

@@ -6,6 +6,7 @@ use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
 mod account_change_tests;
+mod approval_save_tests;
 mod arrival_order_tests;
 mod billing_validation_tests;
 mod budget_request_vectors_tests;

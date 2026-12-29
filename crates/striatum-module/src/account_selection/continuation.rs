@@ -675,7 +675,8 @@ pub(crate) fn continue_account_with_call(
     let runner = runner.to_owned();
     let project = project.map(str::to_owned);
     let limits = limits.cloned();
-    crate::account_writer::execute_with_error(store, striatum_store::AccountCommandKind::Repair, move |tx| {
+    let pending = budget.as_ref().and_then(|pass| pass.pending_save());
+    crate::routing_v1::budget::execute_continuation(store, pending.clone(), move |tx| {
         if let Some(pass) = &budget {
             pass.reset_exclusion_check();
         }
@@ -688,6 +689,12 @@ pub(crate) fn continue_account_with_call(
         tx.release_expired_continuations(ctx.now_ms)?;
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
             return Ok(standing(first, request));
+        }
+        if let Some(refusal) = pending.as_ref().and_then(|pending| pending.owner_refusal()) {
+            return Ok(Err(refusal));
+        }
+        if let Some(refusal) = budget.as_ref().and_then(|pass| pass.retry_approval()) {
+            return Err(crate::routing_v1::accounts::AdmissionError::Refusal(refusal));
         }
         let mut reservation = None;
         let mut quota_replay = None;
@@ -1101,6 +1108,9 @@ pub(crate) fn continue_account_with_call(
         });
         tx.record_continuation(principal,&request.selection_id,record,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
+        if let Some(pending) = &pending {
+            pending.recorded(&answer);
+        }
         Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable).map(|mut reply| {
             project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);
             reply

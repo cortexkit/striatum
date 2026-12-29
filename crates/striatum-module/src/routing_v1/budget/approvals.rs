@@ -1,0 +1,630 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use cortexkit_role_budget::{Verdict, VerdictReply};
+use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
+use striatum_store::{
+    AccountCommandKind, ApprovalIssuer, ApprovalIssuerKey, SqliteRouteStateStore,
+};
+use tokio::sync::OwnedMutexGuard;
+
+use super::{record_writer, refusal, spending_owner_changed, Budget, ContinueAnswer, Key, Refusal};
+use crate::account_state::AccountCommand;
+use crate::routing_v1::accounts::AdmissionError;
+use crate::routing_v1::Caller;
+
+#[derive(Debug, Default)]
+pub(super) struct Approvals {
+    by_principal: HashMap<String, BTreeMap<ApprovalIssuerKey, Binding>>,
+}
+
+#[derive(Debug)]
+struct Binding {
+    row: ApprovalIssuer,
+    saved: bool,
+    replay: bool,
+    expires_at_ms: Option<u64>,
+    received: Weak<()>,
+    cleanup_attempted: bool,
+}
+
+impl Approvals {
+    pub(super) fn any(&self) -> bool {
+        self.by_principal.values().any(|rows| !rows.is_empty())
+    }
+
+    pub(super) fn restore(&mut self, row: ApprovalIssuer) {
+        if !row.resolved {
+            self.insert(row, true);
+        }
+    }
+
+    fn insert(&mut self, row: ApprovalIssuer, saved: bool) -> &mut Binding {
+        let binding = self
+            .by_principal
+            .entry(row.key.principal.clone())
+            .or_default()
+            .entry(row.key.clone())
+            .or_insert_with(|| Binding {
+                row: row.clone(),
+                saved,
+                replay: false,
+                expires_at_ms: None,
+                received: Weak::new(),
+                cleanup_attempted: false,
+            });
+        if binding.row.spending_request_id.is_none() && row.spending_request_id.is_some() {
+            binding.row.spending_request_id = row.spending_request_id;
+            binding.saved = saved;
+        }
+        binding
+    }
+
+    pub(super) fn mark_replay(&mut self, key: &ApprovalIssuerKey) {
+        if let Some(binding) = self
+            .by_principal
+            .get_mut(&key.principal)
+            .and_then(|rows| rows.get_mut(key))
+        {
+            binding.replay = true;
+        }
+    }
+
+    fn for_work<'a>(
+        &'a self,
+        work: &'a Key,
+        run: Option<&'a Key>,
+    ) -> impl Iterator<Item = &'a Binding> {
+        self.by_principal
+            .get(&work.0)
+            .into_iter()
+            .flat_map(|rows| rows.values())
+            .filter(move |binding| {
+                let row = &binding.row;
+                let covers = |id: &str| {
+                    row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
+                };
+                covers(&work.1) || run.is_some_and(|run| covers(&run.1))
+            })
+    }
+
+    pub(super) fn blocks(&self, work: &Key, run: Option<&Key>, issuer: Option<&str>) -> bool {
+        self.for_work(work, run)
+            .any(|binding| !binding.saved || issuer != Some(binding.row.key.issuer.as_str()))
+    }
+
+    pub(super) fn other_issuer(&self, work: &Key, run: Option<&Key>, issuer: &str) -> bool {
+        self.for_work(work, run)
+            .any(|binding| binding.row.key.issuer != issuer)
+    }
+
+    pub(super) fn take_cleanup(&mut self, work: &Key) -> Vec<(String, String, Option<u64>)> {
+        self.by_principal
+            .get_mut(&work.0)
+            .into_iter()
+            .flat_map(|rows| rows.values_mut())
+            .filter_map(|binding| {
+                let row = &binding.row;
+                if binding.cleanup_attempted
+                    || !(row.key.admission_id == work.1
+                        || row.run_admission_id.as_deref() == Some(&work.1))
+                {
+                    return None;
+                }
+                let request = row.spending_request_id.clone()?;
+                // Repeated reports that the same work has ended do not dispatch another cleanup.
+                // A failed withdrawal leaves the issuer binding intact.
+                binding.cleanup_attempted = true;
+                Some((row.key.issuer.clone(), request, binding.expires_at_ms))
+            })
+            .collect()
+    }
+
+    fn unique_card(&self, principal: &str, issuer: &str, request: &str) -> Option<String> {
+        let rows = self.by_principal.get(principal)?;
+        let mut cards = rows
+            .values()
+            .filter(|binding| {
+                binding.row.key.issuer == issuer
+                    && binding.row.spending_request_id.as_deref() == Some(request)
+            })
+            .map(|binding| &binding.row.key.card_id);
+        let first = cards.next()?;
+        cards.all(|card| card == first).then(|| first.clone())
+    }
+
+    fn unsaved(&self, work: &Key, run: Option<&Key>) -> Vec<ApprovalIssuer> {
+        self.for_work(work, run)
+            .filter(|binding| !binding.saved)
+            .map(|binding| binding.row.clone())
+            .collect()
+    }
+
+    fn mark_saved(&mut self, row: &ApprovalIssuer) {
+        if let Some(binding) = self
+            .by_principal
+            .get_mut(&row.key.principal)
+            .and_then(|rows| rows.get_mut(&row.key))
+        {
+            if binding.row == *row {
+                binding.saved = true;
+            }
+        }
+    }
+}
+
+/// A pending continuation and its issuer are written by the same command.
+/// The caller checks completion after the writer has returned, not when the
+/// command ran: the batch may still roll back or execute the command again.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSave {
+    row: ApprovalIssuer,
+    budget: Budget,
+    wait: bool,
+    result: Arc<Mutex<Option<RouteStateResult<bool>>>>,
+    recorded: Arc<AtomicBool>,
+    arrival: Arc<()>,
+}
+
+impl PendingSave {
+    fn write(&self, tx: &mut AccountCommand<'_>) -> RouteStateResult<()> {
+        self.recorded.store(false, Ordering::Relaxed);
+        tx.save_approval_issuer(&self.row)?;
+        Ok(())
+    }
+
+    pub(crate) fn recorded(&self, answer: &ContinueAnswer) {
+        let names_card = matches!(answer, ContinueAnswer::Hold(hold) if hold.detail["card_id"].as_str() == Some(&self.row.key.card_id));
+        self.recorded.store(names_card, Ordering::Relaxed);
+    }
+
+    pub(crate) fn owner_refusal(&self) -> Option<Refusal> {
+        let issuer = &self.row.key.issuer;
+        let work = (
+            self.row.key.principal.clone(),
+            self.row.key.admission_id.clone(),
+        );
+        let run = self
+            .row
+            .run_admission_id
+            .as_ref()
+            .map(|run| (work.0.clone(), run.clone()));
+        (self
+            .budget
+            .1
+            .endpoint()
+            .is_ok_and(|owner| owner.module() != issuer)
+            || self
+                .budget
+                .0
+                .lock()
+                .unwrap()
+                .approvals
+                .for_work(&work, run.as_ref())
+                .any(|binding| {
+                    binding.row.key.issuer != *issuer
+                        || (!binding.saved && binding.row.key != self.row.key)
+                }))
+        .then(|| spending_owner_changed(self.wait))
+    }
+}
+
+pub(crate) fn execute_continuation<T: Send + 'static>(
+    store: &SqliteRouteStateStore,
+    pending: Option<PendingSave>,
+    mut command: impl FnMut(&mut AccountCommand<'_>) -> Result<T, AdmissionError> + Send + 'static,
+) -> Result<T, AdmissionError> {
+    let writing = pending.clone();
+    let result =
+        crate::account_writer::execute_with_error(store, AccountCommandKind::Repair, move |tx| {
+            if let Some(pending) = &writing {
+                pending.write(tx)?;
+            }
+            command(tx)
+        });
+    if let Some(pending) = pending {
+        *pending.result.lock().unwrap() = match &result {
+            Ok(_) => Some(Ok(pending.recorded.load(Ordering::Relaxed))),
+            Err(AdmissionError::Store(error)) => Some(Err(error.clone())),
+            // A rolled back continuation refusal still needs an issuer save.
+            Err(_) => None,
+        };
+    }
+    result
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Retry {
+    pub(super) budget: Budget,
+    pub(super) work: Key,
+    pub(super) wait: bool,
+    pub(super) requested: Arc<Mutex<Option<Key>>>,
+    pub(super) offline: bool,
+    pub(super) paid: Arc<AtomicBool>,
+    pub(super) rejected: Arc<AtomicBool>,
+    pub(super) inherited: Arc<Mutex<Vec<ApprovalIssuer>>>,
+}
+
+impl Retry {
+    pub(super) fn check(&self, run: Option<&str>) -> Option<Refusal> {
+        let run = run.map(|id| (self.work.0.clone(), id.to_owned()));
+        if self
+            .budget
+            .0
+            .lock()
+            .unwrap()
+            .approvals
+            .unsaved(&self.work, run.as_ref())
+            .is_empty()
+        {
+            return None;
+        }
+        *self.requested.lock().unwrap() = Some(run.unwrap_or_else(|| self.work.clone()));
+        Some(spending_owner_changed(self.wait))
+    }
+
+    pub(super) fn grant_check(&self, run: Option<Key>) -> GrantCheck {
+        GrantCheck {
+            budget: self.budget.clone(),
+            work: self.work.clone(),
+            run,
+            issuer: None,
+            free: !self.paid.load(Ordering::Relaxed),
+            wait: self.wait,
+            inherited: self.inherited.clone(),
+            rejected: self.rejected.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GrantCheck {
+    pub(super) budget: Budget,
+    pub(super) work: Key,
+    pub(super) run: Option<Key>,
+    pub(super) issuer: Option<String>,
+    pub(super) free: bool,
+    pub(super) wait: bool,
+    pub(super) inherited: Arc<Mutex<Vec<ApprovalIssuer>>>,
+    pub(super) rejected: Arc<AtomicBool>,
+}
+
+impl GrantCheck {
+    pub(super) fn apply(&self, tx: &mut AccountCommand<'_>) -> Result<(), AdmissionError> {
+        let mut inherited = self.inherited.lock().unwrap();
+        inherited.clear();
+        self.rejected.store(false, Ordering::Relaxed);
+        let state = self.budget.0.lock().unwrap();
+        let refusal = || {
+            self.rejected.store(true, Ordering::Relaxed);
+            AdmissionError::Refusal(spending_owner_changed(self.wait))
+        };
+        let issuer = self.issuer.as_deref();
+        let mut known = false;
+        if state
+            .approvals
+            .for_work(&self.work, self.run.as_ref())
+            .any(|binding| {
+                known = true;
+                !binding.saved || (!self.free && issuer != Some(binding.row.key.issuer.as_str()))
+            })
+        {
+            return Err(refusal());
+        }
+        if !self.free
+            && known
+            && self
+                .budget
+                .1
+                .endpoint()
+                .is_ok_and(|owner| Some(owner.module()) != issuer)
+        {
+            return Err(refusal());
+        }
+        let records = tx.spending_records()?;
+        let mut rows = BTreeMap::new();
+        for row in records
+            .approvals()
+            .values()
+            .filter(|row| !row.resolved && row.key.principal == self.work.0)
+        {
+            let covers = |id: &str| {
+                row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
+            };
+            let binds_run = self.run.as_ref().is_some_and(|run| covers(&run.1));
+            if !self.free
+                && (binds_run || covers(&self.work.1))
+                && issuer != Some(row.key.issuer.as_str())
+            {
+                return Err(refusal());
+            }
+            if binds_run && row.key.admission_id != self.work.1 {
+                let mut row = row.clone();
+                row.key.admission_id.clone_from(&self.work.1);
+                row.run_admission_id = None;
+                let entry = rows.entry(row.key.clone()).or_insert_with(|| row.clone());
+                if entry.spending_request_id.is_none() {
+                    *entry = row;
+                }
+            }
+        }
+        drop(records);
+        for row in rows.into_values() {
+            if tx.save_approval_issuer(&row)? {
+                inherited.push(row);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn committed(&self) {
+        let rows = std::mem::take(&mut *self.inherited.lock().unwrap());
+        let mut state = self.budget.0.lock().unwrap();
+        for row in rows {
+            state.approvals.insert(row, true);
+        }
+    }
+}
+
+impl Budget {
+    pub(super) fn approval_owner_changed(&self, work: &Key, caller: &Caller) -> Refusal {
+        // A limit refusal stands on its own. A pending card is shown again
+        // only through its issuer, not as the replacement owner's answer.
+        self.0
+            .lock()
+            .unwrap()
+            .refused
+            .get(work)
+            .filter(|last| {
+                last.limit.card_id.is_none()
+                    && (!caller.spend_check_wait || last.limit.limit.resets_at_ms > crate::now_ms())
+            })
+            .map_or_else(
+                || spending_owner_changed(caller.spend_check_wait),
+                |last| refusal(&last.limit, caller),
+            )
+    }
+
+    pub(super) fn approval_blocks(
+        &self,
+        store: &SqliteRouteStateStore,
+        work: &Key,
+        run: Option<&Key>,
+        issuer: Option<&str>,
+    ) -> bool {
+        if self.0.lock().unwrap().approvals.blocks(work, run, issuer) {
+            return true;
+        }
+        // A successor's grant can already be published even while its caller
+        // is still returning from the writer and has not seen its inherited card.
+        crate::account_state::published_spending_records(store).is_some_and(|records| {
+            records.approvals().values().any(|row| {
+                let covers = |id: &str| {
+                    row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
+                };
+                !row.resolved
+                    && row.key.principal == work.0
+                    && issuer != Some(row.key.issuer.as_str())
+                    && (covers(&work.1) || run.is_some_and(|run| covers(&run.1)))
+            })
+        })
+    }
+
+    pub(super) fn card_arrived(
+        &self,
+        work: &Key,
+        run: Option<&Key>,
+        issuer: &str,
+        request_id: &str,
+        reply: &VerdictReply,
+        wait: bool,
+    ) -> Option<PendingSave> {
+        let (Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. }) = &reply.verdict
+        else {
+            return None;
+        };
+        let row = ApprovalIssuer {
+            key: ApprovalIssuerKey {
+                issuer: issuer.to_owned(),
+                principal: work.0.clone(),
+                admission_id: work.1.clone(),
+                card_id: card_id.clone(),
+            },
+            spending_request_id: Some(request_id.to_owned()),
+            run_admission_id: run.filter(|run| *run != work).map(|run| run.1.clone()),
+            resolved: false,
+        };
+        let arrival = Arc::new(());
+        let row = {
+            let mut state = self.0.lock().unwrap();
+            let binding = state.approvals.insert(row, false);
+            binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);
+            binding.received = Arc::downgrade(&arrival);
+            binding.row.clone()
+        };
+        Some(PendingSave {
+            row,
+            budget: self.clone(),
+            wait,
+            result: Arc::default(),
+            recorded: Arc::default(),
+            arrival,
+        })
+    }
+
+    pub(super) async fn save_card(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        pending: &PendingSave,
+    ) -> RouteStateResult<()> {
+        let outcome = pending.result.lock().unwrap().take();
+        if let Some(result) = outcome {
+            let replay = result?;
+            let mut state = self.0.lock().unwrap();
+            state.approvals.mark_saved(&pending.row);
+            if replay {
+                state.approvals.mark_replay(&pending.row.key);
+            }
+            return Ok(());
+        }
+        self.save_approvals(
+            store,
+            flight,
+            vec![pending.row.clone()],
+            Some(pending.arrival.clone()),
+        )
+        .await
+    }
+
+    pub(super) async fn retry_approvals(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        work: &Key,
+        run: Option<&Key>,
+    ) -> RouteStateResult<bool> {
+        let rows = {
+            let state = self.0.lock().unwrap();
+            if state
+                .approvals
+                .for_work(work, run)
+                .any(|binding| !binding.saved && binding.received.strong_count() != 0)
+            {
+                // The receiving request may still store its continuation answer
+                // with this row. A concurrent move must not save it separately.
+                return Ok(false);
+            }
+            state.approvals.unsaved(work, run)
+        };
+        self.save_approvals(store, flight, rows, None).await?;
+        Ok(true)
+    }
+
+    async fn save_approvals(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        mut rows: Vec<ApprovalIssuer>,
+        arrival: Option<Arc<()>>,
+    ) -> RouteStateResult<()> {
+        let write = {
+            let state = self.0.lock().unwrap();
+            rows.retain(|row| {
+                state
+                    .approvals
+                    .by_principal
+                    .get(&row.key.principal)
+                    .and_then(|bindings| bindings.get(&row.key))
+                    .is_some_and(|binding| !binding.saved && binding.row == *row)
+            });
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let budget = self.clone();
+            let written = rows.clone();
+            record_writer::queue(
+                store,
+                AccountCommandKind::Repair,
+                flight,
+                move |tx| {
+                    for row in &rows {
+                        tx.save_approval_issuer(row)?;
+                    }
+                    Ok(())
+                },
+                move |result| {
+                    let _arrival = arrival;
+                    if result.is_ok() {
+                        let mut state = budget.0.lock().unwrap();
+                        for row in &written {
+                            state.approvals.mark_saved(row);
+                        }
+                    }
+                },
+            )?
+        };
+        write
+            .await
+            .map_err(|_| RouteStateStoreError::other("approval issuer save did not settle"))?
+    }
+
+    pub(super) async fn withdraw_approval(
+        &self,
+        store: &SqliteRouteStateStore,
+        flight: &Arc<OwnedMutexGuard<()>>,
+        principal: &str,
+        issuer: &str,
+        request: &str,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        let card = self
+            .0
+            .lock()
+            .unwrap()
+            .approvals
+            .unique_card(principal, issuer, request);
+        if !self
+            .1
+            .withdraw(issuer, request.to_owned(), expires_at_ms)
+            .await
+            .is_some_and(|reply| reply.withdrawn)
+        {
+            return false;
+        }
+        let Some(card) = card else {
+            return true;
+        };
+        let write = {
+            let state = self.0.lock().unwrap();
+            if state
+                .approvals
+                .unique_card(principal, issuer, request)
+                .as_deref()
+                != Some(&card)
+            {
+                return true;
+            }
+            let rows = state
+                .approvals
+                .by_principal
+                .get(principal)
+                .into_iter()
+                .flat_map(|rows| rows.values())
+                .filter(|binding| {
+                    binding.row.key.issuer == issuer && binding.row.key.card_id == card
+                })
+                .map(|binding| (binding.row.key.clone(), binding.replay))
+                .collect::<Vec<_>>();
+            let budget = self.clone();
+            let committed = rows.clone();
+            record_writer::queue(
+                store,
+                AccountCommandKind::Repair,
+                flight,
+                move |tx| {
+                    for (key, replay) in &rows {
+                        tx.resolve_approval_issuer(key, *replay)?;
+                    }
+                    Ok(())
+                },
+                move |result| {
+                    if result.is_ok() {
+                        let mut state = budget.0.lock().unwrap();
+                        for (key, _) in &committed {
+                            if let Some(rows) = state.approvals.by_principal.get_mut(&key.principal)
+                            {
+                                rows.remove(key);
+                            }
+                        }
+                    }
+                },
+            )
+        };
+        match write {
+            Ok(write) => write.await.is_ok_and(|result| result.is_ok()),
+            Err(_) => false,
+        }
+    }
+}

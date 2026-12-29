@@ -101,7 +101,15 @@ pub(super) struct Observation {
     pub(super) learning: Learning,
     pub(super) superseded_before_send: bool,
     pub(super) unavailable: Option<Cow<'static, str>>,
+    pub(super) approval: Option<super::approvals::PendingSave>,
     expected_generation: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VerdictHooks<'a> {
+    pub(super) can_send: &'a (dyn Fn(&str) -> bool + Sync),
+    pub(super) read_reply: &'a (dyn Fn(&str, &VerdictRequest, &VerdictReply) -> Option<super::approvals::PendingSave>
+             + Sync),
 }
 
 /// A question may have reached the owner even when Routing has no readable answer.
@@ -261,6 +269,7 @@ impl Endpoint {
         deadline: Instant,
         unchanged: bool,
         observation: &mut Observation,
+        hooks: VerdictHooks<'_>,
     ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
@@ -269,14 +278,14 @@ impl Endpoint {
             // The card of an extension or a strict placement answers the exact
             // body that opened it, including whether the estimate was omitted.
             return self
-                .ask(transport, request, *unpriced, deadline, observation)
+                .ask(transport, request, *unpriced, deadline, observation, hooks)
                 .await
                 .map_err(|refused| refused.reason);
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
         let mut answer = self
-            .ask(transport, request, *unpriced, deadline, observation)
+            .ask(transport, request, *unpriced, deadline, observation, hooks)
             .await;
         // A request id that was first asked without an estimate has to stay
         // so. Routing can't always know that it was: a run may be renewed after
@@ -284,7 +293,7 @@ impl Endpoint {
         if accepted && answer.as_ref().is_err_and(|refused| refused.estimate) {
             *unpriced = !*unpriced;
             answer = self
-                .ask(transport, request, *unpriced, deadline, observation)
+                .ask(transport, request, *unpriced, deadline, observation, hooks)
                 .await;
         }
         answer.map_err(|refused| refused.reason)
@@ -297,6 +306,7 @@ impl Endpoint {
         unpriced: bool,
         deadline: Instant,
         observation: &mut Observation,
+        hooks: VerdictHooks<'_>,
     ) -> Result<VerdictReply, Refused> {
         // A fallback for a rejected estimate is a new send. An unsent fallback
         // must not inherit evidence from the form the owner already rejected.
@@ -321,6 +331,9 @@ impl Endpoint {
             observation.superseded_before_send = true;
             return Err(Refused::new("selected_owner_changed"));
         };
+        if !(hooks.can_send)(self.module()) {
+            return Err(Refused::new("approval_issuer_changed"));
+        }
         observation.question = Some(SentQuestion { stamp, ask });
         let reply = self.send(body, left, stamp.declares_limits).await;
         if reply.as_ref().is_err_and(never_forwarded) {
@@ -336,6 +349,7 @@ impl Endpoint {
             }
             _ => Refused::new("unreadable_answer"),
         })?;
+        observation.approval = (hooks.read_reply)(self.module(), request, &decoded);
         let stamp = observation
             .question
             .as_ref()
@@ -565,6 +579,7 @@ impl Transport {
     /// [`verdict_deadline`], once for all questions that one request asks.
     /// `unchanged` repeats an earlier question exactly as it was sent.
     /// `expected_generation` is the opted-in attempt's owner generation.
+    #[cfg(test)]
     pub(super) async fn verdict(
         &self,
         endpoint: Result<Endpoint, &'static str>,
@@ -573,6 +588,31 @@ impl Transport {
         deadline: Instant,
         unchanged: bool,
         expected_generation: Option<u64>,
+    ) -> (Option<Endpoint>, Option<VerdictReply>, Observation) {
+        self.guarded_verdict(
+            endpoint,
+            request,
+            unpriced,
+            deadline,
+            unchanged,
+            expected_generation,
+            VerdictHooks {
+                can_send: &|_| true,
+                read_reply: &|_, _, _| None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn guarded_verdict(
+        &self,
+        endpoint: Result<Endpoint, &'static str>,
+        request: &VerdictRequest,
+        unpriced: &mut bool,
+        deadline: Instant,
+        unchanged: bool,
+        expected_generation: Option<u64>,
+        hooks: VerdictHooks<'_>,
     ) -> (Option<Endpoint>, Option<VerdictReply>, Observation) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
@@ -591,6 +631,7 @@ impl Transport {
                     deadline,
                     unchanged,
                     &mut observation,
+                    hooks,
                 ),
             )
             .await

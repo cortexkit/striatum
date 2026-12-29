@@ -528,7 +528,7 @@ async fn account_for_under(
     decision: &RequestDecision,
     reached: Option<Reached>,
 ) -> Attempt<Result<Value, Refusal>> {
-    let budget = super::budget::Budget::for_connection(deps.broca_credentials);
+    let budget = super::budget::Budget::for_account(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     let selection = authority
@@ -543,7 +543,7 @@ async fn account_for_under(
         .or_else(|| selection.and_then(|selection| selection.project_id.as_deref()));
     let scoped = project_model_limits(deps.settings.path(), project).await;
     let limits = AccountLimits::new(super::operator_config(deps), scoped, caller);
-    if let (Some(budget), Some(authority), Some(id)) =
+    if let (Some((budget, connected)), Some(authority), Some(id)) =
         (&budget, authority, params["admission_id"].as_str())
     {
         let selection_id = params["selection_id"].as_str().filter(|_| continuation);
@@ -569,6 +569,7 @@ async fn account_for_under(
             return budget
                 .admit(
                     Question {
+                        connected: *connected,
                         store: deps.store,
                         surface,
                         original,
@@ -597,7 +598,7 @@ async fn account_for_under(
                 .await;
         }
     }
-    if let (Some(budget), Some(reached)) = (&budget, reached) {
+    if let (Some((budget, _)), Some(reached)) = (&budget, reached) {
         // The new settings refuse this caller before any spending question, so
         // nothing uses the answer that it already has.
         if let Err(refusal) = budget.abandon(deps.store, reached, caller).await {
@@ -820,6 +821,9 @@ fn account_for_inner(
         .as_ref()
         .and_then(|pass| pass.admission_body(&body_json))
     {
+        return Err(refusal);
+    }
+    if let Some(refusal) = budget.as_ref().and_then(|pass| pass.retry_approval()) {
         return Err(refusal);
     }
     #[cfg(test)]

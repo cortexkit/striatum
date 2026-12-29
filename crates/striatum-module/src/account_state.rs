@@ -562,6 +562,18 @@ pub(crate) fn spending_run_is_open(
         })
 }
 
+pub(crate) fn published_spending_records(
+    store: &SqliteRouteStateStore,
+) -> Option<striatum_store::SpendingRecords> {
+    let snapshot = store
+        .account_state_bridge()?
+        .snapshot()
+        .ok()?
+        .downcast::<AccountState>()
+        .ok()?;
+    Some(snapshot.spending_records.clone())
+}
+
 /// Compare published `AccountState` with a fresh SQL load. Publication
 /// generation and the guard for already prepared admissions are process-local.
 /// Neither includes recheck clocks for non-observation blocks whose source is

@@ -180,15 +180,16 @@ pub(super) fn prepare_and_admit(
                 &request_fingerprint,
                 &mut details,
             )?;
+            let reply = super::admission::budget_checked(
+                tx,
+                reply,
+                &parsed,
+                &command_ctx,
+                &request_fingerprint,
+            )?;
             let reply = finish_reply(
                 tx,
-                super::admission::budget_checked(
-                    tx,
-                    reply,
-                    &parsed,
-                    &command_ctx,
-                    &request_fingerprint,
-                )?,
+                reply,
                 finish.as_ref(),
                 command_ctx.now_ms,
                 command_ctx.classes.as_ref(),

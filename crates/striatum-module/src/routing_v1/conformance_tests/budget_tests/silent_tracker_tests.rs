@@ -157,13 +157,13 @@ async fn no_answer_keeps_a_run_in_progress_waiting_for_its_paid_account() {
 }
 
 #[tokio::test]
-async fn a_refusal_doesnt_outlive_the_period_of_its_limit() {
+async fn a_limit_period_ends_the_refusal_but_does_not_resolve_a_card() {
     for carded in [false, true] {
         let (subject, runner) = setup(true, true).await;
         let now = crate::now_ms();
         let mut before = if carded { card() } else { refusal() };
         before["limit"]["resets_at_ms"] = json!(now + 60_000);
-        let _owner = owner(&subject, vec![Reply::Now(before), SILENT, SILENT]).await;
+        let owner = owner(&subject, vec![Reply::Now(before), SILENT, SILENT]).await;
         let params = request("fixture-new-period");
         let (_, refused) = runner.call("route.account_for", &params).await;
         assert_eq!(refused["code"], "spend_limit_reached", "{refused}");
@@ -171,9 +171,30 @@ async fn a_refusal_doesnt_outlive_the_period_of_its_limit() {
         assert_eq!(waiting, (FrameType::Error, refused));
 
         let _later = crate::InjectedClock::set(now + 60_001);
-        let (ty, admitted) = runner.call("route.account_for", &params).await;
-        assert_eq!(ty, FrameType::Response, "carded {carded}: {admitted}");
-        assert!(admitted["result"].get("budget_hold").is_none());
+        let (ty, answer) = runner.call("route.account_for", &params).await;
+        assert_eq!(owner.calls.lock().unwrap().len(), 3);
+        if carded {
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+            no_admission(&subject, "fixture-new-period");
+
+            let reopened =
+                spend_kit_tests::reopen_checkpoint(&subject.harness(), "expired-approval");
+            let (fresh, runner) = setup_with_harness(reopened.clone(), true, true).await;
+            reopened.credentials().lock().unwrap().spending_tracker =
+                crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
+            let mut catalog = running_owner();
+            catalog[0]["module_id"] = json!("replacement-expired-approval-owner");
+            let other = Provider::script(&reopened, catalog, vec![Reply::Now(allow())]).await;
+            let (ty, answer) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+            assert!(other.calls.lock().unwrap().is_empty());
+            no_admission(&fresh, "fixture-new-period");
+        } else {
+            assert_eq!(ty, FrameType::Response, "{answer}");
+            assert!(answer["result"].get("budget_hold").is_none());
+        }
     }
 }
 
@@ -382,11 +403,11 @@ async fn an_expired_card_does_not_make_an_inconsistent_owner_safe() {
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["detail"]["cause"], "spending_tracker_update_needed");
     assert_eq!(owner.calls.lock().unwrap().len(), 1);
-    // An older owner declares neither limits-known nor strict placement.
-    // Its ordinary placement is still allowed after the card's period ends.
+    // The same issuer can still answer an ordinary placement. Its silence
+    // cannot grant a run while the approval is unresolved.
     tracked(&subject).observe_catalog(&running_owner(), Some(true), &owner.consumer);
-    let (ty, answer) = runner.call("route.account_for", &params).await;
-    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_wait(runner.call("route.account_for", &params).await);
+    no_admission(&subject, "fixture-prior-strict-card");
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["params"]["strict_placement"], true);
