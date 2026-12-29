@@ -57,7 +57,6 @@ async fn search_success_refusal_lookahead_and_failed_preparation_do_not_issue_ef
         .caller_for_test();
     let credentials = harness.credentials();
     let quota = Default::default();
-    let layers = Layers::default();
     let sql = harness.store().trace_sql_statements_for_test().unwrap();
     for (query, limit, candidate_count, succeeds) in [
         ("quartz neon mini high", 25, 1, true),
@@ -86,7 +85,6 @@ async fn search_success_refusal_lookahead_and_failed_preparation_do_not_issue_ef
                 },
                 &caller,
                 &deps,
-                &layers,
             )
             .await
         };
@@ -113,7 +111,9 @@ async fn search_success_refusal_lookahead_and_failed_preparation_do_not_issue_ef
             *allocator
         );
         assert_eq!(durable_rows(&harness), before);
-        assert_eq!(daemon.gets("effects-project"), 0);
+        // The first search reads the project's settings from the service, and
+        // the later ones use that view.
+        assert_eq!(daemon.gets("effects-project"), 1, "{query}");
         assert!(matches!(
             reset_requests.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)

@@ -539,7 +539,6 @@ async fn pinnable_inventory_keeps_alias_pairs_but_omits_their_speed_twins() {
     }
     let deps = subject.deps();
     let caller = subject.owner.caller_for_test();
-    let layers = crate::tier_settings::Layers::default();
     let mut cursor = None;
     let mut seen = BTreeSet::new();
     loop {
@@ -552,7 +551,6 @@ async fn pinnable_inventory_keeps_alias_pairs_but_omits_their_speed_twins() {
             },
             &caller,
             &deps,
-            &layers,
         )
         .await
         .unwrap();

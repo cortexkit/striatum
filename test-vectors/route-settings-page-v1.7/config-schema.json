@@ -1,0 +1,18 @@
+{
+  "/properties/paid_keys": {
+    "default": "after_plans",
+    "description": "Use a pay-per-use key only when no plan can do the job, or whenever the key costs less. With plans first, Routing waits for a busy plan and tries a larger model on a plan before using a paid key.",
+    "enum": [
+      "after_plans",
+      "by_price"
+    ],
+    "title": "When to use pay-per-use keys",
+    "type": "string",
+    "x-ck-apply": "live",
+    "x-ck-fleet": true,
+    "x-ck-layers": [
+      "user"
+    ],
+    "x-ck-level": "advanced"
+  }
+}

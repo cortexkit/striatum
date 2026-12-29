@@ -15,6 +15,7 @@ use crate::routing_v1::request_cpu_bench::{
     representative_fixture, FixtureCounts, RequestFixture, FIXTURE_NOW,
 };
 use crate::routing_v1::row_details::Disposition;
+use crate::tier_settings::Layers;
 
 const CONSUMER: &str = "pinnable-census";
 const OWNER: &str = "census-owner";
@@ -252,7 +253,6 @@ async fn sample(
     let quota = Default::default();
     let deps = deps(&fixture.harness, &quota, &credentials);
     let caller = caller.caller_for_test();
-    let layers = Layers::default();
     let trace = Trace::start();
     sql.take_statement_counts();
     let start = Instant::now();
@@ -265,7 +265,6 @@ async fn sample(
         },
         &caller,
         &deps,
-        &layers,
     )
     .await
     .unwrap();

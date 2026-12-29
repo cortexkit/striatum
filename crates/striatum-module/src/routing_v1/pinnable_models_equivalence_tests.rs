@@ -11,6 +11,7 @@ use subc_protocol::FrameType;
 use super::*;
 use crate::routing_v1::conformance_tests::{publish_runner_serves, reserved, Harness, Route};
 use crate::routing_v1::row_details::Disposition;
+use crate::tier_settings::Layers;
 
 const NOW: u64 = 1_800_000_000_000;
 const CONSUMER: &str = "mason";
@@ -155,7 +156,6 @@ async fn read_page(
         },
         &route.caller_for_test(),
         &deps(harness, &quota, &credentials),
-        &Layers::default(),
     )
     .await
     .unwrap()
@@ -597,7 +597,6 @@ async fn consumer_defaults_and_ownership_use_the_live_refusals() {
         },
         &other,
         &deps,
-        &layers,
     )
     .await
     .unwrap_err();
