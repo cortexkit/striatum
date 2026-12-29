@@ -3,10 +3,175 @@ use cortexkit_claustrum_client::ChargeBasis;
 use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use striatum_core::RouteStateStore;
 
 const NOW: u64 = 1_800_000_000_000;
 const COVERED: &str = "apikey:pool-vendor:main";
 const ALTERNATE: &str = "apikey:pool-vendor:second-plan";
+
+fn late_quota_panel() -> Arc<Harness> {
+    let harness = harness();
+    for (mut fact, family) in routing_facts().into_iter().zip(["claude", "gpt"]) {
+        fact.family = Some(family.into());
+        harness
+            .store()
+            .upsert_fact(&fact, striatum_core::FactSource::Override)
+            .unwrap();
+    }
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    let mut rows = credentials.listed_credentials().to_vec();
+    let spare = "apikey:catalog:main";
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.id == COVERED || row.id == spare)
+    {
+        row.charge_basis = ChargeBasis::SubscriptionIncluded;
+    }
+    let listing = ScopedCredentialListing {
+        view: "fixture-covered-panel-pool".into(),
+        credentials: rows,
+        ..Default::default()
+    };
+    assert!(credentials.apply_listing(&listing, NOW));
+    drop(credentials);
+    crate::account_quota::apply_roster_listing(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &listing,
+        NOW as i64,
+    );
+    super::super::select::readings_by_provider(
+        &harness,
+        [
+            (POOL, COVERED, NOW, 20, Some(NOW + 600_000)),
+            (BORROWED, spare, NOW, 20, Some(NOW + 600_000)),
+        ],
+    );
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+    });
+    harness
+}
+
+async fn keeps_shortfall_on_late_pinned_quota(refill: bool, restricted: bool) {
+    let harness = late_quota_panel();
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let caller = &caller;
+    let pool_route = format!("{POOL}/{POOL_MODEL_SHORT}");
+    let mut request = json!({"class":"audit","consumer":"mason","seed":"fixed",
+        "available_routes":[pool_route, PLAIN]});
+    if restricted {
+        request["cost"] = json!("nothing_extra");
+    }
+    let send = |body: Value| async move {
+        let (kind, reply) = caller.call("route.select_panel", &body).await;
+        assert_eq!(kind, FrameType::Response, "{body}: {reply}");
+        reply["result"].clone()
+    };
+
+    let baseline = send(request.clone()).await;
+    let selected = &baseline["seats"][0]["answer"];
+    assert_eq!(selected["route"]["provider"], POOL, "{baseline}");
+    assert_eq!(
+        selected["runner"]["auth"]["credential_id"], COVERED,
+        "{baseline}"
+    );
+    let mut only_spare = request.clone();
+    only_spare["exclude"] = json!([pool_route]);
+    let open = send(only_spare).await;
+    assert_eq!(
+        open["seats"][0]["answer"]["route"]["provider"], BORROWED,
+        "{open}"
+    );
+
+    let saved = if refill {
+        // Start with a genuine shortfall and keep the original request's route
+        // list and cost when both candidates become available again.
+        harness.edit_config(|config| {
+            for route in [pool_route.as_str(), PLAIN] {
+                config["models"][route]["not_for"] = json!(["mason"]);
+            }
+        });
+        let empty = send(request).await;
+        assert_eq!(empty["seats"], json!([]), "{empty}");
+        assert!(empty.get("shortfall").is_some(), "{empty}");
+        harness.edit_config(|config| {
+            for route in [pool_route.as_str(), PLAIN] {
+                config["models"][route]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("not_for");
+            }
+        });
+        let id = empty["panel_id"].as_str().unwrap();
+        request = json!({"replace":{"panel_id":id,"slot":0}});
+        let previous = harness
+            .store()
+            .v1_panel(id, "reserved:example-consumer")
+            .unwrap()
+            .unwrap();
+        Some((id.to_owned(), previous))
+    } else {
+        None
+    };
+
+    // Exhaust the key after the panel ranked its model and the pinned selection
+    // found room. An earlier limit could exclude the model before either check.
+    let address = Arc::as_ptr(harness.store()) as usize;
+    WALL_ON_ACQUIRE.lock().unwrap().insert(address);
+    let answer = send(request).await;
+    assert!(
+        !WALL_ON_ACQUIRE.lock().unwrap().remove(&address),
+        "did not try a lease: {answer}"
+    );
+    let detail = if let Some((id, previous)) = saved {
+        assert_eq!(answer["cause"], "no_candidate", "{answer}");
+        assert!(answer.get("seat").is_none(), "{answer}");
+        assert_eq!(
+            harness
+                .store()
+                .v1_panel(&id, "reserved:example-consumer")
+                .unwrap()
+                .as_deref(),
+            Some(previous.as_str())
+        );
+        &answer["detail"]
+    } else {
+        assert_eq!(answer["seats"], json!([]), "{answer}");
+        &answer["shortfall"]["detail"]
+    };
+    assert!(
+        detail["causes"].as_array().unwrap().iter().any(|cause| {
+            cause["model"] == pool_route
+                && cause["reason"] == "pin_unavailable"
+                && cause["detail"]["detail"]["reason"] == "quota_exhausted"
+                && cause["reset_at_ms"] == NOW + 60_000
+        }),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn late_pinned_quota_keeps_the_panel_shortfall_with_a_covered_spare() {
+    let _clock = crate::InjectedClock::set(NOW);
+    super::super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        for restricted in [false, true] {
+            keeps_shortfall_on_late_pinned_quota(false, restricted).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_pinned_quota_keeps_the_refill_shortfall_with_a_covered_spare() {
+    let _clock = crate::InjectedClock::set(NOW);
+    super::super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        for restricted in [false, true] {
+            keeps_shortfall_on_late_pinned_quota(true, restricted).await;
+        }
+    })
+    .await;
+}
 
 fn fixture(alternate: bool) -> Arc<Harness> {
     let mut keys = vec![
