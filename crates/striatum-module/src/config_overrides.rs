@@ -522,8 +522,9 @@ pub fn check_config_offline(
     path: &Path,
     module_id: &str,
     store_path: Option<&Path>,
+    report_warning: impl FnMut(&str),
 ) -> Result<String, String> {
-    let active = load_offline_config(path, module_id, report_config_warning)
+    let active = load_offline_config(path, module_id, report_warning)
         .map_err(|error| error.message(path))?;
     let (facts, roster) = store_path
         .map(striatum_store::read_counts_offline)

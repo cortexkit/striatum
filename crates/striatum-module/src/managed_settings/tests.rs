@@ -1017,7 +1017,8 @@ fn consumer_iq_and_eq_outside_0_to_100_are_refused_by_review_and_check_config() 
         let refusal = review_refusal(document);
         assert_eq!(refusal.paths, [field], "{document}");
         std::fs::write(&path, document).unwrap();
-        let error = config_overrides::check_config_offline(&path, "striatum", None).unwrap_err();
+        let error =
+            config_overrides::check_config_offline(&path, "striatum", None, |_| {}).unwrap_err();
         assert!(error.contains("from 0 to 100"), "{document}: {error}");
     }
     for document in [
@@ -1035,7 +1036,7 @@ fn consumer_iq_and_eq_outside_0_to_100_are_refused_by_review_and_check_config() 
             reply.refusals
         );
         std::fs::write(&path, document).unwrap();
-        config_overrides::check_config_offline(&path, "striatum", None).unwrap();
+        config_overrides::check_config_offline(&path, "striatum", None, |_| {}).unwrap();
     }
 }
 

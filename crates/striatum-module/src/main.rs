@@ -31,6 +31,7 @@ mod broca_credentials;
 mod catalog_targets;
 mod catalog_trust;
 mod causes;
+mod cli_output;
 mod clock_watch;
 mod concurrency_caps;
 mod config_overrides;
@@ -140,6 +141,7 @@ use select::{
 use select::{handle_legacy_request, quota_signal_json, select_availability, QuotaSignalView};
 
 use broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
+use cortexkit_cli_output::errln;
 use cortexkit_store_types::StorageDescriptor;
 use fusiform_catalog::{CatalogReachHealth, SharedCatalogHealth};
 use quota_cache::*;
@@ -258,32 +260,26 @@ fn main() -> std::process::ExitCode {
     // `ck-striatum --ck-domain` once: one headline line and exit 0. The
     // domain and cause-list probes need no logging, settings or connection.
     let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("--ck-domain") => {
-            println!("AI Model Routing: lift a block on a key or a model and preview model picks");
-            return std::process::ExitCode::SUCCESS;
-        }
-        Some("--causes") => match causes::published_json() {
-            Ok(list) => {
-                print!("{list}");
-                return std::process::ExitCode::SUCCESS;
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                return std::process::ExitCode::FAILURE;
-            }
-        },
+    let result = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--ck-domain") => cli_output::required(
+            b"AI Model Routing: lift a block on a key or a model and preview model picks\n",
+        ),
+        Some("--causes") => causes::published_json()
+            .map_err(ModuleError::Message)
+            .and_then(|list| cli_output::required(list.as_bytes())),
         Some("doctor") => return doctor::run(&args.collect::<Vec<_>>()),
-        _ => {}
-    }
+        _ => {
+            initialize_logging();
+            logging::startup_phase("entered main");
+            shutdown::run_main()
+        }
+    };
     // Print startup and option errors as plain text (Display), never as Rust
     // `Debug`: returning `Result` from `main` would render each error as
     // `Error: Message("...")` instead of the message itself. The exit
     // code stays non-zero.
-    initialize_logging();
-    logging::startup_phase("entered main");
-    if let Err(error) = shutdown::run_main() {
-        eprintln!("{error}");
+    if let Err(error) = result {
+        errln!("{error}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
@@ -961,8 +957,7 @@ struct PrintedManifest {
 
 fn print_manifest() -> Result<(), ModuleError> {
     let output = printed_manifest_json(&startup_settings::module_id_from_env())?;
-    println!("{output}");
-    Ok(())
+    cli_output::required_line(output)
 }
 
 /// `--manifest` output: exactly the `ModuleManifest` HELLO registers, so
@@ -970,8 +965,7 @@ fn print_manifest() -> Result<(), ModuleError> {
 fn print_manifest_bare() -> Result<(), ModuleError> {
     let output = serde_json::to_string(&manifest(&startup_settings::module_id_from_env()))
         .map_err(ModuleError::Json)?;
-    println!("{output}");
-    Ok(())
+    cli_output::required_line(output)
 }
 
 fn printed_manifest_json(module_id: &str) -> Result<String, ModuleError> {

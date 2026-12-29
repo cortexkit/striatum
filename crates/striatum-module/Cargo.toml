@@ -29,7 +29,8 @@ cortexkit-bus-naming = { workspace = true }
 cortexkit-bus-nats = { workspace = true }
 cortexkit-bus-trait = { workspace = true }
 cortexkit-causes = "=0.1.3"
-cortexkit-doctor = { version = "=0.7.7", default-features = false }
+cortexkit-cli-output = "=0.1.0"
+cortexkit-doctor = { version = "=0.7.8", default-features = false }
 # The model catalog's trust record. Its default features change how serde_json
 # keeps numbers for this whole build, so they stay off.
 fusiform-protocol = { version = "=0.111.0", default-features = false }
@@ -58,7 +59,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 dhat = "=0.3.3"
 cortexkit-bus-inmemory = { workspace = true }
-cortexkit-doctor-conformance = "=0.7.7"
+cortexkit-doctor-conformance = "=0.7.8"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-routing = { workspace = true, features = ["test-vectors"] }
 # Drives this module through every routing/v1 contract rule.

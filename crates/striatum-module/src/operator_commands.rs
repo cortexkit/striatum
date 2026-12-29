@@ -1,10 +1,16 @@
 //! Operator command-line modes and the account-quota dry run.
 //! One-shot commands share CLI parsing but do not enter the long-running serving loop.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+use cortexkit_cli_output::{out, outln, Report};
 
 use crate::{
-    account_quota, config_overrides, print_manifest, print_manifest_bare,
+    account_quota, cli_output, config_overrides, print_manifest, print_manifest_bare,
     quota_consumer::QuotaConsumer, registration_session,
     route_transport::run_route_handler_off_async_workers, routing_cli, routing_clock::now_ms, run,
     shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore,
@@ -16,35 +22,23 @@ pub(super) async fn async_main(
 ) -> Result<(), ModuleError> {
     let connection_file_path = match parse_startup_mode(std::env::args_os().skip(1))? {
         StartupMode::Help => {
-            print!("{}", help_text());
+            out!("{}", help_text());
             return Ok(());
         }
         StartupMode::RoutingHelp(usage) => {
-            print!("{usage}");
+            out!("{usage}");
             return Ok(());
         }
         StartupMode::Routing(command) => return command.run().await,
         StartupMode::Version => {
-            println!("{}", version_text());
+            outln!("{}", version_text());
             return Ok(());
         }
         StartupMode::PrintManifest => return print_manifest(),
         StartupMode::Manifest => return print_manifest_bare(),
-        StartupMode::CheckConfig => {
-            let module_id = crate::startup_settings::module_id_from_env();
-            let path = config_overrides::config_path(&module_id).map_err(ModuleError::Message)?;
-            let report = config_overrides::check_config_offline(
-                &path,
-                &module_id,
-                Some(&config_overrides::default_store_path()),
-            )
-            .map_err(ModuleError::Message)?;
-            eprintln!("config check passed: {}\n{report}", path.display());
-            return Ok(());
-        }
+        StartupMode::CheckConfig => return check_config(),
         StartupMode::PrintConfigSchema => {
-            print!("{}", config_overrides::routing_config_schema());
-            return Ok(());
+            return cli_output::required(config_overrides::routing_config_schema().as_bytes());
         }
         StartupMode::AccountQuotaDryRun {
             connection_file_path,
@@ -66,6 +60,30 @@ pub(super) async fn async_main(
     let result = run(config, registration, shutdown, store).await;
     shutdown.begin();
     result
+}
+
+fn check_config() -> Result<(), ModuleError> {
+    let module_id = crate::startup_settings::module_id_from_env();
+    let path = config_overrides::config_path(&module_id).map_err(ModuleError::Message)?;
+    // Keep warnings and the report on stderr without interrupting validation
+    // just because the person reading them has stopped.
+    let mut stderr = Report::new(io::stderr().lock());
+    let mut warnings_written = Ok(());
+    let report = config_overrides::check_config_offline(
+        &path,
+        &module_id,
+        Some(&config_overrides::default_store_path()),
+        |warning| {
+            if warnings_written.is_ok() {
+                warnings_written = writeln!(stderr, "[striatum] {warning}");
+            }
+        },
+    )
+    .map_err(ModuleError::Message)?;
+    warnings_written
+        .and_then(|()| writeln!(stderr, "config check passed: {}\n{report}", path.display()))
+        .and_then(|()| stderr.flush())
+        .map_err(cli_output::write_error)
 }
 
 /// Top-level mode flags. Routing subcommands describe their own options.
@@ -191,11 +209,7 @@ async fn account_quota_dry_run(
     account_quota::apply_usage_reply(&mut state, &body, received_at_ms)
         .map_err(ModuleError::Message)?;
     let status = account_quota::status_json(&state, now_ms() as i64);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&status).map_err(ModuleError::Json)?
-    );
-    Ok(())
+    cli_output::required_line(serde_json::to_string_pretty(&status).map_err(ModuleError::Json)?)
 }
 
 pub(super) async fn capture_account_quota_reply(

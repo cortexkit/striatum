@@ -2,13 +2,14 @@
 
 use std::{collections::HashSet, ffi::OsString, time::Duration};
 
+use cortexkit_cli_output::outln;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use subc_client_rs::{discover, CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::{
-    operator_commands::StartupMode, startup_settings::module_id_from_env, ModuleError,
+    cli_output, operator_commands::StartupMode, startup_settings::module_id_from_env, ModuleError,
     ROUTE_CLEAR_COOLDOWN_OP, ROUTE_CLEAR_CREDENTIAL_FENCES_OP, ROUTE_WHAT_IF_OP,
 };
 
@@ -283,7 +284,10 @@ impl Command {
         consumer.close().await;
         let output = self.render_reply(&response.map_err(format_call_error)?)?;
         if !output.is_empty() {
-            println!("{output}");
+            if self.json || !matches!(self.request, Request::WhatIf(_)) {
+                return cli_output::required_line(output);
+            }
+            outln!("{output}");
         }
         Ok(())
     }
