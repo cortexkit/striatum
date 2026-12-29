@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "pin_generation_tests.rs"]
+mod pin_generations;
 #[path = "rule_source_tests.rs"]
 mod rule_sources;
 

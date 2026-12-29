@@ -1024,6 +1024,38 @@ impl AccountCommand<'_> {
         }
     }
 
+    /// A rule change that keeps the login must wait until the last active
+    /// grant on the old generation ends. Look only in the working state:
+    /// closed rows cannot conflict, and the newest row need not be active.
+    pub(crate) fn active_pin_grant_retry_after_s(
+        &self,
+        pin: &AccountAffinityRow,
+    ) -> RouteStateResult<Option<u64>> {
+        let state = self.admission_state().ok_or_else(|| {
+            RouteStateStoreError::other("pin cost changes require the working admission state")
+        })?;
+        let conversation = conversation_hash::ConversationHash::from(&pin.conversation_hash);
+        Ok(state
+            .open
+            .iter()
+            .map(|(_, open)| &open.row)
+            .filter(|row| {
+                row.principal.as_str() == pin.principal
+                    && row.provider.as_str() == pin.provider
+                    && row.conversation_hash == conversation
+                    && row.pin_id == pin.pin_id
+                    && row.pin_generation == pin.pin_generation
+            })
+            .filter_map(|row| match row.state.as_str() {
+                "reserved" => Some(row.admission_valid_until),
+                "started" => Some(row.lease_valid_until),
+                _ => None,
+            })
+            .filter(|until| *until > self.now_ms)
+            .max()
+            .map(|until| (until.saturating_sub(self.now_ms) as u64).div_ceil(1_000)))
+    }
+
     pub(crate) fn parent_used_account(
         &self,
         principal: &str,

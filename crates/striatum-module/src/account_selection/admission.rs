@@ -2716,19 +2716,11 @@ pub(super) fn serve_with_details(
         .transpose()?
         .flatten();
     let effective_rule = params.cost_restriction.as_ref().map(|fact| fact.rule);
-    let check_retained_generation = |decision: &Decision| {
-        if current_rule != effective_rule
-            && decision
-                .admission()
-                .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::Retained { .. }))
-        {
-            // A retained generation already identifies its grants' rule. Do
-            // not claim a probe or write a grant under a different one.
-            return Err(RouteStateStoreError::other(
-                "admission cannot retain a pin generation with a different cost restriction",
-            ));
-        }
-        Ok(())
+    let changed_rule_pin = affinity_row
+        .as_ref()
+        .filter(|_| current_rule != effective_rule);
+    let generation_wait = |tx: &crate::account_state::AccountCommand<'_>, decision: &Decision| {
+        pin_generation::wait(tx, changed_rule_pin, decision)
     };
     if let Some(refusal) = fork_parent
         .as_ref()
@@ -3181,7 +3173,7 @@ pub(super) fn serve_with_details(
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let mut full_covered = None;
-    let decision = loop {
+    let mut decision = loop {
         if let Some(logins) = &restricted_allocation {
             let decision = match logins.decide(&request, &state, now, &inputs) {
                 Ok(decision) => decision,
@@ -3191,7 +3183,6 @@ pub(super) fn serve_with_details(
                     None => return Ok(restricted_allocation::admission_refusal(refusal, now)),
                 },
             };
-            check_retained_generation(&decision)?;
             // Restricted work never claims a recovery test, including when a
             // saved-reset retry reaches this same allocating pass.
             match decision.outcome {
@@ -3212,7 +3203,6 @@ pub(super) fn serve_with_details(
             || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
             |candidates| candidates.decide(&request, &state, now, &inputs),
         );
-        check_retained_generation(&decision)?;
         if renewal {
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
@@ -3365,6 +3355,13 @@ pub(super) fn serve_with_details(
             concurrency_gate::Check::Room => {}
             concurrency_gate::Check::Next => continue,
             concurrency_gate::Check::Full => break decision,
+        }
+        // Do not claim a credential probe for a grant that must wait for an
+        // earlier admission's reservation or lease.
+        if route_refusal.is_none() {
+            if let Some(reply) = generation_wait(tx, &decision)? {
+                return Ok(reply);
+            }
         }
         if let Some(classes) = &ctx.classes {
             classes.mark_early_billing_probes(&mut applicable);
@@ -3608,6 +3605,9 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, provider, &decision, roster,
         );
     }
+    if let Some(reply) = generation_wait(tx, &decision)? {
+        return Ok(reply);
+    }
     let in_retry_scope = |id: &str| {
         details
             .continuation_retry_scope
@@ -3747,6 +3747,17 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, &decision, &state, &inputs,
         );
     }
+    // Admission charges its prompt once and renewal charges nothing. A
+    // reassignment that would have retained its login need not charge its
+    // prompt again just because it records a new cost rule.
+    let charged = match params.mode {
+        RequestMode::Admit => true,
+        RequestMode::Renew => false,
+        RequestMode::Reassign => decision
+            .admission()
+            .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::New { .. })),
+    };
+    pin_generation::roll(changed_rule_pin, &mut decision)?;
     let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     let decision_id = params
         .budget
@@ -3872,6 +3883,7 @@ pub(super) fn serve_with_details(
                 admission,
                 request_fingerprint,
                 roster,
+                charged,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -4183,6 +4195,7 @@ fn commit_admission(
     admission: &striatum_core::accounts::Admission,
     request_fingerprint: &str,
     roster: &RosterBuild,
+    charged: bool,
 ) -> RouteStateResult<OpReply> {
     let now = ctx.now_ms;
     let pin_mode = match params.caller_kind() {
@@ -4192,7 +4205,7 @@ fn commit_admission(
     let lease_valid_until = now + LEASE_MS;
     let admission_valid_until = now + ADMISSION_VALID_MS;
     let expected = affinity_row.map(|row| (row.pin_id.as_str(), row.pin_generation));
-    let (pin_id, pin_generation, affinity_expires_at, moved) = match &admission.affinity {
+    let (pin_id, pin_generation, affinity_expires_at) = match &admission.affinity {
         AffinityOutcome::Retained {
             pin_id,
             pin_generation,
@@ -4220,7 +4233,7 @@ fn commit_admission(
                     "conversation pin changed inside the admission transaction",
                 ));
             }
-            (pin_id.clone(), *pin_generation, expires_at, false)
+            (pin_id.clone(), *pin_generation, expires_at)
         }
         AffinityOutcome::New {
             previous,
@@ -4274,15 +4287,8 @@ fn commit_admission(
                     "conversation pin changed inside the admission transaction",
                 ));
             }
-            (pin_id, *pin_generation, expires_at, true)
+            (pin_id, *pin_generation, expires_at)
         }
-    };
-    // Admission charges its prompt once; a renewal charges nothing; a
-    // reassignment charges only when it actually moved the conversation.
-    let charged = match params.mode {
-        RequestMode::Admit => true,
-        RequestMode::Renew => false,
-        RequestMode::Reassign => moved,
     };
     let refresh_adapter = refresh_adapter_for(roster, &admission.account_id);
     let mut reply = json!({
@@ -4414,4 +4420,5 @@ pub(super) fn synthetic_request(provider: &str, model: &str, key: String) -> Acc
         pool: request_pool(None, provider, model),
     }
 }
+mod pin_generation;
 mod restricted_allocation;

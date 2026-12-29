@@ -140,6 +140,14 @@ pub(in crate::routing_v1) fn readings_by_provider<'a>(
     harness: &Harness,
     entries: impl IntoIterator<Item = (&'a str, &'a str, u64, u64, Option<u64>)>,
 ) {
+    readings_with_primary_reset(harness, entries, NOW + 60_000);
+}
+
+fn readings_with_primary_reset<'a>(
+    harness: &Harness,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, u64, u64, Option<u64>)>,
+    primary_reset: u64,
+) {
     let entries: Vec<_> = entries
         .into_iter()
         .map(|(provider, id, fetched, used, reset)| {
@@ -150,7 +158,7 @@ pub(in crate::routing_v1) fn readings_by_provider<'a>(
             json!({"provider":"fixture-quota", "apiProvider":provider,
             "account":id, "credentialRef":id, "source":"vault", "fetchedAt":rfc3339(fetched as i64),
             "usage":{"primary":{"windowMinutes":300,"usedPercent":7,
-                "resetsAt":rfc3339((NOW + 60_000) as i64)},"secondary":week}})
+                "resetsAt":rfc3339(primary_reset as i64)},"secondary":week}})
         })
         .collect();
     harness.set_quota_cache_for_test(crate::QuotaCache {
