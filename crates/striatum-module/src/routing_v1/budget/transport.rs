@@ -152,6 +152,7 @@ pub(super) struct Observation {
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
     pub(super) spending_unsettled: bool,
+    pub(super) check_choice: Option<&'a ChoiceGuard<'a>>,
     pub(super) can_send: &'a (dyn Fn(&str, &VerdictRequest) -> bool + Sync),
     pub(super) stamp_approval:
         &'a (dyn Fn(&str, &str) -> Option<super::approval_resolution::Stamp> + Sync),
@@ -162,6 +163,11 @@ pub(super) struct VerdictHooks<'a> {
     ) -> Result<Option<super::approvals::PendingSave>, ()>
              + Sync),
 }
+
+type ChoiceGuard<'a> =
+    dyn Fn(&Endpoint, &VerdictRequest, &VerdictAsk) -> Result<(), &'static str> + Sync + 'a;
+
+pub(super) const CHOICE_CHANGED: &str = "choice_terms_changed";
 
 /// A question may have reached the owner even when Routing has no readable answer.
 pub(super) struct SentQuestion {
@@ -339,7 +345,13 @@ impl Endpoint {
             return self
                 .ask(transport, request, *unpriced, deadline, observation, hooks)
                 .await
-                .map_err(|refused| refused.reason);
+                .map_err(|refused| {
+                    if hooks.check_choice.is_some() && refused.estimate {
+                        CHOICE_CHANGED.into()
+                    } else {
+                        refused.reason
+                    }
+                });
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
@@ -458,11 +470,22 @@ impl Endpoint {
         observation: &mut Observation,
         hooks: VerdictHooks<'_>,
     ) -> Result<Question, Refused> {
+        if let Some(check) = hooks.check_choice {
+            let current = transport.endpoint().map_err(Refused::new)?;
+            if current.module() != self.module() {
+                return Err(Refused::new("selected_owner_changed"));
+            }
+            check(&current, request, &ask).map_err(Refused::new)?;
+        }
         let stamp = transport
             .send_context(
                 self,
                 observation.expected_generation,
                 hooks.spending_unsettled && !super::moves::only_looks_for_hold(request),
+                hooks
+                    .check_choice
+                    .is_some()
+                    .then_some((request, matches!(ask, VerdictAsk::Unpriced(_)))),
             )
             .map_err(|reason| {
                 observation.superseded_before_send = reason == "selected_owner_changed";
@@ -601,6 +624,7 @@ impl Transport {
         endpoint: &Endpoint,
         expected_generation: Option<u64>,
         requires_consistent_limits: bool,
+        choice_form: Option<(&VerdictRequest, bool)>,
     ) -> Result<Question, &'static str> {
         // A catalog refresh can land between a hold lookup and an extension.
         // Check the selected route and generation when stamping the send.
@@ -618,6 +642,14 @@ impl Transport {
             })
         {
             return Err(INCONSISTENT_LIMITS);
+        }
+        if let Some((request, omitted)) = choice_form {
+            if !state
+                .endpoint()
+                .is_ok_and(|owner| owner.accepts_unchanged(request, omitted))
+            {
+                return Err(CHOICE_CHANGED);
+            }
         }
         state
             .model_spend
@@ -727,6 +759,7 @@ impl Transport {
             expected_generation,
             VerdictHooks {
                 spending_unsettled: false,
+                check_choice: None,
                 can_send: &|_, _| true,
                 stamp_approval: &|_, _| None,
                 read_reply: &|_, _, _| Ok(None),
@@ -801,9 +834,10 @@ impl Transport {
                 (endpoint.ok(), Some(verdict), observation)
             }
             Err(reason) => {
-                if endpoint
-                    .as_ref()
-                    .is_ok_and(|endpoint| state.still_routes_to(endpoint))
+                if reason != CHOICE_CHANGED
+                    && endpoint
+                        .as_ref()
+                        .is_ok_and(|endpoint| state.still_routes_to(endpoint))
                 {
                     if reason == CANNOT_READ_STRICT {
                         // An older version runs than the module list says.
@@ -813,7 +847,7 @@ impl Transport {
                     }
                     self.queue_warm_up(&mut state);
                 }
-                if hooks.spending_unsettled && endpoint.is_ok() {
+                if reason != CHOICE_CHANGED && hooks.spending_unsettled && endpoint.is_ok() {
                     state.unsettled_warm.needed = true;
                     self.queue_unsettled_warm_up(&mut state);
                 }

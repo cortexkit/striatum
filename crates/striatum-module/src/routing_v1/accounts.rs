@@ -538,7 +538,11 @@ async fn account_for_under(
     reached: Option<Reached>,
     choice: Option<&Value>,
 ) -> Attempt<Result<Value, Refusal>> {
-    let budget = super::budget::Budget::for_account(deps.broca_credentials, deps.store);
+    let budget = if choice.is_some() {
+        super::budget::Budget::for_choice(deps.broca_credentials, deps.store)
+    } else {
+        super::budget::Budget::for_account(deps.broca_credentials, deps.store)
+    };
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     let selection = authority
@@ -552,12 +556,14 @@ async fn account_for_under(
         .and(caller.stamped_project())
         .or_else(|| selection.and_then(|selection| selection.project_id.as_deref()));
     let scoped = project_model_limits(deps.settings.path(), project).await;
-    let limits = AccountLimits::new(super::operator_config(deps), scoped, caller);
-    if choice.is_some() {
+    let limits = AccountLimits::new(super::operator_config(deps), scoped.clone(), caller);
+    // Let the handler report validation errors after its access checks.
+    let parsed_choice = spending_choice::parse(choice, caller);
+    let Ok(echo) = parsed_choice else {
         return Attempt::Answered(account_for_pass(
             params, caller, deps, None, &limits, selection, decision, choice,
         ));
-    }
+    };
     if let (Some((budget, connected)), Some(authority), Some(id)) =
         (&budget, authority, params["admission_id"].as_str())
     {
@@ -598,18 +604,25 @@ async fn account_for_under(
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),
                         settings: &deps.settings,
+                        choice: echo.as_ref(),
                     },
                     reached,
-                    |pass| {
+                    |settings, pass| {
+                        let current = deps.under(settings.clone());
+                        let limits = AccountLimits::new(
+                            super::operator_config(&current),
+                            scoped.clone(),
+                            caller,
+                        );
                         account_for_pass(
                             params,
                             caller,
-                            deps,
+                            &current,
                             Some(pass),
                             &limits,
                             selection,
                             decision,
-                            None,
+                            choice,
                         )
                     },
                 )
@@ -624,7 +637,7 @@ async fn account_for_under(
         }
     }
     Attempt::Answered(account_for_pass(
-        params, caller, deps, None, &limits, selection, decision, None,
+        params, caller, deps, None, &limits, selection, decision, choice,
     ))
 }
 
@@ -833,12 +846,17 @@ fn account_for_inner(
     // member left out versus sent with its default are the same admission.
     let body_json = serde_json::to_string(&request.normalized()).map_err(internal_unavailable)?;
     checking("admission_replay");
-    if let Some(first) = deps
-        .store
-        .v1_admission(&principal, &request.admission_id)
-        .map_err(store_unavailable)?
-    {
-        return replay_admission(first, &body_json, &request, &authority, deps);
+    let at_dispatch = budget
+        .as_ref()
+        .is_some_and(super::budget::Pass::at_choice_dispatch);
+    if !at_dispatch {
+        if let Some(first) = deps
+            .store
+            .v1_admission(&principal, &request.admission_id)
+            .map_err(store_unavailable)?
+        {
+            return replay_admission(first, &body_json, &request, &authority, deps);
+        }
     }
     if let Some(refusal) = budget
         .as_ref()
@@ -943,7 +961,7 @@ fn account_for_inner(
         .map_err(op_refusal)?;
         parsed.scope_fork_parent(|id| authority.admission_key(id));
         parsed.call = Some(call.clone());
-        parsed.budget = budget.clone().filter(|_| !media_caller);
+        parsed.budget = budget.clone().filter(|_| !media_caller || choice.is_some());
         parsed.opened = opened;
         parsed.decision = named.clone();
         let config = super::operator_config(deps);
@@ -966,7 +984,8 @@ fn account_for_inner(
             .broca_credentials
             .lock()
             .is_ok_and(|credentials| credentials.awaiting_first_catalog());
-        let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
+        let mut ctx = super::account_ctx_for(deps, flags, &policy, choice.is_some())
+            .map_err(context_unavailable)?;
         withhold_credit(&mut ctx, deps, &request.model, consumer.as_deref());
         if let (Some(bound), Some(classes)) = (&bound_model, &ctx.classes) {
             let provider = account_selection::normalize(&request.provider);
@@ -1007,9 +1026,6 @@ fn account_for_inner(
                 .for_engine(&request.provider, &request.model)
                 .map_err(store_unavailable)?;
         }
-        if let Some(choice) = &choice {
-            return Err(spending_choice::retry(choice));
-        }
         if let Some(next) = examine {
             *next = saved_reset::after_refusal(parsed, &ctx);
             return Ok(None);
@@ -1031,7 +1047,7 @@ fn account_for_inner(
             ctx,
             Some(record),
             None,
-            None,
+            choice.as_ref(),
         ) {
             OpReply::Result(result) => Ok(Some(result)),
             error if account_selection::admission::needs_rekey_retry(&error) => Ok(None),
@@ -1068,7 +1084,7 @@ fn account_for_inner(
             &json!({"retry_after_s": 1})),
         Err(refusal) => refusal,
     };
-    if budget.as_ref().is_some_and(|budget| budget.rolled_back()) {
+    if at_dispatch || budget.as_ref().is_some_and(|budget| budget.rolled_back()) {
         return Err(refusal);
     }
     match deps
@@ -1154,6 +1170,7 @@ pub(crate) fn inject_finish_answer(admission_id: &str, mutation: fn(&mut Value))
 pub(crate) enum AdmissionError {
     Store(striatum_core::RouteStateStoreError),
     Refusal(Refusal),
+    Preview(OpReply),
     Budget,
 }
 
@@ -1167,12 +1184,34 @@ impl striatum_store::AccountCommandError for AdmissionError {
     fn store_error(&self) -> Option<&striatum_core::RouteStateStoreError> {
         match self {
             Self::Store(error) => Some(error),
-            Self::Refusal(_) | Self::Budget => None,
+            Self::Refusal(_) | Self::Preview(_) | Self::Budget => None,
         }
     }
 }
 
 impl AdmissionRecord {
+    pub(crate) fn choice_dispatch_replay(
+        &self,
+        tx: &crate::account_state::AccountCommand<'_>,
+        pass: &super::budget::Pass,
+    ) -> Result<(), AdmissionError> {
+        let Some(first) = tx.v1_admission(&self.principal, &self.request.admission_id)? else {
+            return Ok(());
+        };
+        let reply = match standing_answer(first, &self.body_json) {
+            Ok(answer) => OpReply::Result(answer),
+            Err(refusal) => {
+                return {
+                    if refusal.code == RefusalCode::AdmissionConflict {
+                        pass.mark_replay();
+                    }
+                    Err(AdmissionError::Refusal(refusal))
+                }
+            }
+        };
+        pass.mark_replay();
+        Err(AdmissionError::Preview(reply))
+    }
     pub(crate) fn finish(
         &self,
         tx: &crate::account_state::AccountCommand<'_>,
@@ -1295,25 +1334,42 @@ fn continue_account(
             "observed_at_ms",
         ],
     )?;
-    let describe =
-        serde_json::from_value(super::describe::describe(deps)?).map_err(internal_unavailable)?;
-    let mut request =
-        cortexkit_role_routing::account_continue::parse_continue_request(params, &describe)?;
-    // A head authorized by its session scope had its admission stored under
-    // the scope's reference, with the reference as its conversation key (see
-    // admit and observe). Continue looks it up the same way, and keys its
-    // replay record by the scope too, so two heads of one owner can't read or
-    // collide with each other's selection ids.
-    if let Some(scope) = authority.session {
-        request.admission_id = authority.admission_key(&request.admission_id);
-        request.selection_id = authority.admission_key(&request.selection_id);
-        request.conversation_key = scope.reference.clone();
-    }
+    let validated = budget
+        .as_ref()
+        .and_then(super::budget::Pass::choice_continue_request);
+    let request = if budget
+        .as_ref()
+        .is_some_and(super::budget::Pass::at_choice_dispatch)
+    {
+        // The same authorized request already passed the wire checks. The
+        // live proposal does not need a second catalog description to parse it.
+        validated
+            .and_then(|request| request.get())
+            .cloned()
+            .ok_or_else(|| internal_unavailable("continuation is missing its validated request"))?
+    } else {
+        let describe = serde_json::from_value(super::describe::describe(deps)?)
+            .map_err(internal_unavailable)?;
+        let mut request =
+            cortexkit_role_routing::account_continue::parse_continue_request(params, &describe)?;
+        // The session reference keys both the admission and its continuation
+        // replay, so different sessions of the same owner cannot collide.
+        if let Some(scope) = authority.session {
+            request.admission_id = authority.admission_key(&request.admission_id);
+            request.selection_id = authority.admission_key(&request.selection_id);
+            request.conversation_key = scope.reference.clone();
+        }
+        if let Some(validated) = validated {
+            let _ = validated.set(request.clone());
+        }
+        request
+    };
     let config = super::operator_config(deps);
     let flags = config.account_flags();
     let policy = config.allocator_policy("");
     checking("account_context");
-    let mut ctx = account_ctx(deps, flags, &policy).map_err(context_unavailable)?;
+    let mut ctx = super::account_ctx_for(deps, flags, &policy, choice.is_some())
+        .map_err(context_unavailable)?;
     withhold_credit(
         &mut ctx,
         deps,

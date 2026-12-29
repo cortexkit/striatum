@@ -5,6 +5,7 @@ mod approval_resolution;
 mod approval_resolution_tests;
 mod approvals;
 mod bound_hold;
+mod choice_attempt;
 mod choice_digest;
 pub(crate) use approval_resolution::{
     load_card_replays, recorded_card_replay, ApprovalReplays, CardIdentity,
@@ -38,7 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cortexkit_role_budget::{
-    CardPolicy, EstCovers, Kind, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
+    CardPolicy, EstCovers, Kind, SpendLimitReached, Verdict, VerdictAsk, VerdictReply,
+    VerdictRequest,
 };
 use cortexkit_role_routing::account::BudgetHold;
 use cortexkit_role_routing::account_continue::{
@@ -163,6 +165,7 @@ const MAX_REFUSED: usize = 4_096;
 struct LastRefusal {
     limit: SpendLimitReached,
     card_issuer: Option<String>,
+    selection: Option<String>,
     request_id: String,
     card_expires_at_ms: Option<u64>,
     /// The run that a renewal or reassignment asked for, as in [`PendingCard`].
@@ -194,6 +197,8 @@ struct RunHold {
 struct Standing {
     terms: QuestionTerms,
     owner: String,
+    card_id: Option<String>,
+    selection: Option<String>,
     limit_resets_at_ms: u64,
 }
 
@@ -295,6 +300,8 @@ enum Phase {
         /// The card of `standing` holds only for the terms it was opened for,
         /// so the allocator has to say what they are now.
         needs_live_terms: bool,
+        choice_probe: bool,
+        choice_inputs: Option<choice_attempt::ProbeInputs>,
         approval_retry: Option<approvals::Retry>,
     },
     Commit {
@@ -413,6 +420,7 @@ pub(crate) struct Question<'a> {
     /// unchanged.
     pub(crate) card: Option<CardPolicy>,
     pub(crate) settings: &'a RequestSettings,
+    pub(crate) choice: Option<&'a cortexkit_role_routing::errors::SpendingChoice>,
 }
 
 pub(crate) enum Attempt<R> {
@@ -474,6 +482,7 @@ impl Proposal {
         agent_id: Option<&str>,
         project_id: Option<&str>,
         now: u64,
+        choice_form: Option<bool>,
     ) -> Result<Option<estimate::Quote>, &str> {
         let whole_run = card
             .request
@@ -504,14 +513,12 @@ impl Proposal {
         request.credential_id = Some(self.credential_id.clone());
         request.agent_id = agent_id.map(str::to_owned);
         request.project_id = project_id.map(str::to_owned);
-        Ok(
-            transport::as_sent(&request, nanos.is_none() && !named_minimum)
-                .strict_placement_is_covered_by(Some(&transport::as_sent(
-                    &card.request,
-                    card.unpriced,
-                )))
-                .then_some(quote),
+        Ok(transport::as_sent(
+            &request,
+            choice_form.unwrap_or(nanos.is_none() && !named_minimum),
         )
+        .strict_placement_is_covered_by(Some(&transport::as_sent(&card.request, card.unpriced)))
+        .then_some(quote))
     }
 }
 
@@ -759,6 +766,8 @@ fn try_plans<R: AllocationReply>(
             plans_only: true,
             probe: false,
             needs_live_terms: false,
+            choice_probe: false,
+            choice_inputs: None,
             approval_retry: Some(retry.clone()),
         },
     });
@@ -1008,11 +1017,15 @@ impl Pass {
         let Phase::Propose {
             changed_owner,
             inheritance,
+            choice_probe,
             ..
         } = &self.phase
         else {
             return None;
         };
+        if *choice_probe {
+            return None;
+        }
         changed_owner.clone().or_else(|| {
             inheritance
                 .as_ref()
@@ -1225,6 +1238,7 @@ impl Pass {
                 run,
                 inheritance,
                 probe,
+                choice_probe,
                 approval_retry,
                 ..
             } => {
@@ -1245,7 +1259,10 @@ impl Pass {
                 ) = price_inputs();
                 let explicitly_free = normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free);
-                if let Some(retry) = approval_retry.as_ref().filter(|retry| retry.offline) {
+                if let Some(retry) = approval_retry
+                    .as_ref()
+                    .filter(|retry| retry.offline && !choice_probe)
+                {
                     retry
                         .paid
                         .store(pays && !explicitly_free, Ordering::Relaxed);
@@ -1405,6 +1422,17 @@ impl Budget {
                     .is_some_and(|records| !records.recovered().is_empty())
         })
         .then(|| (budget.clone(), connected))
+    }
+
+    pub(crate) fn for_choice(
+        credentials: &crate::SharedBrocaCredentials,
+        store: &striatum_store::SqliteRouteStateStore,
+    ) -> Option<(Self, bool)> {
+        Self::for_account(credentials, store).or_else(|| {
+            let budget = credentials.lock().ok()?.spending_tracker.clone();
+            let remembers_refusal = !budget.0.lock().unwrap().refused.is_empty();
+            remembers_refusal.then_some((budget, false))
+        })
     }
 
     pub(super) fn observe_catalog(
@@ -1795,6 +1823,7 @@ impl Budget {
         limit: &SpendLimitReached,
         card_expires_at_ms: Option<u64>,
         card_issuer: Option<&str>,
+        selection: Option<&str>,
         run: Option<Key>,
         now: u64,
     ) {
@@ -1808,6 +1837,7 @@ impl Budget {
             LastRefusal {
                 limit: limit.clone(),
                 card_issuer: card_issuer.map(str::to_owned),
+                selection: selection.map(str::to_owned),
                 request_id: request_id.to_owned(),
                 card_expires_at_ms,
                 run,
@@ -1921,11 +1951,11 @@ impl Budget {
 
     /// `reached` is the answer from the attempt that the settings change ended.
     /// A request starts again once: with it, this attempt always answers.
-    pub(crate) async fn admit<R: AllocationReply>(
+    pub(crate) async fn admit<R: AllocationReply + Send>(
         &self,
         question: Question<'_>,
         reached: Option<Reached>,
-        allocate: impl Fn(Pass) -> R,
+        allocate_current: impl Fn(&RequestSettings, Pass) -> R + Sync,
     ) -> Attempt<R> {
         let Question {
             renewal,
@@ -1940,7 +1970,27 @@ impl Budget {
             caller,
             card,
             settings,
+            choice,
         } = question;
+        let echo = choice.map(|choice| choice_attempt::Echo {
+            choice,
+            original: &original,
+            params,
+            selection,
+            caller,
+        });
+        let retry_choice = || echo.map(|echo| Attempt::Answered(R::refused(echo.retry())));
+        let unavailable = |otherwise: &dyn Fn() -> Refusal| {
+            echo.map_or_else(otherwise, |echo| echo.unavailable(self))
+        };
+        let hold_rejected = |rejected| {
+            if let Some(echo) = echo.filter(|_| !matches!(rejected, moves::HoldRejected::RunEnded))
+            {
+                Attempt::Answered(R::refused(echo.unavailable(self)))
+            } else {
+                self.refuse_run_hold(&original, caller, rejected)
+            }
+        };
         let continuation = surface == Surface::Continuation;
         let spending_unsettled = caller.spending_unsettled
             && !caller
@@ -1951,20 +2001,26 @@ impl Budget {
             continuation: continuation_question,
         });
         let restarted = reached.is_some();
-        let replaced_settings = || (!restarted).then(|| settings.replaced()).flatten();
+        let replaced_settings = || {
+            (!restarted && echo.is_none())
+                .then(|| settings.replaced())
+                .flatten()
+        };
         // Serialize budget work for one run, not the allocator. Other requests may
         // use the writer and the same budget owner while a verdict is pending.
         let (turn, allowed) = match reached {
             Some(reached) => (reached.turn, reached.allowed),
             None => (Arc::new(self.flight(&original).lock_owned().await), None),
         };
+        let live_settings = echo.and_then(|_| settings.replaced());
+        let settings = live_settings.as_ref().unwrap_or(settings);
+        let allocate = |pass| allocate_current(settings, pass);
         macro_rules! settle_unused {
             ($cleanup:expr) => {
                 if let Err(error) = $cleanup.await {
-                    return Attempt::Answered(R::refused(self.release_refusal(
-                        &original,
-                        caller,
-                        Some(error),
+                    return Attempt::Answered(R::refused(echo.map_or_else(
+                        || self.release_refusal(&original, caller, Some(error)),
+                        |echo| echo.unavailable(self),
                     )));
                 }
             };
@@ -1972,9 +2028,10 @@ impl Budget {
         macro_rules! settle_resolution {
             ($write:expr) => {
                 if let Err(error) = $write.await {
-                    return Attempt::Answered(R::refused(
-                        self.approval_save_failed(&original, caller, error),
-                    ));
+                    return Attempt::Answered(R::refused(echo.map_or_else(
+                        || self.approval_save_failed(&original, caller, error),
+                        |echo| echo.unavailable(self),
+                    )));
                 }
             };
         }
@@ -1991,42 +2048,52 @@ impl Budget {
                         );
                     }
                     Ok(crate::account_state::RecoveryWrite::Conflict) => {
-                        return Attempt::Answered(R::refused(
-                            self.approval_owner_changed(&original, caller),
-                        ));
+                        return Attempt::Answered(R::refused(unavailable(&|| {
+                            self.approval_owner_changed(&original, caller)
+                        })));
                     }
                     Err(error) => {
-                        return Attempt::Answered(R::refused(
-                            self.approval_save_failed(&original, caller, error),
-                        ))
+                        return Attempt::Answered(R::refused(echo.map_or_else(
+                            || self.approval_save_failed(&original, caller, error),
+                            |echo| echo.unavailable(self),
+                        )))
                     }
                 }
             };
         }
         let now = crate::now_ms();
-        let (previous, card_owner, kept_generation, mut existing_hold) = {
+        let (previous, card_owner, own_card, kept_generation, mut existing_hold) = {
             let mut state = self.0.lock().unwrap();
-            state.pending_cards.forget_expired(now);
-            state.holds.retain(|key, run| {
-                run.hold.expires_at_ms > now
-                    || crate::account_state::spending_run_is_open(store, &key.0, &key.1)
-            });
-            state
-                .refused
-                .retain(|_, refused| refused.limit.limit.resets_at_ms > now);
-            let card = if continuation {
+            if echo.is_none() {
+                state.pending_cards.forget_expired(now);
+                state.holds.retain(|key, run| {
+                    run.hold.expires_at_ms > now
+                        || crate::account_state::spending_run_is_open(store, &key.0, &key.1)
+                });
+                state
+                    .refused
+                    .retain(|_, refused| refused.limit.limit.resets_at_ms > now);
+            }
+            let card = if echo.is_some() {
+                state.approvals.verified_standing(&original, selection, now)
+            } else if continuation {
                 state.continuation_pending.get(&original)
             } else {
                 state.standing.get(&original)
             }
-            .filter(|prior| !caller.spend_check_wait || prior.limit_resets_at_ms > now);
+            .filter(|prior| !caller.spend_check_wait || prior.limit_resets_at_ms > now)
+            .filter(|prior| echo.is_none() || prior.selection.as_deref() == selection);
             let card_owner = card.map(|prior| prior.owner.clone());
+            let own_card =
+                card.and_then(|prior| Some((prior.owner.clone(), prior.card_id.clone()?)));
             let mut kept_generation = None;
             let previous = card.map(|prior| prior.terms.clone()).or_else(|| {
                 let scope = kept_scope.filter(|_| caller.spend_check_wait)?;
                 let generation = self.1.model_spend().generation();
-                state.kept_questions.set_generation(generation);
-                let kept = state.kept_questions.get(scope)?.clone();
+                if echo.is_none() {
+                    state.kept_questions.set_generation(generation);
+                }
+                let kept = state.kept_questions.get_at(scope, generation)?.clone();
                 kept_generation = Some(generation);
                 Some(kept)
             });
@@ -2047,6 +2114,7 @@ impl Budget {
             (
                 previous,
                 card_owner,
+                own_card,
                 kept_generation,
                 continuation
                     .then(|| state.live_run_hold(store, &original))
@@ -2060,7 +2128,7 @@ impl Budget {
         let strict_card = previous
             .as_ref()
             .filter(|prior| prior.request.strict_placement.is_some());
-        let changed_owner = {
+        let changed_owner = if echo.is_none() {
             let endpoint = std::cell::LazyCell::new(|| self.1.endpoint().ok());
             let differs = |issuer: &str| {
                 endpoint
@@ -2077,6 +2145,8 @@ impl Budget {
                     differs,
                 );
             changed.then(|| self.approval_owner_changed(&original, caller))
+        } else {
+            None
         };
         let kept_placement =
             replay.filter(|prior| kept_generation.is_some() && prior.request.hold_id.is_none());
@@ -2114,7 +2184,7 @@ impl Budget {
                 admission_body: Arc::new(OnceLock::new()),
                 standing: previous
                     .as_ref()
-                    .filter(|_| !continuation && kept_generation.is_none())
+                    .filter(|_| echo.is_none() && !continuation && kept_generation.is_none())
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
@@ -2126,11 +2196,20 @@ impl Budget {
                 }),
                 changed_owner,
                 plans_only: false,
-                probe: checking_old_question || checking_cleanup,
+                probe: echo.is_some() || checking_old_question || checking_cleanup,
                 needs_live_terms,
-                approval_retry: Some(approval_retry.clone()),
+                choice_probe: echo.is_some(),
+                choice_inputs: echo.map(|_| choice_attempt::ProbeInputs::default()),
+                approval_retry: echo.is_none().then(|| approval_retry.clone()),
             },
         };
+        let inheritance = match &pass.phase {
+            Phase::Propose { inheritance, .. } => {
+                inheritance.as_ref().map(|probe| probe.found.clone())
+            }
+            _ => None,
+        };
+        let dispatch_probe = echo.map(|_| pass.clone());
         let free_retry = (checking_cleanup && !checking_old_question).then(|| pass.clone());
         let mut reply = allocate(pass.clone());
         let retry = approval_retry.requested.lock().unwrap().take();
@@ -2178,6 +2257,94 @@ impl Budget {
             }
             return Attempt::Answered(reply);
         };
+        let mut choice_form = None;
+        if let Some(echo) = echo {
+            let run = if continuation {
+                Some(original.clone())
+            } else {
+                proposal
+                    .run_id()
+                    .map(|run| (original.0.clone(), run.to_owned()))
+            };
+            let moving = continuation || proposal.run.as_ref().is_some_and(|run| !run.stays);
+            let (endpoint, _) = self.1.verdict_endpoint(caller.spend_check_wait);
+            let endpoint = endpoint.as_ref().ok().filter(|_| connected);
+            let bound_hold = run
+                .as_ref()
+                .and_then(|run| self.0.lock().unwrap().stamp_binding(store, run).effective)
+                .and_then(|bound| bound.row.hold_id);
+            if proposal.requires_verdict
+                && !proposal.login_prices_loaded
+                && endpoint.is_some_and(transport::Endpoint::accepts_strict_placement)
+                && (run.is_none() || (moving && bound_hold.is_none()))
+            {
+                return Attempt::Answered(R::refused(choice_attempt::prices_pending()));
+            }
+            let Some(omitted) = echo.live_form(&proposal, endpoint, now) else {
+                return Attempt::Answered(R::refused(echo.retry()));
+            };
+            choice_form = Some(omitted);
+            if !matches!(
+                self.retry_approvals(store, &turn, &original, run.as_ref())
+                    .await,
+                Ok(true)
+            ) || !matches!(
+                self.retry_run_hold(store, &turn, run.as_ref().unwrap_or(&original))
+                    .await,
+                Ok(true)
+            ) {
+                return Attempt::Answered(R::refused(echo.unavailable(self)));
+            }
+            let Some(endpoint) = endpoint else {
+                return Attempt::Answered(R::refused(echo.unavailable(self)));
+            };
+            if inheritance
+                .as_ref()
+                .is_some_and(|found| found.lock().unwrap().is_err())
+                || self.approval_blocks(store, &original, run.as_ref(), Some(endpoint.module()))
+                || run.as_ref().is_some_and(|run| {
+                    self.hold_owner_changed(store, run, &original, endpoint.module())
+                })
+                || card_owner
+                    .as_deref()
+                    .is_some_and(|issuer| issuer != endpoint.module())
+            {
+                return Attempt::Answered(R::refused(echo.unavailable(self)));
+            }
+            if !self.choice_separate(
+                store,
+                echo,
+                &proposal,
+                run.as_ref(),
+                endpoint.module(),
+                own_card.as_ref(),
+                bound_hold.as_deref(),
+            ) {
+                return Attempt::Answered(R::refused(echo.retry()));
+            }
+            if endpoint.inconsistent_limits() {
+                return self.wait_for_update(
+                    Outdated::SpendingTracker,
+                    continuation,
+                    proposal,
+                    allocate,
+                );
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|prior| !echo.kept_matches(prior))
+            {
+                return Attempt::Answered(R::refused(echo.retry()));
+            }
+            if !continuation
+                && previous.as_ref().is_some_and(|prior| {
+                    prior.proposal.fingerprint != proposal.fingerprint
+                        || prior.proposal.admission_body != proposal.admission_body
+                })
+            {
+                return Attempt::Answered(R::refused(admission_conflict()));
+            }
+        }
         if let Some(mut pass) = free_retry.filter(|_| !proposal.requires_verdict) {
             // A settings change can make the new placement free. Let it commit
             // only after settling the hold from the previous paid proposal.
@@ -2266,7 +2433,9 @@ impl Budget {
             )
         }) {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
-            return Attempt::Answered(R::refused(self.approval_owner_changed(&original, caller)));
+            return Attempt::Answered(R::refused(unavailable(&|| {
+                self.approval_owner_changed(&original, caller)
+            })));
         }
         let watched_run = moving.as_ref().map(|(run, _)| run).or(run_key.as_ref());
         let binding = Mutex::new(watched_run.map_or_else(bound_hold::Stamp::default, |run| {
@@ -2277,8 +2446,89 @@ impl Budget {
                 && !watched_run
                     .is_some_and(|run| self.hold_owner_changed(store, run, &original, issuer))
         };
+        let reproposed_reply = Mutex::new(None);
+        let older_card_returned = AtomicBool::new(false);
+        let resolves_own_question = |resolution: &approval_resolution::Resolution| {
+            echo.is_none()
+                || own_card.as_ref().is_some_and(|(issuer, id)| {
+                    let card = resolution.card();
+                    *issuer == card.issuer && *id == card.card
+                })
+        };
+        let earlier_card_in_reply =
+            |owner: Option<&transport::Endpoint>, observation: &transport::Observation| match (
+                echo,
+                owner,
+                observation.explicit_card.as_deref(),
+            ) {
+                (Some(echo), Some(owner), Some(card)) => self.returned_older_card(
+                    store,
+                    echo,
+                    watched_run,
+                    own_card.as_ref(),
+                    owner.module(),
+                    card,
+                ),
+                _ => false,
+            };
+        let check_choice =
+            |owner: &transport::Endpoint, request: &VerdictRequest, ask: &VerdictAsk| {
+                let Some(echo) = echo else {
+                    return Ok(());
+                };
+                let pass = dispatch_probe
+                    .as_ref()
+                    .expect("choice dispatch probe")
+                    .for_dispatch();
+                let propose = || {
+                    let current = settings.replaced().unwrap_or_else(|| settings.clone());
+                    (allocate_current(&current, pass.clone()), current)
+                };
+                let (reply, current) = if tokio::runtime::Handle::current().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread
+                {
+                    // Catalog and writer calls can block. Dispatch still
+                    // checks the original verdict deadline after the probe.
+                    tokio::task::block_in_place(propose)
+                } else {
+                    propose()
+                };
+                let Some(live) = pass.take_proposal() else {
+                    if pass.did_replay() {
+                        *reproposed_reply.lock().unwrap() = Some(reply);
+                    }
+                    return Err(transport::CHOICE_CHANGED);
+                };
+                let matched = echo.live_form(&live, Some(owner), crate::now_ms());
+                if matched != choice_form
+                    || current.replaced().is_some()
+                    || (!only_looks_for_hold(request)
+                        && matched != Some(matches!(ask, VerdictAsk::Unpriced(_))))
+                {
+                    return Err(transport::CHOICE_CHANGED);
+                }
+                let hold = binding
+                    .lock()
+                    .unwrap()
+                    .effective
+                    .as_ref()
+                    .and_then(|bound| bound.row.hold_id.clone());
+                if !self.choice_separate(
+                    store,
+                    echo,
+                    &live,
+                    watched_run,
+                    owner.module(),
+                    own_card.as_ref(),
+                    hold.as_deref(),
+                ) {
+                    return Err(transport::CHOICE_CHANGED);
+                }
+                Ok(())
+            };
         let hooks = transport::VerdictHooks {
             spending_unsettled,
+            check_choice: echo.map(|_| &check_choice as &_),
             can_send: &|issuer, request| {
                 check_send(issuer)
                     && watched_run.is_none_or(|run| {
@@ -2304,6 +2554,23 @@ impl Budget {
                 )
             },
             read_reply: &|issuer, request, reply| {
+                if let (
+                    Some(echo),
+                    Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. },
+                ) = (echo, &reply.verdict)
+                {
+                    if self.returned_older_card(
+                        store,
+                        echo,
+                        watched_run,
+                        own_card.as_ref(),
+                        issuer,
+                        card_id,
+                    ) {
+                        older_card_returned.store(true, Ordering::Relaxed);
+                        return Err(());
+                    }
+                }
                 self.card_arrived(
                     store,
                     &original,
@@ -2320,7 +2587,9 @@ impl Budget {
             .is_ok_and(|owner| !check_send(owner.module()))
         {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
-            return Attempt::Answered(R::refused(self.approval_owner_changed(&original, caller)));
+            return Attempt::Answered(R::refused(unavailable(&|| {
+                self.approval_owner_changed(&original, caller)
+            })));
         }
         let watch = watched_run.map(|run| self.0.lock().unwrap().watch_end(run));
         let kept_watch = caller
@@ -2390,7 +2659,8 @@ impl Budget {
                 Some(Outdated::SpendingTracker)
             } else if recovering && !owner.accepts_run_estimate() {
                 Some(Outdated::SpendingTracker)
-            } else if kept_generation.is_some()
+            } else if echo.is_none()
+                && kept_generation.is_some()
                 && previous
                     .as_ref()
                     .is_some_and(|prior| !owner.accepts_unchanged(&prior.request, prior.unpriced))
@@ -2406,7 +2676,7 @@ impl Budget {
                     }
                     Some((asked, unpriced)) if asked.strict_placement.is_some() => outdated
                         .or_else(|| {
-                            (!owner.accepts_unchanged(asked, unpriced))
+                            (echo.is_none() && !owner.accepts_unchanged(asked, unpriced))
                                 .then_some(Outdated::SpendingTracker)
                         }),
                     Some(_) => outdated.filter(|_| moving.is_some()),
@@ -2431,23 +2701,19 @@ impl Budget {
         // login prices arrive, pricing input at the output rate can turn an
         // unchanged retry into a permanent refusal. A loaded catalog with no
         // price is different: keep the ordinary unpriced spending check.
-        if strict
+        if echo.is_none()
+            && strict
             && !renews
             && extended.is_none()
             && (replay.is_none() || strict_card.is_some())
             && !live.as_ref().unwrap_or(&proposal).login_prices_loaded
         {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
-            return Attempt::Answered(R::refused(Refusal::with(
-                RefusalCode::AccountSelectionUnavailable,
-                "Routing is loading login prices. Retry the same account request in 3 seconds.",
-                &json!({"code":"account_selection_unavailable", "cause":"prices_pending",
-                    "retry_after_s":3, "retry_after_ms":3000, "decision_id":null, "exclusions":[]}),
-            )));
+            return Attempt::Answered(R::refused(choice_attempt::prices_pending()));
         }
         let covered_quote =
             if let (true, Some(card), Some(live)) = (strict, strict_card, live.as_ref()) {
-                match live.covered_quote(card, agent_id, project_id, now) {
+                match live.covered_quote(card, agent_id, project_id, now, choice_form) {
                     Ok(Some(quote)) => {
                         // The hold stays under the id of the run that was asked about.
                         proposal = Proposal {
@@ -2543,6 +2809,9 @@ impl Budget {
                 (request, estimate.nanos.is_none(), estimate, Some(quote))
             }
         };
+        if let Some(omitted) = choice_form {
+            unpriced = omitted;
+        }
         // A replay can come back on a route with a different declaration set.
         // Capture the paid terms even if this caller cannot receive a choice.
         let mut paid = replay
@@ -2569,8 +2838,14 @@ impl Budget {
                         .is_ok_and(transport::Endpoint::omits_estimate_for_all_placements),
                 ))
             });
+        if let (Some(terms), Some(omitted)) = (&mut paid, choice_form) {
+            terms.keep_lookup_form(omitted);
+        }
         let wait_refusal =
             |terms: Option<&first_wait::PaidTerms>, retry_after_ms, lookup, unpriced| {
+                if let Some(echo) = echo {
+                    return super::spending_choice::unsettled(retry_after_ms, echo.choice.clone());
+                }
                 terms
                     .filter(|_| spending_unsettled)
                     .and_then(|terms| {
@@ -2603,9 +2878,9 @@ impl Budget {
             let lookup_paid = repeated_lookup.and_then(|prior| prior.paid.as_ref());
             let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &question.hold_id) {
                 let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
-                    return Attempt::Answered(R::refused(
-                        self.release_refusal(&original, caller, None),
-                    ));
+                    return Attempt::Answered(R::refused(unavailable(&|| {
+                        self.release_refusal(&original, caller, None)
+                    })));
                 };
                 Some(pin)
             } else {
@@ -2618,11 +2893,25 @@ impl Budget {
                     &question,
                     &mut unpriced_question,
                     deadline,
-                    kept_generation.is_some() || question.strict_placement.is_some(),
+                    echo.is_some()
+                        || kept_generation.is_some()
+                        || question.strict_placement.is_some(),
                     attempt_generation,
                     hooks,
                 )
                 .await;
+            if observation.unavailable.as_deref() == Some(transport::CHOICE_CHANGED)
+                || older_card_returned.load(Ordering::Relaxed)
+                || earlier_card_in_reply(owner.as_ref(), &observation)
+            {
+                return reproposed_reply
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(Attempt::Answered)
+                    .or_else(retry_choice)
+                    .expect("only a choice can veto the send");
+            }
             if let Some(Verdict::Wait { retry_after_ms, .. }) =
                 reply.as_ref().map(|reply| &reply.verdict)
             {
@@ -2663,12 +2952,15 @@ impl Budget {
                     )
                     .await
                 {
-                    return Attempt::Answered(R::refused(refusal));
+                    return Attempt::Answered(R::refused(
+                        echo.map_or(refusal, |echo| echo.unavailable(self)),
+                    ));
                 }
             }
             let resolution = lookup_allow
                 .then(|| self.verdict_resolution(&owner, &reply, &mut observation))
-                .flatten();
+                .flatten()
+                .filter(resolves_own_question);
             let found = match reply.as_ref().map(|reply| &reply.verdict) {
                 Some(Verdict::Allow {
                     hold_id,
@@ -2713,11 +3005,7 @@ impl Budget {
                             ApprovedTerms::new(&proposal, &request, unpriced),
                         ));
                     }
-                    return self.refuse_run_hold(
-                        &original,
-                        caller,
-                        moves::HoldRejected::OtherOwner,
-                    );
+                    return hold_rejected(moves::HoldRejected::OtherOwner);
                 }
                 _ => Err((owner, reply, observation)),
             };
@@ -2730,9 +3018,9 @@ impl Budget {
                         if let Some(resolution) = resolution {
                             settle_resolution!(self.save_resolution(store, &turn, resolution));
                         }
-                        return Attempt::Answered(R::refused(
-                            self.approval_owner_changed(&original, caller),
-                        ));
+                        return Attempt::Answered(R::refused(unavailable(&|| {
+                            self.approval_owner_changed(&original, caller)
+                        })));
                     }
                     let Some(endpoint) = owner.as_ref() else {
                         unreachable!("checked lookup issuer")
@@ -2740,11 +3028,7 @@ impl Budget {
                     let saved = if let (None, Some(first)) = (&expected.effective, &hold) {
                         if !expected.agrees_with(&self.0.lock().unwrap().stamp_binding(store, run))
                         {
-                            return self.refuse_run_hold(
-                                &original,
-                                caller,
-                                moves::HoldRejected::OtherOwner,
-                            );
+                            return hold_rejected(moves::HoldRejected::OtherOwner);
                         }
                         let saved = save_recovered!(self.save_run_hold(
                             store,
@@ -2761,7 +3045,7 @@ impl Budget {
                             Some(endpoint.clone()),
                             watch.as_ref(),
                         ) {
-                            return self.refuse_run_hold(&original, caller, rejected);
+                            return hold_rejected(rejected);
                         }
                         saved
                     } else {
@@ -2801,11 +3085,7 @@ impl Budget {
                         })
                     };
                     let Some(kept) = kept else {
-                        return self.refuse_run_hold(
-                            &original,
-                            caller,
-                            moves::HoldRejected::OtherOwner,
-                        );
+                        return hold_rejected(moves::HoldRejected::OtherOwner);
                     };
                     lookup_allowed = true;
                     if attempt_generation.is_some() {
@@ -2825,6 +3105,19 @@ impl Budget {
                         settle_resolution!(
                             verdict_window.save(self.save_resolution(store, &turn, resolution))
                         );
+                    }
+                    if let Some(echo) = echo {
+                        if !self.choice_separate(
+                            store,
+                            echo,
+                            &proposal,
+                            Some(run),
+                            endpoint.module(),
+                            own_card.as_ref(),
+                            found_hold.as_deref(),
+                        ) {
+                            return Attempt::Answered(R::refused(echo.retry()));
+                        }
                     }
                     // The run's ID may already name a placement on the old key.
                     // Only ask if the owner can compare the placement terms.
@@ -2847,9 +3140,9 @@ impl Budget {
                         .endpoint()
                         .is_ok_and(|owner| owner_changed(owner.module(), None))
                     {
-                        return Attempt::Answered(R::refused(spending_owner_changed(
-                            caller.spend_check_wait,
-                        )));
+                        return Attempt::Answered(R::refused(unavailable(&|| {
+                            spending_owner_changed(caller.spend_check_wait)
+                        })));
                     }
                 }
                 Err(unanswered) => {
@@ -2951,9 +3244,9 @@ impl Budget {
                 self.1.before_final_send();
                 let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &request.hold_id) {
                     let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
-                        return Attempt::Answered(R::refused(
-                            self.release_refusal(&original, caller, None),
-                        ));
+                        return Attempt::Answered(R::refused(unavailable(&|| {
+                            self.release_refusal(&original, caller, None)
+                        })));
                     };
                     Some(pin)
                 } else {
@@ -2965,7 +3258,8 @@ impl Budget {
                         &request,
                         &mut unpriced,
                         deadline,
-                        kept_placement.is_some()
+                        echo.is_some()
+                            || kept_placement.is_some()
                             || extension_replay.is_some()
                             || replay.is_some_and(|prior| prior.request.strict_placement.is_some()),
                         attempt_generation,
@@ -2974,6 +3268,18 @@ impl Budget {
                     .await
             }
         };
+        if observation.unavailable.as_deref() == Some(transport::CHOICE_CHANGED)
+            || older_card_returned.load(Ordering::Relaxed)
+            || earlier_card_in_reply(endpoint.as_ref(), &observation)
+        {
+            return reproposed_reply
+                .lock()
+                .unwrap()
+                .take()
+                .map(Attempt::Answered)
+                .or_else(retry_choice)
+                .expect("only a choice can veto the send");
+        }
         if let Some(Verdict::Wait { retry_after_ms, .. }) =
             reply.as_ref().map(|reply| &reply.verdict)
         {
@@ -2997,13 +3303,36 @@ impl Budget {
         }
         // A reply about a resolved card is not permission to proceed without a verdict.
         if observation.resolved_approval {
-            return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
+            return Attempt::Answered(R::refused(unavailable(&|| {
+                self.release_refusal(&original, caller, None)
+            })));
         }
         if pending.is_none() {
             pending = observation.approval.take();
         }
+        if let (Some(save), Some(owner), Some(Verdict::Pending { card_id, limit })) = (
+            &pending,
+            &endpoint,
+            reply.as_ref().map(|reply| &reply.verdict),
+        ) {
+            save.verify_terms(Standing {
+                terms: QuestionTerms {
+                    proposal: proposal.clone(),
+                    request: request.clone(),
+                    unpriced,
+                    estimate: quoted_estimate,
+                    paid: paid.clone(),
+                    recovery: recovering,
+                },
+                owner: owner.module().to_owned(),
+                card_id: Some(card_id.clone()),
+                selection: selection.map(str::to_owned),
+                limit_resets_at_ms: limit.resets_at_ms,
+            });
+        }
         let mut resolution = carried_resolution
-            .or_else(|| self.verdict_resolution(&endpoint, &reply, &mut observation));
+            .or_else(|| self.verdict_resolution(&endpoint, &reply, &mut observation))
+            .filter(resolves_own_question);
         let unexpected_card = matches!(
             reply.as_ref().map(|reply| &reply.verdict),
             Some(Verdict::Ask { .. })
@@ -3022,7 +3351,11 @@ impl Budget {
         let stale_allow = matches!(
             reply.as_ref().map(|reply| &reply.verdict),
             Some(Verdict::Allow { .. })
-        ) && self.superseded_allow(caller, accepted_generation);
+        ) && (self.superseded_allow(caller, accepted_generation)
+            || (echo.is_some()
+                && endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| !self.1.is_current(endpoint))));
         let mut paid_binding = watched_run.map(|run| {
             let asked = carried_ask.as_ref().unwrap_or(&request);
             bound_hold::Paid {
@@ -3070,11 +3403,13 @@ impl Budget {
                 )
                 .await
             {
-                return Attempt::Answered(R::refused(refusal));
+                return Attempt::Answered(R::refused(
+                    echo.map_or(refusal, |echo| echo.unavailable(self)),
+                ));
             }
             let asked = carried_ask.as_ref().unwrap_or(&request);
             if watched_run.is_some() && hold_expires_at_ms.is_none() {
-                return self.refuse_run_hold(&original, caller, moves::HoldRejected::OtherOwner);
+                return hold_rejected(moves::HoldRejected::OtherOwner);
             }
             if let Some(paid) = &mut paid_binding {
                 if hold_expires_at_ms.is_some() {
@@ -3087,22 +3422,14 @@ impl Budget {
                     || paid.update(run, current.effective.as_ref()).is_err()
                     || (carried_allow && carried_run.as_ref().is_some_and(|old| old != run))
                 {
-                    return self.refuse_run_hold(
-                        &original,
-                        caller,
-                        moves::HoldRejected::OtherOwner,
-                    );
+                    return hold_rejected(moves::HoldRejected::OtherOwner);
                 }
                 if run_hold_pin.is_none() {
                     // This is the run's hold even if its grant is refused.
                     // Keep a release queued after acceptance from excluding it
                     // before the writer can record the grant or binding.
                     let Some(pin) = self.pin_extension(hold.owner(), &hold.hold_id) else {
-                        return self.refuse_run_hold(
-                            &original,
-                            caller,
-                            moves::HoldRejected::Excluded,
-                        );
+                        return hold_rejected(moves::HoldRejected::Excluded);
                     };
                     run_hold_pin = Some(Arc::new(pin));
                 }
@@ -3136,7 +3463,7 @@ impl Budget {
                                 settle_resolution!(self.save_resolution(store, &turn, resolution));
                             }
                         }
-                        return self.refuse_run_hold(&original, caller, rejected);
+                        return hold_rejected(rejected);
                     }
                 }
             }
@@ -3152,11 +3479,7 @@ impl Budget {
                     .stamp
                     .agrees_with(&self.0.lock().unwrap().stamp_binding(store, run))
                 {
-                    return self.refuse_run_hold(
-                        &original,
-                        caller,
-                        moves::HoldRejected::OtherOwner,
-                    );
+                    return hold_rejected(moves::HoldRejected::OtherOwner);
                 }
             }
         }
@@ -3256,10 +3579,9 @@ impl Budget {
                 .await
             {
                 Err(error) => {
-                    return Attempt::Answered(R::refused(self.release_refusal(
-                        &original,
-                        caller,
-                        Some(error),
+                    return Attempt::Answered(R::refused(echo.map_or_else(
+                        || self.release_refusal(&original, caller, Some(error)),
+                        |echo| echo.unavailable(self),
                     )))
                 }
                 Ok(false) => {
@@ -3318,7 +3640,9 @@ impl Budget {
                     approved_terms.clone(),
                 ));
             }
-            return Attempt::Answered(R::refused(self.approval_owner_changed(&original, caller)));
+            return Attempt::Answered(R::refused(unavailable(&|| {
+                self.approval_owner_changed(&original, caller)
+            })));
         }
         if caller.spend_check_wait && (readable || reply.is_some()) {
             self.forget_kept(kept_scope);
@@ -3372,13 +3696,15 @@ impl Budget {
                     kept_watch.as_ref(),
                 );
             }
-            return Attempt::Answered(R::refused(self.approval_save_failed(
+            return Attempt::Answered(R::refused(unavailable(&|| {
+                self.approval_save_failed(
                 &original,
                 caller,
                 striatum_core::route_state_store::RouteStateStoreError::other(
                     "spending verdict did not settle within the time left after saving spending state",
                 ),
-            )));
+            )
+            })));
         }
         // An older tracker that took over during the call can't have checked
         // the placement. That isn't the silence of an absent one.
@@ -3502,7 +3828,7 @@ impl Budget {
                             settle_resolution!(self.save_resolution(store, &turn, resolution));
                         }
                     }
-                    return self.refuse_run_hold(&original, caller, rejected);
+                    return hold_rejected(rejected);
                 }
             }
         }
@@ -3614,6 +3940,7 @@ impl Budget {
                         &limit,
                         card_expires_at_ms,
                         pending_owner.as_deref(),
+                        selection,
                         run_key.clone(),
                         now,
                     );
@@ -3630,6 +3957,8 @@ impl Budget {
                                     recovery: recovering,
                                 },
                                 owner,
+                                card_id: limit.card_id.clone(),
+                                selection: selection.map(str::to_owned),
                                 limit_resets_at_ms: limit.limit.resets_at_ms,
                             },
                         );
@@ -3643,6 +3972,7 @@ impl Budget {
                 &limit,
                 card_expires_at_ms,
                 pending_owner.as_deref(),
+                selection,
                 run_key.clone(),
                 now,
             );
@@ -3650,8 +3980,29 @@ impl Budget {
         } else if has_answer {
             None
         } else {
-            self.last_refusal(&original, crate::now_ms(), caller.spend_check_wait)
+            echo.is_none()
+                .then(|| self.last_refusal(&original, crate::now_ms(), caller.spend_check_wait))
+                .flatten()
         };
+        if let Some(echo) = echo.filter(|_| !has_answer) {
+            if let (false, Some(scope), Some(sent)) = (readable, kept_scope, &observation.question)
+            {
+                self.keep_unanswered(
+                    scope,
+                    sent,
+                    QuestionTerms {
+                        proposal,
+                        request,
+                        unpriced,
+                        estimate: quoted_estimate,
+                        paid,
+                        recovery: recovering,
+                    },
+                    kept_watch.as_ref(),
+                );
+            }
+            return Attempt::Answered(R::refused(echo.unavailable(self)));
+        }
         if !has_answer && limit.is_none() {
             // The period of a card's limit is over, so its question is a first
             // one again: nothing keeps this run from going on without an answer.
@@ -3683,6 +4034,8 @@ impl Budget {
                             recovery: recovering,
                         },
                         owner,
+                        card_id: limit.card_id.clone(),
+                        selection: selection.map(str::to_owned),
                         limit_resets_at_ms: limit.limit.resets_at_ms,
                     };
                     if continuation {
@@ -3717,6 +4070,8 @@ impl Budget {
                                 recovery: recovering,
                             },
                             owner,
+                            card_id: limit.card_id.clone(),
+                            selection: selection.map(str::to_owned),
                             limit_resets_at_ms: limit.limit.resets_at_ms,
                         },
                     );
@@ -3771,6 +4126,8 @@ impl Budget {
                                     recovery: recovering,
                                 },
                                 owner: owner.to_owned(),
+                                card_id: limit.card_id.clone(),
+                                selection: selection.map(str::to_owned),
                                 limit_resets_at_ms: limit.limit.resets_at_ms,
                             },
                         );
@@ -3804,7 +4161,7 @@ impl Budget {
             // A run in progress stays on an account that charges credit, for its
             // prompt cache. Once paying is refused, a plan that can take over
             // is better than a stop.
-            if let Some(reply) = (proposal.on_credit && !failed_refusal_save)
+            if let Some(reply) = (echo.is_none() && proposal.on_credit && !failed_refusal_save)
                 .then(|| try_plans(&allocate, &approval_retry))
                 .flatten()
             {
@@ -3827,6 +4184,8 @@ impl Budget {
                             recovery: recovering,
                         },
                         owner,
+                        card_id: limit.card_id.clone(),
+                        selection: selection.map(str::to_owned),
                         limit_resets_at_ms: limit.limit.resets_at_ms,
                     },
                 );
@@ -3910,6 +4269,39 @@ impl Budget {
             && run_key.is_none()
             && moving.is_none();
         let recovery_run = watched_run.filter(|_| recovery_flight.is_some());
+        if let Some(echo) = echo {
+            // A paid allow is not publishable until the writer can check the
+            // live terms on every execution of the grant command.
+            if let Some(resolution) = resolution.take() {
+                settle_resolution!(self.save_resolution(store, &turn, resolution));
+            }
+            if let (Some(run), Some(hold)) = (recovery_run, &hold) {
+                save_recovered!(self.save_run_hold(
+                    store,
+                    &turn,
+                    run,
+                    &original,
+                    hold,
+                    watch.as_ref()
+                ));
+            }
+            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+                settle_unused!(self.exclude_unused(
+                    store,
+                    &turn,
+                    &original,
+                    &request.request_id,
+                    Some(endpoint),
+                    hold,
+                    Some(approved_terms),
+                ));
+            }
+            return Attempt::Answered(R::refused(if superseded {
+                echo.unavailable(self)
+            } else {
+                echo.retry()
+            }));
+        }
         if let Some(settings) = replaced_settings() {
             let allowed = endpoint.zip(hold).map(|(endpoint, hold)| {
                 Box::new(Allowed {

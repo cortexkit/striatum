@@ -240,6 +240,9 @@ struct VerdictSource {
 }
 
 impl Resolution {
+    pub(super) fn card(&self) -> &CardIdentity {
+        &self.identity
+    }
     pub(super) fn at_verdict(
         mut self,
         endpoint: &super::transport::Endpoint,

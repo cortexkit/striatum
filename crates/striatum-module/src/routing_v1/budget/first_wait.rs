@@ -34,7 +34,7 @@ impl PaidTerms {
             window: PriceWindow::at(proposal, at_ms),
             agent: scope.agent.map(str::to_owned),
             project: scope.project.map(str::to_owned),
-            lookup_omits,
+            lookup_omits: lookup_omits && quote.estimate.nanos.is_none(),
         }
     }
 
@@ -47,11 +47,21 @@ impl PaidTerms {
         unpriced: bool,
         retry_after_ms: Option<i64>,
     ) -> Option<Refusal> {
-        let omitted = if lookup {
-            self.lookup_omits && self.quote.estimate.nanos.is_none()
-        } else {
-            unpriced
-        };
+        let omitted = if lookup { self.lookup_omits } else { unpriced };
+        let choice = self.choice(original, params, selection, omitted)?;
+        Some(super::super::spending_choice::unsettled(
+            retry_after_ms,
+            choice,
+        ))
+    }
+
+    pub(super) fn choice(
+        &self,
+        original: &Key,
+        params: &Value,
+        selection: Option<&str>,
+        omitted: bool,
+    ) -> Option<cortexkit_role_routing::errors::SpendingChoice> {
         let form = if omitted {
             AmountForm::Omitted
         } else if self.quote.estimate.nanos.is_none() {
@@ -59,7 +69,7 @@ impl PaidTerms {
         } else {
             AmountForm::Quoted
         };
-        let choice = choice_digest::choice(
+        Some(choice_digest::choice(
             Identity {
                 principal: &original.0,
                 admission: &original.1,
@@ -73,11 +83,15 @@ impl PaidTerms {
             self.quote,
             form,
             &self.window,
-        );
-        Some(super::super::spending_choice::unsettled(
-            retry_after_ms,
-            choice,
         ))
+    }
+
+    pub(super) fn lookup_omits(&self) -> bool {
+        self.lookup_omits
+    }
+
+    pub(super) fn keep_lookup_form(&mut self, omitted: bool) {
+        self.lookup_omits = omitted;
     }
 }
 

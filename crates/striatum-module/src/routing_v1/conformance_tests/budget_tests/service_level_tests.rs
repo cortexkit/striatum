@@ -126,9 +126,10 @@ async fn synthetic_admit(
                 caller: &caller,
                 card: None,
                 settings: &RequestSettings::read(&harness.config_path_for_test()),
+                choice: None,
             },
             None,
-            |pass| {
+            |_, pass| {
                 let result = json!({
                     "reason":{"decision_id":pass.decision_id()},
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},

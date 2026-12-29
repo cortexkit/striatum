@@ -25,6 +25,24 @@ const AFFINITY_READ_SQL: &str = "SELECT decision_id FROM routing_v1_affinity
     WHERE principal=?1 AND consumer=?2 AND affinity=?3 AND ended_at_ms IS NULL";
 const ADMISSION_READ_SQL: &str = "SELECT body_json, answer_json FROM routing_v1_admission
     WHERE principal=?1 AND admission_id=?2";
+
+fn read_admission(
+    c: &Connection,
+    principal: &str,
+    admission_id: &str,
+) -> rusqlite::Result<Option<V1Recorded>> {
+    c.query_row(
+        ADMISSION_READ_SQL,
+        params![principal, admission_id],
+        |row| {
+            Ok(V1Recorded {
+                body_json: row.get(0)?,
+                answer_json: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
 const SELECTION_ADMISSION_SQL: &str = "SELECT principal, admission_id, answer_json
     FROM routing_v1_admission
     WHERE json_valid(body_json) AND json_extract(body_json, '$.decision_id') = ?1
@@ -392,19 +410,7 @@ impl SqliteRouteStateStore {
         admission_id: &str,
     ) -> RouteStateResult<Option<V1Recorded>> {
         self.store
-            .with_read(|c: &Connection| {
-                c.query_row(
-                    ADMISSION_READ_SQL,
-                    params![principal, admission_id],
-                    |row| {
-                        Ok(V1Recorded {
-                            body_json: row.get(0)?,
-                            answer_json: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()
-            })
+            .with_read(|c| read_admission(c, principal, admission_id))
             .map_err(err)
     }
 
@@ -427,6 +433,15 @@ impl SqliteRouteStateStore {
 }
 
 impl crate::AccountTx<'_> {
+    /// Read the first v1 admission by key in the writer's transaction.
+    pub fn v1_admission(
+        &self,
+        principal: &str,
+        admission_id: &str,
+    ) -> RouteStateResult<Option<V1Recorded>> {
+        read_admission(self.conn, principal, admission_id).map_err(err)
+    }
+
     /// Record the public replay answer in the same transaction as its grant.
     pub fn v1_record_admission(
         &self,
@@ -473,6 +488,49 @@ impl crate::AccountTx<'_> {
 mod tests {
     use super::*;
     use crate::dev_descriptor;
+
+    #[test]
+    fn a_writer_v1_admission_read_matches_the_pooled_read_without_writing() {
+        let store = store("writer-v1-admission-read");
+        let principal = "reserved:fixture-runner";
+        let recorded = V1Recorded {
+            body_json: "{}".into(),
+            answer_json: "{\"decision_id\":\"fixture-decision\"}".into(),
+        };
+        store
+            .v1_record_admission(principal, "fixture-good", &recorded, 1)
+            .unwrap();
+        store.with_writer_for_test(|conn| conn.execute(
+            "INSERT INTO routing_v1_admission VALUES(?1, 'fixture-malformed', '{}', X'ff', 1)", [principal],
+        )).unwrap();
+        let changes = |store: &SqliteRouteStateStore| {
+            store
+                .with_writer_for_test(|conn| Ok(conn.total_changes()))
+                .unwrap()
+        };
+        let before = changes(&store);
+        for (id, expected) in [("fixture-good", Some(recorded)), ("fixture-missing", None)] {
+            let pooled = store.v1_admission(principal, id).unwrap();
+            let writer = store
+                .account_command(crate::AccountCommandKind::Replay, move |tx| {
+                    tx.v1_admission(principal, id)
+                })
+                .unwrap();
+            assert_eq!(pooled, expected);
+            assert_eq!(writer, expected);
+        }
+        let malformed = "fixture-malformed";
+        let pooled = store.v1_admission(principal, malformed).unwrap_err();
+        let writer = store
+            .account_command(crate::AccountCommandKind::Replay, move |tx| {
+                tx.v1_admission(principal, malformed)
+            })
+            .unwrap_err();
+        let decode_error = "Invalid column type Blob at index: 1, name: answer_json";
+        assert!(pooled.to_string().ends_with(decode_error), "{pooled}");
+        assert!(writer.to_string().ends_with(decode_error), "{writer}");
+        assert_eq!(changes(&store), before);
+    }
 
     fn store(label: &str) -> SqliteRouteStateStore {
         let dir = cortexkit_test_support::scratch_root().join(format!(

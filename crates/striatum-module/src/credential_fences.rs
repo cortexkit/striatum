@@ -596,6 +596,22 @@ pub(crate) fn live_with_eligibility(
     credentials: &SharedBrocaCredentials,
     reconcile_eligibility: bool,
 ) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
+    read_listing(store, credentials, reconcile_eligibility, false)
+}
+
+pub(crate) fn preview_for_choice(
+    store: &SqliteRouteStateStore,
+    credentials: &SharedBrocaCredentials,
+) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
+    read_listing(store, credentials, true, true)
+}
+
+fn read_listing(
+    store: &SqliteRouteStateStore,
+    credentials: &SharedBrocaCredentials,
+    reconcile_eligibility: bool,
+    preview: bool,
+) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
     let blocks = crate::account_state::published(store, crate::account_selection::now_ms())?;
     let fences = blocks.report_credential_refusals()?;
     let walls = blocks.pool_billing_walls()?;
@@ -725,6 +741,13 @@ pub(crate) fn live_with_eligibility(
         }
     }
     if !repairs.is_empty() || !wall_repairs.is_empty() || eligibility_changed {
+        if preview {
+            // Until the listing and the fences agree, there is no read-only
+            // answer to which account the allocator will use.
+            return Err(striatum_core::RouteStateStoreError::other(
+                "account eligibility needs listing reconciliation",
+            ));
+        }
         #[cfg(test)]
         if let Some(hook) = BEFORE_LISTING_REPAIR.with(|slot| slot.borrow_mut().take()) {
             hook();

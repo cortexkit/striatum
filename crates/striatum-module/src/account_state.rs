@@ -887,6 +887,14 @@ impl AccountCommand<'_> {
         Some((open.row.provider.as_str(), open.row.model.as_str()))
     }
 
+    pub(crate) fn v1_admission(
+        &self,
+        principal: &str,
+        id: &str,
+    ) -> RouteStateResult<Option<V1Recorded>> {
+        self.sql.v1_admission(principal, id)
+    }
+
     /// An open admission from the state; a closed or absent one costs one
     /// keyed exception.
     pub(crate) fn admission(

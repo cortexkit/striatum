@@ -159,16 +159,26 @@ pub(super) fn prepare_and_admit(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
-            tx.release_expired(command_ctx.now_ms)?;
-            tx.release_expired_continuations(command_ctx.now_ms)?;
+            let mut details = ServeDetails::default();
+            let choice_probe = parsed
+                .budget
+                .as_ref()
+                .is_some_and(|pass| pass.is_choice_probe());
+            if !choice_probe {
+                tx.release_expired(command_ctx.now_ms)?;
+                tx.release_expired_continuations(command_ctx.now_ms)?;
+            }
             if let Some(pass) = &parsed.budget {
                 pass.reset_exclusion_check();
                 pass.resolve_before_allocation(tx)?;
+                if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
+                    record.choice_dispatch_replay(tx, pass)?;
+                    details.public_replay_checked = true;
+                }
             }
             if renewal::run_has_ended(tx, &parsed, &principal, &provider, command_ctx.now_ms) {
                 return Ok(None);
             }
-            let mut details = ServeDetails::default();
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -194,6 +204,17 @@ pub(super) fn prepare_and_admit(
                 result => result?,
             };
             super::admission::check_plan_reply(&reply, &parsed)?;
+            if parsed.budget.as_ref().is_some_and(|pass| {
+                pass.at_choice_dispatch() || (choice_probe && reply.code().is_some())
+            }) {
+                return Err(crate::routing_v1::accounts::AdmissionError::Preview(
+                    echo_requested_decision(
+                        reply,
+                        parsed.decision_id.as_deref(),
+                        details.replayed_move,
+                    ),
+                ));
+            }
             let reply = finish_reply(
                 tx,
                 reply,

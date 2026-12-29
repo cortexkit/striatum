@@ -74,6 +74,12 @@ impl KeptQuestions {
             .map(|entry| &entry.terms)
     }
 
+    pub(super) fn get_at(&self, scope: Scope<'_>, generation: u64) -> Option<&QuestionTerms> {
+        (generation == self.generation)
+            .then(|| self.get(scope))
+            .flatten()
+    }
+
     fn insert(&mut self, scope: Scope<'_>, terms: QuestionTerms, asked_at: u64) {
         self.forget(scope);
         self.by_scope

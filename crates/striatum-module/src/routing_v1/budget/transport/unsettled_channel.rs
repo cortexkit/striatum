@@ -60,11 +60,12 @@ impl Endpoint {
         };
         // Opening and reserving can both wait. Only the reserved one-shot send
         // lets the guards run after those waits without permitting a hidden retry.
-        self.stamp_send(transport, request, ask, observation, hooks)?;
+        let stamped = self.stamp_send(transport, request, ask, observation, hooks);
         if Instant::now() >= deadline {
             observation.question = None;
             return Err(Refused::new("timed_out"));
         }
+        stamped?;
         if let Some(sent) = &mut observation.question {
             sent.stamp.declares_limits = declares_limits;
         }

@@ -997,6 +997,20 @@ fn account_ctx<'a>(
     flags: crate::config_overrides::AccountSelectionFlags,
     policy: &'a striatum_core::accounts::AllocatorPolicy,
 ) -> Result<account_selection::Ctx<'a>, Refusal> {
+    account_ctx_for(deps, flags, policy, false)
+}
+
+fn account_ctx_for<'a>(
+    deps: &'a Deps<'a>,
+    flags: crate::config_overrides::AccountSelectionFlags,
+    policy: &'a striatum_core::accounts::AllocatorPolicy,
+    choice_probe: bool,
+) -> Result<account_selection::Ctx<'a>, Refusal> {
+    let load = if choice_probe {
+        account_selection::ClassContext::load_for_choice
+    } else {
+        account_selection::ClassContext::load
+    };
     Ok(account_selection::Ctx {
         store: deps.store.as_ref(),
         accounts: crate::ACCOUNT_QUOTA.get(),
@@ -1004,7 +1018,7 @@ fn account_ctx<'a>(
         policy,
         now_ms: now_ms() as i64,
         classes: Some(
-            account_selection::ClassContext::load(
+            load(
                 deps.store,
                 deps.broca_credentials,
                 operator_config(deps),

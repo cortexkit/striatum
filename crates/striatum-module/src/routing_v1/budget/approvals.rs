@@ -27,6 +27,7 @@ struct Binding {
     expires_at_ms: Option<u64>,
     received: Weak<()>,
     cleanup_attempted: bool,
+    verified: Option<super::Standing>,
 }
 
 impl Approvals {
@@ -70,6 +71,7 @@ impl Approvals {
                 expires_at_ms: None,
                 received: Weak::new(),
                 cleanup_attempted: false,
+                verified: None,
             });
         if binding.row.spending_request_id.is_none() && row.spending_request_id.is_some() {
             binding.row.spending_request_id = row.spending_request_id;
@@ -94,6 +96,31 @@ impl Approvals {
                 };
                 covers(&work.1) || run.is_some_and(|run| covers(&run.1))
             })
+    }
+
+    pub(super) fn work_rows<'a>(
+        &'a self,
+        work: &'a Key,
+        run: Option<&'a Key>,
+    ) -> impl Iterator<Item = &'a ApprovalIssuer> {
+        self.for_work(work, run).map(|binding| &binding.row)
+    }
+
+    pub(super) fn verified_standing(
+        &self,
+        work: &Key,
+        selection: Option<&str>,
+        now: u64,
+    ) -> Option<&super::Standing> {
+        self.by_principal
+            .get(&work.0)?
+            .values()
+            .filter(|binding| binding.row.key.admission_id == work.1)
+            .filter_map(|binding| binding.verified.as_ref())
+            .filter(|standing| {
+                standing.selection.as_deref() == selection && standing.limit_resets_at_ms > now
+            })
+            .max_by_key(|standing| standing.limit_resets_at_ms)
     }
 
     pub(super) fn blocks(&self, work: &Key, run: Option<&Key>, issuer: Option<&str>) -> bool {
@@ -244,9 +271,26 @@ pub(crate) struct PendingSave {
     result: Arc<Mutex<Option<RouteStateResult<bool>>>>,
     stale: Arc<AtomicBool>,
     arrival: Arc<()>,
+    new_card: bool,
 }
 
 impl PendingSave {
+    pub(super) fn verify_terms(&self, standing: super::Standing) {
+        if self.new_card {
+            if let Some(binding) = self
+                .budget
+                .0
+                .lock()
+                .unwrap()
+                .approvals
+                .by_principal
+                .get_mut(&self.row.key.principal)
+                .and_then(|rows| rows.get_mut(&self.row.key))
+            {
+                binding.verified = Some(standing);
+            }
+        }
+    }
     fn write(&self, tx: &mut AccountCommand<'_>) -> RouteStateResult<()> {
         let stale = tx.card_resolved(&(&self.row.key).into())?;
         self.stale.store(stale, Ordering::Relaxed);
@@ -647,7 +691,7 @@ impl Budget {
             resolved: false,
         };
         let arrival = Arc::new(());
-        let row = {
+        let (row, new_card) = {
             let mut state = self.0.lock().unwrap();
             if state.spending_records.approvals().values().any(|known| {
                 known.resolved && super::CardIdentity::from(&known.key) == (&row.key).into()
@@ -655,10 +699,19 @@ impl Budget {
             {
                 return Err(());
             }
+            let known =
+                |old: &ApprovalIssuer| super::CardIdentity::from(&old.key) == (&row.key).into();
+            let new_card = !state
+                .approvals
+                .by_principal
+                .get(&row.key.principal)
+                .is_some_and(|rows| rows.values().any(|binding| known(&binding.row)))
+                && !crate::account_state::published_spending_records(store)
+                    .is_some_and(|records| records.approvals().values().any(known));
             let binding = state.approvals.insert(row, false);
             binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);
             binding.received = Arc::downgrade(&arrival);
-            binding.row.clone()
+            (binding.row.clone(), new_card)
         };
         Ok(Some(PendingSave {
             row,
@@ -667,6 +720,7 @@ impl Budget {
             result: Arc::default(),
             stale: Arc::default(),
             arrival,
+            new_card,
         }))
     }
 

@@ -1405,6 +1405,26 @@ impl ClassContext {
         )
     }
 
+    pub(crate) fn load_for_choice(
+        store: &SqliteRouteStateStore,
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
+        accounts: Option<&SharedAccountQuota>,
+        now_ms: i64,
+    ) -> Result<Self, StoreFailure> {
+        let snapshot = store.get_selection_catalog()?;
+        Self::read_context(
+            store,
+            credentials,
+            config,
+            accounts,
+            &snapshot,
+            now_ms,
+            None,
+            true,
+        )
+    }
+
     pub(crate) fn read_for_sweep(
         store: &SqliteRouteStateStore,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
@@ -1413,6 +1433,28 @@ impl ClassContext {
         catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
         now_ms: i64,
         sweep: Option<&dry_run::Sweep>,
+    ) -> Result<Self, StoreFailure> {
+        Self::read_context(
+            store,
+            credentials,
+            config,
+            accounts,
+            catalog_snapshot,
+            now_ms,
+            sweep,
+            false,
+        )
+    }
+
+    fn read_context(
+        store: &SqliteRouteStateStore,
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
+        accounts: Option<&SharedAccountQuota>,
+        catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
+        now_ms: i64,
+        sweep: Option<&dry_run::Sweep>,
+        choice_probe: bool,
     ) -> Result<Self, StoreFailure> {
         #[cfg(test)]
         if let Some(oracle) = sweep.and_then(|sweep| sweep.oracle.as_ref()) {
@@ -1441,6 +1483,9 @@ impl ClassContext {
         }
         let refusals = match sweep {
             Some(sweep) => sweep.listing(credentials, now_ms)?,
+            None if choice_probe => {
+                crate::credential_fences::preview_for_choice(store, credentials)?
+            }
             None => crate::credential_fences::live_with_eligibility(store, credentials, true)?,
         };
         let probe_scope = std::sync::Arc::downgrade(credentials);
@@ -1473,6 +1518,18 @@ impl ClassContext {
         } else {
             let read_walls = || match sweep {
                 Some(sweep) => sweep.pool_walls(now_ms),
+                None if choice_probe => {
+                    let published = crate::account_state::published(store, now_ms)?;
+                    let state = published
+                        .block_state()
+                        .filter(|state| !state.needs_sync())
+                        .ok_or_else(|| {
+                            striatum_core::RouteStateStoreError::other(
+                                "account pool clocks need reconciliation",
+                            )
+                        })?;
+                    store.held_pool_keys(now_ms, Some(state))
+                }
                 None => crate::account_writer::held_pool_keys(store, now_ms),
             };
             read_walls()?

@@ -751,8 +751,14 @@ async fn answer_account_request(
         body
     };
     let params = params.as_ref();
-    let budget = (choice.is_none() && routing_v1::budget::asks_before_answering(params))
-        .then(|| Budget::for_account(deps.broca_credentials, deps.store))
+    let budget = routing_v1::budget::asks_before_answering(params)
+        .then(|| {
+            if choice.is_some() {
+                Budget::for_choice(deps.broca_credentials, deps.store)
+            } else {
+                Budget::for_account(deps.broca_credentials, deps.store)
+            }
+        })
         .flatten()
         .zip(params["admission_id"].as_str());
     let mut settings = deps.settings.clone();
@@ -771,7 +777,7 @@ async fn answer_account_request(
         };
         let limits =
             CallerBearingLimits::new(Arc::clone(settings.config()), settings.path(), caller).await;
-        let answer = |pass| {
+        let answer = |current: &crate::request_settings::RequestSettings, pass| {
             answer_legacy_account(
                 method,
                 body,
@@ -779,7 +785,7 @@ async fn answer_account_request(
                 principal,
                 deps.store,
                 deps.broca_credentials,
-                settings.config(),
+                current.config(),
                 Some(call.clone()),
                 pass,
                 Some(&limits),
@@ -802,12 +808,15 @@ async fn answer_account_request(
                     caller,
                     card: routing_v1::accounts::requested_card(params),
                     settings: &settings,
+                    choice: choice.as_ref(),
                 };
                 budget
-                    .admit(question, reached.take(), |pass| answer(Some(pass)))
+                    .admit(question, reached.take(), |settings, pass| {
+                        answer(settings, Some(pass))
+                    })
                     .await
             }
-            None => Attempt::Answered(answer(None)),
+            None => Attempt::Answered(answer(&settings, None)),
         };
         match attempt {
             Attempt::Answered(reply) => {
@@ -1169,7 +1178,12 @@ pub(crate) fn answer_legacy_account(
             // The contract has no `store_error` or `internal_error` for
             // `route.account_for`; a context that cannot load is transient
             // unavailability, not a transport failure.
-            let classes = match account_selection::ClassContext::load(
+            let load = if choice.is_some() {
+                account_selection::ClassContext::load_for_choice
+            } else {
+                account_selection::ClassContext::load
+            };
+            let classes = match load(
                 store,
                 broca_credentials,
                 Arc::clone(config),

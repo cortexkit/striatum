@@ -36,6 +36,7 @@ pub(crate) fn inject_continuation_preparation_failure(selection_id: &str, reply:
         .is_none());
 }
 
+#[derive(Clone, Debug)]
 struct PreviousDecision {
     provider: String,
     model: String,
@@ -44,6 +45,16 @@ struct PreviousDecision {
     facts: Option<DecisionFacts>,
     /// Somebody named the model, so the run has no other one to go to.
     model_was_named: bool,
+}
+
+/// Immutable evidence already read for this selection. The writer still
+/// checks the current run, predecessor and stored answer.
+#[derive(Clone, Debug)]
+pub(crate) struct ContinuationChoiceInputs {
+    previous: Option<PreviousDecision>,
+    original: Option<Value>,
+    input: Option<Inputs>,
+    original_decision: Option<RequestDecision>,
 }
 
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
@@ -398,6 +409,12 @@ pub(crate) fn continue_account_with_call(
     decision: &RequestDecision,
     choice: Option<cortexkit_role_routing::errors::SpendingChoice>,
 ) -> Result<Value, Refusal> {
+    let local_choice = choice.clone().filter(|_| budget.is_none());
+    let budget = budget.or_else(|| {
+        local_choice
+            .as_ref()
+            .map(|_| crate::routing_v1::budget::Pass::choice_probe())
+    });
     // Expired offers are released by the command below before it decides
     // (`AccountCommand::release_expired`); this read sends no command.
     // A recorded selection replays inside the writer command below, where
@@ -432,42 +449,85 @@ pub(crate) fn continue_account_with_call(
         _ => request,
     };
     let billing = request.exhausted.limit_window == BILLING_EXHAUSTED;
-    let selection = decision
-        .get()
-        .map_err(unavailable)?
-        .and_then(|decision| Some((decision.binding()?, decision.facts())));
-    // Model-pinned runs have an account decision, but no selection ledger.
-    // Account decisions are authority only within the admission that made them.
-    let previous = match selection {
-        Some((selection, facts)) => Some(PreviousDecision {
-            provider: selection.provider.clone(),
-            model: selection.model.clone(),
-            selection: Some(selection.clone()),
-            facts: Some(facts.clone()),
-            model_was_named: decision.model_was_named(),
-        }),
-        None => ctx
-            .store
-            .account_decision(&request.previous_decision_id)
-            .map_err(unavailable)?
-            .filter(|decision| {
-                decision.principal == principal
-                    && decision.admission_id.as_deref() == Some(&request.admission_id)
-                    && decision.mode == DECISION_MODE_SERVE
-                    && decision.outcome == "admit"
-            })
-            .map(|decision| PreviousDecision {
-                provider: decision.provider,
-                model: decision.model,
-                selection: None,
-                facts: None,
-                model_was_named: false,
-            }),
-    };
-    let bound = previous
+    let evidence = budget
         .as_ref()
-        .is_some_and(|previous| previous.selection.is_some());
-    let (original, input) = inputs::original(request, principal, runner, bound, ctx)?;
+        .and_then(|pass| pass.choice_continuation_inputs());
+    let current = if budget
+        .as_ref()
+        .is_some_and(|pass| pass.at_choice_dispatch())
+    {
+        evidence
+            .and_then(|cached| cached.get())
+            .cloned()
+            .ok_or_else(|| {
+                unavailable(RouteStateStoreError::other(
+                    "continuation is missing its original request evidence",
+                ))
+            })?
+    } else {
+        let selection = decision
+            .get()
+            .map_err(unavailable)?
+            .and_then(|decision| Some((decision.binding()?, decision.facts())));
+        // Model-pinned runs have an account decision, but no selection ledger.
+        // Account decisions are authority only within the admission that made them.
+        let previous = match selection {
+            Some((selection, facts)) => Some(PreviousDecision {
+                provider: selection.provider.clone(),
+                model: selection.model.clone(),
+                selection: Some(selection.clone()),
+                facts: Some(facts.clone()),
+                model_was_named: decision.model_was_named(),
+            }),
+            None => ctx
+                .store
+                .account_decision(&request.previous_decision_id)
+                .map_err(unavailable)?
+                .filter(|decision| {
+                    decision.principal == principal
+                        && decision.admission_id.as_deref() == Some(&request.admission_id)
+                        && decision.mode == DECISION_MODE_SERVE
+                        && decision.outcome == "admit"
+                })
+                .map(|decision| PreviousDecision {
+                    provider: decision.provider,
+                    model: decision.model,
+                    selection: None,
+                    facts: None,
+                    model_was_named: false,
+                }),
+        };
+        let bound = previous
+            .as_ref()
+            .is_some_and(|previous| previous.selection.is_some());
+        let (original, input) = inputs::original(request, principal, runner, bound, ctx)?;
+        let original_decision = evidence.map(|_| {
+            let id = original
+                .as_ref()
+                .and_then(|body| body["decision_id"].as_str());
+            if id == Some(&request.previous_decision_id) {
+                decision.clone()
+            } else {
+                RequestDecision::read(ctx.store, id)
+            }
+        });
+        let evidence_value = ContinuationChoiceInputs {
+            previous,
+            original,
+            input,
+            original_decision,
+        };
+        if let Some(evidence) = evidence {
+            let _ = evidence.set(evidence_value.clone());
+        }
+        evidence_value
+    };
+    let ContinuationChoiceInputs {
+        previous,
+        original,
+        input,
+        original_decision,
+    } = current;
     let parsed = match original
         .as_ref()
         .filter(|body| body.is_object())
@@ -491,12 +551,13 @@ pub(crate) fn continue_account_with_call(
                 params.continuation_input = input.clone();
                 // A run that moved before names its first selection here, and
                 // the request the copy that the last move made of it.
-                params.decision =
+                params.decision = original_decision.clone().unwrap_or_else(|| {
                     if params.model_decision_id.as_ref() == Some(&request.previous_decision_id) {
                         decision.clone()
                     } else {
                         RequestDecision::read(ctx.store, params.model_decision_id.as_deref())
-                    };
+                    }
+                });
                 params.service_tier_chosen = params.service_tier;
                 params.use_catalog_spelling(ctx.classes.as_ref());
                 params
@@ -688,10 +749,8 @@ pub(crate) fn continue_account_with_call(
             tx.release_expired_continuations(ctx.now_ms)?;
         }
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
+            if let Some(pass) = &budget { pass.mark_replay(); }
             return Ok(standing(first, request));
-        }
-        if let Some(choice) = &choice {
-            return Ok(Err(crate::routing_v1::spending_choice::retry(choice)));
         }
         if let Some(refusal) = pending.as_ref().and_then(|pending| pending.owner_refusal()) {
             return Ok(Err(refusal));
@@ -999,7 +1058,7 @@ pub(crate) fn continue_account_with_call(
             // A roster that this run's own refusal emptied has another code.
             let used_up = |reply: &OpReply| reply.code().is_some_and(|code| saved_reset::concerns(code)
                 || (all_held && matches!(code, "auth_required" | "account_selection_unavailable")));
-            if used_up(&result) && classes.quota.saved_resets.can_help() {
+            if choice.is_none() && used_up(&result) && classes.quota.saved_resets.can_help() {
                 let bound = previous.selection.is_some();
                 let head = params.call.as_ref().is_some_and(|call| call.head_call);
                 let wanted = !bound || head
@@ -1107,6 +1166,13 @@ pub(crate) fn continue_account_with_call(
                 }
             }
         })()?;
+        if budget.as_ref().is_some_and(|pass| pass.is_choice_probe()) {
+            // Return eligibility without applying the staged observations or
+            // recording a continuation answer.
+            return Err(crate::routing_v1::accounts::AdmissionError::Preview(OpReply::Result(
+                serde_json::to_value(answer).map_err(|error| RouteStateStoreError::other(error.to_string()))?,
+            )));
+        }
         let issuer = budget.as_ref().and_then(|pass| pass.card_issuer());
         let recorded = record_answer(request, &body_json, &answer, quota_replay, issuer)
             .map_err(|e| RouteStateStoreError::other(e.to_string()))?;
@@ -1119,6 +1185,11 @@ pub(crate) fn continue_account_with_call(
             project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);
             reply
         }))
+    }).or_else(|error| match error {
+        crate::routing_v1::accounts::AdmissionError::Preview(OpReply::Result(reply)) => Ok(Ok(reply)),
+        crate::routing_v1::accounts::AdmissionError::Budget if local_choice.is_some() =>
+            Ok(Err(crate::routing_v1::spending_choice::retry(&local_choice.unwrap()))),
+        other => Err(other),
     }).map_err(spending_error)?
 }
 
@@ -1126,6 +1197,9 @@ pub(crate) fn spending_error(error: crate::routing_v1::accounts::AdmissionError)
     match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,
+        crate::routing_v1::accounts::AdmissionError::Preview(_) => {
+            unreachable!("preview handled by the allocator")
+        }
         crate::routing_v1::accounts::AdmissionError::Budget => {
             unavailable("The paid login must be checked before it can be offered.")
         }

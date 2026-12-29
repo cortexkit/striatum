@@ -1046,44 +1046,41 @@ pub(crate) fn account_for_parsed(
     let admission_id = parsed.admission_id.clone();
     let decision_id = parsed.decision_id.clone();
     let model = parsed.model.clone();
+    let at_dispatch = parsed
+        .budget
+        .as_ref()
+        .is_some_and(|pass| pass.at_choice_dispatch());
     // An admission the published state holds open replays at once. Any other
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
     // admission always replays its stored answer.
-    match crate::account_state::open_preflight_admission(
-        ctx.store,
-        principal,
-        &admission_id,
-        ctx.now_ms,
-    ) {
-        Ok(Some(row)) => {
-            return replay_command(
-                ctx,
-                principal,
-                ReplaySource::Known(row),
-                &model,
-                request_fingerprint,
-                finish,
-                decision_id,
-            );
-        }
-        Ok(None) => {}
-        Err(error) => return store_error(error),
-    }
-    if let Some(choice) = choice {
-        return replay_command(
-            ctx,
+    if !at_dispatch {
+        match crate::account_state::open_preflight_admission(
+            ctx.store,
             principal,
-            ReplaySource::Choice {
-                admission_id,
-                choice: choice.clone(),
-            },
-            &model,
-            request_fingerprint,
-            finish,
-            decision_id,
-        );
+            &admission_id,
+            ctx.now_ms,
+        ) {
+            Ok(Some(row)) => {
+                return replay_command(
+                    ctx,
+                    principal,
+                    ReplaySource::Known(row),
+                    &model,
+                    request_fingerprint,
+                    finish,
+                    decision_id,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return store_error(error),
+        }
     }
+    let local_probe = choice.filter(|_| parsed.budget.is_none()).map(|_| {
+        let pass = crate::routing_v1::budget::Pass::choice_probe();
+        parsed.budget = Some(pass.clone());
+        pass
+    });
     if let Some(refusal) = parsed
         .budget
         .as_ref()
@@ -1103,8 +1100,23 @@ pub(crate) fn account_for_parsed(
         &mut finish,
         limits,
     );
+    if local_probe.as_ref().is_some_and(|pass| pass.has_proposal()) {
+        return replay_command(
+            ctx,
+            principal,
+            ReplaySource::Choice {
+                admission_id,
+                choice: choice.expect("local choice probe").clone(),
+            },
+            &model,
+            request_fingerprint,
+            finish,
+            decision_id,
+        );
+    }
     match attempt {
         Ok(reply) => reply,
+        Err(refusal) if at_dispatch => refusal,
         Err(refusal) => {
             match crate::account_state::closed_admission(ctx.store, principal, &admission_id) {
                 Ok(Some(row)) => replay_command(
@@ -1215,6 +1227,7 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
                 json!({"reason": STALE_VAULT_ACCOUNT, "retry_after_s": 1}))
         }
         crate::routing_v1::accounts::AdmissionError::Store(error) => store_error(error),
+        crate::routing_v1::accounts::AdmissionError::Preview(reply) => reply,
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => {
             <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal)
         }
@@ -1547,15 +1560,25 @@ pub(super) fn prepare_and_admit(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
+            let mut details = ServeDetails::default();
             if let Some(pass) = &writer_params.budget {
                 pass.reset_exclusion_check();
                 pass.resolve_before_allocation(tx)?;
+                if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
+                    record.choice_dispatch_replay(tx, pass)?;
+                    details.public_replay_checked = true;
+                }
             }
             // Expired probes and offers the selection read as released are
             // released before the admission decides.
-            tx.release_expired(command_ctx.now_ms)?;
-            tx.release_expired_continuations(command_ctx.now_ms)?;
-            let mut details = ServeDetails::default();
+            if !writer_params
+                .budget
+                .as_ref()
+                .is_some_and(|pass| pass.is_choice_probe())
+            {
+                tx.release_expired(command_ctx.now_ms)?;
+                tx.release_expired_continuations(command_ctx.now_ms)?;
+            }
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -1583,6 +1606,17 @@ pub(super) fn prepare_and_admit(
                 result => result?,
             };
             check_plan_reply(&reply, &writer_params)?;
+            if writer_params.budget.as_ref().is_some_and(|pass| {
+                pass.at_choice_dispatch() || (pass.is_choice_probe() && reply.code().is_some())
+            }) {
+                return Err(crate::routing_v1::accounts::AdmissionError::Preview(
+                    echo_requested_decision(
+                        reply,
+                        writer_params.decision_id.as_deref(),
+                        details.replayed_move,
+                    ),
+                ));
+            }
             let reply = finish_reply(
                 tx,
                 reply,
@@ -2218,6 +2252,7 @@ pub(super) struct ServeDetails<'a> {
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
     pub(super) budget_select_id: Option<&'a str>,
+    pub(super) public_replay_checked: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2242,7 +2277,10 @@ pub(super) fn serve_with_details(
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
-    let existing = if params.admission_id_generated || route_refusal.is_some() {
+    let existing = if params.admission_id_generated
+        || route_refusal.is_some()
+        || details.public_replay_checked
+    {
         tx.open_admission(principal, &params.admission_id)?
     } else {
         tx.admission(principal, &params.admission_id)?
@@ -2255,6 +2293,13 @@ pub(super) fn serve_with_details(
             ctx.classes.as_ref(),
         );
         let (reply, replayed_move) = replay(tx, principal, existing, same_request, now)?;
+        if let Some(pass) = params
+            .budget
+            .as_ref()
+            .filter(|_| !details.public_replay_checked)
+        {
+            pass.mark_replay();
+        }
         details.replayed_move = replayed_move;
         return Ok(reply);
     }

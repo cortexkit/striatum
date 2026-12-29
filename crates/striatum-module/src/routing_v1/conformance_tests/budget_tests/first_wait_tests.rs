@@ -47,16 +47,25 @@ async fn first_paid_wait_is_a_bare_error_on_both_surfaces_and_echo_does_not_allo
         wait_answer_tests::capable(),
         vec![
             Reply::Now(wait(json!(175))),
+            Reply::Now(wait(json!(176))),
             Reply::Now(wait(json!(17_356))),
+            Reply::Now(wait(json!(17_357))),
             Reply::Now(wait(json!("unreadable"))),
+            Reply::Now(wait(json!(299))),
             Reply::Now(json!({"decision":"wait"})),
+            Reply::Now(wait(json!(301))),
         ],
     )
     .await;
     let mut choices = Vec::new();
-    for (index, delay) in [Some(175), Some(17_356), None, None]
-        .into_iter()
-        .enumerate()
+    for (index, (delay, next_delay)) in [
+        (Some(175), 176),
+        (Some(17_356), 17_357),
+        (None, 299),
+        (None, 301),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = format!("fixture-first-wait-{index}");
         let mut params = request(&id);
@@ -69,14 +78,30 @@ async fn first_paid_wait_is_a_bare_error_on_both_surfaces_and_echo_does_not_allo
         no_admission(&subject, &id);
         params["choice"] = issued.clone();
         assert_eq!(
-            choice(runner.call("route.account_for", &params).await, Some(1000)),
+            choice(
+                runner.call("route.account_for", &params).await,
+                Some(next_delay)
+            ),
             issued
         );
         no_admission(&subject, &id);
     }
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls.len(), 8, "{calls:?}");
     assert!(calls.iter().all(|call| call["method"] == "budget.verdict"));
+    for pair in calls.chunks_exact(2) {
+        let mut initial = pair[0].clone();
+        let mut repeated = pair[1].clone();
+        initial["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_id");
+        repeated["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_id");
+        assert_eq!(initial, repeated);
+    }
 }
 
 #[tokio::test]
