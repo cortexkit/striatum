@@ -742,6 +742,7 @@ fn project_additive_shape_members(value: &mut Value) {
                                 "engine_evals",
                                 "account_continue_resume",
                                 "account_continue_signed_out",
+                                cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_BILLING,
                                 "select_price",
                                 "resolved_limits",
                                 "runner_harness_facts",
@@ -939,6 +940,27 @@ fn additive_signed_out_projection_keeps_legacy_capabilities_and_sign_in_evidence
     assert_eq!(
         observed["describe"]["reply"]["result"]["capabilities"],
         json!(["account_continue"])
+    );
+    assert_eq!(observed["continuation"], evidence);
+}
+
+#[test]
+fn additive_billing_projection_preserves_legacy_capabilities_and_request_evidence() {
+    let evidence = json!({"method":"route.account_for","params":{
+        "mode":"continue", "exhausted":{"credential_id":"fixture-spent", "account":"fixture-paid",
+            "limit_window":"billing_exhausted", "observed_at_ms":NOW}
+    }});
+    let mut observed = json!({
+        "describe":{"method":"role.describe","reply":{"result":{
+            "capabilities":["account_continue", "account_continue_billing", "account_continue_billing_example"],
+            "ops":[],"requirement_fields":[]
+        }}},
+        "continuation":evidence
+    });
+    project_additive_shape_members(&mut observed);
+    assert_eq!(
+        observed["describe"]["reply"]["result"]["capabilities"],
+        json!(["account_continue", "account_continue_billing_example"])
     );
     assert_eq!(observed["continuation"], evidence);
 }

@@ -1,0 +1,30 @@
+{
+  "two_replacements": [
+    {
+      "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-1","credential_id":"credential-1","limit_window":"billing_exhausted","observed_at_ms":1798508304304},"mode":"continue","previous_decision_id":"dec_b797eb640f0cde674ab4fdfb380248eb","run_id":"continue-run","selection_id":"continue-selection"}},
+      "reply": {"body":{"result":{"account":"account-2","credential_id":"credential-2","decision_id":"acd_790e07f7793d61a0775a3ca8","kind":"offer","limits":{"context_tokens":200000,"output_tokens":32000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"valid_until_ms":1798508364312}},"frame":"Response"}
+    },
+    {
+      "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-2","credential_id":"credential-2","limit_window":"billing_exhausted","observed_at_ms":1798508304331},"mode":"continue","previous_decision_id":"acd_790e07f7793d61a0775a3ca8","run_id":"continue-run","selection_id":"billing-second-selection"}},
+      "reply": {"body":{"result":{"account":"account-7","credential_id":"credential-7","decision_id":"acd_25b5553d8104b9b43acac40c","kind":"offer","limits":{"context_tokens":200000,"output_tokens":32000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"valid_until_ms":1798508364339}},"frame":"Response"}
+    }
+  ],
+  "same_run_after_top_up": {
+    "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-2","credential_id":"credential-2","limit_window":"billing_exhausted","observed_at_ms":1798508304572},"mode":"continue","previous_decision_id":"acd_d0ff526300f6a5e625c3fa95","run_id":"continue-run","selection_id":"billing-second-selection"}},
+    "reply": {"body":{"result":{"detail":"no compatible account is available","kind":"hold","routing_code":"account_pool_exhausted"}},"frame":"Response"}
+  },
+  "spending_denial_and_replay": {
+    "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-1","credential_id":"credential-1","limit_window":"billing_exhausted","observed_at_ms":1798508304844},"mode":"continue","previous_decision_id":"dec_dd829dfdbfbfbba1ec3c345ba328b9fa","run_id":"continue-run","selection_id":"continue-selection"}},
+    "reply": {"body":{"result":{"detail":{"limit":{"limit_nanos":1000000,"period":"day","resets_at_ms":1900000000000,"scope":"overall","spent_nanos":1000000}},"kind":"hold","routing_code":"spend_limit_reached","until_ms":1900000000000}},"frame":"Response"}
+  },
+  "unanswered_then_allowed": [
+    {
+      "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-1","credential_id":"credential-1","limit_window":"billing_exhausted","observed_at_ms":1798508304951},"mode":"continue","previous_decision_id":"dec_a2f12e7d3b526fcba1db0a524156fa41","run_id":"continue-run","selection_id":"continue-selection"}},
+      "reply": {"body":{"code":"spend_check_unavailable","message":"Routing could not check the spending limit. Retry the same account request."},"frame":"Error"}
+    },
+    {
+      "request": {"method":"route.account_for","params":{"admission_id":"continue-admission","conversation_key":"continue-conversation","exhausted":{"account":"account-1","credential_id":"credential-1","limit_window":"billing_exhausted","observed_at_ms":1798508304951},"mode":"continue","previous_decision_id":"dec_a2f12e7d3b526fcba1db0a524156fa41","run_id":"continue-run","selection_id":"continue-selection"}},
+      "reply": {"body":{"result":{"account":"account-2","credential_id":"credential-2","decision_id":"acd_2d6e05ac87748fb418944fcf","kind":"offer","limits":{"context_tokens":200000,"output_tokens":32000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"valid_until_ms":1798508365282}},"frame":"Response"}
+    }
+  ]
+}

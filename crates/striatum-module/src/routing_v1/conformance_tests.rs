@@ -53,6 +53,7 @@ use crate::{
 static NEXT_HARNESS: AtomicU64 = AtomicU64::new(0);
 
 mod admission_cost_tests;
+mod billing_kit_tests;
 mod broca_complete_tests;
 mod budget_tests;
 #[path = "conformance_tests/case_shards/tests.rs"]
@@ -811,6 +812,13 @@ impl RoutingRoute for Route {
         )
         .map_err(|error| RouteFailure::new(error.to_string()))?;
         let reply = self.harness.handle(frame).await;
+        if method == "route.account_for"
+            && params["exhausted"]["limit_window"]
+                == cortexkit_role_routing::account_continue::BILLING_EXHAUSTED
+            && std::env::var_os("CAPTURE_BILLING_CONTINUATION_SAMPLES").is_some()
+        {
+            billing_kit_tests::capture(method, params, &reply);
+        }
         match reply.header.ty {
             FrameType::Response => String::from_utf8(reply.body)
                 .map(Reply::Response)
@@ -1742,8 +1750,7 @@ impl RoutingSubject for KitSubject {
         credentials: &[cortexkit_role_routing_conformance::ContinueCredential],
     ) -> Result<(), String> {
         let harness = self.harness();
-        let spend_catalog = harness.kit_spend.active_catalog().await;
-        let spend_connection = spend_catalog.as_ref().map(|_| {
+        let spend_connection = harness.kit_spend.has_owner().await.then(|| {
             let shared = harness.credentials();
             let credentials = shared.lock().unwrap();
             (
@@ -1751,7 +1758,10 @@ impl RoutingSubject for KitSubject {
                 credentials.connection_file_path.clone(),
             )
         });
-        let mut catalog = spend_catalog.unwrap_or_else(fixture::continue_catalog);
+        let mut catalog = harness
+            .kit_spend
+            .catalog()
+            .unwrap_or_else(fixture::continue_catalog);
         // The supplied roster can remove spares to test sign-in exclusion or
         // add accounts for chained continuations. Install it exactly rather
         // than limiting it to accounts from the static catalog fixture.
@@ -1786,7 +1796,22 @@ impl RoutingSubject for KitSubject {
                     .map_err(|error| error.to_string())?;
             }
         }
+        if let Some(first) = credentials.first().filter(|first| {
+            first.account.method == "apikey"
+                && catalog.models.iter().any(|model| {
+                    model.priced_per_token
+                        && model.provider == first.account.provider
+                        && first.models.contains(&model.model)
+                })
+        }) {
+            billing_kit_tests::console_credit(&first.account.credential_id, 0)?;
+        }
         Ok(())
+    }
+
+    async fn restore_continue_billing_credit(&self, credential_id: &str) -> Result<bool, String> {
+        billing_kit_tests::restore_credit(&self.harness(), credential_id)?;
+        Ok(true)
     }
 
     async fn configure_usage_reading(
@@ -2416,8 +2441,17 @@ impl RoutingSubject for KitSubject {
     }
 
     async fn configure_spend_check_outage(&self, away: bool) -> Result<bool, String> {
-        let harness = self.harness();
-        Ok(harness.kit_spend.set_away(&harness, away).await)
+        Ok(self.harness().kit_spend.set_away(away).await)
+    }
+
+    async fn configure_spend_check_denial(&self, deny: bool) -> Result<bool, String> {
+        Ok(self.harness().kit_spend.set_denial(deny).await)
+    }
+
+    async fn spending_unsettled_checks(
+        &self,
+    ) -> Result<Option<Vec<cortexkit_role_routing_conformance::SpendingQuestion>>, String> {
+        Ok(self.harness().kit_spend.questions().await)
     }
 
     async fn spend_check_effects(
@@ -2520,6 +2554,8 @@ const NOT_APPLICABLE: &[&str] = &[
     "warm_credential_undeclared_refused",
     "continue_undeclared_group_refuses_mode",
     "continue_signed_out_undeclared_refuses_window",
+    // The local undeclared-billing test removes the group on its own route.
+    "continue_billing_undeclared_refuses_window",
     "undeclared_harness_group_refuses_member",
     "undeclared_prefer_group_refuses_member",
     "undeclared_exclude_providers_group_refuses_member",
@@ -2714,6 +2750,11 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "continue_account_decision_preserves_route",
         "continue_account_decision_wrong_admission_refused",
         "continue_account_decision_chain",
+        "continue_billing",
+        "continue_billing_chain",
+        "continue_billing_never_returns",
+        "continue_billing_asks_for_the_new_key",
+        "continue_billing_without_another_key",
         "account_head_turn_runner",
         "account_head_turn_non_runner",
         "pool_block_empty_roster_no_proof",

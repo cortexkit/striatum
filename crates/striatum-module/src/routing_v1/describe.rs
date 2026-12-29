@@ -68,6 +68,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "service_tier_settings",
     cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE,
     cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_SIGNED_OUT,
+    cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_BILLING,
     cortexkit_role_routing::capabilities::ACCOUNT_WARM_CREDENTIAL,
     cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN,
     cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF,
