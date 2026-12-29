@@ -1,6 +1,8 @@
 use super::*;
 use replacement_tests::{catalog, credit};
 
+mod inactive_gap_tests;
+
 const START: u64 = 1_800_000_000_000;
 const DAY: u64 = 86_400_000;
 const LAPSED: u64 = START + 40 * DAY;
