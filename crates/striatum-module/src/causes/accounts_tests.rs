@@ -340,12 +340,27 @@ fn only_oauth(
     );
 }
 
+fn assert_and_remove_pool_reset(fields: &mut Value, expected: &Value) {
+    let actual = fields
+        .as_object_mut()
+        .unwrap()
+        .remove("pool_reset")
+        .expect("missing pool_reset");
+    assert_eq!(&actual, expected);
+}
+
+fn assert_legacy_pool_refusal(mut reply: Value, pool_reset: Value, legacy: Value) {
+    assert_and_remove_pool_reset(&mut reply["detail"], &pool_reset);
+    assert_eq!(reply.to_string(), legacy.to_string());
+}
+
 #[tokio::test]
 async fn reserved_quota_keeps_the_capped_retry() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, credentials) = setup(PROVIDER, false);
     only_oauth(&harness, credentials);
-    usage(99.7, Some(NOW + 86_400_000));
+    let provider_reset = NOW + 86_400_000;
+    usage(99.7, Some(provider_reset));
     let runner = harness.bind(reserved(RUNNER), None).await;
     let reply = paired(
         "account-quota-reserved",
@@ -353,15 +368,16 @@ async fn reserved_quota_keeps_the_capped_retry() {
         json!([entry("quota_reserved", "settings")]),
         false,
     );
-    let decision = reply["detail"]["decision_id"].as_str().unwrap();
+    let decision = reply["detail"]["decision_id"].as_str().unwrap().to_owned();
     assert!(decision.starts_with("acd_"));
-    assert_eq!(
+    assert_legacy_pool_refusal(
         reply,
+        json!({"accounts":1,"limit_window":"seven_day","resets_at_ms":provider_reset}),
         json!({"code":"account_pool_reserve_limited",
         "message":"no account admitted: account_pool_reserve_limited",
         "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
             "exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],
-            "reset_at_ms":NOW + 900_000,"retry_after_s":900}})
+            "reset_at_ms":NOW + 900_000,"retry_after_s":900}}),
     );
 }
 
@@ -452,7 +468,7 @@ async fn mixed_quota_advice_uses_the_earliest_complete_exhausted_reset() {
             causes,
             false,
         );
-        let decision = reply["detail"]["decision_id"].as_str().unwrap();
+        let decision = reply["detail"]["decision_id"].as_str().unwrap().to_owned();
         let mut exclusions = Vec::new();
         for (id, (_, _, short_used)) in ids.into_iter().zip(profiles) {
             if short_used == 100.0 {
@@ -461,12 +477,13 @@ async fn mixed_quota_advice_uses_the_earliest_complete_exhausted_reset() {
             }
             exclusions.push(json!({"account_id":id,"reason":"below_reserve","window":"seven_day"}));
         }
-        assert_eq!(
+        assert_legacy_pool_refusal(
             reply,
+            json!({"accounts":3,"limit_window":"seven_day","resets_at_ms":reserve_reset}),
             json!({"code":"account_pool_reserve_limited",
             "message":"no account admitted: account_pool_reserve_limited",
             "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
-                "exclusions":exclusions,"reset_at_ms":reserve_reset,"retry_after_s":660}})
+                "exclusions":exclusions,"reset_at_ms":reserve_reset,"retry_after_s":660}}),
         );
     }
 }
@@ -485,14 +502,15 @@ async fn full_week_and_family_keep_the_old_reserve_limited_reply() {
         json!([{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":PROVIDER},"when":weekly_reset}}]),
         false,
     );
-    let decision = week["detail"]["decision_id"].as_str().unwrap();
-    assert_eq!(
+    let decision = week["detail"]["decision_id"].as_str().unwrap().to_owned();
+    assert_legacy_pool_refusal(
         week,
+        json!({"accounts":1,"limit_window":"seven_day","resets_at_ms":weekly_reset}),
         json!({"code":"account_pool_reserve_limited",
         "message":"no account admitted: account_pool_reserve_limited",
         "detail":{"code":"account_pool_reserve_limited","decision_id":decision,
             "exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],
-            "reset_at_ms":NOW + 900_000,"retry_after_s":900}})
+            "reset_at_ms":NOW + 900_000,"retry_after_s":900}}),
     );
 
     let family_reset = NOW + 31_000;
@@ -665,17 +683,17 @@ async fn continuation_with_reported_quota_keeps_its_window_and_retry() {
     let before = json!({"kind":"hold","routing_code":"account_pool_exhausted",
         "detail":{"message":"no compatible account is available","limit_window":"five_hour"},"until_ms":reset});
     let expected = json!([{"code":"quota_exhausted","group":"limit","values":{"when":reset}}]);
+    let pool_reset = json!({"accounts":1,"limit_window":"five_hour","resets_at_ms":reset});
     let held = account(&runner, &next, FrameType::Response).await;
-    paired_hold(held["result"].clone(), &before, &expected);
+    paired_hold(held["result"].clone(), &before, &expected, &pool_reset);
     let record = harness
         .store()
         .account_read(|tx| tx.continuation(&format!("reserved:{RUNNER}"), "quota-hold"))
         .unwrap()
         .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&record.answer_json).unwrap(),
-        before
-    );
+    let mut stored: Value = serde_json::from_str(&record.answer_json).unwrap();
+    assert_and_remove_pool_reset(&mut stored, &pool_reset);
+    assert_eq!(stored.to_string(), before.to_string());
     let decoded: cortexkit_role_routing::account_continue::ContinueRequest =
         serde_json::from_str(&record.body_json).unwrap();
     assert_eq!(decoded.selection_id, "quota-hold");
@@ -690,7 +708,7 @@ async fn continuation_with_reported_quota_keeps_its_window_and_retry() {
     decoded.selection_id = "legacy-hold".into();
     let legacy_row = striatum_store::V1Recorded {
         body_json: serde_json::to_string(&decoded).unwrap(),
-        answer_json: record.answer_json,
+        answer_json: stored.to_string(),
     };
     harness
         .store()
@@ -718,7 +736,7 @@ async fn continuation_with_reported_quota_keeps_its_window_and_retry() {
     );
 }
 
-fn paired_hold(mut after: Value, before: &Value, expected: &Value) {
+fn paired_hold(mut after: Value, before: &Value, expected: &Value, pool_reset: &Value) {
     use cortexkit_role_routing::account_continue::ContinueAnswer;
     let ContinueAnswer::Hold(new_reader) = serde_json::from_value(after.clone()).unwrap() else {
         panic!("{after}")
@@ -726,14 +744,15 @@ fn paired_hold(mut after: Value, before: &Value, expected: &Value) {
     let ContinueAnswer::Hold(old_reader) = serde_json::from_value(before.clone()).unwrap() else {
         panic!("{before}")
     };
-    let with_causes = after.clone();
+    let full_reply = after.clone();
     let entries = after["detail"]
         .as_object_mut()
         .unwrap()
         .remove("causes")
         .expect("missing causes");
     assert_eq!(&entries, expected);
-    assert_eq!(&after, before);
+    assert_and_remove_pool_reset(&mut after, pool_reset);
+    assert_eq!(after.to_string(), before.to_string());
     assert_eq!(new_reader.routing_code, old_reader.routing_code);
     assert_eq!(new_reader.until_ms, old_reader.until_ms);
     let entries: cortexkit_causes::Causes = serde_json::from_value(entries).unwrap();
@@ -742,7 +761,7 @@ fn paired_hold(mut after: Value, before: &Value, expected: &Value) {
         crate::causes::registered_list().allows(&cause).unwrap();
         assert!(cause.started.is_none());
     }
-    println!("sample continuation before={before} after={with_causes}");
+    println!("sample continuation before={before} after={full_reply}");
 }
 
 #[test]

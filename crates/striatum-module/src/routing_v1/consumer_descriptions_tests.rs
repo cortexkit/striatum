@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use cortexkit_role_routing::capabilities::{ACCOUNT_CONTINUE_BILLING, COST_NOTHING_EXTRA};
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
@@ -20,21 +21,22 @@ const UNDECLARED_CHILD: &str = "fixture-description.review.other";
 const SETTINGS_ONLY: &str = "fixture-standalone";
 const SAMPLES_ENV: &str = "UPDATE_ROUTE_CONSUMER_DESCRIPTIONS_VECTORS";
 
-/// Both published consumer sample sets predate these four capabilities.
-/// Check each addition exactly once before comparing the older bytes.
+/// Both published consumer sample sets predate the capabilities listed here.
+/// Require each capability exactly once and keep the remaining order for the
+/// byte comparison with the published samples.
 pub(super) fn consumer_sample_capabilities(reply: &Value) -> Vec<Value> {
     let mut groups = reply["result"]["capabilities"].as_array().unwrap().clone();
     for name in [
         "select_media_preferred",
+        COST_NOTHING_EXTRA,
         "pool_block_runner",
         "account_for_card",
         "account_release",
+        ACCOUNT_CONTINUE_BILLING,
     ] {
-        let index = groups
-            .iter()
-            .position(|group| group == name)
-            .unwrap_or_else(|| panic!("missing capability {name}"));
-        groups.remove(index);
+        let before = groups.len();
+        groups.retain(|group| group != name);
+        assert_eq!(before - groups.len(), 1, "capability {name}: {reply}");
     }
     groups
 }
