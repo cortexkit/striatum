@@ -655,6 +655,10 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::admission_by_key",
+        );
         self.read_admission_by_key(principal, admission_id, "", admission_from_row)
     }
 
@@ -663,6 +667,10 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AdmissionReplayRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::admission_for_replay",
+        );
         // The size class and model decision are written together. A NULL
         // decision alone cannot prove absence on a row with no recorded scope.
         let proof = format!(
@@ -684,10 +692,6 @@ impl AccountTx<'_> {
         proof: &str,
         decode: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> RouteStateResult<Option<T>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::account_selection::state_rows::admission_by_key",
-        );
         self.conn
             .query_row(
                 &format!(

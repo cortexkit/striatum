@@ -838,6 +838,9 @@ impl crate::AccountTx<'_> {
         accounts: &BTreeMap<String, String>,
         route: Option<striatum_core::RouteId<&str>>,
     ) -> RouteStateResult<PoolAcquireOutcome> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::key_pool::pool_acquire_for_route");
         self.pool_acquire_for_route_with_cost(
             request, providers, model, recovered, accounts, route, None,
         )
@@ -855,8 +858,9 @@ impl crate::AccountTx<'_> {
         cost: Option<crate::CostRestriction>,
     ) -> RouteStateResult<PoolAcquireOutcome> {
         #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry =
-            crate::writer_entry_trace::enter("account_tx::key_pool::pool_acquire_for_route");
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::key_pool::pool_acquire_for_route_with_cost",
+        );
         self.pool_sql(|conn| {
             let now = request.now_ms;
             let restricted = cost.is_some();

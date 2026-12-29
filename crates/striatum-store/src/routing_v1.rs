@@ -425,8 +425,8 @@ impl SqliteRouteStateStore {
     }
 
     /// Fetch the original reply and the stored pin ID and cost fact in one
-    /// read. Session admissions use separate keys for the runner's replay
-    /// record and the allocator's record.
+    /// reader snapshot. Session admissions use separate keys for the runner's
+    /// replay record and the allocator's record.
     pub fn v1_admission_replay(
         &self,
         principal: &str,
@@ -434,25 +434,38 @@ impl SqliteRouteStateStore {
         allocator_principal: &str,
         allocator_id: &str,
     ) -> RouteStateResult<Option<V1AdmissionReplay>> {
-        self.store
-            .with_read(|c: &Connection| {
-                c.prepare_cached(&admission_replay_sql())?
-                    .query_row(
-                        params![principal, admission_id, allocator_principal, allocator_id],
-                        |row| {
-                            Ok(V1AdmissionReplay {
-                                recorded: V1Recorded {
-                                    body_json: row.get(0)?,
-                                    answer_json: row.get(1)?,
-                                },
-                                pin_id: row.get(2)?,
-                                cost_fact: row.get(3)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(err)
+        self.account_read(|tx| {
+            // A fresh admission has no reply to prove. Check the replay key
+            // before joining the allocator's admission and cost evidence.
+            let recorded = tx
+                .conn
+                .prepare_cached(ADMISSION_READ_SQL)
+                .and_then(|mut statement| statement.exists(params![principal, admission_id]))
+                .map_err(err)?;
+            if !recorded {
+                return Ok(None);
+            }
+            tx.conn
+                .prepare_cached(&admission_replay_sql())
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(
+                            params![principal, admission_id, allocator_principal, allocator_id],
+                            |row| {
+                                Ok(V1AdmissionReplay {
+                                    recorded: V1Recorded {
+                                        body_json: row.get(0)?,
+                                        answer_json: row.get(1)?,
+                                    },
+                                    pin_id: row.get(2)?,
+                                    cost_fact: row.get(3)?,
+                                })
+                            },
+                        )
+                        .optional()
+                })
+                .map_err(err)
+        })
     }
 
     /// Record a runner's first v1 admission under `admission_id`. Returns the
