@@ -183,6 +183,120 @@ async fn media_renewal_refuses_a_missing_or_signed_out_grant_key() {
     .await;
 }
 
+fn media_speed_catalog(h: &Harness, fast_available: bool, rows: Vec<ListedCredential>) {
+    use crate::fusiform_catalog::PlaneCatalog;
+    use crate::routing_v1::{conformance_tests::publish_runner_serves, runners};
+
+    let wire = "openai.responses";
+    h.edit_config(|config| config["runners"] = json!([{"module":"colliculus", "via_vault":true}]));
+    let mut credentials = media_credentials(rows);
+    let mut model = json!({"existence":"present", "model.type":"transcription"});
+    if fast_available {
+        for dimension in ["input", "output"] {
+            model[format!("rate.{dimension}.mode.fast")] =
+                json!({"state":"priced","currency":"USD","units":5,"exponent":0});
+        }
+    }
+    let catalog = json!({"catalog_version":1,"resolved_at_ms":START,
+        "models":{"media-vendor/remote":model}});
+    credentials
+        .wire_apis
+        .insert("media-vendor/remote".into(), wire.into());
+    credentials.publish_billing_catalog(
+        PlaneCatalog::ordinary_test_catalog(&[])
+            .with_test_catalog(&serde_json::to_vec(&catalog).unwrap()),
+    );
+    credentials.publish_plan_prices(&json!({"prices":[]}));
+    credentials.runner_declarations.insert(
+        "colliculus".into(),
+        runners::parse_declaration(&json!({"runner":{"follows_account_choice":true}}))
+            .unwrap()
+            .unwrap(),
+    );
+    credentials.runner_service_tiers.insert(
+        "colliculus".into(),
+        runners::service_tiers_from_describe(&json!({"capabilities":["service_tier"],
+            "service_tiers":{(wire):{"levels":["fast"], "served":"reported"}}}))
+        .unwrap(),
+    );
+    publish_runner_serves(
+        &mut credentials,
+        "colliculus",
+        &json!({
+            "generation":"media-fast", "entries":[{"provider":"media-vendor", "models":["remote"]}]
+        }),
+    );
+    h.set_credentials(credentials);
+}
+
+#[tokio::test]
+async fn off_pin_media_renewal_keeps_fast_and_refuses_when_fast_disappears() {
+    use super::other_key_original::refused;
+
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    media_speed_catalog(&h, true, vec![key(FIRST)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let pick = selected(&route, &request()).await;
+    let mut a = admission("fast-original", &pick["decision_id"]);
+    a["service_tier"] = json!("fast");
+    let answer = ok(&route, "route.account_for", &a).await;
+    assert_eq!(answer["account"]["credential_id"], FIRST);
+    assert_eq!(answer["service_tier_chosen"], "fast");
+    with_candidate_capabilities(&["media_other_key"], async {
+        media_speed_catalog(&h, true, vec![key(FIRST), key(SECOND)]);
+        let mut b = backup_request(&a, "fast-grant");
+        b["service_tier"] = json!("fast");
+        let answer = grant(&h, &route, &b, SECOND).await;
+        assert_eq!(answer["service_tier_chosen"], "fast");
+        let mut r = renew_request(&b, &stored(&h, &b), "fast-renewal");
+        r.as_object_mut().unwrap().remove("service_tier");
+
+        let _clock = crate::InjectedClock::set(START + 50_000);
+        let h = reopen(&h);
+        media_speed_catalog(&h, true, vec![key(FIRST), key(SECOND)]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let before = stored(&h, &b);
+        let baseline = active_affinity(&h, &before);
+        let binding = serving(&h, &a);
+        let answer = ok(&route, "route.account_for", &r).await;
+        assert_eq!(answer["service_tier_chosen"], "fast");
+        assert_eq!(answer["account"]["credential_id"], SECOND);
+        assert_eq!(answer["pin"]["id"], before.pin_id);
+        assert_eq!(answer["pin"]["generation"], before.pin_generation);
+        let extended = stored(&h, &b);
+        assert_eq!(extended.admission_valid_until, (START + 110_000) as i64);
+        assert_eq!(extended.lease_valid_until, (START + 170_000) as i64);
+        assert_eq!(active_affinity(&h, &before), baseline);
+        assert_eq!(serving(&h, &a), binding);
+
+        let _clock = crate::InjectedClock::set(START + 55_000);
+        media_speed_catalog(&h, false, vec![key(FIRST), key(SECOND)]);
+        let mut gone = r.clone();
+        gone["admission_id"] = json!("missing-fast-renewal");
+        let refusal = refused(&route, &gone, "account_unservable").await;
+        assert_eq!(refusal["reason"], "bound_tier_unavailable");
+        assert!(h
+            .store()
+            .v1_admission(PRINCIPAL, "missing-fast-renewal")
+            .unwrap()
+            .is_none());
+        assert_eq!(stored(&h, &b), extended);
+        assert_eq!(active_affinity(&h, &before), baseline);
+        assert_eq!(serving(&h, &a), binding);
+
+        let _clock = crate::InjectedClock::set(START + 80_000);
+        observe(&route, &report(&b, "admission_started", "start-fast-grant")).await;
+        let started = stored(&h, &b);
+        assert_eq!(started.state, "started");
+        assert_eq!(active_affinity(&h, &started)[0], before.pin_id);
+        assert_eq!(serving(&h, &a)["credentialId"], SECOND);
+        let reply: Value = serde_json::from_str(&started.reply_json).unwrap();
+        assert_eq!(reply["_media_admission"]["chosen_tier"], "fast");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn media_renewal_does_not_choose_between_originals_on_one_pin() {
     let _clock = crate::InjectedClock::set(START);
