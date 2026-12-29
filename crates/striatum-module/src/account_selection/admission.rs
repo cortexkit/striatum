@@ -3438,6 +3438,7 @@ fn check_admission(
             });
             if let Some(run) = &served {
                 budget.note_saved_hold(
+                    tx,
                     || tx.saved_budget_hold(principal, &run.key),
                     Some(&run.admission_id),
                 );

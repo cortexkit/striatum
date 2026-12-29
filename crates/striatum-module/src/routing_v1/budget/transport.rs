@@ -45,8 +45,12 @@ impl VerdictWindow {
 
     pub(super) async fn save<T>(&mut self, write: impl Future<Output = T>) -> T {
         // The writer must settle even if the remaining time for a verdict runs out.
-        self.waited_for_record = true;
+        self.saved_record();
         write.await
+    }
+
+    pub(super) fn saved_record(&mut self) {
+        self.waited_for_record = true;
     }
 
     pub(super) fn failed_after_save(&self, observation: &Observation) -> bool {
@@ -820,7 +824,7 @@ impl Transport {
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
-mod send_tests;
+pub(in crate::routing_v1::budget) mod send_tests;
 
 #[cfg(test)]
 mod tests {

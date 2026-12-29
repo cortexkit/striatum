@@ -110,9 +110,37 @@ pub(super) type EndWatches = std::collections::HashMap<Key, Weak<OnceLock<Option
 pub(super) enum HoldRejected {
     RunEnded,
     Excluded,
+    OtherOwner,
 }
 
 impl State {
+    pub(super) fn check_arriving_hold(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        run: &Key,
+        hold: &BudgetHold,
+        watch: Option<&EndWatch>,
+    ) -> Result<(), HoldRejected> {
+        if watch.is_some_and(|watch| watch.get().is_some())
+            || !crate::account_state::spending_run_is_open(store, &run.0, &run.1)
+        {
+            return Err(HoldRejected::RunEnded);
+        }
+        if self.release_excluded(hold.owner(), &hold.hold_id) {
+            return Err(HoldRejected::Excluded);
+        }
+        if self.recovered_owner_differs(run, |issuer| issuer != hold.owner())
+            || self
+                .holds
+                .get(run)
+                .is_some_and(|known| known.hold.owner() != hold.owner())
+            || crate::account_state::published_run_has_other_hold_issuer(store, run, hold.owner())
+        {
+            return Err(HoldRejected::OtherOwner);
+        }
+        Ok(())
+    }
+
     pub(super) fn watch_end(&mut self, run: &Key) -> EndWatch {
         self.moving.retain(|_, watch| watch.strong_count() != 0);
         if let Some(watch) = self.moving.get(run).and_then(Weak::upgrade) {
@@ -196,13 +224,9 @@ impl Budget {
         watch: Option<&EndWatch>,
     ) -> Result<RunHold, HoldRejected> {
         let mut state = self.0.lock().unwrap();
-        if watch.is_some_and(|watch| watch.get().is_some())
-            || !crate::account_state::spending_run_is_open(store, &run.0, &run.1)
-        {
-            return Err(HoldRejected::RunEnded);
-        }
-        if state.release_excluded(hold.owner(), &hold.hold_id) {
-            return Err(HoldRejected::Excluded);
+        state.check_arriving_hold(store, run, hold, watch)?;
+        if state.paid_recoveries.contains_key(run) {
+            return Err(HoldRejected::OtherOwner);
         }
         let kept = state
             .holds

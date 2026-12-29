@@ -10,7 +10,7 @@ use striatum_store::{
     SpendingRecords,
 };
 
-use super::AccountCommand;
+use super::{admissions::OpenAdmission, AccountCommand, AccountState};
 use crate::routing_v1::{accounts, budget};
 
 /// Diagnostic deduplication survives retries and reloads but is not part of
@@ -52,7 +52,167 @@ pub(crate) enum ReleaseWrite {
     InUse,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryWrite {
+    Saved,
+    Recorded,
+    RunEnded,
+    Conflict,
+}
+
+fn is_move(row: &OpenAdmission) -> bool {
+    matches!(row.row.request_mode.as_str(), "renew" | "reassign")
+}
+
+fn precedes(older: &OpenAdmission, newer: &OpenAdmission) -> bool {
+    older.rowid < newer.rowid
+        && older.row.state.as_str() == "started"
+        && older.row.principal == newer.row.principal
+        && older.row.conversation_hash == newer.row.conversation_hash
+}
+
+impl AccountState {
+    fn spending_run(&self, run: &budget::Key) -> Option<&OpenAdmission> {
+        let (principal, id) = accounts::allocator_admission_identity(&run.0, &run.1)?;
+        self.admissions.open_admission(&principal, &id)
+    }
+
+    fn run_has_other_hold_issuer(&self, run: &budget::Key, issuer: &str) -> bool {
+        let Some(open) = self.spending_run(run) else {
+            return false;
+        };
+        let differs = |row: &OpenAdmission| {
+            budget::stored_hold(&row.row.reply_json)
+                .map_or(true, |hold| hold.is_some_and(|hold| hold.owner() != issuer))
+        };
+        self.spending_records
+            .recovered()
+            .get(run)
+            .map_or_else(|| differs(open), |row| row.issuer != issuer)
+            // A move's answer can be the only recorded hold for its previous
+            // run. That answer does not identify which older step it moved.
+            || self.admissions.open.iter().any(|(_, moved)| {
+                is_move(moved) && precedes(open, moved) && differs(moved)
+            })
+    }
+}
+
+pub(crate) fn published_run_has_other_hold_issuer(
+    store: &striatum_store::SqliteRouteStateStore,
+    run: &budget::Key,
+    issuer: &str,
+) -> bool {
+    store
+        .account_state_bridge()
+        .and_then(|bridge| bridge.snapshot().ok())
+        .and_then(|snapshot| snapshot.downcast::<AccountState>().ok())
+        .is_some_and(|state| state.run_has_other_hold_issuer(run, issuer))
+}
+
 impl AccountCommand<'_> {
+    pub(crate) fn run_has_other_hold_issuer(&self, run: &budget::Key, issuer: &str) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.run_has_other_hold_issuer(run, issuer))
+    }
+
+    pub(crate) fn save_first_run_hold(
+        &mut self,
+        run: &budget::Key,
+        hold: &cortexkit_role_routing::account::BudgetHold,
+    ) -> RouteStateResult<RecoveryWrite> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(RecoveryWrite::RunEnded);
+        };
+        let Some(open) = state.spending_run(run) else {
+            return Ok(RecoveryWrite::RunEnded);
+        };
+        if self.release_is_excluded(hold.owner(), &hold.hold_id)?
+            || state.run_has_other_hold_issuer(run, hold.owner())
+        {
+            return Ok(RecoveryWrite::Conflict);
+        }
+        if let Some(record) = state.spending_records.recovered().get(run) {
+            return Ok(if record.hold_id.as_deref() == Some(&hold.hold_id) {
+                RecoveryWrite::Recorded
+            } else {
+                RecoveryWrite::Conflict
+            });
+        }
+        match budget::stored_hold(&open.row.reply_json) {
+            Ok(Some(_)) => return Ok(RecoveryWrite::Recorded),
+            Ok(None) => {}
+            _ => return Ok(RecoveryWrite::Conflict),
+        }
+        self.insert_recovered_run_hold(&RecoveredRunHold {
+            run: run.clone(),
+            issuer: hold.owner().to_owned(),
+            hold_id: Some(hold.hold_id.clone()),
+            inherited: false,
+        })?;
+        Ok(RecoveryWrite::Saved)
+    }
+
+    pub(super) fn retain_closing_move_hold(
+        &mut self,
+        principal: &str,
+        id: &str,
+    ) -> RouteStateResult<()> {
+        self.retain_move_hold(principal, id, |_, _| false)
+    }
+
+    pub(super) fn retain_move_hold(
+        &mut self,
+        principal: &str,
+        id: &str,
+        also_closing: impl Fn(&str, &str) -> bool,
+    ) -> RouteStateResult<()> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        let Some(moved) = state
+            .admissions
+            .open_admission(principal, id)
+            .filter(|row| is_move(row))
+        else {
+            return Ok(());
+        };
+        let Ok(Some(hold)) = budget::stored_hold(&moved.row.reply_json) else {
+            return Ok(());
+        };
+        // The move is about to drop the only record of this hold. Keep the
+        // issuer for any possible predecessor, but do not infer permission
+        // to use the hold from a different admission's grant.
+        let records = state
+            .admissions
+            .open
+            .iter()
+            .filter_map(|(_, older)| {
+                let row = &older.row;
+                if !precedes(older, moved)
+                    || also_closing(row.principal.as_str(), &row.admission_id)
+                    || !matches!(budget::stored_hold(&row.reply_json), Ok(None))
+                {
+                    return None;
+                }
+                let key = accounts::recorded_admission_key((
+                    row.principal.to_string(),
+                    row.admission_id.clone(),
+                ))?;
+                (!state.spending_records.recovered().contains_key(&key)).then(|| RecoveredRunHold {
+                    run: key,
+                    issuer: hold.owner().to_owned(),
+                    hold_id: Some(hold.hold_id.clone()),
+                    inherited: true,
+                })
+            })
+            .collect::<Vec<_>>();
+        for record in records {
+            self.insert_recovered_run_hold(&record)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn card_resolved(
         &self,
         card: &crate::routing_v1::budget::CardIdentity,

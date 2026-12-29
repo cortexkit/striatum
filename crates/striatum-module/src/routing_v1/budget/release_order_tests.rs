@@ -31,7 +31,7 @@ fn excluded(store: &SqliteRouteStateStore) -> bool {
         .unwrap()
 }
 
-fn reservation(
+pub(super) fn reservation(
     store: &SqliteRouteStateStore,
     principal: &str,
     id: &str,

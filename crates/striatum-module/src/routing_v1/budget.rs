@@ -19,6 +19,9 @@ mod model_spend;
 mod moves;
 mod pending_cards;
 mod record_writer;
+mod recovered_holds;
+#[cfg(test)]
+mod recovered_holds_tests;
 mod release;
 #[cfg(test)]
 mod release_order_tests;
@@ -129,6 +132,8 @@ struct State {
     standing: HashMap<Key, Standing>,
     standing_by_run: HashMap<Key, HashSet<Key>>,
     holds: HashMap<Key, RunHold>,
+    unsaved_holds: HashMap<Key, BudgetHold>,
+    paid_recoveries: HashMap<Key, recovered_holds::PaidRecovery>,
     superseded_holds: superseded::Holds,
     /// Runs whose hold a reassignment is looking for right now.
     moving: EndWatches,
@@ -230,6 +235,7 @@ impl State {
                 (!spend_check_wait || prior.limit_resets_at_ms > now) && differs(&prior.owner)
             })
             || self.pending_cards.has_other_owner(run, &mut differs)
+            || self.recovered_owner_differs(run, &mut differs)
             || self.superseded_holds.has_other_owner(run, now, differs)
     }
 
@@ -430,6 +436,8 @@ struct Allowed {
     hold: BudgetHold,
     /// Releasing it closes no hold that another admission needs.
     releasable: bool,
+    recovery_run: Option<Key>,
+    recovery_flight: Option<Arc<()>>,
     watch: Option<EndWatch>,
     proposal: Proposal,
     asked: VerdictRequest,
@@ -928,6 +936,7 @@ impl Pass {
     /// expired hold identifies the module that answered for this live run.
     pub(crate) fn note_saved_hold(
         &self,
+        tx: &crate::account_state::AccountCommand<'_>,
         saved: impl FnOnce() -> serde_json::Result<Option<(BudgetHold, bool)>>,
         spending_id: Option<&str>,
     ) {
@@ -956,7 +965,11 @@ impl Pass {
         let state = &probe.budget.0;
         let known = {
             let state = state.lock().unwrap();
-            if state.has_other_owner(&run, now, probe.spend_check_wait, differs) {
+            if state.has_other_owner(&run, now, probe.spend_check_wait, differs)
+                || endpoint
+                    .as_ref()
+                    .is_some_and(|owner| tx.run_has_other_hold_issuer(&run, owner.module()))
+            {
                 *probe.found.lock().unwrap() = Err(spending_owner_changed(probe.spend_check_wait));
                 return;
             }
@@ -1490,6 +1503,8 @@ impl Budget {
                 Vec::new()
             } else {
                 state.note_end(&original, end.named());
+                state.unsaved_holds.remove(&original);
+                state.paid_recoveries.remove(&original);
                 state.superseded_holds.take(&original, &end)
             };
             let recovered_from = state
@@ -1830,6 +1845,17 @@ impl Budget {
                 None => Ok(()),
             };
             if !allowed.releasable {
+                if let Some(run) = &allowed.recovery_run {
+                    self.save_run_hold(
+                        store,
+                        turn,
+                        run,
+                        original,
+                        &allowed.hold,
+                        allowed.watch.as_ref(),
+                    )
+                    .await?;
+                }
                 return resolved;
             }
             let terms = ApprovedTerms::new(&allowed.proposal, &allowed.asked, allowed.unpriced);
@@ -1898,6 +1924,31 @@ impl Budget {
                     return Attempt::Answered(R::refused(
                         self.approval_save_failed(&original, caller, error),
                     ));
+                }
+            };
+        }
+        macro_rules! save_recovered {
+            ($write:expr) => {
+                match $write.await {
+                    Ok(crate::account_state::RecoveryWrite::Saved) => true,
+                    Ok(crate::account_state::RecoveryWrite::Recorded) => false,
+                    Ok(crate::account_state::RecoveryWrite::RunEnded) => {
+                        return self.refuse_run_hold(
+                            &original,
+                            caller,
+                            moves::HoldRejected::RunEnded,
+                        );
+                    }
+                    Ok(crate::account_state::RecoveryWrite::Conflict) => {
+                        return Attempt::Answered(R::refused(
+                            self.approval_owner_changed(&original, caller),
+                        ));
+                    }
+                    Err(error) => {
+                        return Attempt::Answered(R::refused(
+                            self.approval_save_failed(&original, caller, error),
+                        ))
+                    }
                 }
             };
         }
@@ -2017,6 +2068,16 @@ impl Budget {
                 .retry_approvals(store, &turn, &original, Some(&run))
                 .await
             {
+                Ok(true) => {}
+                other => {
+                    return Attempt::Answered(R::refused(self.release_refusal(
+                        &original,
+                        caller,
+                        other.err(),
+                    )))
+                }
+            }
+            match self.retry_run_hold(store, &turn, &run).await {
                 Ok(true) => {}
                 other => {
                     return Attempt::Answered(R::refused(self.release_refusal(
@@ -2187,8 +2248,11 @@ impl Budget {
             return Attempt::Answered(R::refused(self.approval_owner_changed(&original, caller)));
         }
         let watched_run = moving.as_ref().map(|(run, _)| run).or(run_key.as_ref());
-        let check_send =
-            |issuer: &str| !self.approval_blocks(store, &original, watched_run, Some(issuer));
+        let check_send = |issuer: &str| {
+            !self.approval_blocks(store, &original, watched_run, Some(issuer))
+                && !watched_run
+                    .is_some_and(|run| self.hold_owner_changed(store, run, &original, issuer))
+        };
         let hooks = transport::VerdictHooks {
             can_send: &check_send,
             stamp_approval: &|issuer, request| {
@@ -2496,6 +2560,21 @@ impl Budget {
                 {
                     return Attempt::Answered(R::refused(refusal));
                 }
+                if hold_expires_at_ms.is_some()
+                    && !self.superseded_allow(caller, accepted_generation)
+                {
+                    let saved = save_recovered!(self.save_run_hold(
+                        store,
+                        &turn,
+                        run,
+                        &original,
+                        &hold,
+                        watch.as_ref()
+                    ));
+                    if saved {
+                        verdict_window.saved_record();
+                    }
+                }
             }
             let resolution = lookup_allow
                 .then(|| self.verdict_resolution(&owner, &reply, &mut observation))
@@ -2641,6 +2720,9 @@ impl Budget {
             .and_then(|allowed| allowed.proposal.run_id())
             .map(|id| (original.0.clone(), id.to_owned()));
         let carried_watch = allowed.as_ref().and_then(|allowed| allowed.watch.clone());
+        let mut recovery_flight = allowed
+            .as_ref()
+            .and_then(|allowed| allowed.recovery_flight.clone());
         let carried_unused = allowed.as_ref().is_some_and(|allowed| allowed.releasable);
         let mut carried_resolution = None;
         let (endpoint, mut reply, mut observation) = match (allowed, recovered) {
@@ -2725,7 +2807,6 @@ impl Budget {
             reply.as_ref().map(|reply| &reply.verdict),
             Some(Verdict::Ask { .. })
         );
-        observation.wait_for_final_save(deadline).await;
         let readable =
             observation.learning.accepted_generation.is_some() || observation.learning.superseded;
         let failed_after_save = reply.is_none() && verdict_window.failed_after_save(&observation);
@@ -2781,7 +2862,35 @@ impl Budget {
             {
                 return Attempt::Answered(R::refused(refusal));
             }
+            let asked = carried_ask.as_ref().unwrap_or(&request);
+            if let Some(run) = watched_run.filter(|run| {
+                !stale_allow
+                    && recovery_flight.is_none()
+                    && asked.hold_id.is_none()
+                    && asked.request_id == run.1
+                    && hold_expires_at_ms.is_some()
+            }) {
+                match self.accept_paid_recovery(
+                    store,
+                    run,
+                    &original,
+                    &hold,
+                    endpoint,
+                    watch.as_ref(),
+                ) {
+                    Ok(flight) => recovery_flight = Some(flight),
+                    Err(rejected) => {
+                        if matches!(rejected, moves::HoldRejected::RunEnded) {
+                            if let Some(resolution) = resolution.take() {
+                                settle_resolution!(self.save_resolution(store, &turn, resolution));
+                            }
+                        }
+                        return self.refuse_run_hold(&original, caller, rejected);
+                    }
+                }
+            }
         }
+        observation.wait_for_final_save(deadline).await;
         if stale_allow {
             resolution = None;
             if let (
@@ -3050,6 +3159,18 @@ impl Budget {
                     if let (Some(endpoint), Some(hold_id), Some(expires)) =
                         (&endpoint, hold_id, hold_expires_at_ms)
                     {
+                        if let Some(run) = watched_run.filter(|run| request.request_id == run.1) {
+                            let hold =
+                                BudgetHold::new(hold_id, *expires).with_owner(endpoint.module());
+                            save_recovered!(self.save_run_hold(
+                                store,
+                                &turn,
+                                run,
+                                &original,
+                                &hold,
+                                watch.as_ref()
+                            ));
+                        }
                         if moving.is_none() && run_key.is_none() && request.request_id == original.1
                         {
                             settle_unused!(self.exclude_unused(
@@ -3082,11 +3203,23 @@ impl Budget {
         ) = (watched_run, &endpoint, &reply)
         {
             let hold = BudgetHold::new(id, *expires).with_owner(endpoint.module());
-            let recovered_from = (request.hold_id.is_none() && request.request_id == run.1)
-                .then(|| endpoint.clone());
-            match self.keep_for_run(store, run, &hold, recovered_from, watch.as_ref()) {
-                Ok(kept) if continuation => existing_hold = Some(kept),
-                Ok(kept) => run_hold = Some(kept),
+            let accepted = if request.hold_id.is_none() && request.request_id == run.1 {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .check_arriving_hold(store, run, &hold, watch.as_ref())
+            } else {
+                self.keep_for_run(store, run, &hold, None, watch.as_ref())
+                    .map(|kept| {
+                        if continuation {
+                            existing_hold = Some(kept);
+                        } else {
+                            run_hold = Some(kept);
+                        }
+                    })
+            };
+            match accepted {
+                Ok(()) => {}
                 Err(rejected) => {
                     if matches!(rejected, moves::HoldRejected::RunEnded) {
                         if let Some(resolution) = resolution.take() {
@@ -3482,6 +3615,8 @@ impl Budget {
             .is_some_and(|hold| request.hold_id.as_ref() != Some(&hold.hold_id))
             && run_key.is_none()
             && moving.is_none();
+        let recovery_run =
+            watched_run.filter(|run| request.hold_id.is_none() && request.request_id == run.1);
         if let Some(settings) = replaced_settings() {
             let allowed = endpoint.zip(hold).map(|(endpoint, hold)| {
                 Box::new(Allowed {
@@ -3489,6 +3624,8 @@ impl Budget {
                     generation: accepted_generation,
                     hold,
                     releasable,
+                    recovery_run: recovery_run.cloned(),
+                    recovery_flight,
                     watch,
                     proposal,
                     asked: request,
@@ -3577,6 +3714,29 @@ impl Budget {
         });
         if answer.placed(continuation) {
             approval_check.committed();
+        } else if let (Some(run), Some(hold)) = (recovery_run, &hold) {
+            if !hold_check.as_ref().is_some_and(|check| check.rejected()) {
+                match self
+                    .save_run_hold(store, &turn, run, &original, hold, watch.as_ref())
+                    .await
+                {
+                    Ok(
+                        crate::account_state::RecoveryWrite::Saved
+                        | crate::account_state::RecoveryWrite::Recorded
+                        | crate::account_state::RecoveryWrite::RunEnded,
+                    ) => {}
+                    Ok(crate::account_state::RecoveryWrite::Conflict) => {
+                        return Attempt::Answered(R::refused(
+                            self.approval_owner_changed(&original, caller),
+                        ));
+                    }
+                    Err(error) => {
+                        return Attempt::Answered(R::refused(
+                            self.approval_save_failed(&original, caller, error),
+                        ))
+                    }
+                }
+            }
         }
         if let Some(error) = approval_resolution
             .as_ref()
@@ -3612,6 +3772,9 @@ impl Budget {
             return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
         }
         if hold_check.is_some_and(|check| check.rejected()) {
+            if let (Some(run), Some(flight)) = (recovery_run, &recovery_flight) {
+                self.0.lock().unwrap().forget_paid_recovery(run, flight);
+            }
             return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
         }
         if has_answer {
@@ -3666,6 +3829,9 @@ impl Budget {
             }
         }
         let mut state = self.0.lock().unwrap();
+        if let (Some(run), Some(flight)) = (recovery_run, &recovery_flight) {
+            state.forget_paid_recovery(run, flight);
+        }
         if let Some(scope) = kept_scope {
             state.kept_questions.forget(scope);
         }
@@ -3855,7 +4021,7 @@ impl Budget {
         caller: &Caller,
         rejected: HoldRejected,
     ) -> Attempt<R> {
-        if matches!(rejected, HoldRejected::Excluded) {
+        if matches!(rejected, HoldRejected::Excluded | HoldRejected::OtherOwner) {
             return Attempt::Answered(R::refused(self.release_refusal(original, caller, None)));
         }
         {
