@@ -300,7 +300,7 @@
       "additionalProperties": false,
       "properties": {
         "below_bar": {
-          "description": "When no model meets the quality target, decline the request (`refuse`) or try the best available model (`best_effort`).",
+          "description": "Decline the request or try the best available model when none meets the quality target.",
           "enum": [
             "best_effort",
             "refuse"
@@ -381,7 +381,7 @@
           "x-ck-required": false
         },
         "mode": {
-          "description": "Choose a model for each request (`demand`) or follow an ordered list of models (`ladder`).",
+          "description": "Choose a model for each request or try models in the order listed.",
           "enum": [
             "demand",
             "ladder"
@@ -457,7 +457,7 @@
           "x-ck-required": false
         },
         "runners": {
-          "description": "Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners. A workspace or project settings file can only narrow this list.",
+          "description": "Replace the list of runners for this task and its subtasks. An empty list disables all runners. Workspace and project settings can only narrow the list.",
           "items": {
             "$ref": "#/$defs/ConsumerRunnerPolicy",
             "description": "One module that can run the selected model.",
@@ -1211,7 +1211,7 @@
         },
         "mode": {
           "default": "cost_scaled",
-          "description": "Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.",
+          "description": "Add a penalty or multiply the estimated cost. If you leave this unset, Routing multiplies the cost unless you set a starting penalty or either extra reasoning score. Then it adds a penalty.",
           "enum": [
             "additive",
             "cost_scaled"
@@ -1643,7 +1643,7 @@
         },
         "banked_resets": {
           "default": "automatic",
-          "description": "Count saved quota resets as extra weekly quota where Usage Limits uses them by itself when work would stop (`automatic`), or always (`capacity`).",
+          "description": "Count saved resets as extra weekly quota either always or only when Usage Limits can use a reset automatically to keep work going.",
           "enum": [
             "automatic",
             "capacity"
@@ -2239,7 +2239,7 @@
       "default": {
         "alfonsos": {}
       },
-      "description": "Limit tokens by provider, model, workload, or attributed Alfonso, never above what the Model Catalog states. A limit from a workspace or project settings file comes before your general ones, also when it is higher.",
+      "description": "Limit tokens by provider, model, task or Fonso. Workspace and project limits take priority over your general limits, even when higher. No limit can exceed the Model Catalog maximum.",
       "title": "Model token limits",
       "x-ck-apply": "live",
       "x-ck-fleet": true,
@@ -2291,7 +2291,7 @@
     },
     "paid_keys": {
       "default": "after_plans",
-      "description": "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.",
+      "description": "Use a pay-per-use key only when no plan can do the job, or whenever the key costs less. With plans first, Routing waits for a busy plan and tries a larger model on a plan before using a paid key.",
       "enum": [
         "after_plans",
         "by_price"
@@ -2321,7 +2321,7 @@
       "default": [
         "reserved:prefrontal"
       ],
-      "description": "Allow these callers to mark the model that a job names. A marked model may use the quota kept free by `keep_free_percent`, whether a person or an agent named it.",
+      "description": "Allow these callers to mark a model as explicitly chosen. The job can then use the weekly quota kept free for agents, whether a person or an agent chose the model.",
       "items": {
         "description": "Full identity of one trusted caller.",
         "type": "string",
