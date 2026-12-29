@@ -761,6 +761,10 @@ impl Route {
         body.extend_from_slice(b",\"params\":");
         body.extend_from_slice(params);
         body.push(b'}');
+        self.request_frame_raw_body(body)
+    }
+
+    fn request_frame_raw_body(&self, body: Vec<u8>) -> Frame {
         Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -791,6 +795,11 @@ impl Route {
             .harness
             .handle(self.request_frame_raw_params(method, params))
             .await;
+        (reply.header.ty, reply.body)
+    }
+
+    pub(super) async fn call_raw_request(&self, body: Vec<u8>) -> (FrameType, Vec<u8>) {
+        let reply = self.harness.handle(self.request_frame_raw_body(body)).await;
         (reply.header.ty, reply.body)
     }
 
