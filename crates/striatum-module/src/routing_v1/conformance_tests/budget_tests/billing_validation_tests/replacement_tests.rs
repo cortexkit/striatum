@@ -1,5 +1,7 @@
 use super::*;
 
+mod late_middle_key_tests;
+
 const A: &str = "fixture-paid-first";
 const B: &str = "fixture-paid-sibling";
 const C: &str = "fixture-paid-other";
