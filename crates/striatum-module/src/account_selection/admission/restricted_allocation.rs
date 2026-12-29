@@ -1,8 +1,8 @@
 use super::*;
 use class_context::{AllowanceBlocks, LoginAllowance};
 use striatum_core::accounts::{
-    allowance::AllowanceState, decide_without_extra_cost, AllocationContext, AllowedAccountClass,
-    CostRefusal,
+    allowance::AllowanceState, decide_without_extra_cost, decide_without_extra_cost_with_timing,
+    AllocationContext, AllowedAccountClass, CostRefusal, CoveredDecision,
 };
 use striatum_core::ModelFact;
 
@@ -81,8 +81,8 @@ impl Logins {
         state: &AllocatorState,
         now: i64,
         inputs: &AllocationContext,
-    ) -> Result<Decision, CostRefusal> {
-        decide_without_extra_cost(request, state, now, inputs, |account, credential| {
+    ) -> Result<CoveredDecision, CostRefusal> {
+        decide_without_extra_cost_with_timing(request, state, now, inputs, |account, credential| {
             self.0
                 .get(credential)
                 .and_then(|(bound, allowance)| (bound == account).then_some(allowance.state))
@@ -138,7 +138,7 @@ impl Logins {
                     .retain(|view| view.account_id == *account_id);
                 let account = roster.accounts.first_mut()?;
                 account.credentials.retain(|row| row.credential_id == *id);
-                let decision = self.decide(request, &exact, now, inputs).ok()?;
+                let decision = self.decide(request, &exact, now, inputs).ok()?.decision;
                 let grant = decision.admission()?;
                 if grant.credential_id != *id {
                     return None;

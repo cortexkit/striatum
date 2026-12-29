@@ -2275,6 +2275,7 @@ fn preflight_account(
         policy: policy.clone(),
     };
     let mut returns_soon = false;
+    let mut allowance_reset_at_ms = None;
     let decision = if let Some(fact) = restricted_fact {
         let classes = ctx.classes.as_ref();
         let logins = restricted_allocation::Logins::new(
@@ -2296,17 +2297,19 @@ fn preflight_account(
         let decision = logins.decide(&request, &allocator_state, ctx.now_ms, &inputs);
         if decision
             .as_ref()
-            .map_or(true, |decision| decision.admission().is_none())
+            .map_or(true, |covered| covered.decision.admission().is_none())
         {
             returns_soon = logins
                 .transient_retries(&request, &allocator_state, ctx.now_ms, &inputs)
                 .next()
                 .is_some();
         }
-        let decision = decision.map_err(|refusal| PreflightRefusal {
+        let covered = decision.map_err(|refusal| PreflightRefusal {
             returns_soon,
             ..restricted_allocation::select_refusal(refusal)
         })?;
+        allowance_reset_at_ms = covered.allowance_reset_at_ms;
+        let decision = covered.decision;
         if let Some(kept) = project_logins_with_reserve.filter(|_| decision.admission().is_some()) {
             return Ok(logins.admissible_logins(
                 &request,
@@ -2334,7 +2337,10 @@ fn preflight_account(
                 make_capacity_key(provider, model),
                 rfc3339(hold.reset_at_ms)
             ),
-            reset_at_ms: Some(hold.reset_at_ms),
+            reset_at_ms: Some(hold.reset_at_ms)
+                .into_iter()
+                .chain(allowance_reset_at_ms)
+                .min(),
             returns_soon,
         }),
         Outcome::Refuse(refusal) => {
@@ -2358,6 +2364,9 @@ fn preflight_account(
                             false,
                         )
                         .future_reset_at
+                        .into_iter()
+                        .chain(allowance_reset_at_ms)
+                        .min()
                     })
                     .flatten();
                 return Err(PreflightRefusal {
@@ -3216,10 +3225,14 @@ pub(super) fn serve_with_details(
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let mut full_covered = None;
+    let mut allowance_reset_at_ms = None;
     let mut decision = loop {
         if let Some(logins) = &restricted_allocation {
             let decision = match logins.decide(&request, &state, now, &inputs) {
-                Ok(decision) => decision,
+                Ok(covered) => {
+                    allowance_reset_at_ms = covered.allowance_reset_at_ms;
+                    covered.decision
+                }
                 Err(refusal) => match full_covered.take() {
                     Some(_) if gate.exhausted(&mut state) => continue,
                     Some(decision) => break decision,
@@ -3936,6 +3949,16 @@ pub(super) fn serve_with_details(
             Ok(reply)
         }
         Outcome::Hold(hold) => {
+            if let Some(reset_at_ms) =
+                allowance_reset_at_ms.filter(|at| hold.pin_id.is_empty() && *at < hold.reset_at_ms)
+            {
+                return Ok(final_refusal(restricted_allocation::admission_refusal(
+                    striatum_core::accounts::CostRefusal::Allowance {
+                        reset_at_ms: Some(reset_at_ms),
+                    },
+                    now,
+                )));
+            }
             // Keep the hold on an existing pin. When there is no pin to keep,
             // another allowed login may come off its preflight block sooner.
             if let Some(until) =
@@ -4052,7 +4075,13 @@ pub(super) fn serve_with_details(
             );
             // Restricted work and moves onto a paid login do not report
             // a quota recheck as a provider reset.
-            let reset = if restricted || details.paid_candidates.is_some() {
+            let reset = if restricted {
+                recovery
+                    .future_reset_at
+                    .into_iter()
+                    .chain(allowance_reset_at_ms)
+                    .min()
+            } else if details.paid_candidates.is_some() {
                 recovery.future_reset_at
             } else {
                 recovery.retry_at
@@ -4079,13 +4108,18 @@ pub(super) fn serve_with_details(
                     json!(exclusions()),
                 )));
             }
+            let retry_after_s = refusal
+                .retry_after_s
+                .filter(|_| timed || code == "account_selection_unavailable");
+            let allowance_retry = allowance_reset_at_ms.filter(|_| timed).map(|at| {
+                striatum_core::accounts::evidence::base_retry_after_s(at.saturating_sub(now))
+                    .saturating_add(policy.pool_retry_margin_s)
+            });
             let mut detail = json!({
                 "code": code,
                 // The allocator names a time for this code only while the
                 // vault's list of logins is missing or too old.
-                "retry_after_s": refusal
-                    .retry_after_s
-                    .filter(|_| timed || code == "account_selection_unavailable"),
+                "retry_after_s": retry_after_s.into_iter().chain(allowance_retry).min(),
                 "decision_id": decision_id,
                 "exclusions": exclusions(),
                 "reset_at_ms": timed.then_some(reset).flatten(),

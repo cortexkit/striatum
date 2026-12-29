@@ -138,6 +138,57 @@ fn cost_refusal_time_is_the_first_complete_covered_reset() {
 }
 
 #[test]
+fn covered_return_waits_for_the_last_allowance_or_reserve_block_on_each_login() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::new(0);
+    let path = fixture._scratch.path().join("with-weekly-reserve.jsonc");
+    crate::test_config::write(
+        &path,
+        r#"{"providers":{"fixture-provider":{"subscription":true,"accounts":{"weekly_reserve_percent":10}}}}"#,
+    ).unwrap();
+    fixture.config = live_config(&path);
+    let first = subscription(1);
+    fixture.listing.credentials = vec![first.clone(), subscription(2)];
+    fixture.publish_listing();
+    let (full_reset, other_reset, reserve_reset) = (RESET, RESET + 10_000, RESET + 20_000);
+    fixture.set_reading(1, |entry| {
+        entry["usage"]["primary"] =
+            json!({"windowMinutes":300,"usedPercent":100,"resetsAt":rfc3339(full_reset)});
+        entry["usage"]["secondary"] = weekly(reserve_reset, 95);
+    });
+    fixture.set_reading(2, |entry| {
+        entry["usage"]["secondary"] = weekly(other_reset, 95)
+    });
+
+    assert_eq!(preview(&fixture).reset_at_ms, Some(other_reset));
+    let only_first = || offered(&[(1, first.clone())]);
+    let detail = refusal_detail(
+        grant(
+            &fixture,
+            restricted_with("first-with-reserve", only_first()),
+        ),
+        "account_pool_exhausted",
+    );
+    assert_eq!(detail["reset_at_ms"], reserve_reset, "{detail}");
+
+    fixture.set_reading(1, |entry| {
+        entry["usage"]["secondary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resetsAt");
+    });
+    let detail = refusal_detail(
+        grant(
+            &fixture,
+            restricted_with("first-with-untimed-reserve", only_first()),
+        ),
+        "account_unservable",
+    );
+    assert_eq!(detail["reason"], "none_without_extra_cost", "{detail}");
+    assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+}
+
+#[test]
 fn restricted_preflight_marks_only_an_otherwise_usable_covered_backoff_as_returning_soon() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = fixture_with_fallback();
