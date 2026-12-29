@@ -1,5 +1,7 @@
 use super::*;
 
+mod retry_scope_tests;
+
 const NOW: u64 = 1_800_000_000_000;
 const MONDAY: u64 = 1_800_259_200_000;
 const FRIDAY: u64 = 1_800_604_800_000;

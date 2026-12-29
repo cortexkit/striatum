@@ -2211,7 +2211,7 @@ pub(super) struct ServeDetails<'a> {
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
-    pub(super) continuation_exclusions: Option<&'a dyn Fn(&str) -> bool>,
+    pub(super) continuation_retry_scope: Option<&'a dyn Fn(&str) -> bool>,
     pub(super) other_paid_wake: Option<i64>,
     /// The share applied to alternatives, if the request reached allocation.
     pub(super) effective_keep_free_percent: Option<f64>,
@@ -3173,6 +3173,11 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, provider, &decision, roster,
         );
     }
+    let in_retry_scope = |id: &str| {
+        details
+            .continuation_retry_scope
+            .is_none_or(|allows| allows(id))
+    };
     // An account the class context left out because another selection holds
     // its probe reserved is a lost race as well.
     if details.paid_candidates.is_none()
@@ -3180,13 +3185,12 @@ pub(super) fn serve_with_details(
         && !matches!(decision.outcome, Outcome::Admit(_))
     {
         if let Some(classes) = &ctx.classes {
-            for (account, until) in
-                classes.reserved_probe_accounts_scoped(provider, &params.model, params, |id| {
-                    !details
-                        .continuation_exclusions
-                        .is_some_and(|excluded| excluded(id))
-                })
-            {
+            for (account, until) in classes.reserved_probe_accounts_scoped(
+                provider,
+                &params.model,
+                params,
+                in_retry_scope,
+            ) {
                 lost_probe_fences.entry(account).or_insert(until);
             }
         }
@@ -3239,7 +3243,7 @@ pub(super) fn serve_with_details(
         && !matches!(decision.outcome, Outcome::Admit(_))
     {
         if let Some(classes) = &ctx.classes {
-            if let Some(reply) = empty_roster_refusal(
+            if let Some(reply) = empty_roster_refusal_scoped(
                 classes,
                 provider,
                 &params.model,
@@ -3249,6 +3253,7 @@ pub(super) fn serve_with_details(
                 &BTreeMap::new(),
                 now,
                 Some(params),
+                in_retry_scope,
             ) {
                 // A reserved probe is a lost race too: the timed rule below
                 // applies, whatever the emptied roster's own code says.

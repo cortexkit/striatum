@@ -167,6 +167,19 @@ pub(super) fn bound_service_tier_refusal(_params: &AccountForParams) -> OpReply 
     )
 }
 
+pub(super) fn roster_has_tier_candidate(roster: &RosterBuild, params: &AccountForParams) -> bool {
+    roster
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.accounts)
+        .any(|account| {
+            account
+                .credentials
+                .iter()
+                .any(|credential| tier_candidate_matches(params, account, credential))
+        })
+}
+
 pub(super) fn prepare_service_tier(
     parsed: &mut AccountForParams,
     ctx: &Ctx<'_>,
@@ -193,16 +206,7 @@ pub(super) fn prepare_service_tier(
                 vec![],
             )
         })?;
-        if !tier.is_standard()
-            && !roster.roster.as_ref().is_some_and(|roster| {
-                roster.accounts.iter().any(|account| {
-                    account
-                        .credentials
-                        .iter()
-                        .any(|credential| tier_candidate_matches(parsed, account, credential))
-                })
-            })
-        {
+        if !tier.is_standard() && !roster_has_tier_candidate(roster, parsed) {
             // No account left can serve the tier, but some are only held
             // out for a while: wait for them, as a lost probe does.
             if let Some(until) = held_until {
@@ -592,7 +596,7 @@ pub(super) fn empty_roster_refusal(
     )
 }
 
-fn empty_roster_refusal_scoped(
+pub(super) fn empty_roster_refusal_scoped(
     classes: &ClassContext,
     provider: &str,
     model: &str,
