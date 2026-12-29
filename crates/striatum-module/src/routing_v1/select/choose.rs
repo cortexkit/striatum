@@ -300,7 +300,7 @@ impl Selection<'_> {
 
     /// Request (or consumer settings) pin, then project pin, then the continuing
     /// model, then the mode.
-    /// A pin does not fall through unless the request asks for it with
+    /// An unrestricted pin does not fall through unless the request asks for it with
     /// `pin_fallback: "route"`: then a pin that cannot be served is dropped
     /// before the order runs, and the order runs as for an unpinned request,
     /// starting with the pin in the consumer's settings.
@@ -311,7 +311,13 @@ impl Selection<'_> {
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
         let (usable, available) = (self.usable, self.available);
-        let (project_pin, continuing) = (self.project_pin, self.continuing.as_ref());
+        let project_pin = self.project_pin;
+        // A continuing model may be outside the settings order or a later
+        // member. With nothing-extra, start at the top of the settings order.
+        let continuing = self
+            .continuing
+            .as_ref()
+            .filter(|_| !restricted_cost::keeps_settings_order(request, consumer_policy));
         let classifier = self.classifier_order.is_some();
         let mut request_pin_exempt = self.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
@@ -328,7 +334,7 @@ impl Selection<'_> {
             .or_else(|| self.slot_pin.map(str::to_owned));
         let mut pin_reason = None;
         if request.pin_slot.is_some() && request_pin.is_none() {
-            if request.cost.is_none() && request.pin_fallback == Some(PinFallback::Route) {
+            if restricted_cost::pin_falls_back(request) {
                 pin_reason = Some("unknown_slot".into());
             } else {
                 let refusal = Refusal::pin_unavailable(
@@ -344,7 +350,7 @@ impl Selection<'_> {
                 }));
             }
         }
-        if request.cost.is_none() && request.pin_fallback == Some(PinFallback::Route) {
+        if restricted_cost::pin_falls_back(request) {
             if let Some(Err(refusal)) = request_pin
                 .as_deref()
                 .map(|pin| self.pin(pin, available, request_pin_exempt, false))
@@ -736,7 +742,7 @@ impl Selection<'_> {
                             .refusal(&routes);
                         let request = self.request;
                         if (request.pin.is_none() && request.pin_slot.is_none())
-                            || request.pin_fallback == Some(PinFallback::Route)
+                            || restricted_cost::pin_falls_back(request)
                         {
                             self.record_refusal(&error, provenance);
                         }

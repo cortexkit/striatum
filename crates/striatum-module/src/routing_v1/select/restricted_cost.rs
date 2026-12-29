@@ -37,6 +37,17 @@ pub(super) fn stored(cost: Option<Cost>) -> Option<CostRestriction> {
     cost.map(|_| CostRestriction::NothingExtra)
 }
 
+pub(super) fn pin_falls_back(request: &SelectRequest) -> bool {
+    request.cost.is_none() && request.pin_fallback == Some(PinFallback::Route)
+}
+
+pub(super) fn keeps_settings_order(
+    request: &SelectRequest,
+    policy: &crate::config_policy::ConsumerPolicy,
+) -> bool {
+    request.cost.is_some() && policy.operator_ladder()
+}
+
 pub(super) fn keyless(
     registry: &super::super::runners::Registry,
     runner: &RunnerPolicy,

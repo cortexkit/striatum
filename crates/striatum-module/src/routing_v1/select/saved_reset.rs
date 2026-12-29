@@ -144,10 +144,7 @@ impl Selection<'_> {
                 .pin
                 .as_deref()
                 .or(self.slot_pin)
-                .filter(|_| {
-                    self.request.cost.is_some()
-                        || self.request.pin_fallback != Some(PinFallback::Route)
-                })
+                .filter(|_| !restricted_cost::pin_falls_back(self.request))
                 .or(self.fallback_pin)
                 .or(self.project_pin)?;
             let parsed = work_model_pin::parse_pin(pin, self.facts)?;

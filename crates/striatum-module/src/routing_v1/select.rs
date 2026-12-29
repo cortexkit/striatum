@@ -75,7 +75,9 @@ pub(super) mod readiness;
 mod refusals;
 mod restricted_cost;
 #[cfg(test)]
-pub(super) use restricted_cost::tests::key_readings;
+pub(super) use restricted_cost::tests::{
+    key_readings, readings_by_provider, select_typed_with_fallback,
+};
 pub(super) mod route_keys;
 mod saved_reset;
 #[cfg(test)]
@@ -504,7 +506,7 @@ async fn select_with_profile_lookup_kind(
     }
     if let Err(refusal) = &result {
         if (effective_request.pin.is_some() || effective_request.pin_slot.is_some())
-            && effective_request.pin_fallback != Some(PinFallback::Route)
+            && !restricted_cost::pin_falls_back(&effective_request)
             // A wait isn't the end of the request.
             && !refusal.detail.contains_key("waiting_for")
             && (matches!(
@@ -1058,8 +1060,7 @@ async fn prepare_selection(
     }
     // A caller's pin that falls back leaves a request without a pin, and the
     // operator's pin decides those.
-    let mut fallback_pin =
-        operator_pin.filter(|_| request.pin_fallback == Some(PinFallback::Route));
+    let mut fallback_pin = operator_pin.filter(|_| restricted_cost::pin_falls_back(&request));
     speed_twin_pin::resolve_fallback(
         &request,
         &mut fallback_pin,
@@ -1688,12 +1689,16 @@ async fn select_at_tier_attempt(
         // A temporary route or key block must not lower the required grade.
         let exclusions = caller_exclusions();
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::OrderableRoutes::new(
+        let mut routes = super::classifier::OrderableRoutes::new(
             credentials.as_deref(),
             reachable,
             &ladder,
             |fact| !fact.named_only && classifier_usable(&exclusions, fact),
-        )
+        );
+        if restricted_cost::keeps_settings_order(request, consumer_policy) {
+            routes.keep_named_entries();
+        }
+        routes
     });
     let classifier_order = classifier_routes
         .as_ref()
@@ -1720,7 +1725,7 @@ async fn select_at_tier_attempt(
         .pin
         .as_deref()
         .or(inputs.slot_pin.as_deref())
-        .filter(|_| request.cost.is_some() || request.pin_fallback != Some(PinFallback::Route))
+        .filter(|_| !restricted_cost::pin_falls_back(request))
         .map(|pin| {
             inputs
                 .panel_pin

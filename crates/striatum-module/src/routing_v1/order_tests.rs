@@ -17,6 +17,9 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{catalog_fact, reserved, Harness};
 use crate::broca_credentials::BrocaCredentials;
 
+#[path = "order_tests/nothing_extra_tests.rs"]
+mod nothing_extra;
+
 const CHEAP: &str = "cheap-provider/model-a";
 const DEAR: &str = "dear-provider/model-b";
 

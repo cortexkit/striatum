@@ -35,6 +35,50 @@ async fn selected(caller: &Route, request: &Value) -> Value {
     body["result"].clone()
 }
 
+pub(in crate::routing_v1) async fn select_typed_with_fallback(
+    harness: &Harness,
+    route: &Route,
+    params: &Value,
+) -> Result<Value, Refusal> {
+    let caller = route.caller_for_test();
+    let credentials = harness.credentials();
+    let deps = Deps {
+        store: harness.store(),
+        quota_cache: harness.quota_cache_for_test(),
+        settings: crate::request_settings::RequestSettings::read(&harness.config_path_for_test()),
+        broca_credentials: &credentials,
+    };
+    let shared = RequestInputs::read(&deps, None)?;
+    let (layers, status) = super::super::super::scoped_settings(
+        None,
+        &caller,
+        &deps,
+        &shared.operator_config,
+        Some(&shared.project_views),
+    )
+    .await?;
+    let mut inputs =
+        prepare_selection(params, &caller, &deps, &shared, &layers, None, None).await?;
+    // The parser requires a wire pin or slot with fallback. Exercise the
+    // selector's invariant directly after the settings pin has been resolved.
+    inputs.request.pin_fallback = Some(PinFallback::Route);
+    let request = inputs.request.clone();
+    select_with_tier_fallback(
+        params,
+        &caller,
+        &deps,
+        &live_profile_lookup,
+        &request,
+        &layers,
+        status,
+        false,
+        &shared,
+        &mut inputs,
+        None,
+    )
+    .await
+}
+
 fn listing(harness: &Harness, provider: &str, method: &str, state: &str, basis: ChargeBasis) {
     let listing = ScopedCredentialListing {
         view: format!("fixture-cost-{provider}-{state}-{basis:?}"),
@@ -82,16 +126,31 @@ pub(in crate::routing_v1) fn key_readings(
     provider: &str,
     entries: &[(&str, u64, u64, Option<u64>)],
 ) {
-    let entries: Vec<_> = entries.iter().map(|(id, fetched, used, reset)| {
-        let mut week = json!({"windowMinutes":10080,"usedPercent":used});
-        if let Some(reset) = reset {
-            week["resetsAt"] = json!(rfc3339(*reset as i64));
-        }
-        json!({"provider":"fixture-quota", "apiProvider":provider,
-            "account":id, "credentialRef":id, "source":"vault", "fetchedAt":rfc3339(*fetched as i64),
+    readings_by_provider(
+        harness,
+        entries
+            .iter()
+            .map(|&(id, fetched, used, reset)| (provider, id, fetched, used, reset)),
+    );
+}
+
+pub(in crate::routing_v1) fn readings_by_provider<'a>(
+    harness: &Harness,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, u64, u64, Option<u64>)>,
+) {
+    let entries: Vec<_> = entries
+        .into_iter()
+        .map(|(provider, id, fetched, used, reset)| {
+            let mut week = json!({"windowMinutes":10080,"usedPercent":used});
+            if let Some(reset) = reset {
+                week["resetsAt"] = json!(rfc3339(reset as i64));
+            }
+            json!({"provider":"fixture-quota", "apiProvider":provider,
+            "account":id, "credentialRef":id, "source":"vault", "fetchedAt":rfc3339(fetched as i64),
             "usage":{"primary":{"windowMinutes":300,"usedPercent":7,
                 "resetsAt":rfc3339((NOW + 60_000) as i64)},"secondary":week}})
-    }).collect();
+        })
+        .collect();
     harness.set_quota_cache_for_test(crate::QuotaCache {
         windows: entries
             .iter()

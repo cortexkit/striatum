@@ -444,7 +444,7 @@ pub(super) fn prepare(
                 .pin
                 .as_deref()
                 .or(inputs.slot_pin.as_deref())
-                .filter(|_| request.pin_fallback != Some(PinFallback::Route))
+                .filter(|_| !restricted_cost::pin_falls_back(request))
                 .and_then(|text| {
                     let parts = inputs
                         .panel_pin
