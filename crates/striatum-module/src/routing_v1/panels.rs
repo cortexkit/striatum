@@ -1015,14 +1015,21 @@ fn field(
             .lock()
             .map_err(store_refusal)?
             .snapshot();
-        shared.task_registry(
+        let mut registry = shared.task_registry(
             &prepared,
             &credentials,
             policy,
             super::now_ms(),
             request.harness.as_deref(),
             &request.seat_request(&[]).requirements,
-        )
+        );
+        drop(shared.restrict_runner_registry(
+            request.cost,
+            &mut registry,
+            &credentials,
+            &prepared.facts,
+        ));
+        registry
     };
     let super::select::PricedInputs {
         now,

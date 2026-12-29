@@ -2077,17 +2077,6 @@ pub(crate) fn preflight_without_extra_cost(
     preflight_restricted(ctx, fact, priced_per_token, private, None).map(drop)
 }
 
-/// A legacy key pool can lease any allowed member, not only the allocator's
-/// first pick. Each allowed ID must itself be an admissible, covered login.
-pub(crate) fn pool_logins_without_extra_cost(
-    ctx: &Ctx<'_>,
-    fact: &striatum_core::ModelFact,
-    priced_per_token: bool,
-) -> Result<Vec<String>, PreflightRefusal> {
-    preflight_restricted(ctx, fact, priced_per_token, None, Some(0.0))
-        .map(|logins| logins.into_iter().map(|login| login.credential).collect())
-}
-
 /// A cap counts slots by account, but only a login that can actually serve
 /// restricted work can make that account a candidate for another slot.
 pub(crate) fn concurrency_accounts_without_extra_cost(

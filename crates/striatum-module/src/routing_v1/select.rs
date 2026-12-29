@@ -846,6 +846,7 @@ struct SelectionInputs {
     priced: crate::select::PricedSelection,
     common: Option<std::sync::Arc<prepared::Common>>,
     registry: std::sync::Arc<super::runners::Registry>,
+    unrestricted_registry: Option<std::sync::Arc<super::runners::Registry>>,
     runner_diagnostics: super::runners::TaskRunnerDiagnostics,
     runners: Vec<RunnerPolicy>,
     consumer_policy: crate::config_policy::ConsumerPolicy,
@@ -1193,7 +1194,8 @@ async fn prepare_selection(
             refusal
         }
     })?;
-    let registry = credentials
+    let mut registry = credentials
+        .as_ref()
         .map(|credentials| {
             if classifier {
                 if evaluation.is_some() {
@@ -1202,7 +1204,7 @@ async fn prepare_selection(
                         &consumer,
                         operator_config,
                         &consumer_policy,
-                        &credentials,
+                        credentials,
                         &facts,
                         now as u64,
                     )
@@ -1216,7 +1218,7 @@ async fn prepare_selection(
                             module,
                             operator_config,
                             &consumer_policy,
-                            &credentials,
+                            credentials,
                             &facts,
                             now as u64,
                         )
@@ -1226,7 +1228,7 @@ async fn prepare_selection(
             }
             shared.task_registry(
                 &start,
-                &credentials,
+                credentials,
                 &consumer_policy,
                 now as u64,
                 request.harness.as_deref(),
@@ -1262,7 +1264,8 @@ async fn prepare_selection(
             let mut refusal = unavailable(&runners, "session_start");
             refusal.message = format!("no session-starting runner declares harness {harness}");
             refusal
-        } else if request.requirements.harness_capabilities.is_some()
+        } else if request.cost.is_some()
+            || request.requirements.harness_capabilities.is_some()
             || (consumer_policy.runners.is_some() && consumer_policy.runner.is_none())
         {
             unavailable(&runners, "session_start")
@@ -1344,6 +1347,9 @@ async fn prepare_selection(
             &crate::causes::selection::RUNNER_UNAVAILABLE,
         ));
     }
+    let unrestricted_registry = credentials.ok().and_then(|credentials| {
+        shared.restrict_runner_registry(request.cost, &mut registry, &credentials, &facts)
+    });
     if let Some(classes) = start
         .priced
         .classes
@@ -1375,6 +1381,7 @@ async fn prepare_selection(
         priced: start.priced,
         common: start.common,
         registry,
+        unrestricted_registry,
         runner_diagnostics,
         runners,
         consumer_policy,
@@ -1554,7 +1561,7 @@ async fn select_at_tier_attempt(
         configured_tiers,
         keyless_routes,
         free_routes,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         available,
         usable,
@@ -1815,7 +1822,7 @@ async fn select_at_tier_attempt(
         available,
         usable,
         unpriceable,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         registry,
         runner_diagnostics: &inputs.runner_diagnostics,
@@ -2249,19 +2256,12 @@ async fn select_at_tier_attempt(
     let mut runner_ref = RunnerRef::new(runner.module.clone(), route.clone());
     // Gateways borrow catalog rows too, but the runner uses the gateway
     // credential's endpoint directly; they are not API-key pools.
-    if !keyless
-        && key_pool::is_pool_provider(&catalog_targets, &route.provider)
-        && !fact.is_some_and(|fact| {
-            fact.billing_plane
-                .as_ref()
-                .is_some_and(|plane| plane.auth_method == "gateway")
-        })
-    {
+    if !keyless && super::runners::pooled_api_key_route(&catalog_targets, &route.provider, fact) {
         let runner_admits_keys = registry.get(runner).is_some_and(|runner| {
             runner
                 .routed_accounts
                 .iter()
-                .any(|method| method == "apikey")
+                .any(|method| method == super::runners::POOL_LOGIN_METHOD)
         });
         let mut auth = RunnerAuth {
             pool: Some(route.provider.clone()),
@@ -2271,32 +2271,35 @@ async fn select_at_tier_attempt(
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
         if !runner_admits_keys {
-            let allowed_credentials = if restriction.is_some() {
-                selection.restricted_pool_logins(selected_fact)?
-            } else {
-                priced
-                    .classes
-                    .as_ref()
-                    .map(|classes| {
-                        let class = classes.class(selected_fact, priced_per_token);
-                        // A legacy runner skips account admission and credit tracking.
-                        // Do not hand it a plan key that would use bought credit.
-                        let withhold_credit = class.subscription
-                            || (inputs.purchased_credit_provider.as_deref()
-                                != Some(route.provider.as_str())
-                                && operator_config.limits_purchased_credit(&route.provider));
-                        class
-                            .rows
-                            .into_iter()
-                            .filter(|row| {
-                                !withhold_credit
-                                    || !classes.spends_bought_credit(&row.id, selected_fact)
-                            })
-                            .map(|row| row.id.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+            if restriction.is_some() {
+                return Err(choose::with_live_cause(
+                    selection.live_reply,
+                    Refusal::no_route(NoRouteReason::HarnessUnavailable, None),
+                    &crate::causes::selection::RUNNER_UNAVAILABLE,
+                ));
+            }
+            let allowed_credentials = priced
+                .classes
+                .as_ref()
+                .map(|classes| {
+                    let class = classes.class(selected_fact, priced_per_token);
+                    // A legacy runner skips account admission and credit tracking.
+                    // Do not hand it a plan key that would use bought credit.
+                    let withhold_credit = class.subscription
+                        || (inputs.purchased_credit_provider.as_deref()
+                            != Some(route.provider.as_str())
+                            && operator_config.limits_purchased_credit(&route.provider));
+                    class
+                        .rows
+                        .into_iter()
+                        .filter(|row| {
+                            !withhold_credit
+                                || !classes.spends_bought_credit(&row.id, selected_fact)
+                        })
+                        .map(|row| row.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let session = format!(
                 "v1:{}:{}:{}",
                 caller.principal.len(),
@@ -2323,7 +2326,7 @@ async fn select_at_tier_attempt(
                 &session,
                 Some(&allowed_credentials),
                 Some(selected.route_id.as_view()),
-                restriction,
+                None,
             )
             .map_err(|refusal| {
                 let pin = match basis {
@@ -2333,11 +2336,7 @@ async fn select_at_tier_attempt(
                     Basis::ProjectPin => project_pin,
                     _ => None,
                 };
-                if restriction.is_some() {
-                    restricted_cost::pool_refusal(refusal, pin, now)
-                } else {
-                    pool_select_refusal(refusal, pin, now as u64)
-                }
+                pool_select_refusal(refusal, pin, now as u64)
             })?;
             auth.credential_id = Some(grant.credential_id);
         }
@@ -2520,8 +2519,8 @@ struct Selection<'a> {
     /// The available routes that an account can serve right now.
     usable: &'a RouteSet,
     unpriceable: &'a price_answer::Unpriceable,
-    /// Routes a runner serves only outside the requested harness.
-    other_harness_routes: &'a HashSet<RouteId>,
+    /// Routes served only outside the requested harness or decision boundary.
+    unavailable_placements: &'a HashSet<RouteId>,
     statically_available: &'a HashSet<RouteId>,
     registry: &'a super::runners::Registry,
     runner_diagnostics: &'a super::runners::TaskRunnerDiagnostics,
@@ -2609,7 +2608,7 @@ impl<'a> Selection<'a> {
     }
 
     fn harness_emptied_routes(&self) -> bool {
-        let excluded = self.other_harness_routes;
+        let excluded = self.unavailable_placements;
         let hostable = self.statically_available;
         if excluded.is_empty() {
             return false;
@@ -3534,6 +3533,9 @@ impl<'a> Selection<'a> {
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
+            if let Some(refusal) = self.restricted_pin_runner_refusal(pin, pin_id, code, answer) {
+                return refusal;
+            }
             if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, code) {
                 return refusal;
             }

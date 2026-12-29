@@ -215,6 +215,10 @@ async fn nothing_extra_classifier_does_not_append_automatic_models_to_the_settin
     const PLAN: &str = "apikey:cloudflare-workers-ai:fixture-plan-key";
     let _clock = crate::InjectedClock::set(NOW);
     let harness = rig(|_| {}, |_| {});
+    super::conformance_tests::declare_fixture_decision_accounts(
+        &mut harness.credentials().lock().unwrap(),
+        "broca",
+    );
     let listing = ScopedCredentialListing {
         view: "fixture-classifier-order-cost".into(),
         credentials: [

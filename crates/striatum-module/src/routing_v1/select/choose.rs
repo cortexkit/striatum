@@ -757,7 +757,9 @@ impl Selection<'_> {
                 return Err(Undecided::Refused(refusal));
             }
             Err(select_policy::OrderFailure::Score(mut no_route)) => {
-                if self.requested_harness_emptied_routes() {
+                if self.decision_runner_emptied_routes(&no_route)
+                    || self.requested_harness_emptied_routes()
+                {
                     return Err(Undecided::Score(ScoreRefusal::HarnessUnavailable, no_route));
                 }
                 price_answer::record_rejections(&mut no_route.rejected, self.unpriceable);

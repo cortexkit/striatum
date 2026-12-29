@@ -188,6 +188,23 @@ fn key_fixture(method: &str) -> (Arc<Harness>, Value) {
     } else {
         ("anthropic-platform", "direct-api")
     };
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let module = credentials
+            .runner_declarations
+            .keys()
+            .find(|module| *module != "broca")
+            .unwrap()
+            .clone();
+        credentials
+            .runner_routed_accounts
+            .insert(module.clone(), vec!["apikey".into()]);
+        crate::routing_v1::conformance_tests::declare_fixture_decision_accounts(
+            &mut credentials,
+            &module,
+        );
+    }
     harness.edit_config(|config| {
         config["providers"][provider]["pin_only"] = json!(false);
         config["providers"][provider]["accounts"]["metered_fallback"] = json!(true);
@@ -403,6 +420,19 @@ async fn restricted_select_skips_a_keyless_placement_without_bypassing_runner_re
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":KEYLESS}, {"module":"broca"}]);
     });
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials
+            .runner_routed_accounts
+            .insert("broca".into(), vec!["apikey".into()]);
+        for module in [KEYLESS, "broca"] {
+            crate::routing_v1::conformance_tests::declare_fixture_decision_accounts(
+                &mut credentials,
+                module,
+            );
+        }
+    }
     harness
         .credentials()
         .lock()

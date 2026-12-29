@@ -276,6 +276,10 @@ async fn restricted_tiers_exact_priority_does_not_grant_the_metered_key() {
         plan_marked: false,
         omit: None,
     });
+    super::super::conformance_tests::declare_fixture_decision_accounts(
+        &mut harness.credentials().lock().unwrap(),
+        RUNNER,
+    );
     super::super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
         assert_level_served(&harness, "openai", "priority", credential).await;
         let route = harness.bind(reserved("tier-owner"), None).await;

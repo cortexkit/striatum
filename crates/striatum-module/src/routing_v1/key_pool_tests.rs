@@ -881,7 +881,6 @@ pub(super) fn before_select_lease(
     now: i64,
 ) {
     if provider == POOL {
-        restricted_cost_tests::due_before_acquire(store, now);
         restricted_cost_tests::quota_before_panel_acquire(store, now);
     }
     let wall = provider == POOL

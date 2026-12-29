@@ -81,6 +81,7 @@ async fn spend_catalog_refresh_reads_rows_and_completeness_together() {
         classifiers: &mut Default::default(),
         targets: Default::default(),
         retries: Default::default(),
+        confirmations: Default::default(),
     };
     let stopped = json!({"module_id":STOPPED_CATALOG_OWNER,"state":"stopped","roles":[],"control_ops":[],
         "capabilities":{"provides":["budget/v1","budget-limits-known/v1"]}});
