@@ -217,10 +217,11 @@ pub(crate) fn pin_rule(id: &str) -> RouteStateResult<Option<CostRestriction>> {
 
 /// Validate only where the admission and its recorded decision are already
 /// loaded. The pin identifies the rule, never the serialized public answer.
-pub(in crate::account_selection) fn recorded_fact(
-    recorded: &str,
-    pin_id: &str,
-) -> RouteStateResult<Option<CostFact>> {
+pub(crate) fn validate_recorded_fact(recorded: &str, pin_id: &str) -> RouteStateResult<()> {
+    recorded_fact(recorded, pin_id).map(|_| ())
+}
+
+fn recorded_fact(recorded: &str, pin_id: &str) -> RouteStateResult<Option<CostFact>> {
     #[derive(Deserialize)]
     struct Recorded {
         #[serde(default, deserialize_with = "present_fact")]

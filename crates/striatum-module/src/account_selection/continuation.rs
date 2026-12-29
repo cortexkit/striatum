@@ -43,6 +43,9 @@ struct PreviousDecision {
     selection: Option<V1Decision>,
     /// Present with `selection`.
     facts: Option<DecisionFacts>,
+    /// A continuation offer is recorded under the original admission, but
+    /// its decision belongs to the reservation created by the offer.
+    recorded_account_decision: Option<String>,
     /// Somebody named the model, so the run has no other one to go to.
     model_was_named: bool,
 }
@@ -556,6 +559,7 @@ pub(crate) fn continue_account_with_call(
             model: selection.model.clone(),
             selection: Some(selection.clone()),
             facts: Some(facts.clone()),
+            recorded_account_decision: None,
             model_was_named: decision.model_was_named(),
         }),
         None => ctx
@@ -573,6 +577,7 @@ pub(crate) fn continue_account_with_call(
                 model: decision.model,
                 selection: None,
                 facts: None,
+                recorded_account_decision: Some(decision.decision_json),
                 model_was_named: false,
             }),
     };
@@ -902,6 +907,9 @@ pub(crate) fn continue_account_with_call(
                 || previous.provider != current.provider || previous.model != current.model
                 || current.credential_id != request.exhausted.credential_id || current.account_id != request.exhausted.account {
                 return Ok(refuse("unknown_decision", "previous decision does not match the run"));
+            }
+            if let Some(recorded) = &previous.recorded_account_decision {
+                admission::cost::validate_recorded_fact(recorded, &current.pin_id)?;
             }
             if tx.continuation_has_used_successor(principal,&request.admission_id,&request.run_id,&request.previous_decision_id)? {
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));

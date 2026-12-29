@@ -407,14 +407,15 @@ async fn restricted_replay_rejects_bad_store_proof_and_known_decision_contradict
             let ordinary_named = selected(&consumer, &shape).await["decision_id"].clone();
             let request = |id| set(&admission(PROVIDER, id, with_caller), member, named.clone());
             let bad_fact = request("replay-bad-fact");
+            let removed_fact = request("replay-removed-fact");
             let bad_pin = request("replay-bad-pin");
             let mismatch = request("replay-contradiction");
             let reverse = set(&request("replay-reverse"), member, ordinary_named.clone());
             let bad_open_fact = request("replay-bad-open-fact");
-            for body in [&bad_fact, &bad_pin, &mismatch, &reverse, &bad_open_fact] {
+            for body in [&bad_fact, &removed_fact, &bad_pin, &mismatch, &reverse, &bad_open_fact] {
                 ask(&runner, body).await;
             }
-            close(&harness, [&bad_fact, &bad_pin, &mismatch, &reverse].map(|r| r["admission_id"].as_str().unwrap().to_owned()).to_vec());
+            close(&harness, [&bad_fact, &removed_fact, &bad_pin, &mismatch, &reverse].map(|r| r["admission_id"].as_str().unwrap().to_owned()).to_vec());
             let sql = db(&harness);
             // Simulate damage to the scratch database that normal writes
             // cannot introduce through the pin's foreign key.
@@ -426,6 +427,7 @@ async fn restricted_replay_rejects_bad_store_proof_and_known_decision_contradict
                 deny(&runner, &bad_fact, "account_selection_unavailable").await;
             }
             assert_eq!(sql.execute("DELETE FROM account_decision WHERE admission_id='replay-bad-fact'", []).unwrap(), 1);
+            assert_eq!(sql.execute("UPDATE account_decision SET decision_json=json_remove(decision_json, '$.cost_restriction') WHERE admission_id='replay-removed-fact'", []).unwrap(), 1);
             assert_eq!(sql.execute("UPDATE routing_v1_decision SET facts_json=json_remove(facts_json, '$.cost_restriction') WHERE decision_id=?1", [named.as_str().unwrap()]).unwrap(), 1);
             assert_eq!(sql.execute("UPDATE routing_v1_decision SET facts_json=json_set(facts_json, '$.cost_restriction', 'nothing_extra') WHERE decision_id=?1", [ordinary_named.as_str().unwrap()]).unwrap(), 1);
             drop(sql);
@@ -434,7 +436,7 @@ async fn restricted_replay_rejects_bad_store_proof_and_known_decision_contradict
                 let current = if reopened { reopen(&harness) } else { harness.clone() };
                 let runner = current.bind(reserved(RUNNER), None).await;
                 let before = durable_grants(&current);
-                for bad in [&bad_fact, &bad_pin, &mismatch] {
+                for bad in [&bad_fact, &removed_fact, &bad_pin, &mismatch] {
                     deny(&runner, bad, "account_selection_unavailable").await;
                 }
                 if reopened {
@@ -445,6 +447,124 @@ async fn restricted_replay_rejects_bad_store_proof_and_known_decision_contradict
             }
         }
     }).await;
+}
+
+#[tokio::test]
+async fn restricted_admission_rejects_a_keyless_binding_or_ledger() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, shape) = key_fixture("apikey");
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let consumer = harness.bind(reserved("example-consumer"), None).await;
+        let plan = credential("apikey", COVERED);
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET))]);
+        let shape = set(&shape, "cost", "nothing_extra");
+        let binding = selected(&consumer, &shape).await["decision_id"].clone();
+        let ledger = selected(&consumer, &shape).await["decision_id"].clone();
+
+        let sql = db(&harness);
+        for (change, decision) in [
+            ("UPDATE routing_v1_decision SET facts_json = json_set(facts_json, '$.login_not_required', json('true')) WHERE decision_id=?1", &binding),
+            ("DELETE FROM routing_v1_decision WHERE decision_id=?1", &ledger),
+            ("UPDATE model_route_decisions SET requirements_json = json_set(requirements_json, '$.login_not_required', json('true')) WHERE id=?1", &ledger),
+        ] {
+            assert_eq!(sql.execute(change, [decision.as_str().unwrap()]).unwrap(), 1);
+        }
+
+        let before = durable_grants(&harness);
+        for (id, member, with_caller, decision) in [
+            ("keyless-binding-v1", "decision_id", false, binding.clone()),
+            ("keyless-binding-caller", "model_decision_id", true, binding),
+            ("keyless-ledger-caller", "model_decision_id", true, ledger),
+        ] {
+            let request = set(&admission(PROVIDER, id, with_caller), member, decision);
+            deny(&runner, &request, "account_selection_unavailable").await;
+        }
+        assert_eq!(durable_grants(&harness), before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restricted_admission_replays_with_only_one_surviving_decision_record() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, shape) = key_fixture("apikey");
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let consumer = harness.bind(reserved("example-consumer"), None).await;
+        let plan = credential("apikey", COVERED);
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET))]);
+        let shape = set(&shape, "cost", "nothing_extra");
+        let sql = db(&harness);
+        for (id, member, with_caller, prune) in [
+            (
+                "binding-only-v1",
+                "decision_id",
+                false,
+                "DELETE FROM model_route_decisions WHERE id=?1",
+            ),
+            (
+                "ledger-only-caller",
+                "model_decision_id",
+                true,
+                "DELETE FROM routing_v1_decision WHERE decision_id=?1",
+            ),
+        ] {
+            let decision = selected(&consumer, &shape).await["decision_id"].clone();
+            let request = set(
+                &admission(PROVIDER, id, with_caller),
+                member,
+                decision.clone(),
+            );
+            let answer = ask(&runner, &request).await;
+            assert_grant(&answer, &plan, None, true);
+            assert_eq!(sql.execute(prune, [decision.as_str().unwrap()]).unwrap(), 1);
+            assert_eq!(ask(&runner, &request).await, answer);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explain_rejects_a_recorded_cost_fact_that_disagrees_with_its_pin() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, shape) = key_fixture("apikey");
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let consumer = harness.bind(reserved("example-consumer"), None).await;
+        let plan = credential("apikey", COVERED);
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET))]);
+        let sql = db(&harness);
+        for (admission_id, restricted) in [("ordinary-explain", false), ("restricted-explain", true)] {
+            let shape = if restricted { set(&shape, "cost", "nothing_extra") } else { shape.clone() };
+            let decision = selected(&consumer, &shape).await["decision_id"].clone();
+            let grant = ask(&runner, &set(&admission(PROVIDER, admission_id, false), "decision_id", decision.clone())).await;
+            assert_eq!(grant["account"]["method"], "apikey");
+            let explain = json!({"decision_id": decision});
+            let (frame, reply) = consumer.call("route.explain", &explain).await;
+            assert_eq!(frame, FrameType::Response, "{reply}");
+
+            let count = if restricted {
+                sql.execute(
+                    "UPDATE account_decision SET decision_json =
+                        json_remove(decision_json, '$.cost_restriction') WHERE admission_id=?1",
+                    [admission_id],
+                )
+            } else {
+                let fact = json!({"rule":"nothing_extra","source":{"kind":"decision","id":decision}}).to_string();
+                sql.execute(
+                    "UPDATE account_decision SET decision_json =
+                        json_set(decision_json, '$.cost_restriction', json(?2)) WHERE admission_id=?1",
+                    params![admission_id, fact],
+                )
+            };
+            assert_eq!(count.unwrap(), 1);
+            let (frame, reply) = consumer.call("route.explain", &explain).await;
+            assert_eq!(frame, FrameType::Error, "{reply}");
+            assert_eq!(reply["code"], "store_error", "{reply}");
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

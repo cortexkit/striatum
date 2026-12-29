@@ -203,8 +203,11 @@ pub(super) fn original(
         .map_err(unavailable)?
         .flatten();
     if let Some((admission, decision)) = admitted.as_ref().zip(decision.as_ref()) {
-        super::super::admission::cost::recorded_fact(&decision.decision_json, &admission.pin_id)
-            .map_err(unavailable)?;
+        super::super::admission::cost::validate_recorded_fact(
+            &decision.decision_json,
+            &admission.pin_id,
+        )
+        .map_err(unavailable)?;
     }
     if decision.is_none() && !bound {
         return Ok((None, None));
