@@ -1100,6 +1100,14 @@ impl AdmissionState {
         }
     }
 
+    pub(crate) fn set_admission_reply(&mut self, principal: &str, id: &str, reply: String) {
+        let open = self
+            .open
+            .get_mut(&key(principal, id))
+            .expect("the writer just read this open admission");
+        Arc::make_mut(open).row.reply_json = reply.into();
+    }
+
     pub(crate) fn finish(&mut self, principal: &str, admission_id: &str, at: i64) -> bool {
         self.transition(
             principal,

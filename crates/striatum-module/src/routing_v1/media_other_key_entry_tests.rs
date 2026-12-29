@@ -222,7 +222,7 @@ async fn other_key_accepts_both_media_selection_surfaces_and_keeps_replay_first(
     .await;
 }
 
-fn record_decision_kind(
+pub(super) fn record_decision_kind(
     h: &Harness,
     decision: &BoundDecision,
     id: &str,

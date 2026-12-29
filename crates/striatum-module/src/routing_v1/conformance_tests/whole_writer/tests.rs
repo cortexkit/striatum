@@ -798,6 +798,9 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         world.shared_key_witnesses(seed).await;
         world.report_class_witnesses(seed).await;
         world.completion_replay_witness(seed).await;
+        // Use a separate fixture for media declarations while retaining the
+        // seed's writer trace so the coverage check includes the media writes.
+        crate::routing_v1::engines_tests::other_key_original::writer_witness().await;
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);
         world.assert_semantic_coverage();

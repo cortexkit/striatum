@@ -441,6 +441,18 @@ pub(super) fn record_observation(
         }
     }
     let serving_admission = continued_admission.as_ref().or(admission.as_ref());
+    if let (true, Some(row)) = (bound, serving_admission) {
+        if matches!(
+            parsed.kind.as_str(),
+            "attempt"
+                | "account_limit_exhausted"
+                | "transient_backoff"
+                | "credential_refused"
+                | "scoped_not_found"
+        ) {
+            tx.record_media_contact(&row.principal, &row.admission_id)?;
+        }
+    }
     if parsed.kind == "credential_refused" {
         if refusal.is_some() {
             apply_credential_refused(&*tx, ctx, parsed, serving_admission, &mut effects)?;

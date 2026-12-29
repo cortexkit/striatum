@@ -32,7 +32,7 @@ use super::{
     Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
-use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
+use crate::account_selection::{self, media_admission, saved_reset, OpReply, RequestDecision};
 use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
@@ -863,6 +863,7 @@ fn account_for_inner(
         let mut consumer = None;
         let mut bound_model = None;
         let mut engine_decision = false;
+        let mut kind = media_admission::DecisionKind::Unbound;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
@@ -889,29 +890,31 @@ fn account_for_inner(
             }) else {
                 return Err(because("unknown_decision", Refusal::unknown_decision()));
             };
-            if other_key {
-                if !facts
-                    .engine_work()
-                    .is_some_and(|work| super::engines::MEDIA_KINDS.contains(&work))
-                {
-                    return Err(Refusal::invalid_request(
-                        "other_key",
-                        "An other_key request needs a media decision for this engine",
-                    ));
-                }
-                return Err(account_unavailable(
-                    "Routing can't choose another media key yet",
+            kind = if facts
+                .engine_work()
+                .is_some_and(|work| super::engines::MEDIA_KINDS.contains(&work))
+            {
+                media_admission::DecisionKind::Media
+            } else {
+                media_admission::DecisionKind::Other
+            };
+            if other_key && kind != media_admission::DecisionKind::Media {
+                return Err(Refusal::invalid_request(
+                    "other_key",
+                    "An other_key request needs a media decision for this engine",
                 ));
             }
             consumer = Some(decision.consumer.clone());
             bound_model = Some(decision.model.clone());
             bound_tier = facts.service_tier.as_ref().map(|bound| bound.tier.clone());
-            if bound_tier.as_deref().is_some_and(|tier| {
-                !check_chosen(
-                    request.service_tier.or_else(|| ServiceTier::parse(tier)),
-                    Some(tier),
-                )
-            }) {
+            if !other_key
+                && bound_tier.as_deref().is_some_and(|tier| {
+                    !check_chosen(
+                        request.service_tier.or_else(|| ServiceTier::parse(tier)),
+                        Some(tier),
+                    )
+                })
+            {
                 checking("bound_service_tier");
                 let message = "A request bound to an earlier routing decision keeps that decision's service tier. Send the same tier, or ask routing for a new decision to change it.";
                 // The stored tier, not the caller's request, is invalid.
@@ -933,7 +936,7 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if facts.login_not_required {
+            if !other_key && facts.login_not_required {
                 return Err(login_not_required());
             }
             if let Some(cap) = facts.hold_wait_max_s {
@@ -968,8 +971,33 @@ fn account_for_inner(
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
         parsed.decision = named.clone();
+        parsed.media = media_caller
+            .then(|| media_admission::Request::new(&request, kind, bound_tier.as_deref()));
+        let record =
+            |request: AccountForRequest, consumer, first_catalog_pending| AdmissionRecord {
+                #[cfg(test)]
+                answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
+                principal,
+                media_caller,
+                request,
+                body_json,
+                bound_tier,
+                first_catalog_pending,
+                limits: limits.clone(),
+                consumer,
+            };
         let config = super::operator_config(deps);
         let flags = config.account_flags();
+        if other_key {
+            if !flags.enabled {
+                return Err(Refusal::new(
+                    RefusalCode::parse(account_selection::DISABLED_CODE),
+                    "route.account_for is not served: account selection is disabled in routing policy",
+                ));
+            }
+            return check_original(deps, &authority, record(request, consumer, false), parsed)
+                .map(Some);
+        }
         let policy = config.allocator_policy(&request.provider);
         // A store failure while building the shared context is reported by
         // `account_for` as transient unavailability, which callers retry,
@@ -1033,18 +1061,7 @@ fn account_for_inner(
             *next = saved_reset::after_refusal(parsed, &ctx);
             return Ok(None);
         }
-        let record = AdmissionRecord {
-            #[cfg(test)]
-            answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
-            principal,
-            media_caller,
-            request,
-            body_json,
-            bound_tier,
-            first_catalog_pending,
-            limits: limits.clone(),
-            consumer,
-        };
+        let record = record(request, consumer, first_catalog_pending);
         match account_selection::admission::account_for_parsed(
             parsed,
             &authority.principal,
@@ -1096,6 +1113,72 @@ fn account_for_inner(
     {
         Some(first) => replay_admission(first, &body_json, &request, &authority, deps),
         None => Err(refusal),
+    }
+}
+
+fn check_original(
+    deps: &Deps<'_>,
+    authority: &AccountCaller<'_>,
+    record: AdmissionRecord,
+    parsed: account_selection::admission::AccountForParams,
+) -> Result<Value, Refusal> {
+    use media_admission::Original;
+
+    let other = record
+        .request
+        .other_key
+        .as_ref()
+        .expect("validated other_key");
+    let original_id = authority.admission_key(&other.admission_id);
+    let principal = authority.principal.clone();
+    let reply = crate::account_writer::execute_with_error(
+        deps.store,
+        striatum_store::AccountCommandKind::Admit,
+        move |tx| {
+            checking("other_key_original");
+            let other = record
+                .request
+                .other_key
+                .as_ref()
+                .expect("validated other_key");
+            let refusal = match media_admission::original(
+                tx,
+                &principal,
+                &original_id,
+                &other.limited_keys,
+                &parsed,
+            )? {
+                Original::Held => account_unavailable("Routing can't choose another media key yet"),
+                Original::Missing => {
+                    return record.finish(
+                        tx,
+                        OpReply::typed(
+                            NO_OTHER_KEY,
+                            "Routing has no original media admission for this job",
+                            json!({}),
+                        ),
+                        tx.now_ms(),
+                        None,
+                    );
+                }
+                Original::Invalid => Refusal::invalid_request(
+                    "other_key.admission_id",
+                    "Name an unused, held admission for this media job and decision",
+                ),
+                Original::CredentialNotLimited => Refusal::invalid_request(
+                    "other_key.limited_keys",
+                    "Include the original admission's credential in limited_keys",
+                ),
+            };
+            Err(AdmissionError::Refusal(refusal))
+        },
+    );
+    match reply {
+        Ok(OpReply::Result(answer)) | Err(AdmissionError::Replay(answer)) => Ok(answer),
+        Ok(error) => Err(op_refusal(error)),
+        Err(AdmissionError::Refusal(refusal)) => Err(refusal),
+        Err(AdmissionError::Store(error)) => Err(store_unavailable(error)),
+        Err(AdmissionError::Budget) => unreachable!("media admissions don't place budget holds"),
     }
 }
 

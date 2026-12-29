@@ -846,6 +846,14 @@ impl AccountCommand<'_> {
         self.state.as_deref().map(|state| &state.admissions)
     }
 
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.now_ms
+    }
+
+    pub(crate) fn selection_salt(&self) -> Option<&str> {
+        Some(self.state.as_deref()?.selection_salt.as_deref()?.as_str())
+    }
+
     pub(crate) fn open_admission_route(&self, principal: &str, id: &str) -> Option<(&str, &str)> {
         let open = self.admission_state()?.open_admission(principal, id)?;
         Some((open.row.provider.as_str(), open.row.model.as_str()))
@@ -1533,6 +1541,36 @@ impl AccountCommand<'_> {
             return self.sql.observe_admission(row, at);
         }
         self.decide(|state| state.observe_admission(row, at))
+    }
+
+    /// Only open media rows can still be used to ask for a different key.
+    pub(crate) fn record_media_contact(
+        &mut self,
+        principal: &str,
+        id: &str,
+    ) -> RouteStateResult<()> {
+        let Some(open) = self
+            .admission_state()
+            .and_then(|state| state.open_admission(principal, id))
+        else {
+            return Ok(());
+        };
+        let previous = open.row.reply_json.as_str();
+        let Some(reply) = crate::account_selection::media_admission::contact_reply(previous)?
+        else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::record_media_contact");
+        if !self
+            .sql
+            .set_admission_reply(principal, id, previous, &reply)?
+        {
+            return Err(diverged(format!("admission {id} reply differs from state")));
+        }
+        self.mirror(|state| state.set_admission_reply(principal, id, reply));
+        Ok(())
     }
 
     pub(crate) fn mark_admission_released(

@@ -742,6 +742,28 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
+    /// Update the reply metadata without reading the admission back from SQL.
+    pub fn set_admission_reply(
+        &self,
+        principal: &str,
+        admission: &str,
+        previous: &str,
+        reply: &str,
+    ) -> RouteStateResult<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::set_admission_reply",
+        );
+        self.conn
+            .execute(
+                "UPDATE account_admission SET reply_json = ?4 \
+                 WHERE principal = ?1 AND admission_id = ?2 AND reply_json = ?3",
+                params![principal, admission, previous, reply],
+            )
+            .map(|changed| changed == 1)
+            .map_err(err)
+    }
+
     /// Advance the named admission and its started continuation reservations
     /// for commands without module state. Live commands compute those rows on
     /// their in-memory continuation chain and write by key.

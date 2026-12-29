@@ -508,6 +508,8 @@ pub(crate) struct AccountForParams {
     /// request.
     #[serde(skip)]
     pub(crate) decision: RequestDecision,
+    #[serde(skip)]
+    pub(crate) media: Option<media_admission::Request>,
     #[serde(default)]
     pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
@@ -664,6 +666,7 @@ impl AccountForParams {
             budget: None,
             opened: Default::default(),
             decision: RequestDecision::default(),
+            media: None,
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
@@ -3721,6 +3724,7 @@ pub(super) fn replay(
         }
     }
     reply["admission"]["state"] = json!(state);
+    media_admission::hide_metadata(&mut reply);
     Ok((OpReply::Result(reply), replayed_move))
 }
 
@@ -3941,7 +3945,7 @@ fn commit_admission(
         committed_at: now,
         admission_valid_until,
         lease_valid_until,
-        reply_json: reply.to_string(),
+        reply_json: media_admission::stored_reply(&reply, params, provider, admission),
         run_id: None,
         started_at: None,
         started_late: false,

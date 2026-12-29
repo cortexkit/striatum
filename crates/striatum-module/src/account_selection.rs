@@ -493,6 +493,7 @@ pub(crate) mod saved_reset;
 use bound_tier::*;
 pub(crate) mod status;
 use status::*;
+pub(crate) mod media_admission;
 pub(crate) mod observations;
 use observations::*;
 #[cfg(test)]
