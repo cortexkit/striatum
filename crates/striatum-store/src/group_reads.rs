@@ -90,9 +90,25 @@ pub struct GroupReads {
     keyed: Mutex<Vec<String>>,
     reader_decisions: Mutex<Vec<String>>,
     writer_decisions: Mutex<Vec<String>>,
+    statements: Option<Mutex<StatementCounts>>,
+}
+
+/// Top-level statements counted by SQLite's read-only classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatementCounts {
+    pub reader_reads: usize,
+    pub writer_reads: usize,
+    pub writes: usize,
 }
 
 impl GroupReads {
+    /// Counts since the previous call; available on the opt-in statement trace.
+    pub fn take_statement_counts(&self) -> Option<StatementCounts> {
+        Some(std::mem::take(
+            &mut *self.statements.as_ref()?.lock().unwrap(),
+        ))
+    }
+
     /// Reads of a decision's tables: (on pooled readers, on the writer),
     /// clearing both.
     pub fn take_decision_reads(&self) -> (Vec<String>, Vec<String>) {
@@ -153,6 +169,17 @@ unsafe extern "C" fn on_statement(
     // part of the write that fired them.
     if !unsafe { trigger_event(statement, &text) } {
         let tap = unsafe { &*(context as *const GroupTap) };
+        if let Some(statements) = &tap.reads.statements {
+            let mut counts = statements.lock().unwrap();
+            // SAFETY: this is the live sqlite3_stmt for SQLITE_TRACE_STMT.
+            if unsafe { ffi::sqlite3_stmt_readonly(statement.cast()) } == 0 {
+                counts.writes += 1;
+            } else if tap.on_writer {
+                counts.writer_reads += 1;
+            } else {
+                counts.reader_reads += 1;
+            }
+        }
         tap.reads.record(&text, tap.on_writer);
     }
     0
@@ -175,7 +202,19 @@ impl SqliteRouteStateStore {
     /// Trace admission-group reads on the writer and on every pooled reader.
     /// Each reader is checked out at once, so none can escape the trace.
     pub fn trace_admission_group_reads_for_test(&self) -> RouteStateResult<&'static GroupReads> {
-        let reads: &'static GroupReads = Box::leak(Box::default());
+        self.attach_group_trace(GroupReads::default())
+    }
+
+    /// Also count every top-level SQL statement on the writer and pooled readers.
+    pub fn trace_sql_statements_for_test(&self) -> RouteStateResult<&'static GroupReads> {
+        self.attach_group_trace(GroupReads {
+            statements: Some(Mutex::default()),
+            ..Default::default()
+        })
+    }
+
+    fn attach_group_trace(&self, reads: GroupReads) -> RouteStateResult<&'static GroupReads> {
+        let reads: &'static GroupReads = Box::leak(Box::new(reads));
         let writer: &'static GroupTap = Box::leak(Box::new(GroupTap {
             reads,
             on_writer: true,

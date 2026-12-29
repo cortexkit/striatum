@@ -52,6 +52,10 @@ impl Sweep {
         credentials: &crate::SharedBrocaCredentials,
     ) -> RouteStateResult<Self> {
         let mut initial = crate::account_state::captured_snapshot(store)?;
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::Sweep,
+        );
         if initial.blocks.has_future_times(now) {
             Arc::make_mut(&mut initial)
                 .blocks

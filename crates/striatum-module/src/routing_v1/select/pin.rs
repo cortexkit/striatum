@@ -52,16 +52,20 @@ impl Selection<'_> {
                 )
             })
         })?;
+        #[cfg(test)]
+        count_search(SearchEvent::FullFactPass);
         let rows: Vec<_> = self
             .facts
             .iter()
             .filter(|fact| fact.route_id().capacity() == requested.capacity())
             .collect();
-        let known_provider = !rows.is_empty()
-            || self
-                .facts
+        let known_provider = !rows.is_empty() || {
+            #[cfg(test)]
+            count_search(SearchEvent::FullFactPass);
+            self.facts
                 .iter()
-                .any(|fact| fact.provider_id == requested.capacity().provider());
+                .any(|fact| fact.provider_id == requested.capacity().provider())
+        };
         self.decide_pin(
             pin,
             requested,
@@ -273,6 +277,10 @@ impl Selection<'_> {
             .required_capabilities
             .get_or_insert_with(Default::default)
             .min_context = Some(0.0);
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::PinPricing,
+        );
         let mut priced = self
             .score_input_evaluated(input, &[], variant, attempt, None, None)
             .map_err(|error| {

@@ -183,6 +183,10 @@ pub(crate) fn record(
     config: &crate::config_overrides::LiveConfig,
     error: &NoRouteError,
 ) {
+    #[cfg(test)]
+    crate::routing_v1::pin_search_trace::count(
+        crate::routing_v1::pin_search_trace::Event::ConcurrencyRecord,
+    );
     if error.reason != RouteFailureReason::ConcurrencyFull || head(config, consumer) {
         return;
     }

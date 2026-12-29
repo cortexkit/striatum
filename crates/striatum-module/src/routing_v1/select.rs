@@ -43,6 +43,8 @@ use striatum_store::{
 };
 
 use super::efforts;
+#[cfg(test)]
+use super::pin_search_trace::{count as count_search, Event as SearchEvent};
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
 use crate::config_policy::RunnerPolicy;
@@ -614,7 +616,7 @@ impl RequestInputs {
         live_config: std::sync::Arc<config_overrides::LiveConfig>,
         operator_config: std::sync::Arc<config_overrides::LiveConfig>,
     ) -> Result<Self, Refusal> {
-        Self::read_with_config_at(deps, live_config, operator_config, now_ms())
+        Self::read_with_config_at(deps, live_config, operator_config, now_ms(), false)
     }
 
     fn read_with_config_at(
@@ -622,11 +624,20 @@ impl RequestInputs {
         live_config: std::sync::Arc<config_overrides::LiveConfig>,
         operator_config: std::sync::Arc<config_overrides::LiveConfig>,
         now: u64,
+        batch_observed_speed: bool,
     ) -> Result<Self, Refusal> {
-        let (catalog_snapshot, facts) = deps
-            .store
-            .get_facts_with_observed_speed_and_generation(now as f64, live_config.pricing())
-            .map_err(store_refusal)?;
+        #[cfg(test)]
+        count_search(SearchEvent::Inputs);
+        #[cfg(test)]
+        count_search(SearchEvent::FactListCopy);
+        let (catalog_snapshot, facts) = if batch_observed_speed {
+            deps.store
+                .get_facts_with_batched_observed_speed(now as f64, live_config.pricing())
+        } else {
+            deps.store
+                .get_facts_with_observed_speed_and_generation(now as f64, live_config.pricing())
+        }
+        .map_err(store_refusal)?;
         Ok(Self::with_facts(
             deps,
             live_config,
@@ -3069,6 +3080,15 @@ impl<'a> Selection<'a> {
         evaluation: Option<&mut striatum_core::model_router::RouteEvaluation>,
     ) -> Result<SelectedModelRoute, NoRouteError> {
         let pinned = !matches!(attempt, ScoreAttempt::Automatic);
+        #[cfg(test)]
+        if input.facts.first().is_some_and(|first| {
+            input
+                .facts
+                .iter()
+                .any(|fact| fact.route_id().capacity() != first.route_id().capacity())
+        }) {
+            count_search(SearchEvent::MultiCandidateScore);
+        }
         let catalog_variants = self.catalog_scoring(
             &mut input,
             pinned,
@@ -3389,6 +3409,8 @@ impl<'a> Selection<'a> {
     }
 
     fn account_check(&self, selected: &SelectedModelRoute) -> Result<(), Refusal> {
+        #[cfg(test)]
+        count_search(SearchEvent::AccountCheck);
         if self.keyless_routes.contains(&selected.route_id) {
             return Ok(());
         }
@@ -3681,7 +3703,10 @@ fn exempt_pinned_keep_free(
 
 fn clone_scoring_snapshot(snapshot: &ModelRouteStateSnapshot) -> ModelRouteStateSnapshot {
     #[cfg(test)]
-    tests::SCORING_SNAPSHOT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        count_search(SearchEvent::SnapshotClone);
+        tests::SCORING_SNAPSHOT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     snapshot.clone()
 }
 

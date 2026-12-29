@@ -6,6 +6,8 @@
 )]
 
 use super::*;
+#[cfg(test)]
+use crate::routing_v1::pin_search_trace::{count, Event};
 use cortexkit_role_routing::service_tier::ServiceTier;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -164,7 +166,7 @@ impl<'a> PreparedPinTrials<'a> {
             broca_credentials: &credentials,
         };
         let mut shared =
-            RequestInputs::read_with_config_at(&private_deps, config.clone(), config, now)?;
+            RequestInputs::read_with_config_at(&private_deps, config.clone(), config, now, true)?;
         shared.captured_consumers = Some(consumers);
         shared.economics_capture = Some(Arc::new(
             crate::subscription_economics::CapturedEconomics::read(shared.live_config.pricing())
@@ -194,6 +196,8 @@ impl<'a> PreparedPinTrials<'a> {
         let base = trials.prepare_attempt(None, None)?;
         let blocks = &base.private.blocks;
         for (pool, target) in &trials.shared.catalog_targets {
+            #[cfg(test)]
+            count(Event::PoolView);
             let view = read_pool(pool, target, now as i64, blocks).map_err(store_refusal)?;
             let keys = trials
                 .credentials
@@ -254,6 +258,8 @@ impl<'a> PreparedPinTrials<'a> {
         tier: Option<ServiceTier>,
         credit_provider: Option<&str>,
     ) -> Result<PreparedAttempt, Refusal> {
+        #[cfg(test)]
+        count(Event::Preparation);
         let deps = self.deps();
         // Repairs are private to this preparation. Every tier starts at the same capture.
         let sweep = self.accounts.fork_with_fresh_answers();
@@ -298,6 +304,8 @@ impl<'a> PreparedPinTrials<'a> {
         )
         .map_err(store_refusal)?;
         let mut rows: HashMap<_, Vec<_>> = HashMap::new();
+        #[cfg(test)]
+        count(Event::FullFactPass);
         for (index, fact) in attempt.facts.iter().enumerate() {
             rows.entry(fact.route_id().capacity().to_owned_id())
                 .or_default()
@@ -318,6 +326,8 @@ impl<'a> PreparedPinTrials<'a> {
         let demand_for = attempt::demand_policy(&inputs.request, &self.shared.operator_config);
         let scoring = attempt::scoring_demand(&inputs.request, None, &demand_for);
         let mut tier_rows = HashMap::new();
+        #[cfg(test)]
+        count(Event::FullFactPass);
         for (index, fact) in inputs.facts.iter().enumerate() {
             tier_rows
                 .entry(fact.route_id().capacity().to_owned_id())
@@ -344,6 +354,12 @@ impl<'a> PreparedPinTrials<'a> {
         requested: RouteId<&str>,
         tier: Option<ServiceTier>,
     ) -> Result<Result<UsablePin, BlockedPin>, Refusal> {
+        #[cfg(test)]
+        count(match (tier, requested.variant()) {
+            (Some(_), _) => Event::TierTrial,
+            (None, Some(_)) => Event::EffortTrial,
+            (None, None) => Event::BaseTrial,
+        });
         let provider = requested.capacity().provider();
         let key = AttemptKey {
             tier: tier.map(|tier| tier.as_str()),
@@ -382,6 +398,10 @@ impl<'a> PreparedPinTrials<'a> {
                 "internal_error",
                 "The effective pin names a different model.",
             ));
+        }
+        #[cfg(test)]
+        if tier.is_none() && requested.variant().is_none() && result.is_ok() {
+            count(Event::BaseUsable);
         }
         Ok(result)
     }

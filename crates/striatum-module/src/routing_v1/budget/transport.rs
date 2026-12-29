@@ -158,6 +158,10 @@ impl Endpoint {
         params: impl serde::Serialize,
         deadline: Duration,
     ) -> Result<Vec<u8>, CallError> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::SpendingCall,
+        );
         let body = json!({"method":method,"params":params})
             .to_string()
             .into_bytes();

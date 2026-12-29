@@ -41,6 +41,12 @@ impl ClassContext {
     pub(crate) fn recovery_view(&self) -> RecoveryView {
         #[cfg(test)]
         {
+            crate::routing_v1::pin_search_trace::count(
+                crate::routing_v1::pin_search_trace::Event::RecoveryView,
+            );
+            crate::routing_v1::pin_search_trace::count(
+                crate::routing_v1::pin_search_trace::Event::ClassClone,
+            );
             *RECOVERY_VIEW_BUILDS
                 .lock()
                 .unwrap()
