@@ -3,6 +3,9 @@
 use super::*;
 use crate::routing_v1::conformance_tests::Route;
 
+#[path = "restricted_tiers_tests.rs"]
+mod restricted_tiers_tests;
+
 /// How much of the week two sign-ins on the same plan have used, and whether
 /// they hold credits.
 async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
@@ -37,6 +40,10 @@ async fn fixture_on(first_plan: &str, accounts: [(f64, bool); 2]) -> Arc<Harness
 }
 
 fn publish(accounts: [(f64, bool); 2]) {
+    publish_with_saved_reset(accounts, false);
+}
+
+fn publish_with_saved_reset(accounts: [(f64, bool); 2], saved_reset: bool) {
     let at = |ms: u64| crate::account_selection::rfc3339(ms as i64);
     let entries: Vec<Value> = accounts
         .iter()
@@ -52,6 +59,9 @@ fn publish(accounts: [(f64, bool); 2]) {
                         "resetsAt":at(NOW + 86_400_000)}
                 }
             });
+            if saved_reset {
+                entry["savedResets"] = json!({"availableCount":1});
+            }
             if *credits {
                 entry["spend"] = json!([{"id":"credits", "label":"Credits", "funding":"purchased",
                     "basis":"reported", "spendable":true,
