@@ -314,6 +314,13 @@ fn admit(
 ) -> RouteStateResult<()> {
     let current = tx.affinity(&admission.principal, &admission.hash, PROVIDER)?;
     tx.insert_pin(&admission.pin_row())?;
+    if install {
+        // Ordinary admissions install the new pin before inserting its row.
+        let expected = current
+            .as_ref()
+            .map(|row| (row.pin_id.as_str(), row.pin_generation));
+        tx.put_affinity(&admission.affinity(admission.committed_at), expected)?;
+    }
     tx.insert_admission(&admission.row())?;
     tx.record_admission_probe_scope(
         &admission.principal,
@@ -321,12 +328,6 @@ fn admit(
         admission.bytes as u32 % 7,
         Some(&format!("model-decision-{}", admission.id)),
     )?;
-    if install {
-        let expected = current
-            .as_ref()
-            .map(|row| (row.pin_id.as_str(), row.pin_generation));
-        tx.put_affinity(&admission.affinity(admission.committed_at), expected)?;
-    }
     Ok(())
 }
 
@@ -653,7 +654,9 @@ fn apply(
         19 => {
             let (before, limit) = (now - rng.below(60) as i64, 1 + rng.below(6) as usize);
             let expected = run_oracle(oracle, |tx| {
-                tx.sql_for_test().prune_account_pins(before, limit)
+                tx.sql_for_test()
+                    .prune_account_pins(before, limit)
+                    .map(|deleted| deleted.len())
             });
             crate::account_writer::prune_account_pins(store, before, limit)
                 .map(|pruned| assert_eq!(pruned, expected.unwrap()))
@@ -1339,7 +1342,7 @@ fn live_sized_admission_state_costs() {
         let started = std::time::Instant::now();
         let pruned = if reference {
             store.account_command(AccountCommandKind::HistoryMaintenance, move |tx| {
-                tx.prune_account_pins(now, 256)
+                tx.prune_account_pins(now, 256).map(|deleted| deleted.len())
             })
         } else {
             crate::account_writer::prune_account_pins(&store, now, 256)

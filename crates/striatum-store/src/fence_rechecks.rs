@@ -177,6 +177,27 @@ impl FenceRecheck {
     ) -> bool {
         Self::quota_group_at(origins, owner) <= now
     }
+
+    /// A preview has the writer's current clocks but must not take their claims.
+    pub fn admission_can_claim(origins: &[Self], now: i64, owner: Option<&str>) -> bool {
+        Self::quota_group_due(origins, now, owner)
+            && origins.iter().all(|origin| {
+                let owned = owner.is_some() && origin.claim_owner.as_deref() == owner;
+                owned
+                    || ((origin.claim_owner.is_none() || origin.next_recheck_at <= now)
+                        && (origin.quota
+                            || origin
+                                .reset_check_at
+                                .map_or(origin.next_recheck_at, |reset| {
+                                    reset.min(origin.next_recheck_at)
+                                })
+                                <= now
+                            || (origin.early_billing_probe
+                                && origin.is_legacy_billing_wall()
+                                && origin.claim_owner.is_none())))
+            })
+    }
+
     pub fn quota_group_at<'a>(
         origins: impl IntoIterator<Item = &'a Self>,
         owner: Option<&str>,

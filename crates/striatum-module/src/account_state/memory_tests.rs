@@ -267,6 +267,7 @@ pub(super) fn rows() -> AdmissionGroupRows {
             account_id: account_id.clone(),
         };
         rows.admissions.push(AdmissionScanRow {
+            attached_renewal: false,
             latest: latest.clone(),
             charged: i >= 38,
             request_bytes: 100_000,

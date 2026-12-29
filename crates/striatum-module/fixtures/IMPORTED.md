@@ -22,6 +22,22 @@ Third-Party Harnesses supplied with those recordings on 26 December 2026.
 | `declaration_preferred.json` | `44881d2782f197298293102d72590803f4b8c1e9a6990a9389fc8d9b3a521441` |
 | `declaration_without.json` | `77dd4dc4f2e31ad4b9d6e54387b5450c127d785dfd4a7be7f1a99c8a348abc6f` |
 
+## Voice and Media alternate keys
+
+`colliculus-other-key-v1/` copies Voice and Media's recordings byte for byte from
+the supplied `shared-striatum-readers/colliculus-other-key-v1/` export. The
+[README](colliculus-other-key-v1/README.md) identifies the `colliculus-module`
+test `other_key_samples_replay_the_requests_to_routing` that records real requests
+against a stand-in router. All three source files matched the supplied
+`SHA256SUMS` manifest before import.
+
+| Imported path (relative to `colliculus-other-key-v1/`) | SHA-256 |
+| --- | --- |
+| `README.md` | `2c2d6fc608e04459edda52e1325af9a424c2bd0d38bb2b666606a46b21149777` |
+| `changed_key.json` | `b98a9253626ae2c5ff39339d0c97255a213452a3e5b42fbcb4fd0f77f58cfe29` |
+| `no_key_left.json` | `130768169d192c92ac78144a6fc86ddd95031b33068a1bc78a176bc711c0772b` |
+| `SHA256SUMS` | `f9e6f2793a9a06244922d46caf8af216febc5f68f0cd3a3714fdd9fe630101b9` |
+
 ## Agent runtime snapshots
 
 These byte-for-byte contract snapshots keep routing tests independent of the

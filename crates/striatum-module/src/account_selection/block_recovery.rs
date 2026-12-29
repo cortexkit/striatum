@@ -163,29 +163,82 @@ pub(super) fn refresh_blocks(
     policy: &AllocatorPolicy,
     quota_without_source: Option<&AccountQuotaState>,
 ) -> RouteStateResult<()> {
-    use striatum_core::accounts::pools::BlockEnd;
-
-    let rows = load_block_rows(tx, provider)?;
-    let reset_ended = quota_without_source
-        .map(|quota| ended_provider_resets(&rows, quota, now, policy))
-        .unwrap_or_default();
-    for (row, fence) in &rows {
-        let reading = accounts
-            .iter()
-            .find(|view| view.account_id == fence.account_id)
-            .and_then(|view| view.quota.as_ref());
-        let end = block_cleared(fence, reading, now, policy).or_else(|| {
-            reset_ended
-                .contains(row.fence_id.as_str())
-                .then_some(BlockEnd::ResetPassed)
-        });
+    for (row, _, end, grown) in
+        evaluated_blocks(tx, provider, accounts, now, policy, quota_without_source)?
+    {
         if let Some(end) = end {
             tx.clear_fence(&row.fence_id, now, &wire_str(&end))?;
-        } else if let Some(set) = grown_recovery_set(fence, reading, now, policy) {
+        } else if let Some(set) = grown {
             tx.set_fence_recovery_set(&row.fence_id, &set)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn preview_blocks(
+    tx: &AccountCommand<'_>,
+    provider: &str,
+    accounts: &[AccountView],
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+    quota_without_source: Option<&AccountQuotaState>,
+) -> RouteStateResult<Vec<(String, Fence)>> {
+    Ok(
+        evaluated_blocks(tx, provider, accounts, now, policy, quota_without_source)?
+            .into_iter()
+            .filter_map(|(row, mut fence, end, grown)| {
+                if let Some(set) = grown {
+                    fence.recovery_set = set;
+                }
+                end.is_none().then_some((row.fence_id, fence))
+            })
+            .collect(),
+    )
+}
+
+type EvaluatedBlock = (
+    AccountFenceRow,
+    Fence,
+    Option<striatum_core::accounts::pools::BlockEnd>,
+    Option<Vec<PoolKey>>,
+);
+
+fn evaluated_blocks(
+    tx: &AccountCommand<'_>,
+    provider: &str,
+    accounts: &[AccountView],
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+    quota_without_source: Option<&AccountQuotaState>,
+) -> RouteStateResult<Vec<EvaluatedBlock>> {
+    use striatum_core::accounts::pools::BlockEnd;
+
+    let rows = load_block_rows(tx, provider)?;
+    let reset_ended: BTreeSet<String> = quota_without_source
+        .map(|quota| ended_provider_resets(&rows, quota, now, policy))
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|(row, fence)| {
+            let reading = accounts
+                .iter()
+                .find(|view| view.account_id == fence.account_id)
+                .and_then(|view| view.quota.as_ref());
+            let end = block_cleared(&fence, reading, now, policy).or_else(|| {
+                reset_ended
+                    .contains(row.fence_id.as_str())
+                    .then_some(BlockEnd::ResetPassed)
+            });
+            let grown = end
+                .is_none()
+                .then(|| grown_recovery_set(&fence, reading, now, policy))
+                .flatten();
+            (row, fence, end, grown)
+        })
+        .collect())
 }
 
 fn ended_provider_resets<'a>(

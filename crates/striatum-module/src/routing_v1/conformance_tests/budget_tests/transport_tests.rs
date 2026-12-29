@@ -1,6 +1,6 @@
 use super::*;
 
-async fn wait_for_warm_ups(owner: &Provider, count: usize) {
+pub(super) async fn wait_for_warm_ups(owner: &Provider, count: usize) {
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         while owner.warm_ups.lock().unwrap().len() < count {
             owner.warm_received.notified().await;

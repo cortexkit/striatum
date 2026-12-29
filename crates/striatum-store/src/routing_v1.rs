@@ -150,6 +150,11 @@ pub struct V1AdmissionReplay {
     pub cost_fact: Option<String>,
 }
 
+pub enum V1AdmissionWrite {
+    Inserted(V1Recorded),
+    Standing(V1Recorded),
+}
+
 pub struct V1SelectionAdmission {
     pub principal: String,
     pub admission_id: String,
@@ -487,7 +492,9 @@ impl SqliteRouteStateStore {
         let admission_id = admission_id.to_owned();
         let recorded = recorded.to_owned();
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.v1_record_admission(&principal, &admission_id, &recorded, now_ms)
+            match tx.v1_record_admission(&principal, &admission_id, &recorded, now_ms)? {
+                V1AdmissionWrite::Inserted(row) | V1AdmissionWrite::Standing(row) => Ok(row),
+            }
         })
     }
 }
@@ -505,18 +512,19 @@ impl crate::AccountTx<'_> {
         read_admission(self.conn, principal, admission_id).map_err(err)
     }
 
-    /// Record the public replay answer in the same transaction as its grant.
+    /// Record the public replay answer and report whether this command won the admission ID.
     pub fn v1_record_admission(
         &self,
         principal: &str,
         admission_id: &str,
         recorded: &V1Recorded,
         now_ms: i64,
-    ) -> RouteStateResult<V1Recorded> {
+    ) -> RouteStateResult<V1AdmissionWrite> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::routing_v1::v1_record_admission");
-        self.conn
+        let inserted = self
+            .conn
             .execute(
                 "INSERT INTO routing_v1_admission
              (principal, admission_id, body_json, answer_json, created_at_ms)
@@ -531,7 +539,8 @@ impl crate::AccountTx<'_> {
                 ],
             )
             .map_err(err)?;
-        self.conn
+        let first = self
+            .conn
             .query_row(
                 "SELECT body_json, answer_json FROM routing_v1_admission
              WHERE principal = ?1 AND admission_id = ?2",
@@ -543,7 +552,12 @@ impl crate::AccountTx<'_> {
                     })
                 },
             )
-            .map_err(err)
+            .map_err(err)?;
+        Ok(if inserted == 0 {
+            V1AdmissionWrite::Standing(first)
+        } else {
+            V1AdmissionWrite::Inserted(first)
+        })
     }
 }
 

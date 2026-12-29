@@ -732,6 +732,7 @@ fn public_headers(source: &str) -> std::collections::BTreeMap<String, String> {
 fn declared_mutable_commands() -> BTreeSet<String> {
     [
         include_str!("../../../account_state.rs"),
+        include_str!("../../../account_state/pin_generations.rs"),
         include_str!("../../../account_state/reconcile.rs"),
     ]
     .into_iter()
@@ -817,10 +818,17 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         world.shared_key_witnesses(seed).await;
         world.report_class_witnesses(seed).await;
         world.completion_replay_witness(seed).await;
+        let _trace = world.trace.install();
+        // Use a separate fixture for media declarations while retaining the
+        // seed's writer trace so the coverage check includes the media writes.
+        crate::routing_v1::engines_tests::other_key_original::writer_witness().await;
+        // Drive the refusal, then reserve and release the alternate pin once
+        // the holding conversation frees its slot.
+        crate::routing_v1::engines_tests::other_key_search::full_alternate_witness().await;
+        crate::routing_v1::engines_tests::other_key_lifecycle::writer_witness().await;
         // A sequential repeat finds the public answer before reaching the
         // writer. Race it against an identical grant while the channel opens
         // so the repeat discovers the grant inside the writer command.
-        let _trace = world.trace.install();
         super::budget_tests::guarded_admission_replay(
             &format!("generated-guarded-replay-{seed}"),
             false,

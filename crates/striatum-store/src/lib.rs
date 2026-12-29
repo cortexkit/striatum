@@ -160,11 +160,13 @@ pub use retention::{
     V1DecisionRetentionBatch,
 };
 pub use routing_v1::{
-    SelectionWrite, V1AdmissionReplay, V1Decision, V1Recorded, V1SelectionAdmission,
+    SelectionWrite, V1AdmissionReplay, V1AdmissionWrite, V1Decision, V1Recorded,
+    V1SelectionAdmission,
 };
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals, TaskUsageChanges};
 
 pub use account_reconcile::{AccountRekey, AccountRekeyKeys, AccountRekeyRows};
+pub use account_selection::attached_renewal_owner;
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;
@@ -176,9 +178,10 @@ pub use account_selection::{
     AdmissionRunEvidenceRows, AdmissionScanRow, AdmissionStateRow, BillingContinuationMarker,
     BillingContinuationRow, BillingRefusalObservationRow, ContinuationRecord, ContinuationStateRow,
     CredentialProbeClaim, LatestAdmissionRow, ObservationEvidence, ObservationWrite,
-    PreStartBillingRefusalRow, PrunedAdmission, PrunedContinuation, ReservationRef,
-    RunOnlyBillingRefusalObservationRow, SignedOutObservationRow, TrustedSignedOutObservationRow,
-    ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
+    PinGenerationRow, PreStartBillingRefusalRow, PrunedAdmission, PrunedContinuation,
+    ReservationRef, RunOnlyBillingRefusalObservationRow, SignedOutObservationRow,
+    TrustedSignedOutObservationRow, ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION,
+    SIGNED_OUT_OBSERVATIONS_SQL,
 };
 
 mod catalog;

@@ -18,6 +18,27 @@ mod recovery;
 #[path = "select_media_tests.rs"]
 mod media;
 
+#[path = "media_other_key_entry_tests.rs"]
+mod other_key_entry;
+
+#[path = "media_other_key_original_tests.rs"]
+pub(in crate::routing_v1) mod other_key_original;
+
+#[path = "media_other_key_search_tests.rs"]
+pub(in crate::routing_v1) mod other_key_search;
+
+#[path = "media_other_key_grant_tests.rs"]
+mod other_key_grant;
+
+#[path = "media_other_key_lifecycle_tests.rs"]
+pub(in crate::routing_v1) mod other_key_lifecycle;
+
+#[path = "media_other_key_recording_tests.rs"]
+mod other_key_recording;
+
+#[path = "media_other_key_declaration_tests.rs"]
+mod other_key_declaration;
+
 #[path = "attributed_agent_tests.rs"]
 mod attributed_agent;
 
@@ -32,6 +53,11 @@ fn setup(engines: Vec<Value>) -> Arc<Harness> {
 
 fn setup_with_selectors(engines: Vec<Value>, selectors: &[&str]) -> Arc<Harness> {
     let harness = Harness::new("engines");
+    configure(&harness, engines, selectors);
+    harness
+}
+
+fn configure(harness: &Harness, engines: Vec<Value>, selectors: &[&str]) {
     harness.edit_config(|config| {
         config["consumers"] = json!({"colliculus":{"owner":"colliculus","pay_per_token":true,"context_tokens":999999}});
     });
@@ -42,7 +68,6 @@ fn setup_with_selectors(engines: Vec<Value>, selectors: &[&str]) -> Arc<Harness>
         }}
     ]));
     harness.set_credentials(media_credentials(vec![key("opaque-media")]));
-    harness
 }
 
 fn request() -> Value {

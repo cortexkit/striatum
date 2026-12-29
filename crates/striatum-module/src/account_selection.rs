@@ -36,9 +36,11 @@ use striatum_core::accounts::{
 };
 use striatum_core::quota::RateWindow;
 use striatum_core::{RouteStateResult, RouteStateStoreError};
+#[cfg(test)]
+use striatum_store::AccountPinRow;
 use striatum_store::{
     AccountAdmissionRow, AccountAffinityRow, AccountDecisionRecord, AccountExclusionRow,
-    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
+    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPoolFenceRow,
     SqliteRouteStateStore, DECISION_MODE_SERVE,
 };
 
@@ -298,6 +300,15 @@ pub fn rfc3339(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mnt:02}:{s:02}Z")
 }
 
+/// A provisional pin advertises the exact millisecond deadlines it stores.
+fn rfc3339_millis(ms: i64) -> String {
+    let whole = rfc3339(ms);
+    match ms.rem_euclid(1000) {
+        0 => whole,
+        millis => format!("{}.{millis:03}Z", whole.trim_end_matches('Z')),
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -500,6 +511,7 @@ pub(crate) mod saved_reset;
 use bound_tier::*;
 pub(crate) mod status;
 use status::*;
+pub(crate) mod media_admission;
 pub(crate) mod observations;
 use observations::*;
 #[cfg(test)]

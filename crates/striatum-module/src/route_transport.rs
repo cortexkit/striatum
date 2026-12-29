@@ -499,8 +499,13 @@ pub(super) async fn handle_control_request_with_readiness(
                 capabilities.contains(&cortexkit_role_routing::ACCOUNT_FINAL_ON_RESUME_CONSUMER);
             bound.spend_check_wait =
                 cortexkit_role_routing::accepts_spend_check_wait(&capabilities);
+            // Media providers ask their own spending owner after admission.
             bound.spending_unsettled =
-                cortexkit_role_routing::accepts_spending_unsettled(&capabilities);
+                cortexkit_role_routing::accepts_spending_unsettled(&capabilities)
+                    && !bound
+                        .principal
+                        .strip_prefix("reserved:")
+                        .is_some_and(crate::routing_v1::consumers::is_media_provider);
             bound.reads_causes = capabilities.contains(&"causes/v1");
             bound.reads_open_spend_limit =
                 capabilities.contains(&cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER);

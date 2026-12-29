@@ -2,6 +2,7 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
+use crate::routing_v1::budget::AllocationReply;
 use cortexkit_role_routing::{cost::Cost, service_tier::ServiceTier};
 use striatum_core::make_capacity_key;
 use striatum_store::{AdmissionReplayRow, COST_RESTRICTION_MEMBER};
@@ -459,12 +460,12 @@ pub(super) struct CallerParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct PinRef {
+pub(super) struct PinRef {
     pub(super) id: String,
-    generation: u64,
+    pub(super) generation: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct CandidateParams {
     pub(super) account_id: String,
     pub(super) credential_id: String,
@@ -532,6 +533,8 @@ pub(crate) struct AccountForParams {
     /// request.
     #[serde(skip)]
     pub(crate) decision: RequestDecision,
+    #[serde(skip)]
+    pub(crate) media: Option<media_admission::Request>,
     #[serde(default)]
     pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
@@ -712,6 +715,7 @@ impl AccountForParams {
             keyless: false,
             fork_reset_login: None,
             decision: RequestDecision::default(),
+            media: None,
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
@@ -961,6 +965,30 @@ fn fork_invalid() -> OpReply {
     )
 }
 
+pub(super) fn resolve_candidate_accounts(parsed: &mut AccountForParams, classes: &ClassContext) {
+    let seats = &classes.credentials.seat_accounts;
+    for candidate in parsed
+        .candidates
+        .iter_mut()
+        .flat_map(|candidates| &mut candidates.accounts)
+    {
+        if let Some(account) = classes
+            .quota
+            .carried_account(&candidate.credential_id, &candidate.account_id)
+        {
+            candidate.account_id = account.to_owned();
+        }
+        candidate.account_id =
+            seats.incoming_one(&candidate.account_id, Some(&candidate.credential_id));
+    }
+    if let Some(requested) = &mut parsed.requested_account {
+        if let Some(account) = &requested.account_id {
+            requested.account_id =
+                Some(seats.incoming_one(account, requested.credential_id.as_deref()));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn account_for(
     params: &Value,
@@ -1103,34 +1131,10 @@ pub(crate) fn account_for_parsed(
     parsed.use_catalog_spelling(ctx.classes.as_ref());
     // A caller can retry with the old spelling after its credential has
     // refreshed. Keep its original fingerprint for exact replays.
-    if let (Some(classes), Some(candidates)) = (&ctx.classes, &mut parsed.candidates) {
-        for candidate in &mut candidates.accounts {
-            if let Some(account) = classes
-                .quota
-                .carried_account(&candidate.credential_id, &candidate.account_id)
-            {
-                candidate.account_id = account.to_owned();
-            }
-        }
-    }
     // Runners name a seat by the vault's workspace id and the seat's
     // credential. Each pair names routing's seat key for that sign-in.
     if let Some(classes) = &ctx.classes {
-        let seats = &classes.credentials.seat_accounts;
-        for candidate in parsed
-            .candidates
-            .iter_mut()
-            .flat_map(|candidates| &mut candidates.accounts)
-        {
-            candidate.account_id =
-                seats.incoming_one(&candidate.account_id, Some(&candidate.credential_id));
-        }
-        if let Some(requested) = &mut parsed.requested_account {
-            if let Some(account) = &requested.account_id {
-                requested.account_id =
-                    Some(seats.incoming_one(account, requested.credential_id.as_deref()));
-            }
-        }
+        resolve_candidate_accounts(&mut parsed, classes);
     }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
@@ -1181,6 +1185,8 @@ pub(crate) fn account_for_parsed(
         pass
     });
     let mut finish = finish;
+    let media_renewal =
+        (parsed.media.is_some() && parsed.pin_to_renew().is_some()).then(|| parsed.clone());
     let mut prepared_reset = None;
     let budget_refusal = parsed.budget.as_ref().and_then(|pass| {
         finish
@@ -1234,20 +1240,32 @@ pub(crate) fn account_for_parsed(
                     decision_id,
                     replay_request,
                 ),
-                Ok(None) => match prepared_reset {
-                    Some(prepared) => prepared.reset.attach(
-                        refusal,
-                        &prepared.params,
-                        ctx.classes.as_ref(),
-                        &ctx.provider_policy(&normalize(&prepared.params.provider)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        |_, _| true,
-                    ),
-                    None => refusal,
-                },
+                Ok(None) => {
+                    // Preparation can refuse without reaching allocation. A
+                    // media pin still has to pass the writer's authorization
+                    // before a credential or tier refusal can describe it.
+                    if let Some(params) = media_renewal {
+                        if let Some(reply) = media_admission::check_renewal_before_refusing(
+                            ctx.store, principal, params, None,
+                        ) {
+                            return reply;
+                        }
+                    }
+                    match prepared_reset {
+                        Some(prepared) => prepared.reset.attach(
+                            refusal,
+                            &prepared.params,
+                            ctx.classes.as_ref(),
+                            &ctx.provider_policy(&normalize(&prepared.params.provider)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            |_, _| true,
+                        ),
+                        None => refusal,
+                    }
+                }
                 Err(error) => store_error(error),
             }
         }
@@ -1353,6 +1371,7 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => {
             <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal)
         }
+        crate::routing_v1::accounts::AdmissionError::Replay(answer) => OpReply::Result(answer),
         crate::routing_v1::accounts::AdmissionError::Budget => OpReply::typed(
             "account_selection_unavailable",
             "The paid login must be checked before it can be admitted.",
@@ -1387,13 +1406,22 @@ pub(super) fn refuse_unread_tier_inputs(
     ctx: &Ctx<'_>,
     tier: Option<&str>,
 ) -> Result<(), OpReply> {
+    check_tier_inputs(parsed, ctx.classes.as_ref(), ctx.now_ms, tier)
+}
+
+pub(super) fn check_tier_inputs(
+    parsed: &AccountForParams,
+    classes: Option<&ClassContext>,
+    now_ms: i64,
+    tier: Option<&str>,
+) -> Result<(), OpReply> {
     let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
-        ctx.classes.as_ref().and_then(|classes| {
+        classes.and_then(|classes| {
             crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
                 crate::routing_v1::runners::tier_view_unknown(
                     &classes.credentials,
                     &parsed.caller.runner,
-                    ctx.now_ms,
+                    now_ms,
                 )
                 .then_some("routing just started and hasn't read the runner's service tiers yet")
             })
@@ -1426,7 +1454,11 @@ fn prepare_and_admit(
     prepared_reset: &mut Option<PreparationReset>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
-    if parsed.depends_on_expected_pin() {
+    // A media renewal can name a live grant that is not the current pin.
+    // Only the writer can identify that grant and check its deadlines.
+    if parsed.depends_on_expected_pin()
+        && !(parsed.media.is_some() && parsed.pin_to_renew().is_some())
+    {
         let affinity = published.conversation_affinity(principal, &provider, |salt| {
             conversation_hash(salt, principal, &parsed.conversation_key)
         });
@@ -2876,6 +2908,81 @@ pub(super) fn serve_with_details(
     request_fingerprint: &str,
     details: &mut ServeDetails<'_>,
 ) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
+    match evaluate_admission(
+        tx,
+        ctx,
+        principal,
+        params,
+        provider,
+        roster,
+        route_fenced,
+        route_refusal,
+        continuation_pin_view,
+        request_fingerprint,
+        details,
+        None,
+    )? {
+        Evaluation::Reply(reply) => Ok(reply),
+        Evaluation::NoOtherKey => unreachable!("ordinary admission has its own refusals"),
+    }
+}
+
+enum Evaluation {
+    Reply(OpReply),
+    NoOtherKey,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_other_key(
+    tx: &mut crate::account_state::AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    params: &AccountForParams,
+    provider: &str,
+    roster: &RosterBuild,
+    route_fenced: &BTreeMap<String, i64>,
+    conversation_hash: &str,
+    request_fingerprint: &str,
+) -> Result<Option<OpReply>, crate::routing_v1::accounts::AdmissionError> {
+    Ok(
+        match evaluate_admission(
+            tx,
+            ctx,
+            principal,
+            params,
+            provider,
+            roster,
+            Some(route_fenced),
+            None,
+            None,
+            request_fingerprint,
+            &mut ServeDetails::default(),
+            Some(conversation_hash),
+        )? {
+            Evaluation::NoOtherKey => None,
+            Evaluation::Reply(reply) => Some(reply),
+        },
+    )
+}
+
+/// A media alternate-key search scores its inherited roster without using
+/// conversation affinity. It reads the current pin only to freeze a grant's
+/// promotion baseline after a key has been selected.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_admission(
+    tx: &mut crate::account_state::AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    params: &AccountForParams,
+    provider: &str,
+    roster: &RosterBuild,
+    route_fenced: Option<&BTreeMap<String, i64>>,
+    route_refusal: Option<&OpReply>,
+    continuation_pin_view: Option<std::sync::Arc<AccountView>>,
+    request_fingerprint: &str,
+    details: &mut ServeDetails<'_>,
+    search_conversation: Option<&str>,
+) -> Result<Evaluation, crate::routing_v1::accounts::AdmissionError> {
     if let Some(call) = &params.call {
         call.reset();
     }
@@ -2887,7 +2994,11 @@ pub(super) fn serve_with_details(
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
-    let existing = if params.admission_id_generated
+    let existing = if search_conversation.is_some() {
+        // Public replay was checked before enqueue; the replay insert decides
+        // any race, without reading another row or replaying a pin here.
+        None
+    } else if params.admission_id_generated
         || route_refusal.is_some()
         || details.public_replay_checked
     {
@@ -2918,7 +3029,7 @@ pub(super) fn serve_with_details(
             pass.mark_replay();
         }
         details.replayed_move = replayed_move;
-        return Ok(reply);
+        return Ok(Evaluation::Reply(reply));
     }
     if let Some(pass) = params
         .budget
@@ -2929,19 +3040,58 @@ pub(super) fn serve_with_details(
     }
     if !params.extends_running_work() && tx.model_is_retired(provider, &params.model)? {
         // A report may have committed between request preparation and this admit.
-        return Ok(retired_model_refusal(provider, &params.model));
+        if search_conversation.is_some() {
+            return Ok(Evaluation::NoOtherKey);
+        }
+        return Ok(Evaluation::Reply(retired_model_refusal(
+            provider,
+            &params.model,
+        )));
     }
-    let salt = tx.salt(now, fresh_salt)?;
-    let hash = conversation_hash(&salt, principal, &params.conversation_key);
-    let affinity_row = tx.affinity(principal, &hash, provider)?;
+    let (salt, hash, affinity_row) = match search_conversation {
+        Some(hash) => (None, hash.to_owned(), None),
+        None => {
+            let salt = tx.salt(now, fresh_salt)?;
+            let hash = conversation_hash(&salt, principal, &params.conversation_key);
+            let affinity = tx.affinity(principal, &hash, provider)?;
+            (Some(salt), hash, affinity)
+        }
+    };
+    let media_renewal = match media_admission::renewal::plan(
+        tx,
+        params,
+        principal,
+        &hash,
+        provider,
+        affinity_row.as_ref(),
+    )? {
+        Ok(plan) => plan,
+        Err(reply) => return Ok(Evaluation::Reply(reply)),
+    };
+    let mut pinned_params;
+    let params = if media_renewal.off_pin.is_some() {
+        pinned_params = params.clone();
+        pinned_params.renewed_run = renewal::RenewedRun::Unknown;
+        media_renewal.constrain(&mut pinned_params);
+        if let Err(reply) =
+            media_renewal.check_frozen_tier(&pinned_params, ctx, provider, tx.now_ms())
+        {
+            return Ok(Evaluation::Reply(reply));
+        }
+        &pinned_params
+    } else {
+        params
+    };
+    let affinity_row = media_renewal.off_pin.clone().or(affinity_row);
     let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
     if params.fork_of.is_some() && fork_parent.is_none() {
-        return Ok(fork_invalid());
+        return Ok(Evaluation::Reply(fork_invalid()));
     }
-    let verified = if params.depends_on_expected_pin() {
+    let media_renewal_request = params.media.is_some() && params.pin_to_renew().is_some();
+    let verified = if params.depends_on_expected_pin() && !media_renewal_request {
         match params.verified_pin(affinity_row.as_ref(), now) {
             Ok(pin) => CostFact::from_pin(pin)?,
-            Err(reply) => return Ok(reply),
+            Err(reply) => return Ok(Evaluation::Reply(reply)),
         }
     } else if let Some(parent) = &fork_parent {
         cost::pin_rule(&parent.pin_id)?.map(|rule| CostFact {
@@ -2954,11 +3104,23 @@ pub(super) fn serve_with_details(
         None
     };
     let mut resolved = None;
-    if params.has_derived_cost_source() {
+    if params.has_derived_cost_source() && !media_renewal_request {
         let effective = match params.with_derived_cost(verified) {
             Ok(effective) => effective,
-            Err(reply) => return Ok(reply),
+            Err(reply) => return Ok(Evaluation::Reply(reply)),
         };
+        if params.media.is_some() && effective.is_some() {
+            return Ok(Evaluation::Reply(OpReply::refused(
+                cortexkit_role_routing::errors::Refusal::invalid_request(
+                    if params.fork_of.is_some() {
+                        "fork_of"
+                    } else {
+                        "expected_pin"
+                    },
+                    "Media jobs cannot use a covered-only pin",
+                ),
+            )));
+        }
         if (params.depends_on_expected_pin() || params.cost_restriction.is_some())
             && effective.as_ref().map(|fact| fact.rule)
                 != params.cost_restriction.as_ref().map(|fact| fact.rule)
@@ -2979,7 +3141,7 @@ pub(super) fn serve_with_details(
     let params = resolved.as_ref().unwrap_or(params);
     params.remember_derived_cost();
     if let Some(refusal) = params.keyless_refusal() {
-        return Ok(refusal);
+        return Ok(Evaluation::Reply(refusal));
     }
     let restricted = params.cost_restriction.is_some();
     let current_rule = affinity_row
@@ -2987,6 +3149,14 @@ pub(super) fn serve_with_details(
         .map(|row| cost::pin_rule(&row.pin_id))
         .transpose()?
         .flatten();
+    if media_renewal_request && current_rule.is_some() {
+        return Ok(Evaluation::Reply(OpReply::refused(
+            cortexkit_role_routing::errors::Refusal::invalid_request(
+                "expected_pin",
+                "Media jobs cannot renew a covered-only pin",
+            ),
+        )));
+    }
     let effective_rule = params.cost_restriction.as_ref().map(|fact| fact.rule);
     let changed_rule_pin = affinity_row
         .as_ref()
@@ -2998,7 +3168,7 @@ pub(super) fn serve_with_details(
         .as_ref()
         .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
     {
-        return Ok(refusal);
+        return Ok(Evaluation::Reply(refusal));
     }
     if let Some(parent) = fork_parent.as_ref().filter(|_| restricted) {
         let login = CandidateRef {
@@ -3016,7 +3186,7 @@ pub(super) fn serve_with_details(
         None => false,
     };
     if let Some(reply) = route_refusal.filter(|_| !established) {
-        return Ok(match &details.reset {
+        return Ok(Evaluation::Reply(match &details.reset {
             Some(reset) => reset.attach(
                 reply.clone(),
                 params,
@@ -3029,7 +3199,7 @@ pub(super) fn serve_with_details(
                 |_, _| true,
             ),
             None => reply.clone(),
-        });
+        }));
     }
     let paid_roster = details
         .paid_candidates
@@ -3063,13 +3233,13 @@ pub(super) fn serve_with_details(
         .filter(|_| renewal)
         .and_then(|pin| fork::unqualified_refusal(params, &pin.credential_id))
     {
-        return Ok(refusal);
+        return Ok(Evaluation::Reply(refusal));
     }
     let quota_without_source = ctx
         .classes
         .as_ref()
         .and_then(ClassContext::quota_without_source);
-    if details.paid_candidates.is_none() {
+    if details.paid_candidates.is_none() && search_conversation.is_none() {
         refresh_blocks(
             tx,
             provider,
@@ -3104,11 +3274,29 @@ pub(super) fn serve_with_details(
     } else if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
         inputs.credit_expiry_by_credential = classes.expiring_org_credits(roster);
     }
-    if let Some(parent) = &params.parent_conversation_key {
-        let hash = conversation_hash(&salt, principal, parent);
-        inputs.parent_account_id = tx.parent_used_account(principal, &hash, provider, now)?;
+    if let (Some(parent), Some(salt)) = (&params.parent_conversation_key, &salt) {
+        let hash = conversation_hash(salt, principal, parent);
+        inputs.parent_account_id = if params.media.is_some() {
+            tx.media_parent_used_account(principal, &hash, provider, now)?
+        } else {
+            tx.parent_used_account(principal, &hash, provider, now)?
+        };
     }
-    let blocks = load_blocks(tx, provider)?;
+    let blocks = if search_conversation.is_some() {
+        block_recovery::preview_blocks(
+            tx,
+            provider,
+            roster
+                .roster
+                .as_ref()
+                .map_or(&[], |roster| roster.accounts.as_slice()),
+            now,
+            &policy,
+            quota_without_source,
+        )?
+    } else {
+        load_blocks(tx, provider)?
+    };
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
     let standing_origins = restricted.then(|| origins.clone());
@@ -3367,7 +3555,7 @@ pub(super) fn serve_with_details(
             );
         }
     }
-    let mut fences = load_fences(tx, provider)?;
+    let mut fences = block_fences.clone();
     fences.retain(|fence| {
         if params.keeps_login() {
             return true;
@@ -3407,7 +3595,10 @@ pub(super) fn serve_with_details(
             }
         }
     }
-    let request = params.request(principal, affinity_row.is_none());
+    let request = params.request(
+        principal,
+        search_conversation.is_none() && affinity_row.is_none(),
+    );
     let restricted_allocation = standing_origins.as_ref().map(|origins| {
         let classes = ctx.classes.as_ref();
         restricted_allocation::Logins::new(
@@ -3429,6 +3620,13 @@ pub(super) fn serve_with_details(
             },
         )
     });
+    let provisional = search_conversation.is_some();
+    let baseline = if provisional {
+        tx.affinity(principal, &hash, provider)?
+    } else {
+        None
+    };
+    let grant_pin = baseline.as_ref().or(affinity_row.as_ref());
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::<String, i64>::new();
     let mut note_lost_probe = |account: &str, until: i64| {
@@ -3475,18 +3673,20 @@ pub(super) fn serve_with_details(
                             }
                             striatum_core::accounts::CostRefusal::NoCoverage => None,
                         };
-                        return Ok(logins
-                            .transient_refusal(
-                                &request,
-                                params,
-                                &state,
-                                now,
-                                &inputs,
-                                provider_reset,
-                            )
-                            .unwrap_or_else(|| {
-                                restricted_allocation::admission_refusal(refusal, now)
-                            }));
+                        return Ok(Evaluation::Reply(
+                            logins
+                                .transient_refusal(
+                                    &request,
+                                    params,
+                                    &state,
+                                    now,
+                                    &inputs,
+                                    provider_reset,
+                                )
+                                .unwrap_or_else(|| {
+                                    restricted_allocation::admission_refusal(refusal, now)
+                                }),
+                        ));
                     }
                 },
             };
@@ -3514,9 +3714,11 @@ pub(super) fn serve_with_details(
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
             // runs needs a place again, and it never tries another account.
-            gate.check(
-                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
-            );
+            if !media_renewal.attached {
+                gate.check(
+                    tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+                );
+            }
             break decision;
         }
         let Outcome::Admit(admission) = &decision.outcome else {
@@ -3667,7 +3869,7 @@ pub(super) fn serve_with_details(
         // earlier admission's reservation or lease.
         if route_refusal.is_none() {
             if let Some(reply) = generation_wait(tx, &decision)? {
-                return Ok(reply);
+                return Ok(Evaluation::Reply(reply));
             }
         }
         if let Some(classes) = &ctx.classes {
@@ -3704,13 +3906,15 @@ pub(super) fn serve_with_details(
                     params,
                     provider,
                     &hash,
-                    affinity_row.as_ref(),
+                    grant_pin,
                     &decision_id,
                     &decision,
                     admission,
                     request_fingerprint,
                     roster,
                     details.budget_select_id,
+                    provisional,
+                    &media_renewal,
                 )?);
                 tx.apply_admission_probe_claim(
                     claim,
@@ -3816,6 +4020,11 @@ pub(super) fn serve_with_details(
             }
         }
     };
+    if provisional && (gate.refused() || decision.admission().is_none()) {
+        // A spending refusal won't be retried by a waiter, and must not
+        // leave any admission or allocator decision behind.
+        return Ok(Evaluation::NoOtherKey);
+    }
     let keep_free_percent = if decision.explanation.kept_share_waived {
         0.0
     } else {
@@ -3858,7 +4067,7 @@ pub(super) fn serve_with_details(
     if let Some(reply) = route_refusal {
         if !matches!(&decision.outcome, Outcome::Hold(hold) if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff)
         {
-            return Ok(final_refusal(reply.clone()));
+            return Ok(Evaluation::Reply(final_refusal(reply.clone())));
         }
     }
     let prepared_refusal = if !restricted
@@ -3926,12 +4135,12 @@ pub(super) fn serve_with_details(
         );
     }
     if gate.refused() {
-        return Ok(gate.refuse(
+        return Ok(Evaluation::Reply(gate.refuse(
             tx, ctx, params, principal, &hash, provider, &decision, roster,
-        )?);
+        )?));
     }
     if let Some(reply) = generation_wait(tx, &decision)? {
-        return Ok(reply);
+        return Ok(Evaluation::Reply(reply));
     }
     let in_retry_scope = |id: &str| {
         details
@@ -3993,10 +4202,10 @@ pub(super) fn serve_with_details(
                 ),
                 _ => None,
             };
-            return Ok(final_refusal(because(
+            return Ok(Evaluation::Reply(final_refusal(because(
                 "route_fence",
                 limit_window::pool_reply(reply, window, provider, now),
-            )));
+            ))));
         }
     }
     if details.paid_candidates.is_none()
@@ -4018,7 +4227,7 @@ pub(super) fn serve_with_details(
             ) {
                 // A reserved probe is a lost race too: the timed rule below
                 // applies, whatever the emptied roster's own code says.
-                return Ok(final_refusal(
+                return Ok(Evaluation::Reply(final_refusal(
                     match lost_probe_fences.values().copied().min() {
                         Some(lost) => {
                             let (decision_id, exclusions, reset) = match &reply {
@@ -4046,7 +4255,7 @@ pub(super) fn serve_with_details(
                         }
                         None => reply,
                     },
-                ));
+                )));
             }
         }
     }
@@ -4076,13 +4285,15 @@ pub(super) fn serve_with_details(
                 params,
                 provider,
                 &hash,
-                affinity_row.as_ref(),
+                grant_pin,
                 &decision_id,
                 &decision,
                 admission,
                 request_fingerprint,
                 roster,
                 details.budget_select_id,
+                provisional,
+                &media_renewal,
             )?);
         }
     }
@@ -4145,7 +4356,7 @@ pub(super) fn serve_with_details(
         Outcome::Admit(admission) => {
             // Check before inserting the reservation, which would make the
             // conversation look like it already held a slot.
-            let taken = gate.slot_taken(
+            let taken = if media_renewal.attached { None } else { gate.slot_taken(
                 tx,
                 ctx,
                 params,
@@ -4153,21 +4364,22 @@ pub(super) fn serve_with_details(
                 &hash,
                 provider,
                 &admission.account_id,
-            );
+            ) };
             let reply = commit_admission(
                 tx,
-                ctx,
                 principal,
                 params,
                 provider,
                 &hash,
-                affinity_row.as_ref(),
+                grant_pin,
                 &decision_id,
                 &decision,
                 admission,
                 request_fingerprint,
                 prospective.expect("the chosen admission was checked"),
                 charged,
+                provisional,
+                &media_renewal,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -4180,24 +4392,24 @@ pub(super) fn serve_with_details(
             if let Some(reset_at_ms) =
                 allowance_reset_at_ms.filter(|at| hold.pin_id.is_empty() && *at < hold.reset_at_ms)
             {
-                return Ok(final_refusal(restricted_allocation::admission_refusal(
+                return Ok(Evaluation::Reply(final_refusal(restricted_allocation::admission_refusal(
                     striatum_core::accounts::CostRefusal::Allowance {
                         reset_at_ms: Some(reset_at_ms),
                     },
                     now,
-                )));
+                ))));
             }
             // Keep the hold on an existing pin. When there is no pin to keep,
             // another allowed login may come off its preflight block sooner.
             if let Some(until) =
                 prepared_until.filter(|until| hold.pin_id.is_empty() && *until < hold.reset_at_ms)
             {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             tx.insert_hold(&AccountHoldRow {
                 decision_id: decision_id.clone(),
@@ -4317,29 +4529,29 @@ pub(super) fn serve_with_details(
             if let Some(reply) = restricted_allocation.as_ref().and_then(|logins| {
                 logins.transient_refusal(&request, params, &state, now, &inputs, reset)
             }) {
-                return Ok(final_refusal(reply));
+                return Ok(Evaluation::Reply(final_refusal(reply)));
             }
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
             // such as `auth_required` would make the runner stop for a login.
             if let Some(lost) = lost_probe_fences.values().copied().min() {
-                return Ok(final_refusal(lost_probe_refusal(
+                return Ok(Evaluation::Reply(final_refusal(lost_probe_refusal(
                     reset.map_or(lost, |reset| reset.min(lost)),
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                )));
+                ))));
             }
             let retry_after_s = refusal
                 .retry_after_s
@@ -4394,7 +4606,7 @@ pub(super) fn serve_with_details(
                 detail,
             )))
         }
-    }
+    }.map(Evaluation::Reply)
 }
 
 /// Whether a request with the id of `existing` asks the same as it did. A
@@ -4456,7 +4668,10 @@ fn replay(
     }
     let stored_rule = cost::pin_rule(&existing.pin_id)?;
     let mut state = existing.state.clone();
-    if state == "reserved" && now >= existing.admission_valid_until {
+    if state == "reserved"
+        && now >= existing.admission_valid_until
+        && striatum_store::attached_renewal_owner(&existing.reply_json).is_none()
+    {
         tx.mark_admission_expired(principal, &existing.admission_id)?;
         state = "expired".into();
     }
@@ -4480,10 +4695,11 @@ fn replay(
         }
     }
     reply["admission"]["state"] = json!(state);
+    media_admission::hide_metadata(&mut reply);
     Ok((OpReply::Result(reply), replayed_move))
 }
 
-fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpReply {
+pub(super) fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpReply {
     checking("pin_mismatch");
     OpReply::typed(
         "pin_generation_conflict",
@@ -4504,327 +4720,6 @@ fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpRe
             })),
         }),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_admission(
-    tx: &mut crate::account_state::AccountCommand<'_>,
-    ctx: &CommandContext,
-    principal: &str,
-    params: &AccountForParams,
-    provider: &str,
-    hash: &str,
-    affinity_row: Option<&AccountAffinityRow>,
-    decision_id: &str,
-    decision: &Decision,
-    admission: &striatum_core::accounts::Admission,
-    request_fingerprint: &str,
-    roster: &RosterBuild,
-    select_id: Option<&str>,
-) -> Result<ProspectiveAdmission, crate::routing_v1::accounts::AdmissionError> {
-    if let Some(classes) = &ctx.classes {
-        if tx.uses_rekeyed_account(
-            &admission.credential_id,
-            &admission.account_id,
-            |incarnation, version| {
-                classes.credentials.listed_credentials().iter().any(|row| {
-                    row.id == admission.credential_id
-                        && row.incarnation.as_deref() == Some(incarnation)
-                        && row.record_version <= version
-                })
-            },
-        ) {
-            return Err(RouteStateStoreError::other(STALE_VAULT_ACCOUNT).into());
-        }
-    }
-    if let Some(budget) = params
-        .budget
-        .as_ref()
-        .filter(|_| params.cost_restriction.is_none())
-    {
-        budget.note_paid_credits(admission.uses_paid_credits);
-        if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {
-            // A card can keep a run silent for hours. If it is still open,
-            // silence does not move its hold to a different run on this pin.
-            let asked = match budget.asked_run() {
-                Some(run) if tx.open_admission(principal, &run.key)?.is_some() => Some(run.clone()),
-                _ => None,
-            };
-            let served = asked.or_else(|| {
-                tx.live_run_on_pin(principal, hash, provider, &pin.account_id)
-                    .or_else(|| params.renewed_run.running().map(str::to_owned))
-                    .map(|key| crate::routing_v1::budget::ServedRun {
-                        admission_id: crate::routing_v1::accounts::sent_admission_id(
-                            principal,
-                            key.clone(),
-                        ),
-                        key,
-                        stays: pin.credential_id == admission.credential_id
-                            && pin.account_id == admission.account_id,
-                    })
-            });
-            if let Some(run) = &served {
-                budget.note_saved_hold(
-                    tx,
-                    || tx.saved_budget_hold(principal, &run.key),
-                    Some(&run.admission_id),
-                );
-            }
-            budget.note_run(served);
-        }
-    }
-    let now = ctx.now_ms;
-    let pin_mode = match params.caller_kind() {
-        CallerKind::Broca => "run_frozen",
-        CallerKind::Plugin => "conversation_lease",
-    };
-    let lease_valid_until = now + LEASE_MS;
-    let admission_valid_until = now + ADMISSION_VALID_MS;
-    let (pin_id, pin_generation, affinity_expires_at) = match &admission.affinity {
-        AffinityOutcome::Retained {
-            pin_id,
-            pin_generation,
-        } => {
-            let row = affinity_row.ok_or_else(|| {
-                RouteStateStoreError::other("allocator retained an affinity routing does not hold")
-            })?;
-            // Accepted use renews affinity at most once a minute; the lease
-            // moves on every admission.
-            let expires_at = if now - row.last_used_at >= AFFINITY_TOUCH_MS {
-                now + AFFINITY_IDLE_MS
-            } else {
-                row.expires_at
-            };
-            (pin_id.clone(), *pin_generation, expires_at)
-        }
-        AffinityOutcome::New { pin_generation, .. } => (
-            cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule)),
-            *pin_generation,
-            now + AFFINITY_IDLE_MS,
-        ),
-    };
-    let refresh_adapter = refresh_adapter_for(roster, &admission.account_id);
-    let mut reply = json!({
-        "admission": { "id": params.admission_id, "state": "reserved" },
-        "account": {
-            "provider": provider,
-            "account_id": admission.account_id,
-            "credential_id": admission.credential_id,
-            "refresh_adapter": refresh_adapter,
-            "method": ctx.classes.as_ref().map_or("oauth", |classes| classes.method(&admission.credential_id)),
-        },
-        "pin": {
-            "id": pin_id,
-            "generation": pin_generation,
-            "affinity_expires_at": rfc3339(affinity_expires_at),
-            "admission_valid_until": rfc3339(admission_valid_until),
-            "lease_valid_until": rfc3339(lease_valid_until),
-            "mode": pin_mode,
-        },
-        "reason": {
-            "code": wire(&admission.reason),
-            "decision_id": decision_id,
-            "policy_version": decision.explanation.policy_version,
-            "quota_fetched_at": admission.quota_observed_at_ms.map(rfc3339),
-            "quota_age_band": admission.quota_age_band.map(|band| wire(&band)),
-        },
-    });
-    if let Some(tier) = params.service_tier_chosen {
-        reply["service_tier_chosen"] = json!(tier);
-    }
-    if let Some(cost) = params.explicit_cost {
-        reply["cost"] = json!(cost);
-    }
-    if let Some(limits) = &ctx.reply_limits {
-        // An admit that resumes a moved run reuses the reservation's reply.
-        // Freeze the admitted account's caps so a replay never uses new rules.
-        let method = reply["account"]["method"].as_str().unwrap_or("oauth");
-        reply["limits"] =
-            json!(limits.resolve(ctx.classes.as_ref(), provider, &params.model, method));
-    }
-    if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
-        reply["budget_hold"] = json!(hold);
-        if params.mode != RequestMode::Admit
-            && params
-                .budget
-                .as_ref()
-                .is_some_and(|pass| pass.places_hold())
-        {
-            reply[crate::routing_v1::budget::PLACED_HOLD] = json!(true);
-        }
-    }
-    if let Some(note) = &decision.explanation.credential_fence_probe {
-        reply["reason"]["fence_probe"] = json!(note);
-    }
-    if let Err(error) = budget_checked(tx, &reply, params, ctx, request_fingerprint, select_id) {
-        if let Some(pass) = &params.budget {
-            pass.note_grant_veto(&error);
-        }
-        return Err(error);
-    }
-    Ok(ProspectiveAdmission {
-        reply,
-        pin_id,
-        pin_mode,
-        pin_generation,
-        affinity_expires_at,
-        admission_valid_until,
-        lease_valid_until,
-    })
-}
-
-struct ProspectiveAdmission {
-    reply: Value,
-    pin_id: String,
-    pin_mode: &'static str,
-    pin_generation: u64,
-    affinity_expires_at: i64,
-    admission_valid_until: i64,
-    lease_valid_until: i64,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_admission(
-    tx: &mut crate::account_state::AccountCommand<'_>,
-    ctx: &CommandContext,
-    principal: &str,
-    params: &AccountForParams,
-    provider: &str,
-    hash: &str,
-    affinity_row: Option<&AccountAffinityRow>,
-    decision_id: &str,
-    decision: &Decision,
-    admission: &striatum_core::accounts::Admission,
-    request_fingerprint: &str,
-    prospective: ProspectiveAdmission,
-    charged: bool,
-) -> RouteStateResult<OpReply> {
-    let ProspectiveAdmission {
-        reply,
-        pin_id,
-        pin_mode,
-        pin_generation,
-        affinity_expires_at,
-        admission_valid_until,
-        lease_valid_until,
-    } = prospective;
-    let now = ctx.now_ms;
-    let updated = match &admission.affinity {
-        AffinityOutcome::Retained { .. } => {
-            let row = affinity_row.expect("the checked admission retained an affinity");
-            let last_used = if now - row.last_used_at >= AFFINITY_TOUCH_MS {
-                now
-            } else {
-                row.last_used_at
-            };
-            tx.touch_affinity(
-                principal,
-                hash,
-                provider,
-                (&pin_id, pin_generation),
-                last_used,
-                affinity_expires_at,
-                Some(lease_valid_until),
-            )?
-        }
-        AffinityOutcome::New { previous, .. } => {
-            tx.insert_pin(&AccountPinRow {
-                pin_id: pin_id.clone(),
-                principal: principal.to_owned(),
-                conversation_hash: hash.to_owned(),
-                provider: provider.to_owned(),
-                pin_generation,
-                affinity_model: params.affinity_model().to_owned(),
-                account_id: admission.account_id.clone(),
-                credential_id: admission.credential_id.clone(),
-                pin_mode: pin_mode.to_owned(),
-                previous_pin_id: previous.as_ref().map(|pin| pin.pin_id.clone()),
-                decision_id: decision_id.to_owned(),
-                created_at: now,
-            })?;
-            let binding_revision = affinity_row.map_or(1, |row| {
-                row.credential_binding_revision
-                    + u64::from(row.credential_id != admission.credential_id)
-            });
-            tx.put_affinity(
-                &AccountAffinityRow {
-                    principal: principal.to_owned(),
-                    conversation_hash: hash.to_owned(),
-                    provider: provider.to_owned(),
-                    affinity_model: params.affinity_model().to_owned(),
-                    pin_id: pin_id.clone(),
-                    pin_generation,
-                    account_id: admission.account_id.clone(),
-                    credential_id: admission.credential_id.clone(),
-                    credential_binding_revision: binding_revision,
-                    policy_version: decision.explanation.policy_version,
-                    initial_demand_bytes: admission.request_bytes,
-                    created_at: now,
-                    last_used_at: now,
-                    expires_at: affinity_expires_at,
-                    lease_valid_until: Some(lease_valid_until),
-                },
-                affinity_row.map(|row| (row.pin_id.as_str(), row.pin_generation)),
-            )?
-        }
-    };
-    if !updated {
-        return Err(RouteStateStoreError::other(
-            "conversation pin changed inside the admission transaction",
-        ));
-    }
-    if let Some(model_decision) = &params.model_decision_id {
-        tx.bind_model_account(
-            model_decision,
-            provider,
-            &params.model,
-            &admission.account_id,
-            &admission.credential_id,
-        )?;
-    }
-    tx.insert_admission(&AccountAdmissionRow {
-        principal: principal.to_string(),
-        admission_id: params.admission_id.clone(),
-        request_fingerprint: request_fingerprint.to_string(),
-        request_mode: params.mode.as_str().to_string(),
-        decision_id: decision_id.to_string(),
-        conversation_hash: hash.to_string(),
-        provider: provider.to_string(),
-        model: params.model.clone(),
-        account_id: admission.account_id.clone(),
-        credential_id: admission.credential_id.clone(),
-        pin_id,
-        pin_generation,
-        state: "reserved".into(),
-        charged,
-        request_bytes: if charged { admission.request_bytes } else { 0 },
-        request_bytes_estimated: admission.request_bytes_estimated,
-        committed_at: now,
-        admission_valid_until,
-        lease_valid_until,
-        reply_json: reply.to_string(),
-        replay_cost_fact: params
-            .cost_restriction
-            .as_ref()
-            .map(|fact| json!(fact).to_string()),
-        run_id: None,
-        started_at: None,
-        started_late: false,
-        released_at: None,
-        finished_at: None,
-        last_observed_at: None,
-    })?;
-    tx.record_admission_probe_scope(
-        principal,
-        &params.admission_id,
-        striatum_core::accounts::input_size_class(
-            params
-                .request_input_tokens
-                .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
-        ),
-        params.model_decision_id.as_deref(),
-    )?;
-    Ok(OpReply::Result(reply))
 }
 
 // ---------------------------------------------------------------------------
@@ -4854,5 +4749,7 @@ pub(super) fn synthetic_request(provider: &str, model: &str, key: String) -> Acc
         pool: request_pool(None, provider, model),
     }
 }
+mod grant;
 mod pin_generation;
+use grant::{check_admission, commit_admission};
 mod restricted_allocation;

@@ -21,6 +21,8 @@ use cortexkit_claustrum_client::{ListedCredential, ListedGrant, ScopedCredential
 use std::sync::{Arc, Mutex};
 use striatum_store::dev_descriptor;
 
+mod pin_generation_tests;
+
 /// The fixed test clock, 2026-09-29T12:00:00Z.
 const NOW: i64 = 1_790_683_200_000;
 const ACCOUNT_A: &str = "00000000-0000-4000-8000-00000000000a";

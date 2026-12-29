@@ -47,6 +47,7 @@ pub struct LatestAdmissionRow<Text = String, Hash = String> {
 /// conversation's current pin from this single scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionScanRow {
+    pub attached_renewal: bool,
     pub latest: LatestAdmissionRow,
     pub charged: bool,
     pub request_bytes: u64,
@@ -151,6 +152,7 @@ pub struct AdmissionGroupRows {
     /// Every admission row, in no particular order.
     pub admissions: Vec<AdmissionScanRow>,
     pub affinities: Vec<AccountAffinityRow>,
+    pub pin_generations: Vec<PinGenerationRow>,
     /// Offers that are neither used nor released.
     pub offers: Vec<ContinuationStateRow>,
     /// Every offer row whose original admission is still open, in rowid order.
@@ -159,6 +161,33 @@ pub struct AdmissionGroupRows {
     /// Every bound `signed_out` observation that names an admission.
     pub signed_out: Vec<SignedOutObservationRow>,
 }
+
+/// A pin generation without the pin body, keyed by its conversation and provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinGenerationRow {
+    pub principal: String,
+    pub conversation_hash: String,
+    pub provider: String,
+    pub generation: u64,
+}
+
+pub(crate) fn pin_generation_from_row(row: &Row<'_>) -> rusqlite::Result<PinGenerationRow> {
+    Ok(PinGenerationRow {
+        principal: row.get(0)?,
+        conversation_hash: row.get(1)?,
+        provider: row.get(2)?,
+        generation: to_u64(row.get(3)?),
+    })
+}
+
+// The unique (principal, conversation_hash, provider, pin_generation) index
+// covers both the grouped load and the single-conversation retention recheck.
+const PIN_GENERATIONS_SQL: &str =
+    "SELECT principal, conversation_hash, provider, max(pin_generation) \
+     FROM account_pin GROUP BY principal, conversation_hash, provider";
+const HIGHEST_PIN_GENERATION_SQL: &str = "SELECT pin_generation FROM account_pin \
+     WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 \
+     ORDER BY pin_generation DESC LIMIT 1";
 
 const OPEN_STATES: &str = "('reserved', 'started', 'expired')";
 
@@ -333,9 +362,10 @@ impl AccountTx<'_> {
             })?;
             let admissions = collect(conn, &admission_history_sql(), [], |row| {
                 Ok(AdmissionScanRow {
+                    attached_renewal: super::is_attached_renewal_bytes(row.get(13)?),
                     latest: latest_from_row(row)?,
                     charged: row.get::<_, i64>(12)? == 1,
-                    request_bytes: to_u64(row.get(13)?),
+                    request_bytes: super::admission_request_bytes(row.get(13)?),
                     started: row.get(14)?,
                 })
             })?;
@@ -345,6 +375,7 @@ impl AccountTx<'_> {
                 [],
                 affinity_from_row,
             )?;
+            let pin_generations = collect(conn, PIN_GENERATIONS_SQL, [], pin_generation_from_row)?;
             let (offers, chains, continuation_sources) = if continuations_exist(conn)? {
                 let offers = collect(
                     conn,
@@ -415,6 +446,7 @@ impl AccountTx<'_> {
                 open,
                 admissions,
                 affinities,
+                pin_generations,
                 offers,
                 chains,
                 continuation_sources,
@@ -424,6 +456,28 @@ impl AccountTx<'_> {
         .map_err(err)
     }
 
+    /// Find the new high-water mark after retention removed the highest pin.
+    /// A private database copy with no in-memory account state also uses this lookup.
+    pub fn highest_pin_generation(
+        &self,
+        principal: &str,
+        conversation_hash: &str,
+        provider: &str,
+    ) -> RouteStateResult<Option<u64>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::highest_pin_generation",
+        );
+        self.conn
+            .query_row(
+                HIGHEST_PIN_GENERATION_SQL,
+                params![principal, conversation_hash, provider],
+                |row| Ok(to_u64(row.get(0)?)),
+            )
+            .optional()
+            .map_err(err)
+    }
+
     /// Maintenance recheck after retention deleted a conversation's newest
     /// admission: the next newest row, by the same order as the loader.
     pub fn latest_admission_for_conversation(
@@ -431,11 +485,22 @@ impl AccountTx<'_> {
         principal: &str,
         conversation_hash: &str,
         provider: &str,
+        pin: Option<(&str, u64)>,
     ) -> RouteStateResult<Option<LatestAdmissionRow>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::latest_admission_for_conversation",
         );
+        if let Some((id, generation)) = pin {
+            let attached = super::attached_renewal_sql("account_admission");
+            return self.conn.query_row(
+                &format!("SELECT {LATEST_COLUMNS} FROM account_admission INDEXED BY account_admission_by_pin
+                 WHERE pin_id = ?1 AND pin_generation = ?2 AND principal = ?3 AND conversation_hash = ?4 AND provider = ?5 AND NOT ({attached})
+                 ORDER BY committed_at DESC, rowid DESC LIMIT 1"),
+                params![id, generation as i64, principal, conversation_hash, provider],
+                latest_from_row,
+            ).optional().map_err(err);
+        }
         self.conn
             .query_row(
                 &latest_admission_for_conversation_sql(),
@@ -472,9 +537,10 @@ impl AccountTx<'_> {
 // Both run under the account writer for every conversation retention prunes,
 // so each must be an indexed lookup (migration 91), never a principal scan.
 fn latest_admission_for_conversation_sql() -> String {
+    let attached = super::attached_renewal_sql("account_admission");
     format!(
         "SELECT {LATEST_COLUMNS} FROM account_admission \
-         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 \
+         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 AND NOT ({attached}) \
          ORDER BY committed_at DESC, rowid DESC LIMIT 1"
     )
 }
@@ -524,6 +590,22 @@ mod lookup_plan_tests {
             !plan.iter().any(|line| line.contains("TEMP B-TREE")),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn pin_generation_load_and_recheck_use_the_covering_index() {
+        for (sql, access) in [
+            (PIN_GENERATIONS_SQL, "SCAN"),
+            (HIGHEST_PIN_GENERATION_SQL, "SEARCH"),
+        ] {
+            let plan = plan(sql);
+            let expected =
+                format!("{access} account_pin USING COVERING INDEX sqlite_autoindex_account_pin_2");
+            assert!(
+                matches!(plan.as_slice(), [line] if line.starts_with(&expected)),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]
@@ -785,6 +867,28 @@ impl AccountTx<'_> {
                 "UPDATE account_admission SET last_observed_at = ?3 \
              WHERE principal = ?1 AND admission_id = ?2 AND last_observed_at IS ?4",
                 params![principal, admission, at, previous],
+            )
+            .map(|changed| changed == 1)
+            .map_err(err)
+    }
+
+    /// Update the reply metadata without reading the admission back from SQL.
+    pub fn set_admission_reply(
+        &self,
+        principal: &str,
+        admission: &str,
+        previous: &str,
+        reply: &str,
+    ) -> RouteStateResult<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::set_admission_reply",
+        );
+        self.conn
+            .execute(
+                "UPDATE account_admission SET reply_json = ?4 \
+                 WHERE principal = ?1 AND admission_id = ?2 AND reply_json = ?3",
+                params![principal, admission, previous, reply],
             )
             .map(|changed| changed == 1)
             .map_err(err)

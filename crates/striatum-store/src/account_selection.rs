@@ -1054,17 +1054,63 @@ impl AccountTx<'_> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::account_selection::parent_used_account");
+        let attached = attached_renewal_sql("account_admission");
         self.conn
             .query_row(
-                "SELECT a.account_id FROM (
+                &format!(
+                    "SELECT a.account_id FROM (
                 SELECT * FROM account_admission
-                 WHERE principal=?1 AND conversation_hash=?2 AND provider=?3
+                 WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 AND NOT ({attached})
                  ORDER BY committed_at DESC, rowid DESC LIMIT 1
              ) a JOIN account_affinity f
                ON f.principal=a.principal AND f.conversation_hash=a.conversation_hash
               AND f.provider=a.provider AND f.pin_id=a.pin_id AND f.pin_generation=a.pin_generation
              WHERE (a.state='reserved' AND a.admission_valid_until>?4)
-                OR (a.state='started' AND a.lease_valid_until>?4)",
+                 OR (a.state='started' AND a.lease_valid_until>?4)"
+                ),
+                params![principal, hash, provider, now_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)
+    }
+
+    /// Media children inherit the current pin, not a newer provisional pin.
+    /// Its running grant can still be live when a later row on that pin closed.
+    pub fn media_parent_used_account(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+        now_ms: i64,
+    ) -> RouteStateResult<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::media_parent_used_account",
+        );
+        let live = "((a.state='reserved' AND a.admission_valid_until>?4)
+                  OR (a.state='started' AND a.lease_valid_until>?4))";
+        let on_current = "a.pin_id=f.pin_id AND a.pin_generation=f.pin_generation
+                  AND a.principal=f.principal AND a.conversation_hash=f.conversation_hash
+                  AND a.provider=f.provider";
+        let grant = provisional_pin_sql("a");
+        let attached = attached_renewal_sql("a");
+        let linked = attached_renewal_sql("r");
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT f.account_id FROM account_affinity f
+                WHERE f.principal=?1 AND f.conversation_hash=?2 AND f.provider=?3
+                AND (EXISTS (SELECT 1 FROM account_admission a INDEXED BY account_admission_by_pin
+                    WHERE {on_current} AND {live} AND ({grant} OR EXISTS (
+                        SELECT 1 FROM account_admission r INDEXED BY account_admission_by_pin
+                        WHERE r.pin_id=a.pin_id AND r.pin_generation=a.pin_generation
+                          AND r.principal=a.principal AND r.state='reserved' AND {linked}
+                          AND json_extract(r.reply_json, '$._media_admission.renewal_owner')=a.admission_id)))
+                    OR (SELECT {live} FROM account_admission a INDEXED BY account_admission_by_pin
+                          WHERE {on_current} AND NOT ({attached})
+                          ORDER BY a.committed_at DESC, a.rowid DESC LIMIT 1))"
+                ),
                 params![principal, hash, provider, now_ms],
                 |row| row.get(0),
             )
@@ -1575,6 +1621,47 @@ pub(crate) fn admission_cost_proof_sql(pin_id: &str, decision_id: &str) -> Strin
     )
 }
 
+/// A provisional pin has no affinity row of its own. Its lease lives in the
+/// admission and lapses with an unstarted reservation. Older replies may not
+/// carry media metadata at all.
+pub(crate) fn provisional_pin_sql(admission: &str) -> String {
+    format!(
+        "CASE WHEN instr({admission}.reply_json, '_media_admission') = 0 THEN 0 \
+         WHEN json_valid({admission}.reply_json) \
+         THEN json_type({admission}.reply_json, '$._media_admission.provisional_pin') = 'object' \
+         ELSE 0 END"
+    )
+}
+
+// Request demand is unsigned. Reserve a negative value for replay-only rows
+// so the covering history index can skip them without loading closed replies.
+const ATTACHED_RENEWAL_BYTES: i64 = -1;
+
+fn is_attached_renewal_bytes(bytes: i64) -> bool {
+    bytes == ATTACHED_RENEWAL_BYTES
+}
+
+pub(crate) fn attached_renewal_sql(admission: &str) -> String {
+    format!("{admission}.request_bytes = {ATTACHED_RENEWAL_BYTES}")
+}
+
+fn admission_request_bytes(bytes: i64) -> u64 {
+    if is_attached_renewal_bytes(bytes) {
+        0
+    } else {
+        to_u64(bytes)
+    }
+}
+
+pub fn attached_renewal_owner(reply: &str) -> Option<String> {
+    if !reply.contains("renewal_owner") {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(reply).ok()?["_media_admission"]["renewal_owner"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn admission_from_row(row: &Row<'_>) -> rusqlite::Result<AccountAdmissionRow> {
     Ok(AccountAdmissionRow {
         principal: row.get(0)?,
@@ -1591,7 +1678,7 @@ fn admission_from_row(row: &Row<'_>) -> rusqlite::Result<AccountAdmissionRow> {
         pin_generation: to_u64(row.get(11)?),
         state: row.get(12)?,
         charged: row.get::<_, i64>(13)? == 1,
-        request_bytes: to_u64(row.get(14)?),
+        request_bytes: admission_request_bytes(row.get(14)?),
         request_bytes_estimated: row.get::<_, i64>(15)? != 0,
         committed_at: row.get(16)?,
         admission_valid_until: row.get(17)?,
@@ -1874,6 +1961,12 @@ impl AccountTx<'_> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::account_selection::insert_admission");
+        let attached = attached_renewal_owner(&row.reply_json).is_some();
+        if attached && (row.charged || row.request_bytes != 0 || row.request_mode != "renew") {
+            return Err(striatum_core::RouteStateStoreError::other(
+                "an attached renewal cannot charge demand",
+            ));
+        }
         self.conn
             .execute(
                 &format!(
@@ -1896,7 +1989,11 @@ impl AccountTx<'_> {
                     to_i64(row.pin_generation),
                     row.state,
                     i64::from(row.charged),
-                    to_i64(row.request_bytes),
+                    if attached {
+                        ATTACHED_RENEWAL_BYTES
+                    } else {
+                        to_i64(row.request_bytes)
+                    },
                     i64::from(row.request_bytes_estimated),
                     row.committed_at,
                     row.admission_valid_until,
@@ -1925,11 +2022,39 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_expired",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'expired' \
-                 WHERE principal = ?1 AND admission_id = ?2 AND state = 'reserved'",
+                &format!(
+                    "UPDATE account_admission SET state = 'expired', lease_valid_until = \
+                    CASE WHEN started_at IS NULL AND {provisional} \
+                    THEN MIN(lease_valid_until, admission_valid_until) ELSE lease_valid_until END \
+                    WHERE principal = ?1 AND admission_id = ?2 AND state = 'reserved'"
+                ),
                 params![principal, admission_id],
+            )
+            .map(|changed| changed == 1)
+            .map_err(err)
+    }
+
+    pub fn extend_admission_deadlines(
+        &self,
+        principal: &str,
+        id: &str,
+        start_until: Option<i64>,
+        lease_until: i64,
+    ) -> RouteStateResult<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::extend_admission_deadlines",
+        );
+        self.conn
+            .execute(
+                "UPDATE account_admission SET
+               admission_valid_until=MAX(admission_valid_until, COALESCE(?3,admission_valid_until)),
+               lease_valid_until=MAX(lease_valid_until,?4)
+             WHERE principal=?1 AND admission_id=?2 AND state IN ('reserved','started')",
+                params![principal, id, start_until, lease_until],
             )
             .map(|changed| changed == 1)
             .map_err(err)
@@ -1990,10 +2115,14 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_released",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'released', released_at = ?3 \
-                 WHERE principal = ?1 AND admission_id = ?2 AND state IN ('reserved', 'expired')",
+                &format!("UPDATE account_admission SET state = 'released', released_at = ?3, \
+                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
+                    ELSE lease_valid_until END WHERE principal = ?1 AND admission_id = ?2 \
+                    AND state IN ('reserved', 'expired')"),
                 params![principal, admission_id, at],
             )
             .map(|changed| changed == 1)
@@ -2012,12 +2141,16 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_finished",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'finished', finished_at = ?3, \
+                &format!("UPDATE account_admission SET state = 'finished', finished_at = ?3, \
+                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
+                    ELSE lease_valid_until END, \
                    charged = CASE WHEN started_at IS NULL AND run_id IS NULL THEN 0 ELSE charged END \
                  WHERE principal = ?1 AND admission_id = ?2 \
-                   AND state IN ('reserved', 'expired', 'started')",
+                    AND state IN ('reserved', 'expired', 'started')"),
                 params![principal, admission_id, at],
             )
             .map(|changed| changed == 1)
@@ -2201,9 +2334,10 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::pin_has_open_admissions",
         );
+        let attached = attached_renewal_sql("account_admission");
         self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM account_admission WHERE pin_id=?1 AND pin_generation=?2
-             AND state IN ('reserved', 'started', 'expired'))",
+            &format!("SELECT EXISTS(SELECT 1 FROM account_admission WHERE pin_id=?1 AND pin_generation=?2
+             AND state IN ('reserved', 'started', 'expired') AND NOT ({attached}))"),
             params![pin, crate::sql_integer::bind_u64(generation).map_err(err)?], |row| row.get(0),
         ).map_err(err)
     }

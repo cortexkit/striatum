@@ -468,7 +468,7 @@ async fn gemini_live_declared_realtime_ladders_select_without_a_price() {
 }
 
 #[derive(Default)]
-pub(super) struct Samples(BTreeMap<String, Vec<u8>>);
+pub(in crate::routing_v1) struct Samples(BTreeMap<String, Vec<u8>>);
 
 impl Samples {
     pub(super) async fn capture(
@@ -506,7 +506,7 @@ impl Samples {
         value
     }
 
-    pub(super) async fn capture_method(
+    pub(in crate::routing_v1) async fn capture_method(
         &mut self,
         name: &str,
         harness: &Harness,
@@ -578,12 +578,16 @@ impl Samples {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors")
             .join(name);
+        self.verify_directory(&directory, update_variable);
+    }
+
+    pub(in crate::routing_v1) fn verify_directory(self, directory: &Path, update_variable: &str) {
         let update = std::env::var_os(update_variable).is_some();
         let mut sums = String::new();
         for (name, bytes) in &self.0 {
             let path = directory.join(name);
             if update {
-                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::create_dir_all(directory).unwrap();
                 std::fs::write(&path, bytes).unwrap();
             }
             let actual = std::fs::read(&path).expect(name);

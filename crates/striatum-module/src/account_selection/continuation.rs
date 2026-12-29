@@ -1128,7 +1128,7 @@ pub(crate) fn continue_account_with_call(
                     "resets_at_source":reported_reset.map(|_| "body"),
                     "observed_at_ms":request.exhausted.observed_at_ms});
                 let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
-                record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
+                record_observation(tx,&scoped,principal,principal,false,false,true,&observation,&raw,&roster_facts)?;
             }
             if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
             if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
@@ -1547,6 +1547,9 @@ pub(crate) fn spending_error(error: crate::routing_v1::accounts::AdmissionError)
     match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,
+        crate::routing_v1::accounts::AdmissionError::Replay(_) => {
+            unavailable("An admission replay cannot answer a continuation.")
+        }
         crate::routing_v1::accounts::AdmissionError::Preview(_) => {
             unreachable!("preview handled by the allocator")
         }

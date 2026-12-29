@@ -6,7 +6,7 @@
 //! | select_panel | none (legacy members are refused) | all bodies | v1 |
 //! | explain | decisionID, decisionId, sendID, sendId, send_id | decision_id | v1 |
 //! | account_status | none (same provider/account_id request) | same request; additive answer | v1 |
-//! | account_for | caller | mode: continue; otherwise the legacy members overlap | v1 |
+//! | account_for | caller | mode: continue or other_key; otherwise the legacy members overlap | v1 |
 //! | account_observe | caller | decision_id (the legacy kinds also carry retry_at_ms and provider_code) | v1 |
 //!
 //! Legacy-only bodies retain the old handler. Contract-only and mixed bodies
@@ -95,7 +95,10 @@ pub(super) fn census_shape(method: &str, params: &Value) -> &'static str {
         }
         ops::ROUTE_SELECT_PANEL => (has(params, PANEL_LEGACY), has(params, PANEL_CONTRACT)),
         ops::ROUTE_EXPLAIN => (has(params, EXPLAIN_LEGACY), has(params, &["decision_id"])),
-        ops::ROUTE_ACCOUNT_FOR => (has(params, &["caller"]), params["mode"] == "continue"),
+        ops::ROUTE_ACCOUNT_FOR => (
+            has(params, &["caller"]),
+            params["mode"] == "continue" || has(params, &["other_key"]),
+        ),
         ops::ROUTE_ACCOUNT_OBSERVE => (has(params, &["caller"]), has(params, &["decision_id"])),
         ops::ROUTE_SELECT_ENGINE
         | ops::ROUTE_ENGINE_REPORT
@@ -140,7 +143,9 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES => true,
         ops::ROUTE_SELECT | ops::ROUTE_SELECT_PANEL => true,
         ops::ROUTE_EXPLAIN => !has(params, EXPLAIN_LEGACY) || has(params, &["decision_id"]),
-        ops::ROUTE_ACCOUNT_FOR => !has(params, &["caller"]) || params["mode"] == "continue",
+        ops::ROUTE_ACCOUNT_FOR => {
+            !has(params, &["caller"]) || params["mode"] == "continue" || has(params, &["other_key"])
+        }
         ops::ROUTE_ACCOUNT_OBSERVE => {
             params["kind"] == "model_retired"
                 || !has(params, &["caller"])

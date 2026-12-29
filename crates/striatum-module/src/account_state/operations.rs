@@ -16,10 +16,10 @@ use striatum_core::route_state_store::{
 use striatum_core::CapacityId;
 use striatum_store::{
     AccountAdmissionRow, AccountDecisionRecord, AccountEligibilityFact, AccountExclusionRow,
-    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
-    AccountRouteFence, ContradictedLimit, DecisionFacts, FenceRecheck, ModelRetirement,
-    ModelRetirementReceipt, PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolWallKind,
-    PreparedProbeClaim, QuotaSuccessScope, RecoveredOrigin, V1Recorded,
+    AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPoolFenceRow, AccountRouteFence,
+    ContradictedLimit, DecisionFacts, FenceRecheck, ModelRetirement, ModelRetirementReceipt,
+    PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolWallKind, PreparedProbeClaim,
+    QuotaSuccessScope, RecoveredOrigin, V1AdmissionWrite, V1Recorded,
 };
 
 use super::AccountCommand;
@@ -40,12 +40,10 @@ macro_rules! through_sql {
     };
 }
 
-// Decisions, pins, holds, observations and replayed answers. The working state
-// holds none of these tables, so SQL is the only copy.
+// Decisions, holds, observations and replayed answers that need no update to
+// the in-memory account state.
 through_sql! {
-    fn insert_pin(row: &AccountPinRow) -> RouteStateResult<()>;
     fn insert_hold(row: &AccountHoldRow) -> RouteStateResult<()>;
-    fn delete_account_pins(before: i64, keys: &[String]) -> RouteStateResult<usize>;
     fn insert_decision(row: &AccountDecisionRecord) -> RouteStateResult<()>;
     fn record_account_service_tier(
         decision_id: &str,
@@ -79,7 +77,7 @@ through_sql! {
         admission_id: &str,
         recorded: &V1Recorded,
         now_ms: i64,
-    ) -> RouteStateResult<V1Recorded>;
+    ) -> RouteStateResult<V1AdmissionWrite>;
     fn observation_by_event(
         principal: &str,
         runner: &str,

@@ -55,7 +55,7 @@ static NEXT_HARNESS: AtomicU64 = AtomicU64::new(0);
 mod admission_cost_tests;
 mod billing_kit_tests;
 mod broca_complete_tests;
-mod budget_tests;
+pub(in crate::routing_v1) mod budget_tests;
 pub(super) use budget_tests::bind_with_unsettled_tracker;
 #[path = "conformance_tests/case_shards/tests.rs"]
 pub(super) mod case_shards;
@@ -774,6 +774,10 @@ impl Route {
         body.extend_from_slice(b",\"params\":");
         body.extend_from_slice(params);
         body.push(b'}');
+        self.request_frame_raw_body(body)
+    }
+
+    fn request_frame_raw_body(&self, body: Vec<u8>) -> Frame {
         Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -804,6 +808,11 @@ impl Route {
             .harness
             .handle(self.request_frame_raw_params(method, params))
             .await;
+        (reply.header.ty, reply.body)
+    }
+
+    pub(super) async fn call_raw_request(&self, body: Vec<u8>) -> (FrameType, Vec<u8>) {
+        let reply = self.harness.handle(self.request_frame_raw_body(body)).await;
         (reply.header.ty, reply.body)
     }
 
@@ -2791,6 +2800,7 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "select_search_allowance",
         "select_search_ranking",
         "select_search_reports",
+        "select_search_key_reports",
         "observe_credential_refused_requires_backoff",
         "credential_refused_blocks_credential",
         "credential_refused_retry_at_ms_refused",
