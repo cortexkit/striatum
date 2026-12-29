@@ -2752,10 +2752,9 @@ pub(crate) async fn cleanup_legacy_budget(
     ) else {
         return;
     };
-    if method == ACCOUNT_OBSERVE_OP
-        && caller
-            .attested_module()
-            .is_some_and(super::consumers::is_media_provider)
+    if caller
+        .attested_module()
+        .is_some_and(super::consumers::is_media_provider)
     {
         return;
     }

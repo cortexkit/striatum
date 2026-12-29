@@ -1056,7 +1056,7 @@ async fn lapsed_grant_returns_its_recovery_probe_without_blocking_the_key_again(
         .await;
         assert_eq!(stale["effects"][0]["effect"], "none");
         assert_eq!(origin(&h), freed);
-        // A clean key would be preferred over a recovery probe for a cold admission.
+        // Offer only the fenced key; a fresh conversation would prefer an unfenced one.
         h.set_credentials(media_credentials(vec![key(SECOND)]));
         let mut next = admission("next-probe", &Value::Null);
         next["conversation_key"] = json!("fresh-probe-conversation");
@@ -1079,8 +1079,16 @@ pub(in crate::routing_v1) async fn writer_witness() {
     with_candidate_capabilities(&["media_other_key"], async {
         let b = backup_request(&a, "finished-writer-grant");
         grant(&h, &route, &b, SECOND).await;
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "provisional media pin",
+        );
         let renewal = renew_request(&b, &stored(&h, &b), "off-pin-writer-renewal");
         ok(&route, "route.account_for", &renewal).await;
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "media renewal off the current pin",
+        );
         observe(&route, &report(&b, "run_finished", "writer-finished-grant")).await;
         assert_eq!(stored(&h, &renewal).state, "finished");
         observe(
@@ -1088,6 +1096,10 @@ pub(in crate::routing_v1) async fn writer_witness() {
             &report(&b, "admission_started", "writer-late-grant-report"),
         )
         .await;
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "promotion after media finish",
+        );
         let c = backup_request(&a, "running-writer-grant");
         grant(&h, &route, &c, SECOND).await;
         observe(

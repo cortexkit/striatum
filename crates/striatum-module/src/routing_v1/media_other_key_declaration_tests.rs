@@ -181,6 +181,28 @@ async fn media_other_key_lifecycle_never_calls_the_spending_tracker() {
 }
 
 #[tokio::test]
+async fn media_binding_does_not_opt_in_to_unsettled_spending() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let (route, calls) =
+        crate::routing_v1::conformance_tests::bind_with_unsettled_tracker(&h, "colliculus").await;
+    assert!(!route.caller_for_test().spending_unsettled);
+    let before = calls();
+    let pick = selected(&route, &request()).await;
+    let mut a = admission("unsettled-disabled-for-media", &pick["decision_id"]);
+    a["initial_input_bytes"] = json!(4096);
+    h.set_credentials(media_credentials(vec![key(FIRST), key(SECOND)]));
+    let answer = ok(&route, "route.account_for", &a).await;
+    assert!(answer.get("budget_hold").is_none());
+    a["choice"] = json!("not-a-media-choice");
+    assert_eq!(
+        refused(&route, &a, "invalid_request").await["field"],
+        "choice"
+    );
+    assert_eq!(calls(), before);
+}
+
+#[tokio::test]
 async fn media_other_key_refusal_wins_after_concurrent_losers_pass_preflight() {
     for (expires, changed, ordinary) in [
         (false, false, false),

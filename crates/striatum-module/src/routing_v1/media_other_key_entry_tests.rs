@@ -126,6 +126,26 @@ async fn invalid_other_key_shapes_name_the_member_before_authorization() {
 }
 
 #[tokio::test]
+async fn media_other_key_and_covered_cost_cannot_share_a_request() {
+    let h = setup(vec![engine("remote", false)]);
+    let media = h.bind(reserved("colliculus"), None).await;
+    let selected = selected(&media, &request()).await;
+    let mut params = alternative("mixed-cost");
+    params["cost"] = json!("nothing_extra");
+    refused(&media, &params, "invalid_request", Some("cost")).await;
+    params["decision_id"] = selected["decision_id"].clone();
+    let (frame, refusal) = media.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_request");
+    assert_eq!(refusal["detail"]["field"], "cost");
+    assert_eq!(
+        refusal["message"],
+        "cost is only valid on admission without decision_id"
+    );
+    assert_eq!(admission_rows(&h), (0, 0, 0));
+}
+
+#[tokio::test]
 async fn other_key_checks_authenticated_media_caller_then_declared_remote_pair() {
     let h = setup(vec![engine("remote", false), engine("local", true)]);
     h.edit_config(|config| config["runners"] = json!([{"module": "example-runner"}]));

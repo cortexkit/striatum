@@ -732,6 +732,16 @@ async fn answer_account_request(
         return reply;
     }
     let (params, echoed) = routing_v1::spending_choice::separate(params);
+    let media_provider = caller
+        .attested_module()
+        .is_some_and(routing_v1::consumers::is_media_provider);
+    if media_provider && echoed.is_some() {
+        return account_selection::OpReply::typed(
+            "invalid_request",
+            "Media providers do not use routing spending choices",
+            json!({"field": "choice"}),
+        );
+    }
     let choice = match routing_v1::spending_choice::parse(echoed, caller) {
         Ok(choice) => choice,
         Err(refusal) => {
@@ -751,9 +761,6 @@ async fn answer_account_request(
         body
     };
     let params = params.as_ref();
-    let media_provider = caller
-        .attested_module()
-        .is_some_and(routing_v1::consumers::is_media_provider);
     let budget = (!media_provider && routing_v1::budget::asks_before_answering(params))
         .then(|| {
             if choice.is_some() {

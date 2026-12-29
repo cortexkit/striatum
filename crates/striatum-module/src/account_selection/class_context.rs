@@ -1648,18 +1648,7 @@ impl ClassContext {
         } else {
             let read_walls = || match sweep {
                 Some(sweep) => sweep.pool_walls(now_ms),
-                None if choice_probe => {
-                    let published = crate::account_state::published(store, now_ms)?;
-                    let state = published
-                        .block_state()
-                        .filter(|state| !state.needs_sync())
-                        .ok_or_else(|| {
-                            striatum_core::RouteStateStoreError::other(
-                                "account pool clocks need reconciliation",
-                            )
-                        })?;
-                    store.held_pool_keys(now_ms, Some(state))
-                }
+                None if choice_probe => crate::account_writer::preview_pool_keys(store, now_ms),
                 None => crate::account_writer::held_pool_keys(store, now_ms),
             };
             read_walls()?

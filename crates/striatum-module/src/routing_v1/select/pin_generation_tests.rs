@@ -57,6 +57,56 @@ fn assert_new_pin(old: &Value, new: &Value) {
 }
 
 #[tokio::test]
+async fn covered_pin_roll_uses_the_retained_generation_high_water_mark() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = key_fixture("apikey");
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let plan = credential("apikey", COVERED);
+    allowance_that_outlasts_grants(&harness, &plan);
+
+    let original = work("original", "roll-past-retained-pin", false);
+    let old = ask(&runner, &original).await;
+    assert_grant(&old, &plan, None, false);
+    assert_eq!(old["pin"]["generation"], 1);
+    crate::account_writer::execute(
+        harness.store(),
+        striatum_store::AccountCommandKind::Repair,
+        |tx| {
+            let row = tx
+                .open_admission(&format!("reserved:{RUNNER}"), "original")?
+                .unwrap();
+            // Model a retained pin that did not become the conversation's affinity.
+            tx.insert_pin(&striatum_store::AccountPinRow {
+                pin_id: "pin-retained-outside-affinity".into(),
+                principal: row.principal,
+                conversation_hash: row.conversation_hash,
+                provider: row.provider,
+                pin_generation: 2,
+                affinity_model: row.model,
+                account_id: row.account_id,
+                credential_id: row.credential_id,
+                pin_mode: "run_frozen".into(),
+                previous_pin_id: Some(row.pin_id),
+                decision_id: row.decision_id,
+                created_at: NOW as i64,
+            })
+        },
+    )
+    .unwrap();
+    observe(&runner, "original", "run_finished").await;
+    let next = work("covered", "roll-past-retained-pin", true);
+    let covered = ask(&runner, &next).await;
+    assert_grant(&covered, &plan, Some("nothing_extra"), true);
+    assert_eq!(covered["pin"]["generation"], 3);
+    assert_eq!(ask(&runner, &next).await, covered);
+    assert_eq!(ask(&runner, &original).await, old);
+    crate::account_state::assert_published_equals_fresh_load(
+        harness.store(),
+        "cost-stamped pin roll",
+    );
+}
+
+#[tokio::test]
 async fn changing_rules_rolls_same_login_only_after_old_grants_end() {
     let _clock = crate::InjectedClock::set(NOW);
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
