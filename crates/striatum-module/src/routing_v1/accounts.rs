@@ -1464,8 +1464,30 @@ fn continue_account(
     let flags = config.account_flags();
     let policy = config.allocator_policy("");
     checking("account_context");
-    let mut ctx = super::account_ctx_for(deps, flags, &policy, choice.is_some())
-        .map_err(context_unavailable)?;
+    let mut ctx = match super::account_ctx_for(deps, flags, &policy, choice.is_some()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            // A committed offer or hold needs no live listing to replay. The
+            // ordinary allocation checks the same key inside its writer command.
+            let principal = authority.principal.clone();
+            let selection = request.selection_id.clone();
+            let recorded = crate::account_writer::execute(
+                deps.store,
+                striatum_store::AccountCommandKind::Replay,
+                move |tx| tx.continuation(&principal, &selection),
+            )
+            .map_err(store_unavailable)?;
+            if let Some(recorded) = recorded {
+                if let Some(pass) = &budget {
+                    pass.mark_replay();
+                }
+                let mut answer = account_selection::replay_continuation(recorded, &request)?;
+                super::budget::project_hold(&mut answer, caller);
+                return Ok(answer);
+            }
+            return Err(context_unavailable(error));
+        }
+    };
     withhold_credit(
         &mut ctx,
         deps,

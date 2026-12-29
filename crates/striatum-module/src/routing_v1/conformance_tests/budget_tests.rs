@@ -431,6 +431,20 @@ async fn bind_reader(harness: &Arc<Harness>, module: &str, capabilities: &[&str]
     harness.bind_frame(bind, channel, 1).await
 }
 
+pub(in super::super) async fn bind_with_unsettled_tracker(
+    harness: &Arc<Harness>,
+    module: &str,
+) -> (Route, impl Fn() -> usize) {
+    let owner = Provider::script_tracking_bindings(
+        harness,
+        wait_answer_tests::capable(),
+        vec![Reply::Now(first_wait_tests::wait(json!(450)))],
+    )
+    .await;
+    let runner = bind_reader(harness, module, &first_wait_tests::DECLARATIONS).await;
+    (runner, move || owner.calls.lock().unwrap().len())
+}
+
 /// The runner of [`setup`] on a route that can carry a strict placement.
 async fn strict_runner(subject: &KitSubject) -> Route {
     bind_reader(&subject.harness(), fixture::RUNNER_ONE, &[FINAL_ON_RESUME]).await

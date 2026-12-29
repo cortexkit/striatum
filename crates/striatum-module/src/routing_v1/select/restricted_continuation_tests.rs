@@ -287,3 +287,66 @@ async fn restricted_continuation_returns_a_timed_hold_or_an_untimed_refusal_inst
     })
     .await;
 }
+
+#[tokio::test]
+async fn covered_work_neither_waits_for_the_tracker_nor_changes_its_refusal() {
+    use crate::routing_v1::conformance_tests::bind_with_unsettled_tracker;
+    use ChargeBasis::{MeteredApi, SubscriptionIncluded};
+
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        publish(&harness, &[(START, SubscriptionIncluded, 20, Some(RESET))]);
+        let (runner, verdicts) = bind_with_unsettled_tracker(&harness, RUNNER).await;
+        let mut initial = admission(PROVIDER, RUN, false);
+        initial["cost"] = json!("nothing_extra");
+        let served = ask(&runner, &initial).await;
+        assert_grant(&served, START, Some("nothing_extra"), true);
+        assert_eq!(verdicts(), 0);
+
+        let reopened = reopen(&harness);
+        publish(&reopened, &[(START, SubscriptionIncluded, 20, Some(RESET))]);
+        let (runner, verdicts) = bind_with_unsettled_tracker(&reopened, RUNNER).await;
+        assert_eq!(ask(&runner, &initial).await, served);
+        start(&runner, "original-started-with-spending-waits", None).await;
+        publish(
+            &reopened,
+            &[
+                (START, SubscriptionIncluded, 100, None),
+                (SPARE, SubscriptionIncluded, 20, Some(RESET)),
+                (OVERAGE, MeteredApi, 10, Some(RESET)),
+            ],
+        );
+        let mut question = continuation(&served["reason"]["decision_id"], None);
+        let (reply, wire) = answer(&runner, &question).await;
+        let ContinueAnswer::Offer(offer) = reply else {
+            panic!("expected a covered continuation: {wire}");
+        };
+        assert_eq!(offer.credential_id, SPARE, "{wire}");
+
+        publish(
+            &reopened,
+            &[
+                (START, SubscriptionIncluded, 100, None),
+                (SPARE, SubscriptionIncluded, 100, None),
+                (OVERAGE, MeteredApi, 10, Some(RESET)),
+            ],
+        );
+        question["selection_id"] = json!("fixture-covered-continuation-refusal");
+        let (reply, wire) = answer(&runner, &question).await;
+        let ContinueAnswer::Refuse(refusal) = reply else {
+            panic!("expected the covered-only refusal: {wire}");
+        };
+        assert_eq!(refusal.routing_code, "account_unservable", "{wire}");
+        assert_eq!(
+            refusal.detail["reason"], "none_without_extra_cost",
+            "{wire}"
+        );
+        let mut fresh = admission(PROVIDER, "fixture-covered-admission-refusal", false);
+        fresh["cost"] = json!("nothing_extra");
+        let detail = deny(&runner, &fresh, "account_unservable").await;
+        assert_eq!(detail["reason"], "none_without_extra_cost", "{detail}");
+        assert_eq!(verdicts(), 0);
+    })
+    .await;
+}

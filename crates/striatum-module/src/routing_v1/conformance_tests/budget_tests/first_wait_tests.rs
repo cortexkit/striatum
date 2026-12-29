@@ -1,4 +1,6 @@
 use super::*;
+
+mod merged_wait_tests;
 use cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER;
 use cortexkit_role_routing::{
     errors::{SpendingChoice, SpendingUnsettled},
@@ -6,7 +8,7 @@ use cortexkit_role_routing::{
     SPEND_CHECK_WAIT_CONSUMER,
 };
 
-const DECLARATIONS: [&str; 3] = [
+pub(super) const DECLARATIONS: [&str; 3] = [
     FINAL_ON_RESUME,
     SPEND_CHECK_WAIT_CONSUMER,
     SPENDING_UNSETTLED_CONSUMER,

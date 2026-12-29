@@ -103,7 +103,7 @@ fn assert_prices_pending(answer: (FrameType, Value)) {
         answer["message"]
             .as_str()
             .unwrap()
-            .contains("task profiles"),
+            .contains("usage history"),
         "{answer}"
     );
     eprintln!("cold routing response: {answer}");

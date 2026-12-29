@@ -349,7 +349,7 @@ fn project_account_cause(answer: &mut Value, quota: Option<QuotaReplay>, now: u6
     }
 }
 
-fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refusal> {
+pub(crate) fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refusal> {
     let Ok(first) = serde_json::from_str::<ContinueRequest>(&record.body_json) else {
         return Ok(json!(invalid_stored_state()));
     };
@@ -1052,7 +1052,7 @@ pub(crate) fn continue_account_with_call(
                 }
             }
             let provider = &previous.provider;
-            if billing {
+            if billing && !budget.as_ref().is_some_and(|pass| pass.is_choice_probe()) {
                 billing_marker = Some(billing_evidence(tx, ctx, principal, request, &current)?);
             }
             if tx.model_is_retired(provider, &previous.model)? {

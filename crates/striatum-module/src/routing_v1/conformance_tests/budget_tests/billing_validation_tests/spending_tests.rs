@@ -5,6 +5,7 @@ use crate::routing_v1::conformance_tests::budget_tests::{
 };
 
 mod card_choice_tests;
+mod choice_merge_tests;
 mod unanswered_tests;
 
 const FIRST: &str = "fixture-spending-first";

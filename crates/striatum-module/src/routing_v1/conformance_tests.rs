@@ -56,6 +56,7 @@ mod admission_cost_tests;
 mod billing_kit_tests;
 mod broca_complete_tests;
 mod budget_tests;
+pub(super) use budget_tests::bind_with_unsettled_tracker;
 #[path = "conformance_tests/case_shards/tests.rs"]
 pub(super) mod case_shards;
 mod catalog_trust_tests;
@@ -2631,12 +2632,34 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
+    // The subject has no budget-key search fixture or script that returns a
+    // spending wait. The spending-wait handler tests drive that reply.
+    "key_search_admits_second",
+    "key_search_exhaustion",
+    "key_search_wider_limit",
+    "key_search_another_key_limit",
+    "key_search_pinned",
+    "key_search_lost_answer",
+    "key_search_older_owner",
+    "spending_unsettled_admission",
+    "spending_unsettled_changed_choice",
+    "spending_unsettled_continuation",
+    "spending_unsettled_opt_in",
+    "spending_unsettled_unanswered_choice",
 ];
 
 // Consumer priority is read for classification. concurrency_full is a refusal
 // reason, not a capability: `route.account_for` serves it only with
 // concurrency enforcement on, and `select` does not serve it yet.
-const PENDING_READERS: &[(&str, &[&str])] = &[];
+const PENDING_READERS: &[(&str, &[&str])] = &[(
+    cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY,
+    &[
+        "key_search_provisional",
+        "key_search_unknown_or_foreign_admission",
+        "key_search_full_list",
+        "key_search_repeat_after_prior_end",
+    ],
+)];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
 
 fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
