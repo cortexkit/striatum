@@ -61,13 +61,15 @@ fn marker_credential(m: &str) -> String {
     format!("json_extract({question},'$.routing_billing.credential_id')")
 }
 
-fn validated_billing_marker(m: &str, a: &str, block_written: &str) -> String {
+fn same_marker_source(m: &str, a: &str) -> String {
+    format!("{m}.principal={a}.principal AND {m}.admission_id={a}.admission_id AND {m}.run_id={a}.run_id")
+}
+
+fn validated_billing_marker(m: &str, block_written: &str) -> String {
     let question = marker_question(m);
-    let marked_key = format!("json_extract({question},'$.routing_billing.credential_id')");
+    let marked_key = marker_credential(m);
     format!(
-        "{m}.principal={a}.principal AND {m}.admission_id={a}.admission_id
-                AND {m}.run_id={a}.run_id
-                AND json_type({question},'$.routing_billing.block_written')='{block_written}'
+        "json_type({question},'$.routing_billing.block_written')='{block_written}'
                 AND json_type({question},'$.routing_billing.credential_id')='text'
                 AND {marked_key}<>''
                 AND json_type({question},'$.run_id')='text'
@@ -83,23 +85,33 @@ fn validated_billing_marker(m: &str, a: &str, block_written: &str) -> String {
 }
 
 fn exact_billing_marker(a: &str, credential: &str, block_written: &str) -> String {
-    let marker = validated_billing_marker("m", a, block_written);
+    let source = same_marker_source("m", a);
+    let marker = validated_billing_marker("m", block_written);
     let marked_key = marker_credential("m");
     format!(
         "EXISTS (SELECT 1 FROM account_continue m INDEXED BY account_continue_by_admission
-                 WHERE {marker} AND {marked_key}={credential})"
+                 WHERE {source} AND {marker} AND {marked_key}={credential})"
     )
+}
+
+// After a late start, the loader could otherwise recover a refusal through the
+// surviving exclusion-only marker that the live index discarded as covered.
+pub(super) fn billing_marker_covers_exclusion(a: &str) -> String {
+    let block = validated_billing_marker(a, "true");
+    let exclusion = exact_billing_marker(a, &marker_credential(a), "false");
+    format!("CASE WHEN {block} THEN {exclusion} ELSE 0 END")
 }
 
 // Keep a source admission available to bind the first delayed report. The
 // marker can name a successor credential, not just the source's original key.
 fn closed_admission_can_bind_billing_report(a: &str) -> String {
-    let excluded = validated_billing_marker("excluded", a, "false");
+    let source = same_marker_source("excluded", a);
+    let excluded = validated_billing_marker("excluded", "false");
     let credential = marker_credential("excluded");
     let covered = exact_billing_marker(a, &credential, "true");
     format!(
         "EXISTS (SELECT 1 FROM account_continue excluded INDEXED BY account_continue_by_admission
-                 WHERE {excluded} AND NOT {covered})"
+                 WHERE {source} AND {excluded} AND NOT {covered})"
     )
 }
 

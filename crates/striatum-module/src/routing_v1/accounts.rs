@@ -12,6 +12,7 @@ use cortexkit_role_routing::account::{
     AccountPin, AccountReason, AccountReasonCode, Admission,
 };
 use cortexkit_role_routing::account_continue::parse_continue_request;
+use cortexkit_role_routing::cost::Cost;
 use cortexkit_role_routing::describe::RoleDescribe;
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
@@ -65,6 +66,7 @@ fn internal_unavailable(error: impl std::fmt::Display) -> Refusal {
 
 const FOR_MEMBERS: &[&str] = &[
     "card",
+    "cost",
     "fork_of",
     "provider",
     "model",
@@ -482,6 +484,8 @@ fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
 }
 
 fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal> {
+    let capabilities = super::describe::capabilities();
+    account_selection::admission::cost::check_member(params, &capabilities)?;
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
     super::shapes::closed(params, "expected_pin", &["id", "generation"])?;
     super::shapes::closed(
@@ -503,7 +507,7 @@ fn parse_admission_request(params: &Value) -> Result<AccountForRequest, Refusal>
         refusal
     })?;
     checking("account_for_parse");
-    parse_account_for_request_serving(params, &super::describe::capabilities())
+    parse_account_for_request_serving(params, &capabilities)
 }
 
 pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
@@ -816,6 +820,7 @@ fn account_for_inner(
     choice: Option<&Value>,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
+    account_selection::admission::cost::check_member(params, &super::describe::capabilities())?;
     validate_fork_shape(params)?;
     let media_caller = super::consumers::is_media_provider(authority.module);
     if params["mode"] == "continue" {
@@ -831,6 +836,12 @@ fn account_for_inner(
         );
     }
     checking("account_for_shape");
+    if media_caller && params.get("cost").is_some() {
+        return Err(Refusal::invalid_request(
+            "cost",
+            "cost is only served for language models",
+        ));
+    }
     let mut request = parse_admission_request(params)?;
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
@@ -848,6 +859,58 @@ fn account_for_inner(
     let hold_wait_max_s = request
         .hold_wait_max_s
         .unwrap_or(account_selection::DEFAULT_HOLD_WAIT_S);
+    let allocator_id = authority.admission_key(&request.admission_id);
+    let mut parsed = account_selection::admission::AccountForParams::from_v1(
+        &request,
+        allocator_id.clone(),
+        authority.module.to_owned(),
+        hold_wait_max_s,
+        params,
+    )
+    .map_err(op_refusal)?;
+    parsed.scope_fork_parent(|id| authority.admission_key(id));
+    let plain = request.mode().as_str() == "admit"
+        && request.cost.is_none()
+        && request.decision_id.is_none()
+        && request.expected_pin.is_none()
+        && !parsed.has_derived_cost_source();
+    let read_replay = || {
+        let open = if plain || deps.store.is_private_account_copy() {
+            None
+        } else {
+            crate::account_state::open_preflight_replay(
+                deps.store,
+                &authority.principal,
+                &allocator_id,
+                now_ms() as i64,
+            )
+            .map_err(store_unavailable)?
+        };
+        if plain || open.is_some() {
+            let (pin_id, cost_fact) = open.map_or((None, None), |replay| {
+                (Some(replay.row.pin_id), replay.row.replay_cost_fact)
+            });
+            return deps
+                .store
+                .v1_admission(&principal, &request.admission_id)
+                .map(|first| {
+                    first.map(|recorded| striatum_store::V1AdmissionReplay {
+                        recorded,
+                        pin_id,
+                        cost_fact,
+                    })
+                })
+                .map_err(store_unavailable);
+        }
+        deps.store
+            .v1_admission_replay(
+                &principal,
+                &request.admission_id,
+                &authority.principal,
+                &allocator_id,
+            )
+            .map_err(store_unavailable)
+    };
     // The whole body with defaults applied: two bodies that differ only in a
     // member left out versus sent with its default are the same admission.
     let body_json = serde_json::to_string(&request.normalized()).map_err(internal_unavailable)?;
@@ -855,16 +918,14 @@ fn account_for_inner(
     let at_dispatch = budget
         .as_ref()
         .is_some_and(super::budget::Pass::at_choice_dispatch);
+    let replay =
+        |first| replay_admission(first, &body_json, &request, &authority, deps, named, plain);
     if !at_dispatch {
-        if let Some(first) = deps
-            .store
-            .v1_admission(&principal, &request.admission_id)
-            .map_err(store_unavailable)?
-        {
+        if let Some(first) = read_replay()? {
             if let Some(pass) = budget.as_ref().filter(|pass| pass.is_choice_commit()) {
                 pass.mark_replay();
             }
-            return replay_admission(first, &body_json, &request, &authority, deps);
+            return replay(first);
         }
     }
     if let Some(refusal) = budget
@@ -884,6 +945,8 @@ fn account_for_inner(
     // Every refusal from here on was decided without the admission record: an
     // identical request may have committed this admission id since the check
     // above. Look again before refusing, and answer as that admission did.
+    let derived_cost =
+        std::cell::OnceCell::<account_selection::admission::cost::DerivedCostSlot>::new();
     let attempt = |opened: saved_reset::Opened,
                    examine: Option<&mut saved_reset::Next>|
      -> Result<Option<Value>, Refusal> {
@@ -895,6 +958,7 @@ fn account_for_inner(
         let mut consumer = None;
         let mut bound_model = None;
         let mut engine_decision = false;
+        let keyless;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
@@ -943,36 +1007,40 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if facts.login_not_required {
-                return Err(login_not_required());
-            }
+            keyless = facts.login_not_required;
             if let Some(cap) = facts.hold_wait_max_s {
                 hold_wait_max_s = hold_wait_max_s.min(cap);
             }
-        } else if !media_caller
-            && super::runners::unbound_route_is_keyless(
-                deps,
-                authority.module,
-                &request.provider,
-                &request.model,
-            )
-        {
-            return Err(login_not_required());
+        } else {
+            keyless = !media_caller
+                && super::runners::unbound_route_is_keyless(
+                    deps,
+                    authority.module,
+                    &request.provider,
+                    &request.model,
+                );
         }
 
-        let mut parsed = account_selection::admission::AccountForParams::from_v1(
-            &request,
-            authority.admission_key(&request.admission_id),
-            authority.module.to_owned(),
-            hold_wait_max_s,
-            params,
-        )
-        .map_err(op_refusal)?;
-        parsed.scope_fork_parent(|id| authority.admission_key(id));
+        let mut parsed = parsed.clone();
+        parsed.set_hold_wait_max_s(hold_wait_max_s);
         parsed.call = Some(call.clone());
         parsed.budget = budget.clone().filter(|_| !media_caller || choice.is_some());
         parsed.opened = opened;
-        parsed.decision = named.clone();
+        parsed.set_named_decision(named);
+        parsed.track_derived_cost(|| derived_cost.get_or_init(Default::default).clone());
+        parsed.recover_derived_cost();
+        if keyless && !parsed.has_derived_cost_source() {
+            return Err(if request.cost.is_some() {
+                Refusal::account_unservable(
+                    AccountUnservableReason::NoneWithoutExtraCost,
+                    vec![],
+                    vec![],
+                )
+            } else {
+                login_not_required()
+            });
+        }
+        parsed.keyless = keyless;
         let config = super::operator_config(deps);
         let flags = config.account_flags();
         let policy = config.allocator_policy(&request.provider);
@@ -1049,6 +1117,7 @@ fn account_for_inner(
             first_catalog_pending,
             limits: limits.clone(),
             consumer,
+            plain_replay: plain,
         };
         match account_selection::admission::account_for_parsed(
             parsed,
@@ -1096,16 +1165,12 @@ fn account_for_inner(
     if at_dispatch || budget.as_ref().is_some_and(|budget| budget.rolled_back()) {
         return Err(refusal);
     }
-    match deps
-        .store
-        .v1_admission(&principal, &request.admission_id)
-        .map_err(store_unavailable)?
-    {
+    match read_replay()? {
         Some(first) => {
             if let Some(pass) = budget.as_ref().filter(|pass| pass.is_choice_commit()) {
                 pass.mark_replay();
             }
-            replay_admission(first, &body_json, &request, &authority, deps)
+            replay(first)
         }
         None => Err(refusal),
     }
@@ -1143,7 +1208,7 @@ fn op_refusal(reply: OpReply) -> Refusal {
     }
 }
 
-fn login_not_required() -> Refusal {
+pub(crate) fn login_not_required() -> Refusal {
     Refusal::with(
         RefusalCode::AccountUnservable,
         "The selected runner serves this model without a login; there is no account to admit.",
@@ -1162,6 +1227,7 @@ pub(crate) struct AdmissionRecord {
     pub(crate) first_catalog_pending: bool,
     limits: AccountLimits,
     consumer: Option<String>,
+    plain_replay: bool,
     #[cfg(test)]
     answer_mutation: Option<fn(&mut Value)>,
 }
@@ -1208,23 +1274,38 @@ impl AdmissionRecord {
         &self,
         tx: &crate::account_state::AccountCommand<'_>,
         pass: &super::budget::Pass,
+        principal: &str,
+        allocator_id: &str,
+        named: &RequestDecision,
     ) -> Result<(), AdmissionError> {
         let Some(first) = tx.v1_admission(&self.principal, &self.request.admission_id)? else {
             return Ok(());
         };
-        let reply = match standing_answer(first, &self.body_json) {
-            Ok(answer) => OpReply::Result(answer),
-            Err(refusal) => {
-                return {
-                    if refusal.code == RefusalCode::AdmissionConflict {
-                        pass.mark_replay();
-                    }
-                    Err(AdmissionError::Refusal(refusal))
-                }
-            }
-        };
         pass.mark_replay();
-        Err(AdmissionError::Preview(reply))
+        let answer = standing_answer(first, &self.body_json).map_err(AdmissionError::Refusal)?;
+        let recorded = if self.plain_replay {
+            None
+        } else {
+            tx.admission_for_replay(principal, allocator_id)?
+        };
+        let rule = replay_rule(
+            &answer,
+            recorded
+                .as_ref()
+                .map(|recorded| recorded.row.pin_id.as_str()),
+            recorded
+                .as_ref()
+                .and_then(|recorded| recorded.row.replay_cost_fact.as_deref()),
+            &self.request,
+            named
+                .if_read()
+                .map(|decision| decision.facts().cost_restriction),
+            self.plain_replay,
+        )
+        .map_err(AdmissionError::Refusal)?;
+        let answer = replay_admission_tx(tx, answer, rule, &self.request, principal, allocator_id)
+            .map_err(AdmissionError::Refusal)?;
+        Err(AdmissionError::Preview(OpReply::Result(answer)))
     }
     pub(crate) fn finish(
         &self,
@@ -1333,6 +1414,7 @@ fn continue_account(
             "exhausted",
             "selection_id",
             "head_turn",
+            "card",
         ],
     )?;
     super::shapes::closed(
@@ -1432,15 +1514,32 @@ fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal>
 }
 
 fn replay_admission(
-    first: V1Recorded,
+    first: striatum_store::V1AdmissionReplay,
     body_json: &str,
     request: &AccountForRequest,
     authority: &AccountCaller<'_>,
     deps: &Deps<'_>,
+    named: &RequestDecision,
+    plain: bool,
 ) -> Result<Value, Refusal> {
+    let original = standing_answer(first.recorded, body_json)?;
+    let rule = replay_rule(
+        &original,
+        first.pin_id.as_deref(),
+        first.cost_fact.as_deref(),
+        request,
+        if request.decision_id.is_some() {
+            named
+                .get()
+                .map_err(store_unavailable)?
+                .map(|decision| decision.facts().cost_restriction)
+        } else {
+            None
+        },
+        plain,
+    )?;
     let principal = authority.principal.clone();
     let id = authority.admission_key(&request.admission_id);
-    let body_json = body_json.to_owned();
     let request = request.clone();
     crate::account_writer::execute(
         deps.store,
@@ -1448,8 +1547,8 @@ fn replay_admission(
         move |tx| {
             Ok(replay_admission_tx(
                 tx,
-                first.clone(),
-                &body_json,
+                original.clone(),
+                rule,
                 &request,
                 &principal,
                 &id,
@@ -1459,15 +1558,48 @@ fn replay_admission(
     .map_err(store_unavailable)?
 }
 
+fn replay_rule(
+    answer: &Value,
+    pin_id: Option<&str>,
+    cost_fact: Option<&str>,
+    request: &AccountForRequest,
+    named_rule: Option<Option<striatum_store::CostRestriction>>,
+    plain: bool,
+) -> Result<Option<striatum_store::CostRestriction>, Refusal> {
+    use account_selection::admission::cost;
+    let rule = if let Some(pin_id) = pin_id {
+        cost::replay_rule(pin_id, cost_fact).map_err(store_unavailable)?
+    } else if plain && cost_fact.is_none() && answer.get("cost").is_none() {
+        // The v1 replay row can outlive the allocation. This plain admit
+        // has no request source that could have made the grant restricted.
+        let _: AccountForAnswer =
+            serde::Deserialize::deserialize(answer).map_err(store_unavailable)?;
+        None
+    } else {
+        return Err(store_unavailable(
+            striatum_core::RouteStateStoreError::other(
+                "allocation missing from stored admission replay",
+            ),
+        ));
+    };
+    if request.cost.is_some() {
+        cost::check_decision_rule(rule, Some(striatum_store::CostRestriction::NothingExtra))
+            .map_err(store_unavailable)?;
+    }
+    if let Some(named_rule) = named_rule {
+        cost::check_decision_rule(rule, named_rule).map_err(store_unavailable)?;
+    }
+    Ok(rule)
+}
+
 fn replay_admission_tx(
     tx: &crate::account_state::AccountCommand<'_>,
-    first: V1Recorded,
-    body_json: &str,
+    original: Value,
+    rule: Option<striatum_store::CostRestriction>,
     request: &AccountForRequest,
     principal: &str,
     id: &str,
 ) -> Result<Value, Refusal> {
-    let original = standing_answer(first, body_json)?;
     if request.mode().as_str() != "admit" {
         return Ok(original);
     }
@@ -1485,10 +1617,19 @@ fn replay_admission_tx(
     let Some(current) = current else {
         return Ok(original);
     };
+    use account_selection::admission::cost;
+    cost::check_decision_rule(
+        rule,
+        cost::pin_rule(&current.pin_id).map_err(store_unavailable)?,
+    )
+    .map_err(store_unavailable)?;
     // Keep the public admission id while returning the last used offer's
     // serving decision, pin and frozen limits.
     let mut result: Value = serde_json::from_str(&current.reply_json).map_err(store_unavailable)?;
     result["admission"]["state"] = json!(current.state);
+    if let Some(cost) = request.cost {
+        result["cost"] = json!(cost);
+    }
     let limits = recorded_limits(&result).map_err(store_unavailable)?;
     account_for_answer(
         &result,
@@ -1652,6 +1793,10 @@ fn account_for_answer(
     if let Some(limits) = limits {
         answer = answer.with_limits(limits);
     }
+    if let Some(cost) = result.get("cost") {
+        answer = answer
+            .with_cost(serde_json::from_value::<Cost>(cost.clone()).map_err(store_unavailable)?);
+    }
     serde_json::to_value(answer).map_err(internal_unavailable)
 }
 
@@ -1788,6 +1933,11 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
         "no_eligible_account" => {
             Refusal::account_unservable(AccountUnservableReason::NoEligibleAccount, vec![], vec![])
         }
+        "account_unservable"
+            if detail.is_some_and(|detail| detail["reason"] == "login_not_required") =>
+        {
+            login_not_required()
+        }
         "account_unservable" => {
             // The allocator already used the bounded constructor. Preserve its
             // full counts rather than counting the truncated lists again.
@@ -1843,6 +1993,10 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
                 if let Some(value) = detail.get(key) {
                     refusal.detail.insert(key.into(), value.clone());
                 }
+            }
+            if let Some(reset) = cortexkit_role_routing::pool_reset::PoolReset::from_detail(detail)
+            {
+                refusal = refusal.with_pool_reset(reset);
             }
         }
         if let Some(reset) = refusal.detail.get("reset_at_ms").and_then(Value::as_u64) {
@@ -2216,6 +2370,9 @@ pub(crate) fn account_refusal_for_test_detail(
 #[cfg(test)]
 #[path = "../causes/accounts_tests.rs"]
 mod account_cause_tests;
+
+#[cfg(test)]
+mod ordinary_pool_reset_tests;
 
 #[cfg(test)]
 mod tests {

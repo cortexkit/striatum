@@ -63,6 +63,7 @@ fn admission(
         admission_valid_until: 2,
         lease_valid_until: 3,
         reply_json: "{}".into(),
+        replay_cost_fact: None,
         run_id: Some(run.into()),
         started_at: Some(2),
         started_late: false,
@@ -535,6 +536,7 @@ fn run_only_marker(
         "prior-decision",
         None,
     )
+    .map(|_| ())
 }
 
 #[test]
@@ -843,6 +845,32 @@ fn run_evidence_observation_loads_use_keyed_indexes() {
             "SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)",
         ] {
             assert!(closed.iter().any(|step| step.contains(seek)), "missing {seek}: {closed:?}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn dormant_run_evidence_loads_use_sparse_indexes_and_keyed_observation_seeks() {
+    let scratch = ScratchDir::new("dormant-run-evidence-plans");
+    let store = SqliteRouteStateStore::open(&descriptor(&scratch, "plans")).unwrap();
+    store.with_reader_for_test(|conn| {
+        for (sql, required) in [
+            (trust_query(""), &["account_observation_signed_out"][..]),
+            (run_only_billing_refusals_query(true), &["account_observation_run_only_billing_refusal"]),
+            (closed_billing_refusals_query(true), &[
+                "SCAN m USING INDEX account_continue_billing_by_run",
+                "SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)",
+            ]),
+            (PRE_START_BILLING_REFUSALS_SQL.to_owned(), &[
+                "account_admission_open",
+                "SEARCH o USING INDEX account_observation_by_admission (principal=? AND admission_id=?)",
+            ]),
+        ] {
+            let plan = collect(conn, &format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get::<_, String>(3))?;
+            for step in required {
+                assert!(plan.iter().any(|entry| entry.contains(step)), "missing {step}: {plan:?}");
+            }
         }
         Ok(())
     }).unwrap();

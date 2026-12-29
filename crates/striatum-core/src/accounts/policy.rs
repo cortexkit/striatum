@@ -34,6 +34,12 @@ pub struct CreditReading {
     pub prepaid: bool,
 }
 
+impl CreditReading {
+    pub(super) fn is_recent_at(&self, now: EpochMs) -> bool {
+        (0..15 * 60_000).contains(&now.saturating_sub(self.observed_at_ms))
+    }
+}
+
 /// How busy an account is and when it was last given work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountRuns {

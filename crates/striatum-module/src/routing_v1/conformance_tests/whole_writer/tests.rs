@@ -343,9 +343,11 @@ impl World {
     async fn model_retirement_witness(&mut self, seed: u64) {
         let provider = fixture::SUBSCRIPTION_PROVIDER;
         let admission = format!("model-retirement-{seed}");
+        let first = self.trace.entries().len();
         self.ok(Caller::Runner, "route.account_for", json!({
             "admission_id":admission,"conversation_key":admission,"provider":provider,"model":"model-c"
         })).await;
+        read_only::assert_admission_replay_observed(&self.trace.entries()[first..]);
         let first = self.trace.entries().len();
         let observed = self.ok(Caller::Runner, "route.account_observe", json!({
             "kind":"model_retired","event_id":admission,"admission_id":admission,
@@ -591,6 +593,19 @@ async fn whole_writer_shared_seed_drives_real_requests_and_matches_a_fresh_load(
     );
     world.ok(Caller::Runner,"route.account_observe",json!({"kind":"admission_started","event_id":"whole-writer-start","admission_id":"whole-writer-admission","run_id":"whole-writer-run"})).await;
     world.ok(Caller::Runner,"route.account_observe",json!({"kind":"run_finished","event_id":"whole-writer-finish","admission_id":"whole-writer-admission","run_id":"whole-writer-run"})).await;
+    let first = world.trace.entries().len();
+    world.command("admission/read stored reply on writer", |tx| {
+        let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+        let row = tx
+            .sql_for_test()
+            .admission_for_replay(&principal, "whole-writer-admission")?
+            .expect("the finished admission is persisted");
+        let admission = row.row;
+        assert_eq!(admission.admission_id, "whole-writer-admission");
+        assert_eq!(admission.state, "finished");
+        Ok(())
+    });
+    read_only::assert_admission_replay_observed(&world.trace.entries()[first..]);
     world
         .ok(
             Caller::Owner,
@@ -598,9 +613,14 @@ async fn whole_writer_shared_seed_drives_real_requests_and_matches_a_fresh_load(
             json!({"decision_id":selected["decision_id"],"outcome":"completed"}),
         )
         .await;
+    let first = world.trace.entries().len();
     world
         .lease_pool_key("whole-writer-pool")
         .expect("the pool's key is free");
+    world.assert_writes_since(
+        first,
+        &["account_tx::key_pool::pool_acquire_for_route_with_cost"],
+    );
     world.advance(60_001);
     world.reload();
     assert_trace_is_declared(&world.trace);

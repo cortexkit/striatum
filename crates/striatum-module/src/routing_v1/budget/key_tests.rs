@@ -126,6 +126,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             ("fixture-provider", "fixture-model", None),
             42,
+            false,
             |_| true,
             || (None, Default::default(), None),
         )
@@ -139,6 +140,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             ("fixture-provider", "fixture-model", None),
             42,
+            false,
             |_| true,
             || (None, Default::default(), None),
         ),
@@ -184,6 +186,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             None,
             ("fixture-provider", "fixture-model", None),
             42,
+            false,
             |_| false,
             || (None, Default::default(), None),
         ),
@@ -217,6 +220,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             None,
             ("fixture-provider", "fixture-model", None),
             42,
+            false,
             |_| false,
             || unreachable!(),
         )

@@ -280,6 +280,40 @@ async fn continuation_from_account_decision_chains_offered_account_decisions() {
     assert_ne!(second["account"], request["exhausted"]["account"]);
 }
 
+#[tokio::test]
+async fn continuation_rejects_cost_fact_contradicting_a_preceding_offer_pin() {
+    let (subject, runner, mut request, admitted) = paused_without_selection().await;
+    let first = result(runner.call("route.account_for", &request).await);
+    assert_account_offer(&subject, &request, &admitted, &first);
+
+    let conn = rusqlite::Connection::open(subject.harness().store_path()).unwrap();
+    let id = first["decision_id"].as_str().unwrap();
+    let fact = json!({"rule":"nothing_extra","source":{"kind":"cost"}}).to_string();
+    assert_eq!(
+        conn.execute(
+            "UPDATE account_decision SET decision_json =
+                json_set(decision_json, '$.cost_restriction', json(?2)) WHERE decision_id=?1",
+            rusqlite::params![id, fact],
+        )
+        .unwrap(),
+        1
+    );
+
+    request["selection_id"] = json!("head-wall-after-first-offer");
+    request["previous_decision_id"] = first["decision_id"].clone();
+    request["exhausted"]["account"] = first["account"].clone();
+    request["exhausted"]["credential_id"] = first["credential_id"].clone();
+    let (frame, reply) = runner.call("route.account_for", &request).await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM account_continue", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1, "the contradictory decision must not be used");
+}
+
 /// Without a selection only the admission's own account decision says what a
 /// move must respect. Once it was pruned, the run is as unknown as any other,
 /// and its runner selects again. That isn't a failure of the store.

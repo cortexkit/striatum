@@ -6,6 +6,10 @@ use cortexkit_role_routing::{
 use striatum_core::route_state_store::CredentialEntitlementFence;
 
 mod billing_refusal_tests;
+mod no_offer_tests;
+mod replacement_tests;
+mod run_continuity_tests;
+mod spending_tests;
 
 const RUN: &str = "fixture-billing-run";
 const PAID_KEY_ERROR: &str = "the refused credential is not a known pay-per-use key";
@@ -440,10 +444,16 @@ async fn billing_refusal_records_evidence_for_a_pin_but_not_unreadable_state() {
         ),
     );
     let unreadable = answer(ask(&runner, &question).await);
+    assert_eq!(unreadable["kind"], "refuse", "{unreadable}");
+    assert_eq!(
+        unreadable["routing_code"], "account_unservable",
+        "{unreadable}"
+    );
     assert_eq!(
         unreadable["detail"]["reason"], "stored_state_invalid",
         "{unreadable}"
     );
+    assert!(unreadable.get("until_ms").is_none(), "{unreadable}");
     assert_no_evidence(&harness, &question);
 
     question["selection_id"] = json!("fixture-pinned-billing");
@@ -451,6 +461,7 @@ async fn billing_refusal_records_evidence_for_a_pin_but_not_unreadable_state() {
     assert_eq!(pinned["kind"], "refuse", "{pinned}");
     assert_eq!(pinned["routing_code"], "pin_unavailable", "{pinned}");
     assert_eq!(pinned["detail"]["reason"], "caller_pinned", "{pinned}");
+    assert!(pinned.get("until_ms").is_none(), "{pinned}");
     marker(&harness, &question, true);
 }
 
@@ -508,6 +519,22 @@ async fn billing_refusal_before_and_after_a_saved_offer_is_used() {
 
     unused["selection_id"] = json!("fixture-used-offer-refused");
     let current = answer(ask(&runner, &unused).await);
-    assert_eq!(current["kind"], "hold", "{current}");
+    assert_eq!(current["kind"], "offer", "{current}");
+    assert_eq!(current["credential_id"], "credential-4");
+    assert_eq!(current["account"], "account-4");
+    assert_ne!(
+        current["credential_id"],
+        original["exhausted"]["credential_id"]
+    );
+    assert_ne!(current["credential_id"], offered["credential_id"]);
+    let db = rusqlite::Connection::open(harness.store_path()).unwrap();
+    let previous: String = db
+        .query_row(
+            "SELECT previous_decision_id FROM account_continue WHERE decision_id=?1",
+            [current["decision_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(previous, offered["decision_id"].as_str().unwrap());
     marker(&harness, &unused, true);
 }

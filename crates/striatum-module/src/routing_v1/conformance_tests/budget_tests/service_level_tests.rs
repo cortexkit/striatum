@@ -136,7 +136,7 @@ async fn synthetic_admit(
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
                     "service_tier_chosen":tier,
                 });
-                pass.check(&result, "same-input", None, select_task_usd, (&fact.provider_id, &fact.model_id, None), 1024, |_| false, || {
+                pass.check(&result, "same-input", None, select_task_usd, (&fact.provider_id, &fact.model_id, None), 1024, false, |_| false, || {
                     (Some(fact.clone()), Default::default(), Some(&catalog))
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;

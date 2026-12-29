@@ -5,8 +5,11 @@
 use super::*;
 use crate::saved_resets::Asked;
 
+mod billing_replacement_tests;
+mod cost_tests;
 mod forbidden_tests;
 mod limit_tests;
+mod paid_quota_class_tests;
 mod run_tests;
 mod samples_tests;
 mod select_tests;
@@ -113,6 +116,14 @@ impl Rig {
 
     /// The same beside other models. The provider of [`THIRD`] has its own.
     async fn with_models(accounts: &[&'static str], change: impl FnOnce(&mut Catalog)) -> Self {
+        Self::with_catalog(accounts, change, |_| ()).await
+    }
+
+    async fn with_catalog(
+        accounts: &[&'static str],
+        change: impl FnOnce(&mut Catalog),
+        accounts_changed: impl FnOnce(&mut Catalog),
+    ) -> Self {
         let subject = KitSubject {
             observe_blocks: Mutex::new(false),
             media: Mutex::new(Default::default()),
@@ -158,6 +169,7 @@ impl Rig {
                 row
             })
             .collect();
+        accounts_changed(&mut catalog);
         subject
             .configure_consumers(&fixture::consumers())
             .await
@@ -300,6 +312,7 @@ fn resets() -> Arc<crate::saved_resets::SavedResets> {
 
 fn given(reply: &(FrameType, Value), account: &str) {
     assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+    assert!(reply.1["result"].get("pool_reset").is_none(), "{reply:?}");
     assert_eq!(
         reply.1["result"]["account"]["account_id"], account,
         "{reply:?}"

@@ -265,6 +265,45 @@ async fn metered_key_offers_and_admits_published_exact_levels_without_a_plan() {
 }
 
 #[tokio::test]
+async fn restricted_tiers_exact_priority_does_not_grant_the_metered_key() {
+    use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let credential = "apikey:openai:direct";
+    let harness = fixture(Fixture {
+        rows: vec![key(credential, "openai")],
+        permitted: &["openai"],
+        plan_marked: false,
+        omit: None,
+    });
+    super::super::conformance_tests::declare_fixture_decision_accounts(
+        &mut harness.credentials().lock().unwrap(),
+        RUNNER,
+    );
+    super::super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        assert_level_served(&harness, "openai", "priority", credential).await;
+        let route = harness.bind(reserved("tier-owner"), None).await;
+        let mut selection = pinned("openai", Some("priority"));
+        selection["cost"] = json!("nothing_extra");
+        let selected = route.call("route.select", &selection).await;
+        assert_eq!(selected.0, FrameType::Error, "{selected:?}");
+        assert_eq!(selected.1["code"], "pin_unavailable", "{selected:?}");
+
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let mut request = admission("openai", "covered-priority", Some("priority"), None);
+        request["cost"] = json!("nothing_extra");
+        let admitted = runner.call("route.account_for", &request).await;
+        assert_eq!(admitted.0, FrameType::Error, "{admitted:?}");
+        assert_eq!(admitted.1["code"], "account_unservable", "{admitted:?}");
+        assert_eq!(
+            admitted.1["detail"]["reason"], "none_without_extra_cost",
+            "{admitted:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn metered_alias_key_uses_the_borrowed_catalog_levels() {
     let _clock = crate::InjectedClock::set(NOW);
     // The catalog provider's plan mark does not cover a borrowing provider's key.

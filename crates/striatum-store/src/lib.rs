@@ -46,7 +46,8 @@ pub use decision_detail::{
 };
 mod decision_facts;
 pub use decision_facts::{
-    BoundDecision, BoundServiceTier, DecisionFacts, DecisionKind, TaskAttribution, UnboundDecision,
+    BoundDecision, BoundServiceTier, CostRestriction, DecisionFacts, DecisionKind, TaskAttribution,
+    UnboundDecision, COST_RESTRICTION_MEMBER,
 };
 mod report_delivery;
 #[cfg(test)]
@@ -158,7 +159,9 @@ pub use retention::{
     AffinityRetentionBatch, AffinityRetentionKey, AffinityRetentionPlan, AffinityRetentionPosition,
     V1DecisionRetentionBatch,
 };
-pub use routing_v1::{SelectionWrite, V1Decision, V1Recorded, V1SelectionAdmission};
+pub use routing_v1::{
+    SelectionWrite, V1AdmissionReplay, V1Decision, V1Recorded, V1SelectionAdmission,
+};
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals, TaskUsageChanges};
 
 pub use account_reconcile::{AccountRekey, AccountRekeyKeys, AccountRekeyRows};
@@ -169,13 +172,13 @@ pub use account_selection::{
     keyed_exception_reads, note_keyed_exception, AccountAdmissionRow, AccountAffinityRow,
     AccountDecisionRecord, AccountDemandRow, AccountEligibilityFact, AccountExclusionRow,
     AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
-    AccountRouteFence, AccountSizeRefusal, AccountTx, AdmissionGroupRows, AdmissionRunEvidenceRows,
-    AdmissionScanRow, AdmissionStateRow, BillingContinuationMarker, BillingContinuationRow,
-    BillingRefusalObservationRow, ContinuationRecord, ContinuationStateRow, CredentialProbeClaim,
-    LatestAdmissionRow, ObservationEvidence, ObservationWrite, PrunedAdmission, PrunedContinuation,
-    ReservationRef, RunOnlyBillingRefusalObservationRow, SignedOutObservationRow,
-    TrustedSignedOutObservationRow, ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION,
-    SIGNED_OUT_OBSERVATIONS_SQL,
+    AccountRouteFence, AccountSizeRefusal, AccountTx, AdmissionGroupRows, AdmissionReplayRow,
+    AdmissionRunEvidenceRows, AdmissionScanRow, AdmissionStateRow, BillingContinuationMarker,
+    BillingContinuationRow, BillingRefusalObservationRow, ContinuationRecord, ContinuationStateRow,
+    CredentialProbeClaim, LatestAdmissionRow, ObservationEvidence, ObservationWrite,
+    PreStartBillingRefusalRow, PrunedAdmission, PrunedContinuation, ReservationRef,
+    RunOnlyBillingRefusalObservationRow, SignedOutObservationRow, TrustedSignedOutObservationRow,
+    ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
 };
 
 mod catalog;
@@ -1154,6 +1157,13 @@ impl SqliteRouteStateStore {
             .with_conn(|conn| later_columns::add(conn, version))
             .map_err(err)?;
         Ok(store)
+    }
+
+    /// Install a query prerequisite on a disposable compatibility fixture,
+    /// without recording or running the migration. Do not use on upgrade fixtures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_fixture_index_for_test(&self, migration: u32, index: &str) -> RouteStateResult<()> {
+        self.with_writer_for_test(|conn| later_columns::add_fixture_index(conn, migration, index))
     }
 
     /// The single-writer fence epoch for this open (for diagnostics / future

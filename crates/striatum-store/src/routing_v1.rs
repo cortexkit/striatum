@@ -43,6 +43,16 @@ fn read_admission(
     )
     .optional()
 }
+fn admission_replay_sql() -> String {
+    let proof = super::account_selection::admission_cost_proof_sql("a.pin_id", "a.decision_id");
+    format!(
+        "SELECT v.body_json, v.answer_json, a.pin_id, {proof}
+         FROM routing_v1_admission v
+         LEFT JOIN account_admission a ON a.principal=?3 AND a.admission_id=?4 {keyed}
+         WHERE v.principal=?1 AND v.admission_id=?2",
+        keyed = super::KEYED_EXCEPTION
+    )
+}
 const SELECTION_ADMISSION_SQL: &str = "SELECT principal, admission_id, answer_json
     FROM routing_v1_admission
     WHERE json_valid(body_json) AND json_extract(body_json, '$.decision_id') = ?1
@@ -132,6 +142,12 @@ pub struct PreparedSelection {
 pub struct V1Recorded {
     pub body_json: String,
     pub answer_json: String,
+}
+
+pub struct V1AdmissionReplay {
+    pub recorded: V1Recorded,
+    pub pin_id: Option<String>,
+    pub cost_fact: Option<String>,
 }
 
 pub struct V1SelectionAdmission {
@@ -228,7 +244,7 @@ impl SqliteRouteStateStore {
                 selection.selected_harness,
                 None,
                 facts.task.as_ref().map(|task| task.task_id.as_str()),
-                facts.service_tier.as_ref(),
+                Some(facts),
                 selection.provider_identity,
             )?,
             // Computed here because a value computed inside a command isn't
@@ -414,6 +430,50 @@ impl SqliteRouteStateStore {
             .map_err(err)
     }
 
+    /// Fetch the original reply and the stored pin ID and cost fact in one
+    /// reader snapshot. Session admissions use separate keys for the runner's
+    /// replay record and the allocator's record.
+    pub fn v1_admission_replay(
+        &self,
+        principal: &str,
+        admission_id: &str,
+        allocator_principal: &str,
+        allocator_id: &str,
+    ) -> RouteStateResult<Option<V1AdmissionReplay>> {
+        self.account_read(|tx| {
+            // A fresh admission has no reply to prove. Check the replay key
+            // before joining the allocator's admission and cost evidence.
+            let recorded = tx
+                .conn
+                .prepare_cached(ADMISSION_READ_SQL)
+                .and_then(|mut statement| statement.exists(params![principal, admission_id]))
+                .map_err(err)?;
+            if !recorded {
+                return Ok(None);
+            }
+            tx.conn
+                .prepare_cached(&admission_replay_sql())
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(
+                            params![principal, admission_id, allocator_principal, allocator_id],
+                            |row| {
+                                Ok(V1AdmissionReplay {
+                                    recorded: V1Recorded {
+                                        body_json: row.get(0)?,
+                                        answer_json: row.get(1)?,
+                                    },
+                                    pin_id: row.get(2)?,
+                                    cost_fact: row.get(3)?,
+                                })
+                            },
+                        )
+                        .optional()
+                })
+                .map_err(err)
+        })
+    }
+
     /// Record a runner's first v1 admission under `admission_id`. Returns the
     /// admission that stands: this one, or one recorded first.
     pub fn v1_record_admission(
@@ -533,6 +593,73 @@ mod tests {
         assert!(pooled.to_string().ends_with(decode_error), "{pooled}");
         assert!(writer.to_string().ends_with(decode_error), "{writer}");
         assert_eq!(changes(&store), before);
+    }
+
+    #[test]
+    fn admission_replay_proof_uses_only_keyed_seeks() {
+        let store = store("admission-replay-plan");
+        store
+            .store
+            .with_read(|conn| {
+                let args = ["runner", "admission", "owner", "scoped-id"];
+                let sql = admission_replay_sql();
+                let mut query = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan = query
+                    .query_map(args, |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for table in [
+                    "routing_v1_admission",
+                    "account_admission",
+                    "account_decision",
+                ] {
+                    assert!(
+                        plan.iter().any(|entry| entry.starts_with("SEARCH ")
+                            && entry.contains(&format!("sqlite_autoindex_{table}_1"))),
+                        "{plan:?}"
+                    );
+                }
+                assert!(
+                    !plan.iter().any(|entry| entry.starts_with("SCAN a")
+                        || entry.starts_with("SCAN d")
+                        || entry.starts_with("SCAN v")),
+                    "{plan:?}"
+                );
+
+                let mut explain = conn.prepare(&format!("EXPLAIN {sql}"))?;
+                let program = explain
+                    .query_map(args, |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let seek = |name| -> rusqlite::Result<_> {
+                    let root: i64 = conn.query_row(
+                        "SELECT rootpage FROM sqlite_schema WHERE name=?1",
+                        [name],
+                        |row| row.get(0),
+                    )?;
+                    let (_, _, cursor, _) = program
+                        .iter()
+                        .find(|(_, op, _, p2)| op == "OpenRead" && *p2 == root)
+                        .unwrap();
+                    Ok(program
+                        .iter()
+                        .find(|(_, op, p1, _)| op == "SeekGE" && p1 == cursor)
+                        .unwrap())
+                };
+                let (v1_seek, _, _, v1_miss) = seek("sqlite_autoindex_routing_v1_admission_1")?;
+                let (allocator_seek, _, _, _) = seek("sqlite_autoindex_account_admission_1")?;
+                assert!(
+                    v1_seek < allocator_seek && allocator_seek < v1_miss,
+                    "a missing v1 row must jump over the allocator lookup: {program:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn store(label: &str) -> SqliteRouteStateStore {

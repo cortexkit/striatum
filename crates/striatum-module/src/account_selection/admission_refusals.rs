@@ -167,6 +167,19 @@ pub(super) fn bound_service_tier_refusal(_params: &AccountForParams) -> OpReply 
     )
 }
 
+pub(super) fn roster_has_tier_candidate(roster: &RosterBuild, params: &AccountForParams) -> bool {
+    roster
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.accounts)
+        .any(|account| {
+            account
+                .credentials
+                .iter()
+                .any(|credential| tier_candidate_matches(params, account, credential))
+        })
+}
+
 pub(super) fn prepare_service_tier(
     parsed: &mut AccountForParams,
     ctx: &Ctx<'_>,
@@ -193,16 +206,7 @@ pub(super) fn prepare_service_tier(
                 vec![],
             )
         })?;
-        if !tier.is_standard()
-            && !roster.roster.as_ref().is_some_and(|roster| {
-                roster.accounts.iter().any(|account| {
-                    account
-                        .credentials
-                        .iter()
-                        .any(|credential| tier_candidate_matches(parsed, account, credential))
-                })
-            })
-        {
+        if !tier.is_standard() && !roster_has_tier_candidate(roster, parsed) {
             // No account left can serve the tier, but some are only held
             // out for a while: wait for them, as a lost probe does.
             if let Some(until) = held_until {
@@ -235,15 +239,24 @@ pub(super) fn prepare_service_tier(
         )
         .map(Some);
     }
+    let provider = normalize(&parsed.provider);
+    let model = parsed.model.as_str();
+    let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+    let included_logins = ctx
+        .classes
+        .as_ref()
+        .filter(|_| parsed.cost_restriction.is_some() && !requested.is_standard())
+        .map(|classes| restricted_tier_logins(classes, parsed, roster, route_fenced, priced));
     for tier in fallback(requested).filter(|tier| !tier.is_standard()) {
         let Some(mut classes) = ctx.classes.clone() else {
             continue;
         };
+        if included_logins.is_some() {
+            classes.opened.clone_from(&parsed.opened);
+        }
         let mut facts: Vec<_> = classes
             .facts()
-            .filter(|fact| {
-                fact.provider_id == normalize(&parsed.provider) && fact.model_id == parsed.model
-            })
+            .filter(|fact| fact.provider_id == provider && fact.model_id == model)
             .cloned()
             .collect();
         let registry = classes.runner_registry();
@@ -252,17 +265,18 @@ pub(super) fn prepare_service_tier(
             .into_iter()
             .filter(|runner| runner.module == parsed.caller.runner)
             .collect();
-        classes.apply_service_tier(
+        classes.apply_service_tier_for_logins(
             &mut facts,
             tier.as_str(),
             &runners,
             &registry,
-            class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+            priced,
             own_login,
             // A limit doesn't change the level of a run that goes on.
             parsed.extends_running_work(),
+            included_logins.as_ref(),
         );
-        let allowed = classes.service_tier_accounts(&normalize(&parsed.provider), &parsed.model);
+        let allowed = classes.service_tier_accounts(&provider, model);
         let eligible = |account: &AccountView, credential: &CredentialRecord| {
             !route_fenced.contains_key(&account.account_id)
                 && allowed.contains(&credential.credential_id)
@@ -290,6 +304,66 @@ pub(super) fn prepare_service_tier(
         }
     }
     Ok(Some(ServiceTier::Standard))
+}
+
+/// A faster tier can narrow the roster only when an offered login has included
+/// allowance for it. The writer still checks the chosen roster against live blocks.
+fn restricted_tier_logins(
+    classes: &ClassContext,
+    params: &AccountForParams,
+    roster: &RosterBuild,
+    fenced: &BTreeMap<String, i64>,
+    priced: bool,
+) -> BTreeSet<String> {
+    use striatum_core::accounts::allowance::AllowanceState;
+
+    let provider = normalize(&params.provider);
+    let model = params.model.as_str();
+    let Some(fact) = classes.fact_for(&provider, model) else {
+        return BTreeSet::new();
+    };
+    let offered: BTreeSet<_> = roster
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.accounts)
+        .filter(|account| !fenced.contains_key(&account.account_id))
+        .flat_map(|account| {
+            account.credentials.iter().filter_map(|record| {
+                (!record.needs_reauth && tier_candidate_matches(params, account, record))
+                    .then_some((account.account_id.as_str(), record.credential_id.as_str()))
+            })
+        })
+        .collect();
+    let mut inputs = classes.allocation_context(&provider, model);
+    inputs.at_limit.clone_from(&params.opened.at_limit);
+    let pool = admission::request_pool(params.pool.as_deref(), &provider, model);
+    let size = striatum_core::accounts::input_size_class(
+        params
+            .request_input_tokens
+            .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+    );
+    let blocks = class_context::AllowanceBlocks {
+        fences: classes.fences.get(&provider).map_or(&[], Vec::as_slice),
+        rechecks: &classes.rechecks,
+        principal: None,
+        admission_id: Some(&params.admission_id),
+        size_class: Some(i64::from(size)),
+        at_limit_opened_at: params.opened.at_limit_opened_at,
+        continuation_wall: None,
+    };
+    classes
+        .nothing_extra_allocation_class(fact, priced)
+        .rows
+        .into_iter()
+        .filter(|row| {
+            offered.contains(&(classes.account_id(row), row.id.as_str()))
+                && classes
+                    .nothing_extra_allowance_with(row, fact, pool.as_deref(), &inputs, &blocks)
+                    .state
+                    == AllowanceState::Eligible
+        })
+        .map(|row| row.id.clone())
+        .collect()
 }
 
 fn prepare_exact_service_tier(
@@ -592,7 +666,7 @@ pub(super) fn empty_roster_refusal(
     )
 }
 
-fn empty_roster_refusal_scoped(
+pub(super) fn empty_roster_refusal_scoped(
     classes: &ClassContext,
     provider: &str,
     model: &str,
@@ -1057,6 +1131,7 @@ pub(super) enum QuotaBlock {
 #[derive(Default)]
 pub(super) struct PoolRecovery {
     pub retry_at: Option<i64>,
+    pub future_reset_at: Option<i64>,
     pub blocks: Vec<QuotaBlock>,
 }
 
@@ -1109,6 +1184,10 @@ pub(super) fn pool_recovery(
             .filter(|fence| fence.applies_to(model, family, pool.as_deref(), &policy.model_pools));
         if let Some(reset) = account_reset_at(&note.exclusions, account, applicable.clone(), model)
         {
+            if reset > now {
+                recovery.future_reset_at =
+                    Some(recovery.future_reset_at.map_or(reset, |at| at.min(reset)));
+            }
             let ask = ask_again_at(reset, now, policy);
             recovery.retry_at = Some(recovery.retry_at.map_or(ask, |at| at.min(ask)));
         }

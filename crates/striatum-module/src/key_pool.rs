@@ -129,11 +129,12 @@ pub fn acquire(
     variant: Option<&str>,
     session: &str,
 ) -> Result<PoolGrant, PoolRefusal> {
-    acquire_with_class(ctx, provider, model, variant, session, None, None)
+    acquire_with_class(ctx, provider, model, variant, session, None, None, None)
 }
 
 /// Lease only among the keys in the class that priced this selection, if it
 /// picked a class.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_with_class(
     ctx: &PoolCtx<'_>,
     provider: &str,
@@ -142,20 +143,34 @@ pub(crate) fn acquire_with_class(
     session: &str,
     allowed_credentials: Option<&std::collections::HashSet<String>>,
     route: Option<striatum_core::RouteId<&str>>,
+    cost: Option<striatum_store::CostRestriction>,
 ) -> Result<PoolGrant, PoolRefusal> {
-    let keys = ctx
-        .credentials
-        .lock()
-        .map_err(|_| {
+    let keys = {
+        let credentials = ctx.credentials.lock().map_err(|_| {
             refusal(
                 EXPLICIT_PROVIDER_CREDENTIAL_UNRESOLVED,
                 format!(
                     "no vault credential resolves provider {provider}: credential cache poisoned"
                 ),
             )
-        })?
-        .pool_keys(provider, ctx.now_ms.max(0) as u64)
-        .map_err(|(code, message)| refusal(&code, message));
+        })?;
+        credentials
+            .pool_keys(provider, ctx.now_ms.max(0) as u64)
+            .map(|mut keys| {
+                if cost.is_some() {
+                    // A relisting can change the charge basis after preflight.
+                    keys.retain(|key| {
+                        allowed_credentials.is_some_and(|ids| ids.contains(&key.credential_id))
+                            && credentials.listed_credentials().iter().any(|row| {
+                                row.id == key.credential_id
+                                    && crate::plan_coverage::key_plan_covered(row)
+                            })
+                    });
+                }
+                keys
+            })
+            .map_err(|(code, message)| refusal(&code, message))
+    };
     let Some(target) =
         striatum_core::score_alias::alias_target(ctx.catalog_targets, provider).map(str::to_string)
     else {
@@ -215,6 +230,11 @@ pub(crate) fn acquire_with_class(
         .map(|classes| classes.probe_accounts())
         .unwrap_or_default();
     let (refused, keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| {
+        // Restricted leases use the writer's standing blocks, not whether
+        // this read would permit a recovery probe.
+        if cost.is_some() {
+            return false;
+        }
         if let Some(classes) = &classes {
             let account = accounts
                 .get(&key.credential_id)
@@ -319,6 +339,7 @@ pub(crate) fn acquire_with_class(
         &recovered,
         &accounts,
         route,
+        cost,
     )
     .map_err(|error| store_refusal(StoreFailure::from(error).within("key pool")))?;
     let lease = match outcome {

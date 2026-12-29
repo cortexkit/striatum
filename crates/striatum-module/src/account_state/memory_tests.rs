@@ -295,6 +295,7 @@ pub(super) fn rows() -> AdmissionGroupRows {
                     admission_valid_until: committed_at + 60_000,
                     lease_valid_until: committed_at + 120_000,
                     reply_json: json_reply(i, OPEN, 635.0),
+                    replay_cost_fact: None,
                     run_id: (state == "started")
                         .then(|| repeated('r', i - 27_900, 3047, 537, 28.3, 28, 30)),
                     started_at: (state == "started").then_some(committed_at + 1),

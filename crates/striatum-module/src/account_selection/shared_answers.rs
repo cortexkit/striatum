@@ -401,6 +401,8 @@ impl ClassContext {
             // Part of the question: see `RouteKey` and `Answers`.
             engine_fact: _,
             tier_accounts: _,
+            // Only changes how the tier list above is built.
+            restricted_selection: _,
             // The same for the whole evaluation: `SharedAnswers::quota`.
             quota: _,
             shared_answers,

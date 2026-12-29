@@ -117,6 +117,12 @@ impl Inputs {
         }))
     }
 
+    pub(in crate::account_selection) fn payment_class(
+        &self,
+    ) -> Option<(bool, AllowedAccountClass)> {
+        Some((self.subscription?, self.allowed_account_class))
+    }
+
     pub(super) fn route_fact<'a>(
         &self,
         classes: &'a ClassContext,
@@ -146,9 +152,19 @@ impl Inputs {
         })
     }
 
-    pub(super) fn compatible(&self, classes: &ClassContext, credential: &str) -> bool {
+    pub(super) fn compatible(
+        &self,
+        classes: &ClassContext,
+        credential: &str,
+        restricted: bool,
+    ) -> bool {
         if classes.method(credential) != self.auth_method {
             return false;
+        }
+        if restricted {
+            // Restricted placement checks the exact login's plan and allowance.
+            // The old route-wide payment class may describe a metered fallback.
+            return true;
         }
         // An admission made by an older version keeps the name its runner sent.
         let Some(fact) = self.route_fact(classes) else {
@@ -181,21 +197,21 @@ pub(super) fn original(
     principal: &str,
     runner: &str,
     bound: bool,
+    admitted: Option<&AccountAdmissionRow>,
     ctx: &Ctx<'_>,
 ) -> Result<(Option<Value>, Option<Inputs>), Refusal> {
-    let admitted = crate::account_state::open_preflight_admission(
-        ctx.store,
-        principal,
-        &request.admission_id,
-        ctx.now_ms,
-    )
-    .map_err(unavailable)?;
     let decision = admitted
-        .as_ref()
         .map(|row| ctx.store.account_decision(&row.decision_id))
         .transpose()
         .map_err(unavailable)?
         .flatten();
+    if let Some((admission, decision)) = admitted.zip(decision.as_ref()) {
+        super::super::admission::cost::validate_recorded_fact(
+            &decision.decision_json,
+            &admission.pin_id,
+        )
+        .map_err(unavailable)?;
+    }
     if decision.is_none() && !bound {
         return Ok((None, None));
     }

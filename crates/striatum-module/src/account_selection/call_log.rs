@@ -23,7 +23,13 @@ pub(crate) struct AccountCall {
     runner_module: Option<String>,
     pub(super) attributed_agent: Option<crate::route_binding::AttributedAgent>,
     pub(crate) head_call: bool,
-    would_refuse: Arc<Mutex<Option<Value>>>,
+    attempt: Arc<Mutex<Attempt>>,
+}
+
+#[derive(Debug, Default)]
+struct Attempt {
+    would_refuse: Option<Value>,
+    fork_reset_login: Option<CandidateRef>,
 }
 
 impl AccountCall {
@@ -124,12 +130,12 @@ impl AccountCall {
             runner_module: runner.map(str::to_owned),
             attributed_agent: None,
             head_call,
-            would_refuse: Arc::default(),
+            attempt: Arc::default(),
         }
     }
 
     pub(crate) fn finish(&self) {
-        if let Some(detail) = self.would_refuse.lock().unwrap().take() {
+        if let Some(detail) = self.attempt.lock().unwrap().would_refuse.take() {
             crate::info_operator(format!("routing account concurrency would refuse {detail}"));
         }
     }
@@ -137,7 +143,19 @@ impl AccountCall {
     pub(super) fn reset(&self) {
         // A writer can retry a command after reloading state. Only its final
         // evaluation describes the request, not an abandoned attempt.
-        *self.would_refuse.lock().unwrap() = None;
+        *self.attempt.lock().unwrap() = Attempt::default();
+    }
+
+    pub(super) fn note_fork_reset_login(&self, login: CandidateRef) {
+        self.attempt.lock().unwrap().fork_reset_login = Some(login);
+    }
+
+    pub(super) fn clear_fork_reset_login(&self) {
+        self.attempt.lock().unwrap().fork_reset_login = None;
+    }
+
+    pub(super) fn fork_reset_login(&self) -> Option<CandidateRef> {
+        self.attempt.lock().unwrap().fork_reset_login.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -214,7 +232,8 @@ impl AccountCall {
             accounts.push(json!({"account_id":account,"count":count,"cap":cap}));
         }
         if !room {
-            *self.would_refuse.lock().unwrap() = Some(self.pressure(ctx, &params.model, accounts));
+            self.attempt.lock().unwrap().would_refuse =
+                Some(self.pressure(ctx, &params.model, accounts));
         }
     }
 
@@ -224,7 +243,7 @@ impl AccountCall {
     pub(super) fn refused(&self, ctx: &CommandContext, model: &str, accounts: Vec<Value>) {
         let mut line = self.pressure(ctx, model, accounts);
         line["refused"] = json!(true);
-        *self.would_refuse.lock().unwrap() = Some(line);
+        self.attempt.lock().unwrap().would_refuse = Some(line);
     }
 
     /// The priority class of the consumer on the decision this call is bound

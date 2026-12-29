@@ -16,6 +16,7 @@ use crate::{
 
 mod admission;
 mod catalog_attestations;
+mod decision_accounts;
 mod describe_cache;
 pub(crate) mod enrollment;
 mod harness_choice;
@@ -35,6 +36,10 @@ mod watch_tests;
 pub(crate) use admission::fetch_describe;
 pub(crate) use admission::{refresh_admission_tiers, tier_view_unknown, AdmissionDescribes};
 use catalog_attestations::CatalogAttestations;
+#[cfg(test)]
+pub(crate) use decision_accounts::fixture_role as fixture_decision_role;
+pub(crate) use decision_accounts::DecisionAccounts;
+pub(in crate::routing_v1) use decision_accounts::{pooled_api_key_route, POOL_LOGIN_METHOD};
 pub(crate) use describe_cache::DescribeCache;
 pub(crate) use harness_facts::RunnerDeclaration;
 use serves_cache::{IndexedEntry, ListStatus};
@@ -60,6 +65,8 @@ pub(crate) struct EffectiveRunner {
     pub follows_account_choice: bool,
     #[serde(skip)]
     pub routed_accounts: Vec<String>,
+    #[serde(skip)]
+    unrouted_pools: Option<std::sync::Arc<std::collections::HashSet<striatum_core::CapacityId>>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub harnesses: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -613,6 +620,7 @@ impl<'a> Reach<'a> {
             policy,
             follows_account_choice,
             routed_accounts,
+            unrouted_pools: None,
             harnesses: declaration
                 .and_then(|d| d.harnesses.clone())
                 .unwrap_or_default(),
@@ -774,6 +782,7 @@ impl Registry {
                 },
                 follows_account_choice: true,
                 routed_accounts: vec!["apikey".into()],
+                unrouted_pools: None,
                 harnesses: Vec::new(),
                 default_harness: None,
                 starts_sessions: true,
@@ -1320,6 +1329,7 @@ pub(crate) async fn refresh_loop(
                     classifiers: &mut classifiers,
                     targets: BTreeSet::new(),
                     retries: BTreeMap::new(),
+                    confirmations: decision_accounts::Confirmations::default(),
                 };
                 loop {
                     let revision = changes.borrow_and_update().revision;
@@ -1548,6 +1558,7 @@ struct Discovery<'a> {
     /// Everything the last pass asked.
     targets: BTreeSet<DescribeTarget>,
     retries: BTreeMap<DescribeTarget, DescribeRetry>,
+    confirmations: decision_accounts::Confirmations,
 }
 
 impl Discovery<'_> {
@@ -1718,28 +1729,43 @@ impl Discovery<'_> {
                     // advertised. Re-read the catalog before sending a describe.
                     return false;
                 }
-                self.credentials
-                    .lock()
-                    .map_or(Some(RetryCause::Failed), |mut credentials| {
-                        let success = self.cache.reply(
-                            module,
-                            describe.as_ref().ok().and_then(Option::as_ref),
-                            &mut credentials,
-                            crate::now_ms() as i64,
-                        );
-                        if !success {
-                            return Some(RetryCause::Failed);
-                        }
-                        let declared = credentials
-                            .runner_declarations
-                            .get(module)
-                            .and_then(|declaration| declaration.harnesses.as_deref());
-                        credentials
-                            .runner_serves
-                            .get(module)
-                            .is_some_and(|serves| serves.awaits_list(declared))
-                            .then_some(RetryCause::ListsNotReady)
-                    })
+                let describe = describe.ok().flatten();
+                let retry =
+                    self.credentials
+                        .lock()
+                        .map_or(Some(RetryCause::Failed), |mut credentials| {
+                            let now = crate::now_ms() as i64;
+                            let success = self.cache.reply(
+                                module,
+                                describe.as_ref().map(|describe| &describe.value),
+                                &mut credentials,
+                                now,
+                            );
+                            if let Some(describe) = &describe {
+                                describe.observe_attested(module, &mut credentials, now);
+                            }
+                            if !success {
+                                return Some(RetryCause::Failed);
+                            }
+                            let declared = credentials
+                                .runner_declarations
+                                .get(module)
+                                .and_then(|declaration| declaration.harnesses.as_deref());
+                            credentials
+                                .runner_serves
+                                .get(module)
+                                .is_some_and(|serves| serves.awaits_list(declared))
+                                .then_some(RetryCause::ListsNotReady)
+                        });
+                if let Some(describe) = describe.filter(|describe| describe.attested.is_none()) {
+                    self.confirmations.managed_reply(
+                        self.consumer,
+                        self.credentials,
+                        module,
+                        describe,
+                    );
+                }
+                retry
             }
         };
         // Only a catalog exchange failure replaces the shared consumer. A

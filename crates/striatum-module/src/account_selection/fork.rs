@@ -182,7 +182,13 @@ pub(super) fn prepare_and_admit(
                     pass.resolve_before_allocation(tx)?;
                 }
                 if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
-                    record.choice_dispatch_replay(tx, pass)?;
+                    record.choice_dispatch_replay(
+                        tx,
+                        pass,
+                        &principal,
+                        &parsed.admission_id,
+                        &parsed.decision,
+                    )?;
                     details.public_replay_checked = true;
                 }
             }

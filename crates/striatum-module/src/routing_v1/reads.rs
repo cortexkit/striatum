@@ -193,12 +193,19 @@ pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
             serde_json::from_str(&recorded.answer_json).map_err(store_refusal)?;
         if admission.account.method == "apikey" {
             if let Some(key) = super::accounts::allocator_admission_key(&recorded) {
-                credit_expiry = deps
+                if let Some(decision) = deps
                     .store
                     .v1_bound_account_decision(&selection.decision_id, &admission.pin.id, &key)
                     .map_err(store_refusal)?
-                    .and_then(|decision| serde_json::from_str::<Value>(&decision).ok())
-                    .and_then(|decision| decision["explanation"].get("credit_expiry").cloned());
+                {
+                    crate::account_selection::admission::cost::validate_recorded_fact(
+                        &decision,
+                        &admission.pin.id,
+                    )
+                    .map_err(store_refusal)?;
+                    let decision: Value = serde_json::from_str(&decision).map_err(store_refusal)?;
+                    credit_expiry = decision["explanation"].get("credit_expiry").cloned();
+                }
             }
         }
         serving.account_id = Some(admission.account.account_id);

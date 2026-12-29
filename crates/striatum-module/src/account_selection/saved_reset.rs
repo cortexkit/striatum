@@ -18,6 +18,7 @@ use striatum_core::accounts::{GeneralWindow, PoolFloor, PoolKey};
 pub(crate) struct Opened {
     pub(super) last_percent: BTreeSet<String>,
     pub(super) at_limit: BTreeSet<String>,
+    pub(super) at_limit_opened_at: Option<i64>,
     /// The place that this request holds as the one let through: the provider
     /// in Usage Limits' name and the credential.
     place: Option<(String, String)>,
@@ -145,22 +146,26 @@ fn route<'a>(
     fact: &striatum_core::ModelFact,
     policy: &AllocatorPolicy,
     priced: bool,
+    restricted: bool,
     size: Option<u32>,
     just_refused: Option<&str>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Route<'a> {
     Route {
         model: fact.model_id.clone(),
-        logins: classes
-            .class(fact, priced)
-            .rows
-            .into_iter()
-            .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
-            .map(|row| {
-                let refused = just_refused == Some(classes.account_id(row));
-                login(classes, fact, policy, row, refused)
-            })
-            .collect(),
+        logins: if restricted {
+            classes.nothing_extra_class(fact, priced)
+        } else {
+            classes.class(fact, priced)
+        }
+        .rows
+        .into_iter()
+        .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
+        .map(|row| {
+            let refused = just_refused == Some(classes.account_id(row));
+            login(classes, fact, policy, row, refused)
+        })
+        .collect(),
     }
 }
 
@@ -170,12 +175,23 @@ pub(crate) fn route_for_selection<'a>(
     classes: &'a ClassContext,
     fact: &striatum_core::ModelFact,
     priced: bool,
+    restricted: bool,
 ) -> Route<'a> {
     let route_id = fact.route_id();
     let policy = classes.config.allocator_policy_ref(&fact.provider_id);
-    route(classes, fact, policy, priced, None, None, |row| {
-        classes.service_tier_allows(route_id.capacity(), &row.id)
-    })
+    route(
+        classes,
+        fact,
+        policy,
+        priced,
+        restricted,
+        None,
+        None,
+        |row| {
+            classes.service_tier_allows(route_id.capacity(), &row.id)
+                && (!restricted || row.condition.is_none())
+        },
+    )
 }
 
 /// The request for `params` got no account. `usable` says which of the route's
@@ -211,6 +227,7 @@ pub(super) fn next(
             fact,
             &policy,
             priced,
+            params.cost_restriction.is_some(),
             Some(size),
             asker.refused_account,
             |row| {
@@ -395,6 +412,7 @@ pub(crate) fn next_for<'a>(
             Next::Retry(Opened {
                 last_percent: BTreeSet::new(),
                 at_limit: BTreeSet::from([account]),
+                at_limit_opened_at: Some(classes.now_ms),
                 place: asker.owner.map(|_| (provider, credential)),
             })
         }
@@ -583,11 +601,41 @@ pub(crate) fn wait_reply(retry_at_ms: i64, now_ms: i64) -> OpReply {
     )
 }
 
+pub(super) type ForkLoginSlot = std::sync::Arc<std::sync::Mutex<Option<CandidateRef>>>;
+
 /// The check for `route.account_for`, with the request as it was refused.
 pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next {
     // A renewal starts nothing, so no saved reset is worth spending on it.
     if params.mode == RequestMode::Renew {
         return Next::Refuse;
+    }
+    params.recover_derived_cost();
+    let parent = params
+        .call
+        .as_ref()
+        .and_then(|call| call.fork_reset_login())
+        .or_else(|| {
+            params
+                .fork_reset_login
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap().clone())
+        });
+    if params.fork_of.is_some() && params.cost_restriction.is_some() && parent.is_none() {
+        // The failure may have happened before the writer resolved the parent.
+        // Keep that refusal rather than asking about another login.
+        return Next::Refuse;
+    }
+    if let Some(fork) = params.fork_of.as_ref().filter(|_| parent.is_some()) {
+        // The writer records the parent account and credential only for a
+        // restricted fork. The reparsed body may not state an inherited rule.
+        params
+            .cost_restriction
+            .get_or_insert_with(|| admission::cost::CostFact {
+                rule: striatum_store::CostRestriction::NothingExtra,
+                source: admission::cost::CostSource::ParentAdmission {
+                    id: fork.admission_id.clone(),
+                },
+            });
     }
     let Some(classes) = &ctx.classes else {
         return Next::Refuse;
@@ -615,10 +663,14 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
             // A model that routing picked by itself isn't the only one that
             // could do the work: its caller selects again.
             may_ask: wanted && (!bound || head || params.decision.model_was_named()),
-            may_be_let_through: wanted,
+            may_be_let_through: wanted && params.cost_restriction.is_none(),
             refused_account: None,
         },
-        |_| true,
+        |row| {
+            parent.as_ref().is_none_or(|login| {
+                login.account_id == classes.account_id(row) && login.credential_id == row.id
+            })
+        },
     )
 }
 

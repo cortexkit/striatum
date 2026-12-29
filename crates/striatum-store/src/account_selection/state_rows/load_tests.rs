@@ -153,7 +153,7 @@ fn both_load_statements_return_what_a_table_scan_returns() {
                 raw_rows(
                     conn,
                     &format!(
-                        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid \
+                        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, NULL \
                          FROM account_admission NOT INDEXED \
                          WHERE state IN ('reserved', 'started', 'expired') ORDER BY rowid"
                     )

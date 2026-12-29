@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod attempt;
+pub(super) use attempt::ReadingWalls;
 mod catalog_input;
 mod choose;
 #[cfg(test)]
@@ -73,6 +74,11 @@ mod priced_routes;
 pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
+pub(super) mod restricted_cost;
+#[cfg(test)]
+pub(super) use restricted_cost::tests::{
+    key_readings, readings_by_provider, select_typed_with_fallback,
+};
 pub(super) mod route_keys;
 mod saved_reset;
 #[cfg(test)]
@@ -93,6 +99,7 @@ use refusals::*;
 
 /// The members a v1 select may carry.
 const MEMBERS: &[&str] = &[
+    "cost",
     "settings",
     "pin_slot",
     "available_routes",
@@ -175,6 +182,7 @@ pub(super) async fn select(
 ) -> Result<Value, Refusal> {
     super::consumers::record_select("routing/v1", params, &super::operator_config(deps));
     let capabilities = super::describe::capabilities();
+    restricted_cost::check_group(params, &capabilities)?;
     if capabilities.contains(&"select_kind") && capabilities.contains(&"select_media") {
         let config = super::operator_config(deps);
         let consumers = super::consumers::effective(&config);
@@ -212,6 +220,7 @@ pub(super) async fn select(
             sent,
         )?;
         if kind != "llm" {
+            restricted_cost::refuse_engine_cost(params)?;
             let mut resolved = params.clone();
             resolved
                 .as_object_mut()
@@ -240,6 +249,7 @@ pub(super) async fn panel_seat(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &RequestInputs,
+    echo_cost: bool,
 ) -> Result<Value, Refusal> {
     select_with_profile_lookup_kind(
         params,
@@ -248,12 +258,14 @@ pub(super) async fn panel_seat(
         &live_profile_lookup,
         Some(panel_pin),
         Some(shared),
+        echo_cost,
     )
     .await
 }
 
 async fn select_kind(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, None, None).await
+    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, None, None, true)
+        .await
 }
 
 pub(super) fn live_profile_lookup(
@@ -386,10 +398,11 @@ pub(super) async fn select_with_profile_lookup(
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
 ) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, None, None).await
+    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, None, None, true).await
 }
 
 fn validate_select_shape(params: &Value) -> Result<(), Refusal> {
+    restricted_cost::check_group(params, &super::describe::capabilities())?;
     super::refuse_unknown_members(params, MEMBERS)?;
     if super::shapes::NEW_SELECT
         .iter()
@@ -420,6 +433,7 @@ async fn select_with_profile_lookup_kind(
     profile_lookup: &ProfileLookup,
     panel_pin: Option<RouteId<&str>>,
     shared: Option<&RequestInputs>,
+    echo_cost: bool,
 ) -> Result<Value, Refusal> {
     let panel_seat = panel_pin.is_some();
     validate_select_shape(params)?;
@@ -465,6 +479,7 @@ async fn select_with_profile_lookup_kind(
             panel_pin,
         )
         .await?;
+        inputs.echo_cost = echo_cost;
         effective_request = inputs.request.clone();
         select_with_tier_fallback(
             params,
@@ -497,7 +512,7 @@ async fn select_with_profile_lookup_kind(
     }
     if let Err(refusal) = &result {
         if (effective_request.pin.is_some() || effective_request.pin_slot.is_some())
-            && effective_request.pin_fallback != Some(PinFallback::Route)
+            && !restricted_cost::pin_falls_back(&effective_request)
             // A wait isn't the end of the request.
             && !refusal.detail.contains_key("waiting_for")
             && (matches!(
@@ -815,6 +830,8 @@ pub(super) fn take_input_builds(harness: &super::conformance_tests::Harness) -> 
 /// Every tier attempt clones it before applying tier or sticky-account filters.
 struct SelectionInputs {
     request: SelectRequest,
+    // Replacements enforce their original panel's cost without echoing it.
+    echo_cost: bool,
     panel_pin: Option<RouteId>,
     slot_pin: Option<String>,
     /// The consumer's settings pin, for when the request's own pin falls back.
@@ -829,6 +846,7 @@ struct SelectionInputs {
     priced: crate::select::PricedSelection,
     common: Option<std::sync::Arc<prepared::Common>>,
     registry: std::sync::Arc<super::runners::Registry>,
+    unrestricted_registry: Option<std::sync::Arc<super::runners::Registry>>,
     runner_diagnostics: super::runners::TaskRunnerDiagnostics,
     runners: Vec<RunnerPolicy>,
     consumer_policy: crate::config_policy::ConsumerPolicy,
@@ -1051,8 +1069,7 @@ async fn prepare_selection(
     }
     // A caller's pin that falls back leaves a request without a pin, and the
     // operator's pin decides those.
-    let mut fallback_pin =
-        operator_pin.filter(|_| request.pin_fallback == Some(PinFallback::Route));
+    let mut fallback_pin = operator_pin.filter(|_| restricted_cost::pin_falls_back(&request));
     speed_twin_pin::resolve_fallback(
         &request,
         &mut fallback_pin,
@@ -1177,7 +1194,8 @@ async fn prepare_selection(
             refusal
         }
     })?;
-    let registry = credentials
+    let mut registry = credentials
+        .as_ref()
         .map(|credentials| {
             if classifier {
                 if evaluation.is_some() {
@@ -1186,7 +1204,7 @@ async fn prepare_selection(
                         &consumer,
                         operator_config,
                         &consumer_policy,
-                        &credentials,
+                        credentials,
                         &facts,
                         now as u64,
                     )
@@ -1200,7 +1218,7 @@ async fn prepare_selection(
                             module,
                             operator_config,
                             &consumer_policy,
-                            &credentials,
+                            credentials,
                             &facts,
                             now as u64,
                         )
@@ -1210,7 +1228,7 @@ async fn prepare_selection(
             }
             shared.task_registry(
                 &start,
-                &credentials,
+                credentials,
                 &consumer_policy,
                 now as u64,
                 request.harness.as_deref(),
@@ -1246,7 +1264,8 @@ async fn prepare_selection(
             let mut refusal = unavailable(&runners, "session_start");
             refusal.message = format!("no session-starting runner declares harness {harness}");
             refusal
-        } else if request.requirements.harness_capabilities.is_some()
+        } else if request.cost.is_some()
+            || request.requirements.harness_capabilities.is_some()
             || (consumer_policy.runners.is_some() && consumer_policy.runner.is_none())
         {
             unavailable(&runners, "session_start")
@@ -1328,11 +1347,14 @@ async fn prepare_selection(
             &crate::causes::selection::RUNNER_UNAVAILABLE,
         ));
     }
+    let unrestricted_registry = credentials.ok().and_then(|credentials| {
+        shared.restrict_runner_registry(request.cost, &mut registry, &credentials, &facts)
+    });
     if let Some(classes) = start
         .priced
         .classes
         .as_mut()
-        .filter(|_| evaluation.is_none())
+        .filter(|_| evaluation.is_none() && request.cost.is_none())
     {
         let keyless_models = keyless::models_without_logins(&facts, &registry, &runners);
         classes
@@ -1345,6 +1367,7 @@ async fn prepare_selection(
     count_input_build(&shared.operator_config, 1);
     Ok(SelectionInputs {
         request,
+        echo_cost: true,
         panel_pin: panel_pin.map(|pin| pin.to_owned_id()),
         slot_pin,
         fallback_pin,
@@ -1358,6 +1381,7 @@ async fn prepare_selection(
         priced: start.priced,
         common: start.common,
         registry,
+        unrestricted_registry,
         runner_diagnostics,
         runners,
         consumer_policy,
@@ -1485,8 +1509,11 @@ async fn select_at_tier_attempt(
         operator_config_path: deps.settings.path(),
         catalog_targets,
     };
-    let shares_attempt =
-        panel_seat && evaluation.is_some() && service_tier.is_none() && unpriceable.is_empty();
+    let shares_attempt = panel_seat
+        && evaluation.is_some()
+        && service_tier.is_none()
+        && inputs.request.cost.is_none()
+        && unpriceable.is_empty();
     let common = inputs.common.clone().filter(|_| shares_attempt);
     let mut prepare = || {
         #[cfg(test)]
@@ -1534,13 +1561,14 @@ async fn select_at_tier_attempt(
         configured_tiers,
         keyless_routes,
         free_routes,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         available,
         usable,
         rejections,
         runtime_unavailable,
         account_blocks,
+        cost_blocks,
         subscription_keys,
         key_plan_covered,
         paid_over_cap,
@@ -1677,12 +1705,16 @@ async fn select_at_tier_attempt(
         // A temporary route or key block must not lower the required grade.
         let exclusions = caller_exclusions();
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::OrderableRoutes::new(
+        let mut routes = super::classifier::OrderableRoutes::new(
             credentials.as_deref(),
             reachable,
             &ladder,
             |fact| !fact.named_only && classifier_usable(&exclusions, fact),
-        )
+        );
+        if restricted_cost::keeps_settings_order(request, consumer_policy) {
+            routes.keep_named_entries();
+        }
+        routes
     });
     let classifier_order = classifier_routes
         .as_ref()
@@ -1709,7 +1741,7 @@ async fn select_at_tier_attempt(
         .pin
         .as_deref()
         .or(inputs.slot_pin.as_deref())
-        .filter(|_| request.pin_fallback != Some(PinFallback::Route))
+        .filter(|_| !restricted_cost::pin_falls_back(request))
         .map(|pin| {
             inputs
                 .panel_pin
@@ -1737,6 +1769,17 @@ async fn select_at_tier_attempt(
                     })
                 })
         },
+        restricted_cost::capacity_account_source(
+            request.cost,
+            deps,
+            live_config,
+            operator_config,
+            priced.classes.as_ref(),
+            evaluation,
+            cost_blocks,
+            priced_per_token,
+            now,
+        ),
     )
     .map_err(store_refusal)?;
     let use_concurrency = std::cell::Cell::new(concurrency.has_limits_in_effect());
@@ -1779,7 +1822,7 @@ async fn select_at_tier_attempt(
         available,
         usable,
         unpriceable,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         registry,
         runner_diagnostics: &inputs.runner_diagnostics,
@@ -1827,6 +1870,7 @@ async fn select_at_tier_attempt(
         runtime_unavailable,
         recovery_available,
         account_blocks,
+        cost_blocks,
         routing_config: &priced.routing_config,
         slots: slots.as_ref(),
         min_band: live_config.min_band(),
@@ -1932,6 +1976,9 @@ async fn select_at_tier_attempt(
     }
     let (catalog_choice, selected_fact) =
         selection.catalog_choice(&selected, basis, explicit_variant.as_deref());
+    if request.cost.is_some() {
+        selection.restricted_account_check(&selected.route_id)?;
+    }
     catalog_choice.apply_selection(&mut selected);
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
     let chosen_tier =
@@ -2051,6 +2098,7 @@ async fn select_at_tier_attempt(
                 "rejected": selected.rejected, "score": selected.score, "reasoning": catalog_choice,
             }));
             selection.project_settings = tier_trace.project_settings.clone();
+            selection.cost = request.cost.map(|cost| cost.as_str().to_owned());
             preview["selection"] = serde_json::to_value(selection).map_err(store_refusal)?;
         }
         return Ok(SelectionAttempt::Selected(preview));
@@ -2131,7 +2179,12 @@ async fn select_at_tier_attempt(
     }
     let decision_id = striatum_store::new_decision_id();
     decision.decision_id = Some(decision_id.clone());
-    let probe_identity = if let Some(classes) = priced.classes.as_ref().filter(|_| !keyless) {
+    let restriction = restricted_cost::stored(request.cost);
+    let probe_identity = if let Some(classes) = priced
+        .classes
+        .as_ref()
+        .filter(|_| !keyless && restriction.is_none())
+    {
         match classes
             .bind_selected_route_probe(
                 deps.store,
@@ -2203,19 +2256,12 @@ async fn select_at_tier_attempt(
     let mut runner_ref = RunnerRef::new(runner.module.clone(), route.clone());
     // Gateways borrow catalog rows too, but the runner uses the gateway
     // credential's endpoint directly; they are not API-key pools.
-    if !keyless
-        && key_pool::is_pool_provider(&catalog_targets, &route.provider)
-        && !fact.is_some_and(|fact| {
-            fact.billing_plane
-                .as_ref()
-                .is_some_and(|plane| plane.auth_method == "gateway")
-        })
-    {
+    if !keyless && super::runners::pooled_api_key_route(&catalog_targets, &route.provider, fact) {
         let runner_admits_keys = registry.get(runner).is_some_and(|runner| {
             runner
                 .routed_accounts
                 .iter()
-                .any(|method| method == "apikey")
+                .any(|method| method == super::runners::POOL_LOGIN_METHOD)
         });
         let mut auth = RunnerAuth {
             pool: Some(route.provider.clone()),
@@ -2225,13 +2271,20 @@ async fn select_at_tier_attempt(
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
         if !runner_admits_keys {
+            if restriction.is_some() {
+                return Err(choose::with_live_cause(
+                    selection.live_reply,
+                    Refusal::no_route(NoRouteReason::HarnessUnavailable, None),
+                    &crate::causes::selection::RUNNER_UNAVAILABLE,
+                ));
+            }
             let allowed_credentials = priced
                 .classes
                 .as_ref()
                 .map(|classes| {
                     let class = classes.class(selected_fact, priced_per_token);
-                    // A legacy runner skips account admission and the Spending
-                    // Tracker. Do not hand it a plan key that would use bought credit.
+                    // A legacy runner skips account admission and credit tracking.
+                    // Do not hand it a plan key that would use bought credit.
                     let withhold_credit = class.subscription
                         || (inputs.purchased_credit_provider.as_deref()
                             != Some(route.provider.as_str())
@@ -2273,6 +2326,7 @@ async fn select_at_tier_attempt(
                 &session,
                 Some(&allowed_credentials),
                 Some(selected.route_id.as_view()),
+                None,
             )
             .map_err(|refusal| {
                 let pin = match basis {
@@ -2324,6 +2378,7 @@ async fn select_at_tier_attempt(
                 .unwrap_or_default(),
         }),
         login_not_required: keyless,
+        cost_restriction: restriction,
         respects_keep_free,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
@@ -2337,6 +2392,9 @@ async fn select_at_tier_attempt(
     };
     if let Some(price) = price {
         answer = answer.with_price(price);
+    }
+    if let Some(cost) = request.cost.filter(|_| inputs.echo_cost) {
+        answer = answer.with_cost(cost);
     }
     let mut detail = (request.detail == Some(true)).then(|| {
         json!({
@@ -2461,8 +2519,8 @@ struct Selection<'a> {
     /// The available routes that an account can serve right now.
     usable: &'a RouteSet,
     unpriceable: &'a price_answer::Unpriceable,
-    /// Routes a runner serves only outside the requested harness.
-    other_harness_routes: &'a HashSet<RouteId>,
+    /// Routes served only outside the requested harness or decision boundary.
+    unavailable_placements: &'a HashSet<RouteId>,
     statically_available: &'a HashSet<RouteId>,
     registry: &'a super::runners::Registry,
     runner_diagnostics: &'a super::runners::TaskRunnerDiagnostics,
@@ -2522,6 +2580,7 @@ struct Selection<'a> {
     runtime_unavailable: &'a RouteSet,
     recovery_available: RouteSet,
     account_blocks: &'a HashMap<RouteId, AccountBlock>,
+    cost_blocks: &'a restricted_cost::Blocks,
     routing_config: &'a RoutingConfig,
     slots: Option<&'a ConcurrencySlots>,
     min_band: Option<f64>,
@@ -2549,7 +2608,7 @@ impl<'a> Selection<'a> {
     }
 
     fn harness_emptied_routes(&self) -> bool {
-        let excluded = self.other_harness_routes;
+        let excluded = self.unavailable_placements;
         let hostable = self.statically_available;
         if excluded.is_empty() {
             return false;
@@ -2914,6 +2973,9 @@ impl<'a> Selection<'a> {
         pinned: bool,
         recovery_key: Option<&select_policy::RouteTarget>,
     ) -> HashMap<RouteId, AccountBlock> {
+        if self.request.cost.is_some() {
+            return HashMap::new();
+        }
         // Every route reads the same recovery view: building it clones
         // the whole class context, so it is built at most once per
         // refusal, and only when a route needs it.
@@ -3031,6 +3093,9 @@ impl<'a> Selection<'a> {
             .unwrap_or(&self.recovery_available)
             .clone();
         recovery_available.retain(|route| {
+            if self.cost_blocks.contains_key(&route as &dyn RouteLookup) {
+                return false;
+            }
             let key = &route.legacy_route_key();
             self.sources
                 .operator_config
@@ -3245,7 +3310,11 @@ impl<'a> Selection<'a> {
             self.runners,
             self.consumer_policy.runner.as_deref(),
             route,
-            self.runs,
+            |runner, route| {
+                (self.runs)(runner, route)
+                    && (self.request.cost.is_none()
+                        || !restricted_cost::keyless(self.registry, runner, route))
+            },
         )?;
         let keyless = self
             .registry
@@ -3464,6 +3533,12 @@ impl<'a> Selection<'a> {
         let keep_free_exempt =
             keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, *pin_id.capacity());
         let refused = |code: &str, cause: Option<String>, message: String, provider| {
+            if let Some(refusal) = self.restricted_pin_runner_refusal(pin, pin_id, code, answer) {
+                return refusal;
+            }
+            if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, code) {
+                return refusal;
+            }
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
                     classes.login_condition_detail(
@@ -3522,7 +3597,10 @@ impl<'a> Selection<'a> {
                 }
             }
             let pause_until = reset;
-            if reason == PinUnavailableReason::QuotaExhausted && quota_time {
+            if self.request.cost.is_none()
+                && reason == PinUnavailableReason::QuotaExhausted
+                && quota_time
+            {
                 reset = super::quota_retry_hint(reset, self.now as u64);
             }
             if reason == PinUnavailableReason::QuotaExhausted
@@ -3616,6 +3694,9 @@ impl<'a> Selection<'a> {
         selected.score = priced.score;
         selected.priced_with_basket = priced.priced_with_basket;
         selected.explanation.extend(priced.explanation);
+        if let Some(refusal) = self.restricted_pin_account_refusal(pin, pin_id, "admitted") {
+            return Err(refusal);
+        }
         if let Err(refusal) = self.account_check(&selected) {
             if refusal.code.as_str() != "account_hold" {
                 let block = self.classes.and_then(|classes| {
@@ -3777,6 +3858,9 @@ impl<'a> Selection<'a> {
     }
 
     fn account_check(&self, selected: &SelectedModelRoute) -> Result<(), Refusal> {
+        if self.request.cost.is_some() {
+            return self.restricted_account_check(&selected.route_id);
+        }
         if self.keyless_routes.contains(&selected.route_id) {
             return Ok(());
         }

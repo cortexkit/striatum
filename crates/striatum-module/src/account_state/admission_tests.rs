@@ -256,6 +256,7 @@ impl Admission {
             admission_valid_until: self.committed_at + self.valid_for,
             lease_valid_until: self.committed_at + self.lease_for,
             reply_json: "{}".into(),
+            replay_cost_fact: None,
             run_id: None,
             started_at: None,
             started_late: false,
@@ -910,6 +911,16 @@ fn generated_admission_sequences_with_pruning_match_a_fresh_load() {
             97,
         )
         .unwrap();
+        // Keep the older admission tables for the SQL oracle, but give today's
+        // retention queries the indexes they explicitly require.
+        for (migration, index) in [
+            (103, "account_continue_by_last_time"),
+            (119, "account_admission_by_run"),
+            (119, "account_continue_billing_by_run"),
+            (119, "account_observation_signed_out_by_run"),
+        ] {
+            oracle.add_fixture_index_for_test(migration, index).unwrap();
+        }
         let owner = install(&store);
         let mut world = World::default();
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9));
@@ -1754,7 +1765,7 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
             )
         })
         .unwrap();
-    let load = || {
+    let load = |open_index_present| {
         store
             .account_transaction(|tx| {
                 let order: Vec<i64> = tx
@@ -1763,12 +1774,20 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
                     .iter()
                     .map(|row| row.latest.rowid)
                     .collect();
-                let state = AccountState::load_at(tx, 100)?;
+                let state = if open_index_present {
+                    AccountState::load_at(tx, 100)?
+                } else {
+                    AccountState::load_at_with_run_evidence(
+                        tx,
+                        100,
+                        AdmissionRunEvidenceRows::load_for_mirror_without_open_index_for_test,
+                    )?
+                };
                 Ok((order, state.admissions, state.inflight))
             })
             .unwrap()
     };
-    let (index_order, admissions, inflight) = load();
+    let (index_order, admissions, inflight) = load(true);
     store
         .with_writer_for_test(|conn| {
             conn.execute_batch(
@@ -1776,7 +1795,7 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
             )
         })
         .unwrap();
-    let (table_order, table_admissions, table_inflight) = load();
+    let (table_order, table_admissions, table_inflight) = load(false);
     assert_eq!(table_order, (1..=400).collect::<Vec<_>>());
     assert_ne!(
         index_order, table_order,

@@ -55,6 +55,7 @@ pub(crate) fn considered(
 /// An operator preview supplies its captured account-state snapshot. Live
 /// requests load account state lazily only when a considered route has a cap
 /// and at least one eligible account.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_views_with_snapshot(
     store: &striatum_store::SqliteRouteStateStore,
     classes: Option<&crate::account_selection::ClassContext>,
@@ -63,7 +64,9 @@ pub(crate) fn capture_views_with_snapshot(
     now: i64,
     snapshot: Option<&crate::account_state::AccountState>,
     consider: impl Fn(&striatum_core::ModelFact) -> bool,
+    account_source: impl FnMut(&striatum_core::ModelFact) -> Option<Vec<(String, bool)>>,
 ) -> striatum_core::RouteStateResult<CapacityViews> {
+    let mut account_source = account_source;
     let mut availability = CapacityViews::default();
     let Some(classes) = classes else {
         return Ok(availability);
@@ -90,7 +93,11 @@ pub(crate) fn capture_views_with_snapshot(
         if !checked.insert(capacity) {
             continue;
         }
-        let accounts = classes.select_accounts_by_kept_share(provider, model, priced, true);
+        // An explicitly empty pool means this request has no eligible account,
+        // not that unrestricted accounts can supply room.
+        let accounts = account_source(fact).unwrap_or_else(|| {
+            classes.select_accounts_by_kept_share(provider, model, priced, true)
+        });
         if accounts.is_empty() {
             continue;
         }

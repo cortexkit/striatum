@@ -13,6 +13,7 @@ use striatum_core::provider_model_spec::RequestEntry;
 use striatum_core::{panel as scoring, CapacityId, RouteId};
 
 use super::select::readiness::{not_ready, not_ready_instead};
+use super::select::restricted_cost;
 use super::{operator_config, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
 
@@ -48,7 +49,15 @@ pub(super) async fn select_panel(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
+    let capabilities = super::describe::capabilities();
+    restricted_cost::check_group(params, &capabilities)?;
     if params.get("replace").is_some() {
+        if params.get("cost").is_some() {
+            return Err(Refusal::invalid_request(
+                "cost",
+                "not a panel replacement member",
+            ));
+        }
         super::shapes::closed(params, "replace", &["panel_id", "slot"])?;
         let request = parse_panel_replacement_request(params)?;
         return replace(request, caller, deps, || panel_inputs(deps, None)).await;
@@ -59,7 +68,7 @@ pub(super) async fn select_panel(
         "requirements",
         &["context_window", "modalities", "harness_capabilities"],
     )?;
-    let request = parse_select_panel_request_serving(params, &super::describe::capabilities())?;
+    let request = parse_select_panel_request_serving(params, &capabilities)?;
     let config = operator_config(deps);
     super::consumers::effective(&config).admit(&request.consumer, caller)?;
     let policy = request_policy(&request, &config)?;
@@ -93,6 +102,7 @@ pub(super) async fn select_panel(
             .collect();
         let mut answer = SelectPanelEstimate::new(answer_policy(&request, policy), seats);
         answer.shortfall = evaluated.shortfall;
+        answer.cost = request.cost.map(|cost| cost.as_str().to_owned());
         return serde_json::to_value(answer).map_err(store_refusal);
     }
     let seated = seat_panel(&request, policy, caller, deps, None)
@@ -114,6 +124,7 @@ pub(super) async fn select_panel(
         seats,
     );
     answer.shortfall = seated.shortfall;
+    answer.cost = request.cost.map(|cost| cost.as_str().to_owned());
     let state = StoredPanel {
         request,
         history: answer
@@ -384,7 +395,7 @@ async fn seat_panel_once(
         let top = policy.top_k as u64;
         let seat = seat_select(request, member)?;
         let admission = match dry {
-            None => admit_seat(seat, request, member, slot, top, caller, deps, shared)
+            None => admit_seat(seat, request, member, slot, top, caller, deps, shared, true)
                 .await?
                 .map(Seat::Live),
             Some(dry) => {
@@ -430,7 +441,8 @@ async fn seat_panel_once(
     // whose context window can't hold the evidence package, so only family
     // and canonical-model uniqueness are checked here.
     for (slot, original) in vacancies {
-        let mut plan_full = catalog.plan_routes.contains(&original.route_id)
+        let mut plan_full = request.cost.is_none()
+            && catalog.plan_routes.contains(&original.route_id)
             && !families.contains(&family(original.family.as_deref()))
             && !canonical_ids
                 .get(&original.route_id)
@@ -458,6 +470,7 @@ async fn seat_panel_once(
                     caller,
                     deps,
                     shared,
+                    true,
                 )
                 .await?
                 .map(Seat::Live),
@@ -491,7 +504,9 @@ async fn seat_panel_once(
                 SeatAdmission::Rejected(candidate) => {
                     // A busy plan still covers this seat. Try another plan or a
                     // free route, but leave a shortfall rather than charge for it.
-                    plan_full |= candidate.refillable && catalog.plan_routes.contains(&spare.route);
+                    plan_full |= request.cost.is_none()
+                        && candidate.refillable
+                        && catalog.plan_routes.contains(&spare.route);
                     rejected.push(candidate);
                 }
             }
@@ -592,7 +607,9 @@ fn seat_select(
     request: &SelectPanelRequest,
     member: &scoring::PanelMember,
 ) -> Result<(Value, cortexkit_role_routing::select::RouteRef), Refusal> {
-    let mut select = serde_json::to_value(request.seat_request(&[])).map_err(store_refusal)?;
+    let mut select = request.seat_request(&[]);
+    select.cost = request.cost;
+    let mut select = serde_json::to_value(select).map_err(store_refusal)?;
     let capacity = member.route_id.capacity();
     let route = cortexkit_role_routing::select::RouteRef {
         provider: capacity.provider().into(),
@@ -625,15 +642,17 @@ fn seat_rejection(
     let mut cause = PanelRejectedCandidate::new(route.pin(), refusal.code.as_str());
     cause.reset_at_ms = refusal.detail.get("reset_at_ms").and_then(Value::as_u64);
     cause.detail = Some(json!(refusal));
-    // Only a full model passes its seat on. The scorer knew of used-up quotas and
-    // pauses, and ranked the candidates without the models they keep away.
+    // Both refusals pass the slot to a spare, but only a busy model can
+    // become usable again without a change in coverage.
     let full = refusal.code == RefusalCode::NoRoute
         && refusal
             .detail_as::<NoRouteDetail>()
             .is_some_and(|detail| detail.reason == NoRouteReason::ConcurrencyFull);
+    let costs_extra = refusal.code == RefusalCode::PinUnavailable
+        && refusal.detail.get("reason").and_then(Value::as_str) == Some("costs_extra");
     Some(Rejected {
         cause,
-        refillable: full,
+        refillable: full || costs_extra,
         returns_soon: full,
         out_of_quota: super::settings_simulate::out_of_quota(refusal),
     })
@@ -657,6 +676,7 @@ async fn admit_seat(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
+    echo_cost: bool,
 ) -> Result<SeatAdmission, Refusal> {
     let answer = match super::select::panel_seat(
         &select,
@@ -664,6 +684,7 @@ async fn admit_seat(
         caller,
         deps,
         shared,
+        echo_cost,
     )
     .await
     {
@@ -761,6 +782,7 @@ async fn replace(
         .map_err(store_refusal)?
         .ok_or_else(Refusal::unknown_decision)?;
     let mut state: StoredPanel = serde_json::from_str(&raw).map_err(store_refusal)?;
+    let restricted = state.request.cost.is_some();
     let slot = request.replace.slot;
     if slot >= state.answer.policy.size {
         return Err(Refusal::invalid_request(
@@ -813,7 +835,7 @@ async fn replace(
                 ReplacementCause::NoCandidate
             },
         );
-        let mut plan_full = false;
+        let mut try_spares = false;
         let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
         let phase = scoring_phase(slot, state.answer.policy.top);
         let spares = panel
@@ -822,12 +844,12 @@ async fn replace(
             .filter(|spare| spare.phase == phase)
             .map(|spare| std::borrow::Cow::Owned(spare_member(spare)));
         for (index, member) in members.chain(spares).enumerate() {
-            // Normally replacement considers the scored seats. A busy plan
-            // warrants looking for another ready option outside those seats.
-            if index >= panel.members.len() && !plan_full {
+            // Try spares only when a ranked seat failed for a reason another
+            // eligible route might avoid.
+            if index >= panel.members.len() && !try_spares {
                 break;
             }
-            if plan_full && catalog.metered_routes.contains(&member.route_id) {
+            if !restricted && try_spares && catalog.metered_routes.contains(&member.route_id) {
                 continue;
             }
             match admit_seat(
@@ -839,12 +861,13 @@ async fn replace(
                 caller,
                 deps,
                 &shared,
+                false,
             )
             .await?
             {
                 SeatAdmission::Rejected(candidate) => {
-                    plan_full |=
-                        candidate.refillable && catalog.plan_routes.contains(&member.route_id);
+                    try_spares |= candidate.refillable
+                        && (restricted || catalog.plan_routes.contains(&member.route_id));
                     rejected.push(candidate);
                 }
                 SeatAdmission::Seated(seat) => {
@@ -933,6 +956,14 @@ struct CatalogSeats {
     metered_routes: HashSet<RouteId>,
 }
 
+#[derive(Clone)]
+struct CostBlock {
+    refusal: Refusal,
+    /// A covered login could serve after a brief pause. The wire refusal can
+    /// have the same code as a login with no allowance left.
+    returns_soon: bool,
+}
+
 /// What the panels of one task choose from, before the panel's class matters.
 #[derive(Clone)]
 pub(super) struct Field {
@@ -946,6 +977,7 @@ pub(super) struct Field {
     /// Routes that cost nothing.
     free: HashSet<RouteId>,
     alias_subscriptions: striatum_core::RouteSet,
+    cost_blocks: HashMap<RouteId, CostBlock>,
 }
 
 fn canonical_id<'a>(
@@ -983,16 +1015,24 @@ fn field(
             .lock()
             .map_err(store_refusal)?
             .snapshot();
-        shared.task_registry(
+        let mut registry = shared.task_registry(
             &prepared,
             &credentials,
             policy,
             super::now_ms(),
             request.harness.as_deref(),
             &request.seat_request(&[]).requirements,
-        )
+        );
+        drop(shared.restrict_runner_registry(
+            request.cost,
+            &mut registry,
+            &credentials,
+            &prepared.facts,
+        ));
+        registry
     };
     let super::select::PricedInputs {
+        now,
         facts,
         snapshot,
         mut priced,
@@ -1018,14 +1058,28 @@ fn field(
                 })
         })
         .collect();
-    let keyless = super::select::keyless::routes(
+    let mut keyless = super::select::keyless::routes(
         &facts,
         &registry,
         &runners,
         policy.runner.as_deref(),
         |runner, route| registry.runs(runner, route),
     );
-    if let Some(classes) = priced.classes.as_mut().filter(|_| dry.is_none()) {
+    if request.cost.is_some() {
+        keyless.retain(|route| {
+            !runners.iter().any(|runner| {
+                registry.runs(runner, route.as_view())
+                    && registry
+                        .get(runner)
+                        .is_some_and(|r| !r.keyless(route.as_view()))
+            })
+        });
+    }
+    if let Some(classes) = priced
+        .classes
+        .as_mut()
+        .filter(|_| dry.is_none() && request.cost.is_none())
+    {
         let without_logins =
             super::select::keyless::models_without_logins(&facts, &registry, &runners);
         classes
@@ -1064,7 +1118,10 @@ fn field(
         // Asked of the logins that offer the service level chosen above. While
         // they pause, the model returns in a moment, even if another login of it
         // is free: that one can't serve this level.
-        pausing = classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
+        if request.cost.is_none() {
+            pausing =
+                classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
+        }
     }
     let required = request.requirements.as_ref();
     let stored_ids = read_canonical_ids()?;
@@ -1175,6 +1232,45 @@ fn field(
             true
         }
     });
+    let mut cost_blocks = HashMap::new();
+    if request.cost.is_some() {
+        let available = facts
+            .iter()
+            .filter(|fact| !fact.decommissioned)
+            .map(striatum_core::ModelFact::route_id)
+            .collect();
+        let private = dry
+            .filter(|dry| dry.accounts.assumes_limits())
+            .map(|dry| dry.accounts.state());
+        let blocks = restricted_cost::check_candidates(
+            request.cost,
+            deps,
+            &shared.live_config,
+            config,
+            priced.classes.as_ref(),
+            private.as_ref(),
+            &facts,
+            &available,
+            &keyless,
+            metered,
+            now,
+        );
+        let walls = super::select::ReadingWalls::new(deps, &shared.live_config, config, now, None);
+        for fact in &facts {
+            let route = fact.route_id();
+            if let Some(block) = blocks.get(&route as &dyn RouteLookup) {
+                cost_blocks.insert(
+                    route.to_owned_id(),
+                    CostBlock {
+                        refusal: restricted_cost::account_refusal(block, None, now),
+                        returns_soon: block.returns_soon,
+                    },
+                );
+            } else if available.contains_exact(route) {
+                walls.open_for_covered(&mut snapshot, fact);
+            }
+        }
+    }
     // Zero and limits at or above a known context window are placeholders for
     // unknown output capacity. Preserve the raw limit in the select answer,
     // but score packages with the same unknown-capacity reserve as budget::quote.
@@ -1218,6 +1314,7 @@ fn field(
         stored_ids,
         free,
         alias_subscriptions,
+        cost_blocks,
     })
 }
 
@@ -1334,12 +1431,13 @@ fn candidates_with_inputs(
     };
     let Field {
         mut facts,
-        snapshot,
+        mut snapshot,
         mut rejected,
         pausing,
         stored_ids,
         free,
         alias_subscriptions,
+        cost_blocks,
     } = Arc::unwrap_or_clone(field);
     let class = class(request)?;
     let panel_policy = crate::panel_policy::class_policy(config.panels(), class);
@@ -1561,6 +1659,16 @@ fn candidates_with_inputs(
         }
         route_evidence.insert(route.to_owned_id(), (fit, reset));
     }
+    // Let the scorer apply exclusions before reporting that a route has no
+    // covered login ready. Keep the facts so the quality bar is unchanged.
+    let mut availability_rejections = striatum_core::AvailabilityRejections::default();
+    for (route, block) in &cost_blocks {
+        snapshot
+            .route_state_or_default(route.as_view())
+            .statically_routable
+            .get_or_insert(true);
+        availability_rejections.insert_row(route.as_view(), block.refusal.code.as_str().to_owned());
+    }
     let mut panel = scoring::select_panel_with_availability(
         scoring::SelectPanelInput {
             package_tokens: request.package_tokens.map(|tokens| tokens as usize),
@@ -1593,7 +1701,7 @@ fn candidates_with_inputs(
         &outcome.routing_config,
         &panel_policy,
         &context,
-        &Default::default(),
+        &availability_rejections,
     )
     .map_err(|e| Refusal::invalid_request("class", e.0))?;
     // The scorer groups unlabeled lineages as `other`; the public answer keeps
@@ -1625,6 +1733,22 @@ fn candidates_with_inputs(
         .iter()
         .filter(|cause| cause.reason != scoring::PanelCauseReason::Decommissioned);
     rejected.extend(scored_out.map(|cause| {
+        if cause.reason == scoring::PanelCauseReason::Unavailable {
+            if let PanelSubject::Route(route) = &cause.subject {
+                if let Some(block) = cost_blocks.get(route) {
+                    let refusal = &block.refusal;
+                    let mut candidate = PanelRejectedCandidate::new(cause.subject.legacy_model(), refusal.code.as_str());
+                    candidate.reset_at_ms = refusal.detail.get("reset_at_ms").and_then(Value::as_u64);
+                    candidate.detail = Some(json!(refusal));
+                    return Rejected {
+                        cause: candidate,
+                        refillable: false,
+                        returns_soon: block.returns_soon,
+                        out_of_quota: super::settings_simulate::out_of_quota(refusal),
+                    };
+                }
+            }
+        }
         let reason = serde_json::to_value(cause.reason).expect("panel reason is JSON");
         let mut candidate = PanelRejectedCandidate::new(
             cause.subject.legacy_model(),
@@ -1714,6 +1838,10 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
 #[cfg(test)]
 #[path = "panel_identity_tests.rs"]
 mod panel_identity_tests;
+
+#[cfg(test)]
+#[path = "panels_cost_tests.rs"]
+mod panels_cost_tests;
 
 #[cfg(test)]
 #[path = "panel_recovery_tests.rs"]
@@ -1992,6 +2120,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap() else {
@@ -2089,6 +2218,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap_err();
@@ -2103,6 +2233,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap_err();

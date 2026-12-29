@@ -25,6 +25,7 @@ impl Budget {
         caller: &Caller,
         selection: Option<&str>,
         continuation: bool,
+        billing: bool,
         connected: bool,
         on_pin: bool,
         kept_scope: Option<KeptScope<'_>>,
@@ -92,13 +93,15 @@ impl Budget {
                     .flatten(),
             )
         };
-        let replay = previous.as_ref().filter(|prior| !prior.recovery);
+        let replay = previous
+            .as_ref()
+            .filter(|prior| !billing && !prior.recovery);
         let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         // An approval covers what its card said. So a strict placement is asked
         // about again only while the work would still get those terms.
         let strict_card = previous
             .as_ref()
-            .filter(|prior| prior.request.strict_placement.is_some());
+            .filter(|prior| !billing && prior.request.strict_placement.is_some());
         let changed_owner = if echo.is_none() {
             let endpoint = std::cell::LazyCell::new(|| self.1.endpoint().ok());
             let differs = |issuer: &str| {
@@ -119,7 +122,7 @@ impl Budget {
         } else {
             None
         };
-        let needs_live_terms = strict_card.is_some() || kept_generation.is_some();
+        let needs_live_terms = strict_card.is_some() || (!billing && kept_generation.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let checking_old_question = extension_replay.is_some() || strict_card.is_some();
         let checking_cleanup = allowed.as_ref().is_some_and(|allow| allow.releasable);

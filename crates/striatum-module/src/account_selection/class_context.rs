@@ -9,11 +9,21 @@ use striatum_core::{
     blocks::QuotaWindows, make_capacity_key, model_identity::CapacityLookup, CapacityId,
 };
 
+mod allowance;
+pub(super) use allowance::{AllowanceBlocks, LoginAllowance, TransientPause};
 mod bought_credit;
 mod continuation_credit;
+mod coverage_identity;
 pub(crate) use bought_credit::BoughtCredit;
 pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
+
+pub(super) enum RosterPayment<'a> {
+    NothingExtra,
+    Ordinary,
+    QuotaContinuation(&'a continuation::Inputs),
+    BillingContinuation,
+}
 
 /// The login that a conversation already uses, when logins are filtered for a
 /// service level.
@@ -90,6 +100,8 @@ pub(crate) struct ClassContext {
     pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
     pub(super) tier_accounts: Option<HashMap<CapacityId, Vec<String>>>,
+    /// Set only while building a tier-specific selection for a restricted request.
+    pub(crate) restricted_selection: bool,
     pub(super) continuation_credential: Option<String>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
@@ -175,8 +187,7 @@ struct ClassRowInputs {
 
 pub(super) struct ClassMemoEntry {
     inputs: Vec<ClassRowInputs>,
-    rows: Vec<usize>,
-    subscription: bool,
+    class: IndexedRouteClass,
     #[cfg(test)]
     misses: usize,
 }
@@ -732,6 +743,25 @@ pub(crate) struct RouteClass<'a> {
     pub subscription: bool,
 }
 
+/// A resolved class can travel with a writer command without copying the vault
+/// rows. The indices are valid for the immutable credential snapshot that was
+/// used to resolve the class.
+#[derive(Clone)]
+pub(super) struct IndexedRouteClass {
+    indices: std::sync::Arc<[usize]>,
+    subscription: bool,
+}
+
+impl IndexedRouteClass {
+    pub(super) fn reborrow<'a>(&self, classes: &'a ClassContext) -> RouteClass<'a> {
+        let rows = classes.credentials.listed_credentials();
+        RouteClass {
+            rows: self.indices.iter().map(|&index| &rows[index]).collect(),
+            subscription: self.subscription,
+        }
+    }
+}
+
 pub(crate) fn media_credential_serves(
     row: &cortexkit_claustrum_client::ListedCredential,
     provider: &str,
@@ -1046,14 +1076,21 @@ impl ClassContext {
                 self.tier_accounts = None;
                 if tier.is_standard() {
                     let route = fact.route_id();
-                    accounts.insert(
-                        route.capacity().to_owned_id(),
-                        self.class(fact, priced)
-                            .rows
-                            .iter()
-                            .map(|row| row.id.clone())
-                            .collect(),
-                    );
+                    let mut ids: Vec<_> = self
+                        .class(fact, priced)
+                        .rows
+                        .iter()
+                        .map(|row| row.id.clone())
+                        .collect();
+                    if self.restricted_selection {
+                        ids.extend(
+                            self.nothing_extra_allocation_class(fact, priced)
+                                .rows
+                                .iter()
+                                .map(|row| row.id.clone()),
+                        );
+                    }
+                    accounts.insert(route.capacity().to_owned_id(), ids);
                     if requested.is_some() {
                         chosen.insert(route.capacity().to_owned_id(), tier);
                     }
@@ -1130,13 +1167,40 @@ impl ClassContext {
         own: OwnLogin<'_>,
         keep_used_up: bool,
     ) -> Vec<Value> {
+        self.apply_service_tier_for_logins(
+            facts,
+            tier,
+            runners,
+            registry,
+            priced,
+            own,
+            keep_used_up,
+            None,
+        )
+    }
+
+    pub(super) fn apply_service_tier_for_logins(
+        &mut self,
+        facts: &mut [striatum_core::ModelFact],
+        tier: &str,
+        runners: &[crate::config_policy::RunnerPolicy],
+        registry: &crate::routing_v1::runners::Registry,
+        priced: bool,
+        own: OwnLogin<'_>,
+        keep_used_up: bool,
+        included_logins: Option<&BTreeSet<String>>,
+    ) -> Vec<Value> {
         let running = |id: &str| matches!(own, OwnLogin::Running(own) if own == id);
         let mut allowed = HashMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
             let capacity = fact.route_id().capacity().to_owned_id();
             let key = capacity.legacy_capacity_key();
-            let class = self.class(fact, priced);
+            let covered_class = (self.restricted_selection || included_logins.is_some())
+                .then(|| self.nothing_extra_allocation_class(fact, priced));
+            let class = covered_class
+                .filter(|class| included_logins.is_some() || !class.rows.is_empty())
+                .unwrap_or_else(|| self.class(fact, priced));
             let mut candidates = Vec::new();
             let last_run = match own {
                 OwnLogin::LastRun(id) => class.rows.iter().copied().find(|row| row.id == id),
@@ -1177,6 +1241,11 @@ impl ClassContext {
             } else {
                 let covered = class.subscription;
                 for row in class.rows {
+                    // Skip ineligible logins before comparing quota rates, so
+                    // a cheaper login cannot rule out one that can serve.
+                    if included_logins.is_some_and(|ids| !ids.contains(&row.id)) {
+                        continue;
+                    }
                     if !crate::service_tiers::level_offered(
                         &self.credentials,
                         fact,
@@ -1205,7 +1274,10 @@ impl ClassContext {
                         }
                         _ => false,
                     };
-                    if only_own || !(keep_used_up || on_credits.is_some()) {
+                    if only_own
+                        || (included_logins.is_some() && on_credits == Some(true))
+                        || !(keep_used_up || self.restricted_selection || on_credits.is_some())
+                    {
                         rejections.push(reject("account", Some(row)));
                         continue;
                     }
@@ -1225,7 +1297,9 @@ impl ClassContext {
                         continue;
                     }
                     let account = self.account_id(row);
-                    let credits = if shared_account == Some(account) {
+                    let credits = if included_logins.is_some() {
+                        false
+                    } else if shared_account == Some(account) {
                         *shared_tier_credits.get_or_init(|| self.tier_draws_credits(account))
                     } else {
                         self.tier_draws_credits(account)
@@ -1737,6 +1811,7 @@ impl ClassContext {
             catalog,
             engine_fact: None,
             tier_accounts: None,
+            restricted_selection: false,
             continuation_credential: None,
             media_route: false,
             probe_scope,
@@ -2114,6 +2189,14 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         priced_per_token: bool,
     ) -> RouteClass<'_> {
+        self.indexed_class(fact, priced_per_token).reborrow(self)
+    }
+
+    fn indexed_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> IndexedRouteClass {
         let rows = self.credentials.listed_credentials();
         let entry = self.serving_index.fact(
             &self.config,
@@ -2187,10 +2270,7 @@ impl ClassContext {
             .and_then(|models| models.get(fact.model_id.as_str()))
             .and_then(|slots| slots[slot].as_ref());
         if let Some(entry) = cached.filter(|entry| entry.inputs == inputs) {
-            return RouteClass {
-                rows: entry.rows.iter().map(|&i| &rows[i]).collect(),
-                subscription: entry.subscription,
-            };
+            return entry.class.clone();
         }
         let can_fallback = fallback
             && inputs
@@ -2203,7 +2283,7 @@ impl ClassContext {
                 || inputs
                     .iter()
                     .any(|row| row.serving && row.covered && row.usable));
-        let indices: Vec<_> = inputs
+        let indices = inputs
             .iter()
             .enumerate()
             .filter(|(_, row)| {
@@ -2213,14 +2293,13 @@ impl ClassContext {
             })
             .map(|(i, _)| i)
             .collect();
-        let resolved = RouteClass {
-            rows: indices.iter().map(|&i| &rows[i]).collect(),
+        let class = IndexedRouteClass {
+            indices,
             subscription,
         };
         let entry = ClassMemoEntry {
             inputs,
-            rows: indices,
-            subscription,
+            class: class.clone(),
             #[cfg(test)]
             misses: cached.map_or(1, |entry| entry.misses + 1),
         };
@@ -2228,7 +2307,7 @@ impl ClassContext {
             .or_default()
             .entry(fact.model_id.clone())
             .or_insert_with(|| std::array::from_fn(|_| None))[slot] = Some(entry);
-        resolved
+        class
     }
 
     /// Read the chosen login's plan coverage from the same serving rows that
@@ -2315,16 +2394,23 @@ impl ClassContext {
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
     ) -> AccountView {
-        let account_id = self.account_id(row).to_owned();
-        let capacity = fact.route_id().capacity().legacy_capacity_key();
-        let model_pools = self.config.quota_model_pools();
-        let index = self.reading_index();
-        let reading = self
-            .account_readings(row, fact)
+        self.view_with_usage(row, fact, false).0
+    }
+
+    fn latest_route_reading<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        fact: &'a striatum_core::ModelFact,
+        capacity: &str,
+        matches_login: impl Fn(&ReadingRecord) -> bool,
+    ) -> Option<&'a ReadingRecord> {
+        let account_id = self.account_id(row);
+        self.account_readings(row, fact)
+            .filter(|reading| matches_login(reading))
             .filter(|reading| {
                 let reading = &reading.reading;
                 let vendor = reading.routing_provider();
-                let reason = if !self.quota_serves(reading, row, fact, &capacity) {
+                let reason = if !self.quota_serves(reading, row, fact, capacity) {
                     if vendor.is_none() {
                         "vendorless"
                     } else {
@@ -2349,6 +2435,22 @@ impl ClassContext {
                 false
             })
             .max_by_key(|reading| reading.fetched)
+    }
+
+    /// Also return the selected source's pool labels and timestamps. Display
+    /// evidence still needs the reading when a due probe bypasses it for scoring.
+    pub(super) fn view_with_usage<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        fact: &'a striatum_core::ModelFact,
+        keep_due_readings: bool,
+    ) -> (AccountView, Option<&'a striatum_core::quota::Usage>) {
+        let account_id = self.account_id(row).to_owned();
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
+        let model_pools = self.config.quota_model_pools();
+        let index = self.reading_index();
+        let reading = self
+            .latest_route_reading(row, fact, &capacity, |_| true)
             // When the Usage Limits module is known to be absent, a reading too
             // old to use counts as no reading, since nothing will ever refresh it.
             .filter(|reading| !self.leftover_reading(reading, &fact.provider_id));
@@ -2385,7 +2487,7 @@ impl ClassContext {
         } else {
             ModelReach::All
         };
-        AccountView {
+        let view = AccountView {
             account_id: account_id.clone(),
             routing_provider: fact.provider_id.clone(),
             refresh_adapter: row.refresh_adapter.clone().unwrap_or_default(),
@@ -2398,19 +2500,25 @@ impl ClassContext {
             model_reach,
             quota: reading
                 .filter(|_| {
-                    !self
-                        .indexed_origins(&fact.provider_id, &account_id, &row.id, &fact.model_id)
-                        .any(|origin| {
-                            origin.quota
-                                && self.origin_applies(
-                                    origin,
-                                    &fact.provider_id,
-                                    &account_id,
-                                    &row.id,
-                                    &fact.model_id,
-                                )
-                                && self.indexed_origin_due(origin, &account_id, &fact.model_id)
-                        })
+                    keep_due_readings
+                        || !self
+                            .indexed_origins(
+                                &fact.provider_id,
+                                &account_id,
+                                &row.id,
+                                &fact.model_id,
+                            )
+                            .any(|origin| {
+                                origin.quota
+                                    && self.origin_applies(
+                                        origin,
+                                        &fact.provider_id,
+                                        &account_id,
+                                        &row.id,
+                                        &fact.model_id,
+                                    )
+                                    && self.indexed_origin_due(origin, &account_id, &fact.model_id)
+                            })
                 })
                 .filter(|reading| {
                     index.quota_signal.contains(&reading.reading.account_id)
@@ -2444,7 +2552,9 @@ impl ClassContext {
                         &model_pools,
                     )
                 }),
-        }
+        };
+        let usage = view.quota.as_ref().and(usage);
+        (view, usage)
     }
 
     pub(super) fn eligible(
@@ -2546,11 +2656,22 @@ impl ClassContext {
         model: &str,
         params: &AccountForParams,
     ) -> Vec<(String, i64)> {
+        self.reserved_probe_accounts_scoped(provider, model, params, |_| true)
+    }
+
+    pub(super) fn reserved_probe_accounts_scoped(
+        &self,
+        provider: &str,
+        model: &str,
+        params: &AccountForParams,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Vec<(String, i64)> {
         self.credentials
             .listed_credentials()
             .iter()
             .filter(|row| {
-                params.offers_pair(self.account_id(row), &row.id)
+                eligible(&row.id)
+                    && params.offers_pair(self.account_id(row), &row.id)
                     && params
                         .bound_tier
                         .as_ref()
@@ -3070,8 +3191,13 @@ impl ClassContext {
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.shared_roster(provider, model, priced_per_token, || {
-            let (mut roster, mut fenced) =
-                self.build_route_roster(provider, model, priced_per_token, false);
+            let (mut roster, mut fenced) = self.build_route_roster(
+                provider,
+                model,
+                priced_per_token,
+                false,
+                RosterPayment::Ordinary,
+            );
             roster.skip_route_fenced(&fenced);
             fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
             (roster, fenced)
@@ -3086,7 +3212,90 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        self.build_route_roster(provider, model, priced_per_token, true)
+        self.roster_before_login_conditions_for_payment(
+            provider,
+            model,
+            priced_per_token,
+            RosterPayment::Ordinary,
+        )
+    }
+
+    pub(super) fn roster_before_login_conditions_for_payment(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        payment: RosterPayment<'_>,
+    ) -> (RosterBuild, BTreeMap<String, i64>) {
+        self.build_route_roster(provider, model, priced_per_token, true, payment)
+    }
+
+    fn indexed_quota_continuation_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+        input: &continuation::Inputs,
+    ) -> Option<IndexedRouteClass> {
+        use striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+
+        // A newly usable plan can change the class for new work, not for an
+        // admitted run. Keep the saved class out of the ordinary class cache.
+        let (subscription, stored_class) = input.payment_class()?;
+        let metered_only = priced_per_token || stored_class == PricedPerTokenOnly;
+        let rows = self.credentials.listed_credentials();
+        let indices = self
+            .serving_index
+            .fact(
+                &self.config,
+                &self.credentials,
+                fact,
+                &self.catalog.auth,
+                &self.catalog.targets,
+            )
+            .selection
+            .iter()
+            .filter(|serving| {
+                serving.covered == subscription
+                    && (!priced_per_token || !serving.covered)
+                    && (!metered_only || serving.metered)
+                    && rows[serving.index].auth_method.as_deref()
+                        == Some(input.auth_method.as_str())
+            })
+            .map(|serving| serving.index)
+            .collect();
+        Some(IndexedRouteClass {
+            indices,
+            subscription,
+        })
+    }
+
+    fn billing_continuation_rows(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> Vec<&cortexkit_claustrum_client::ListedCredential> {
+        // The run has already chosen its payment class. A plan with room must
+        // not displace its paid keys, and this result must not populate the
+        // cache that chooses between classes for ordinary admissions.
+        let rows = self.credentials.listed_credentials();
+        self.serving_index
+            .fact(
+                &self.config,
+                &self.credentials,
+                fact,
+                &self.catalog.auth,
+                &self.catalog.targets,
+            )
+            .selection
+            .iter()
+            .filter_map(|serving| {
+                let row = &rows[serving.index];
+                (!serving.covered
+                    && row.auth_method.as_deref() == Some("apikey")
+                    && (!priced_per_token || serving.metered))
+                    .then_some(row)
+            })
+            .collect()
     }
 
     fn build_route_roster(
@@ -3095,23 +3304,103 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
+        payment: RosterPayment<'_>,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        let fact = self.fact_for(provider, model);
+        let (roster, fenced, _) = self.build_route_roster_with_class(
+            provider,
+            model,
+            priced_per_token,
+            include_conditioned,
+            payment,
+        );
+        (roster, fenced)
+    }
+
+    pub(super) fn build_route_roster_with_class(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        include_conditioned: bool,
+        payment: RosterPayment<'_>,
+    ) -> (
+        RosterBuild,
+        BTreeMap<String, i64>,
+        Option<IndexedRouteClass>,
+    ) {
+        self.build_roster_for_fact(
+            self.fact_for(provider, model),
+            provider,
+            model,
+            priced_per_token,
+            include_conditioned,
+            payment,
+        )
+    }
+
+    pub(super) fn build_roster_for_fact(
+        &self,
+        fact: Option<&striatum_core::ModelFact>,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        include_conditioned: bool,
+        payment: RosterPayment<'_>,
+    ) -> (
+        RosterBuild,
+        BTreeMap<String, i64>,
+        Option<IndexedRouteClass>,
+    ) {
+        let restricted = matches!(payment, RosterPayment::NothingExtra);
+        let covered = fact
+            .filter(|_| restricted)
+            .map(|fact| self.nothing_extra_allocation_class(fact, priced_per_token));
         let fenced = self.route_fenced_accounts(provider, model);
+        let class = fact.and_then(|fact| match &payment {
+            RosterPayment::Ordinary | RosterPayment::NothingExtra => {
+                Some(self.indexed_class(fact, priced_per_token))
+            }
+            RosterPayment::QuotaContinuation(input) => {
+                self.indexed_quota_continuation_class(fact, priced_per_token, input)
+            }
+            RosterPayment::BillingContinuation => None,
+        });
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
-            for row in self
-                .class(fact, priced_per_token)
-                .rows
-                .into_iter()
-                .filter(|row| {
-                    (include_conditioned || row.condition.is_none())
-                        && self.eligible_without_login_condition(row, fact)
-                })
-            {
-                let view = self.view(row, fact);
-                if let Some(until) = fenced.get(&view.account_id) {
+            let rows = match &class {
+                Some(original) => original.reborrow(self).rows,
+                None if matches!(payment, RosterPayment::BillingContinuation) => {
+                    self.billing_continuation_rows(fact, priced_per_token)
+                }
+                _ => Vec::new(),
+            };
+            let covered_rows = covered.iter().flat_map(|class| class.rows.iter().copied());
+            let covered_ids: BTreeSet<_> = covered_rows.clone().map(|row| &row.id).collect();
+            // Keep the ordinary fallback for diagnostics until the allocator
+            // knows which credentials this request may use. A covered login
+            // that the runner did not offer cannot stand in for a metered one.
+            let rows = covered_rows.map(|row| (row, true)).chain(
+                rows.into_iter()
+                    .filter(|row| !covered_ids.contains(&row.id))
+                    .map(|row| (row, false)),
+            );
+            for (row, _) in rows.filter(|(row, covered)| {
+                (include_conditioned || *covered || row.condition.is_none())
+                    && if *covered {
+                        // Keep existing blocks so the allowance check can name
+                        // the provider's reset without reserving a probe.
+                        !self.withheld_credit.contains_key(&row.id)
+                            && self.service_tier_allows(fact.route_id().capacity(), &row.id)
+                    } else {
+                        self.eligible_without_login_condition(row, fact)
+                    }
+            }) {
+                let mut view = self.view(row, fact);
+                if restricted && (row.state != "active" || row.condition.is_some()) {
+                    view.credentials[0].needs_reauth = true;
+                }
+                if let Some(until) = fenced.get(&view.account_id).filter(|_| !restricted) {
                     skipped.insert(view.account_id.clone(), *until);
                 }
                 if let Some(existing) = accounts.get_mut(&view.account_id) {
@@ -3133,6 +3422,7 @@ impl ClassContext {
                 },
             },
             skipped,
+            if restricted { None } else { class },
         )
     }
 
@@ -3579,7 +3869,9 @@ impl ClassContext {
                 .is_some_and(|roster| !roster.accounts.is_empty())
         {
             roster = if fenced {
-                let mut all = self.build_route_roster(provider, model, priced, false).0;
+                let mut all = self
+                    .build_route_roster(provider, model, priced, false, RosterPayment::Ordinary)
+                    .0;
                 self.skip_limited_logins(&mut all, provider, model);
                 all
             } else {
@@ -4155,27 +4447,39 @@ impl ClassContext {
         if let Some(roster) = &mut roster.roster {
             for view in &mut roster.accounts {
                 view.credentials.retain(|credential| {
-                    !self.size_refusals.iter().any(|fact| {
-                        fact.provider == provider
-                            && fact.model == model
-                            && fact.credential_id == credential.credential_id
-                            && fact.size_class == class
-                            && self.rechecks.iter().any(|origin| {
-                                matches!(origin.kind.as_str(), "size" | "non_quota_size")
-                                    && origin.applies(
-                                        provider,
-                                        &view.account_id,
-                                        &credential.credential_id,
-                                        model,
-                                    )
-                                    && origin.size_class == Some(class as i64)
-                                    && !self.origin_due(origin, &view.account_id, model)
-                            })
-                    })
+                    self.size_allows(
+                        provider,
+                        model,
+                        &view.account_id,
+                        &credential.credential_id,
+                        class,
+                    )
                 });
             }
             roster.accounts.retain(|view| !view.credentials.is_empty());
         }
+    }
+
+    pub(super) fn size_allows(
+        &self,
+        provider: &str,
+        model: &str,
+        account: &str,
+        credential: &str,
+        class: u32,
+    ) -> bool {
+        !self.size_refusals.iter().any(|fact| {
+            fact.provider == provider
+                && fact.model == model
+                && fact.credential_id == credential
+                && fact.size_class == class
+                && self.rechecks.iter().any(|origin| {
+                    matches!(origin.kind.as_str(), "size" | "non_quota_size")
+                        && origin.applies(provider, account, credential, model)
+                        && origin.size_class == Some(class as i64)
+                        && !self.origin_due(origin, account, model)
+                })
+        })
     }
 }
 
@@ -4184,10 +4488,19 @@ fn add_credit_inputs(
     account: &str,
     entry: &Value,
 ) {
-    use striatum_core::accounts::CreditReading;
     let Some(credit) = open_credit(entry) else {
         return;
     };
+    add_credit_reading(context, account, entry, credit);
+}
+
+fn add_credit_reading(
+    context: &mut striatum_core::accounts::AllocationContext,
+    account: &str,
+    entry: &Value,
+    credit: OpenCredit,
+) {
+    use striatum_core::accounts::CreditReading;
     let read_at = entry
         .get("fetchedAt")
         .and_then(Value::as_str)
@@ -4221,11 +4534,16 @@ pub(super) struct OpenCredit {
 }
 
 pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
+    read_credit_pools(entry).0
+}
+
+fn read_credit_pools(entry: &Value) -> (Option<OpenCredit>, bool) {
     // A reading may list both credit pools: prepaid `credits` and metered
     // `extra_usage`. Merge them, so their order can't decide the account's
     // reading: it can spend when either pool can, and counts as prepaid when a
     // spendable pool is the prepaid one.
     let mut credit: Option<OpenCredit> = None;
+    let mut unreadable_pool = false;
     for pool in entry
         .get("spend")
         .and_then(Value::as_array)
@@ -4244,6 +4562,7 @@ pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
             .map(|balance| balance.minor as f64 * 10_f64.powi(-balance.exponent))
             .filter(|amount| amount.is_finite())
         else {
+            unreadable_pool = true;
             continue;
         };
         let spendable =
@@ -4253,7 +4572,7 @@ pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
         merged.spendable |= spendable;
         merged.prepaid |= prepaid;
     }
-    credit
+    (credit, unreadable_pool)
 }
 
 #[cfg(test)]

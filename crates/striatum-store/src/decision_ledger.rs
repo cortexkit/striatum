@@ -29,17 +29,37 @@ pub const RECENT_PARENT_FAILURES_SQL: &str =
 /// detail, and SQLite reads through that detail to reach anything behind it.
 pub const MODEL_CHOSEN_BY: &str = "model_chosen_by";
 
-fn with_chosen_by(requirements_json: &str, chosen_by: Option<ChosenBy>) -> Cow<'_, str> {
-    let Some(chosen_by) = chosen_by else {
-        return requirements_json.into();
-    };
-    let Ok(mut members) =
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(requirements_json)
-    else {
-        return requirements_json.into();
-    };
-    members.insert(MODEL_CHOSEN_BY.into(), chosen_by.as_str().into());
-    serde_json::Value::Object(members).to_string().into()
+fn with_selection_facts<'a>(
+    requirements_json: &'a str,
+    chosen_by: Option<ChosenBy>,
+    facts: Option<&DecisionFacts>,
+) -> RouteStateResult<Cow<'a, str>> {
+    if chosen_by.is_none() && facts.is_none() {
+        return Ok(requirements_json.into());
+    }
+    let cost_restriction = facts.and_then(|facts| facts.cost_restriction);
+    let mut members =
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(requirements_json)
+        {
+            Ok(members) => members,
+            // Historical ledger writes accepted non-object requirements. A
+            // restricted selection needs an object so it cannot lose its fact.
+            Err(_) if cost_restriction.is_none() => return Ok(requirements_json.into()),
+            Err(error) => return Err(err(error)),
+        };
+    if let Some(chosen_by) = chosen_by {
+        members.insert(MODEL_CHOSEN_BY.into(), chosen_by.as_str().into());
+    }
+    if let Some(restriction) = cost_restriction {
+        members.insert(COST_RESTRICTION_MEMBER.into(), restriction.as_str().into());
+    } else {
+        // Only a selection's typed fact may supply this internal member.
+        let removed = facts.is_some() && members.remove(COST_RESTRICTION_MEMBER).is_some();
+        if chosen_by.is_none() && !removed {
+            return Ok(requirements_json.into());
+        }
+    }
+    Ok(serde_json::Value::Object(members).to_string().into())
 }
 
 /// Retain actionable rejection detail within the ledger's fixed-size bound,
@@ -262,10 +282,11 @@ impl LedgerRow {
         harness: Option<&str>,
         workload: Option<&str>,
         task_ref: Option<&str>,
-        service_tier: Option<&BoundServiceTier>,
+        facts: Option<&DecisionFacts>,
         identity: Option<&striatum_core::route_state_store::ProviderOutcome>,
     ) -> RouteStateResult<Self> {
-        let requirements_json = with_chosen_by(&input.requirements_json, input.model_chosen_by);
+        let requirements_json =
+            with_selection_facts(&input.requirements_json, input.model_chosen_by, facts)?;
         Ok(Self {
             identity_json: identity
                 .map(serde_json::to_string)
@@ -286,7 +307,7 @@ impl LedgerRow {
             harness: harness.map(str::to_owned),
             workload: workload.map(str::to_owned),
             task_ref: task_ref.map(str::to_owned),
-            service_tier: service_tier.cloned(),
+            service_tier: facts.and_then(|facts| facts.service_tier.clone()),
             input: input.clone(),
         })
     }

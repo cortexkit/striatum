@@ -256,16 +256,23 @@ impl Provider {
                                             continue;
                                         }
                                         captured_targets.lock().unwrap().push(target);
-                                        captured.lock().unwrap().push(body);
+                                        captured.lock().unwrap().push(body.clone());
                                         notify.notify_one();
-                                        let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
+                                        let mut answer = {
+                                            let mut answers = answers.lock().unwrap();
+                                            match answers.front() {
+                                                Some(Reply::Repeat(respond)) => Reply::Repeat(respond.clone()),
+                                                _ => answers.pop_front().unwrap_or_else(|| panic!("unexpected budget call: {body}")),
+                                            }
+                                        };
+                                        if let Reply::Repeat(respond) = answer {
+                                            answer = respond(&body, &bindings[&(frame.header.channel, frame.header.epoch)].0);
+                                        }
+                                        while let Reply::Apply(apply) = answer {
+                                            answer = apply(&body);
+                                        }
                                         let answer = match answer {
                                             Reply::Now(value) => Some(value),
-                                            Reply::Extend { hold, answer } => {
-                                                let calls = captured.lock().unwrap();
-                                                assert_eq!(calls.last().unwrap()["params"]["hold_id"], hold);
-                                                Some(answer)
-                                            }
                                             Reply::Lookup { previous, hit, miss } => {
                                                 let calls = captured.lock().unwrap();
                                                 let id = |call: &Value| call["params"]["request_id"].clone();
@@ -288,6 +295,7 @@ impl Provider {
                                             }
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
+                                            Reply::Apply(_) | Reply::Repeat(_) => unreachable!("resolved scripted action"),
                                             Reply::Wire(bytes) => {
                                                 send_reply_bytes(&mut stream, &frame, FrameType::Response, bytes.to_vec()).await;
                                                 None
@@ -367,12 +375,12 @@ impl Provider {
     }
 }
 
+type BudgetResponder = Arc<dyn Fn(&Value, &Value) -> Reply + Send + Sync>;
+
 enum Reply {
     Now(Value),
-    Extend {
-        hold: &'static str,
-        answer: Value,
-    },
+    Apply(Box<dyn FnOnce(&Value) -> Reply + Send>),
+    Repeat(BudgetResponder),
     Lookup {
         previous: usize,
         hit: Value,
@@ -730,7 +738,11 @@ fn continuation_extension(run: &str, ask: &Value) -> String {
 }
 
 async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {
-    let (ty, offered) = runner.call("route.account_for", &request(id)).await;
+    start_continuation_from(runner, id, &request(id)).await
+}
+
+async fn start_continuation_from(runner: &Route, id: &str, admission: &Value) -> (Value, Value) {
+    let (ty, offered) = runner.call("route.account_for", admission).await;
     assert_eq!(ty, FrameType::Response, "{offered}");
     let original = &offered["result"];
     let (ty, started) = runner.call("route.account_observe", &json!({"kind":"admission_started","event_id":"fixture-started","admission_id":id,"run_id":id})).await;

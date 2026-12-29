@@ -275,6 +275,7 @@ fn admission(admission_id: &str, decision_id: &str, pin: &AccountPinRow) -> Acco
         admission_valid_until: NOW + HOUR,
         lease_valid_until: NOW + HOUR,
         reply_json: "{\"admission\":\"committed\"}".into(),
+        replay_cost_fact: None,
         run_id: None,
         started_at: None,
         started_late: false,

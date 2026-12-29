@@ -28,6 +28,7 @@ impl<Text, Hash> AccountAdmissionRow<Text, Hash> {
             admission_valid_until: self.admission_valid_until,
             lease_valid_until: self.lease_valid_until,
             reply_json: self.reply_json,
+            replay_cost_fact: self.replay_cost_fact,
             run_id: self.run_id,
             started_at: self.started_at,
             started_late: self.started_late,

@@ -841,8 +841,29 @@ impl crate::AccountTx<'_> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::key_pool::pool_acquire_for_route");
+        self.pool_acquire_for_route_with_cost(
+            request, providers, model, recovered, accounts, route, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_acquire_for_route_with_cost(
+        &self,
+        request: &PoolAcquire<'_>,
+        providers: &[&str],
+        model: &str,
+        recovered: &[RecoveredOrigin],
+        accounts: &BTreeMap<String, String>,
+        route: Option<striatum_core::RouteId<&str>>,
+        cost: Option<crate::CostRestriction>,
+    ) -> RouteStateResult<PoolAcquireOutcome> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::key_pool::pool_acquire_for_route_with_cost",
+        );
         self.pool_sql(|conn| {
             let now = request.now_ms;
+            let restricted = cost.is_some();
             let existing: Option<(String, String, String)> = conn
                 .query_row(
                     "SELECT lease_id, credential_id, workspace FROM pool_key_lease
@@ -865,7 +886,7 @@ impl crate::AccountTx<'_> {
                 providers.contains(&origin.provider.as_str())
                 && origin.applies_to_probe_route(route)
                 && origin.applies(&origin.provider,account,named,model) && origin.principal.is_none() && origin.size_class.is_none()
-                && !recovered.iter().any(|(kind,key,evidence)|*kind==origin.kind && *key==origin.origin_key && *evidence==origin.evidence)
+                && (restricted || !recovered.iter().any(|(kind,key,evidence)|*kind==origin.kind && *key==origin.origin_key && *evidence==origin.evidence))
             };
             let origins=self.clock_rechecks_on()?;
             // The pool's own provider (its key rows and pool clocks) and
@@ -877,7 +898,34 @@ impl crate::AccountTx<'_> {
             // Every decision below (reuse, refusal, release, a new pick)
             // rests on these providers' rows as the state shows them.
             self.check_lease_inputs(&lease_providers)?;
-            for key in request.keys {
+            let mut blocked = Vec::new();
+            let unblocked;
+            let keys: &[PoolKey] = if restricted {
+                // Recheck the blocks under the write lock: a clock can become
+                // due after selection checked the login. A due clock is not recovery.
+                unblocked = request.keys.iter().filter(|key| {
+                    let mut standing = origins.iter().filter(|origin| applies(origin, &key.workspace, &key.credential_id)).peekable();
+                    if standing.peek().is_none() {
+                        return true;
+                    }
+                    let reset_at_ms = standing.try_fold(0, |latest, origin| {
+                        origin.reset_check_at.filter(|at| origin.quota && *at > now).map(|at| latest.max(at))
+                    });
+                    blocked.push(PoolBlockedKey {
+                        credential_id: key.credential_id.clone(),
+                        reason: "standing_recheck".into(),
+                        reset_at_ms,
+                    });
+                    false
+                }).cloned().collect::<Vec<_>>();
+                if unblocked.is_empty() {
+                    return Ok(PoolAcquireOutcome::Exhausted(blocked));
+                }
+                &unblocked
+            } else {
+                request.keys
+            };
+            for key in keys {
                 let quota_at=crate::FenceRecheck::quota_group_at(origins.iter().filter(|origin|applies(origin,&key.workspace,&key.credential_id)),None);
                 for origin in origins.iter().filter(|origin|applies(origin,&key.workspace,&key.credential_id)) {
                     let state=states.entry(key.credential_id.clone()).or_default();
@@ -886,16 +934,18 @@ impl crate::AccountTx<'_> {
                 }
             }
             if let Some((lease, credential, workspace)) = &existing {
-                let still_admissible = request.keys.iter().any(|key| {
+                let still_admissible = keys.iter().any(|key| {
                     key.credential_id == *credential
                         && key_block(key, states.get(credential).unwrap_or(&PoolKeyState::default()), now)
                             .is_none()
                 });
                 let probe=crate::fence_rechecks::enabled(conn)? && conn.query_row("SELECT fence_probe FROM pool_key_lease WHERE lease_id=?1",[lease],|row|row.get::<_,bool>(0))?;
                 if still_admissible {
-                    let origins:Vec<_>=origins.iter().filter(|origin|applies(origin,workspace,credential)).cloned().collect();
-                    if !self.claim_for_lease(&origins,now,lease).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))? {return Err(rusqlite::Error::InvalidQuery);}
-                    if !origins.is_empty() {conn.execute("UPDATE pool_key_lease SET fence_probe=1 WHERE lease_id=?1",[lease])?;}
+                    if !restricted {
+                        let origins:Vec<_>=origins.iter().filter(|origin|applies(origin,workspace,credential)).cloned().collect();
+                        if !self.claim_for_lease(&origins,now,lease).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))? {return Err(rusqlite::Error::InvalidQuery);}
+                        if !origins.is_empty() {conn.execute("UPDATE pool_key_lease SET fence_probe=1 WHERE lease_id=?1",[lease])?;}
+                    }
                     let valid_until = now.saturating_add(request.lease_ms);
                     conn.execute(
                         "UPDATE pool_key_lease SET valid_until = ?2 WHERE lease_id = ?1",
@@ -931,13 +981,21 @@ impl crate::AccountTx<'_> {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let pick = match pick_pool_key(request.keys, &states, bound.as_deref(), now) {
+            let pick = match pick_pool_key(keys, &states, bound.as_deref(), now) {
                 Ok(pick) => pick,
-                Err(blocked) => return Ok(PoolAcquireOutcome::Exhausted(blocked)),
+                Err(other) => {
+                    blocked.extend(other);
+                    return Ok(PoolAcquireOutcome::Exhausted(blocked));
+                }
             };
-            let origins:Vec<_>=origins.iter().filter(|origin|applies(origin,&pick.workspace,&pick.credential_id)).cloned().collect();
             let lease = lease_id(now);
-            if !self.claim_for_lease(&origins,now,&lease).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))? {return Err(rusqlite::Error::InvalidQuery);}
+            let claimed = if restricted {
+                false
+            } else {
+                let origins:Vec<_>=origins.iter().filter(|origin|applies(origin,&pick.workspace,&pick.credential_id)).cloned().collect();
+                if !self.claim_for_lease(&origins,now,&lease).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))? {return Err(rusqlite::Error::InvalidQuery);}
+                !origins.is_empty()
+            };
             let valid_until = now.saturating_add(request.lease_ms);
             conn.execute(
                 "INSERT INTO pool_key_lease
@@ -945,7 +1003,7 @@ impl crate::AccountTx<'_> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![lease, request.provider, request.session_id, pick.credential_id, pick.workspace, now, valid_until],
             )?;
-            if !origins.is_empty() {conn.execute("UPDATE pool_key_lease SET fence_probe=1 WHERE lease_id=?1",[&lease])?;}
+            if claimed {conn.execute("UPDATE pool_key_lease SET fence_probe=1 WHERE lease_id=?1",[&lease])?;}
             touch(conn, request.provider, request.session_id, &pick.credential_id, &pick.workspace, now, request.affinity_idle_ms)?;
             Ok(PoolAcquireOutcome::Leased(PoolLease {
                 lease_id: lease,

@@ -297,6 +297,7 @@ pub(crate) fn reconcile_account_route_fence(
     store.reconcile_account_route_fence(fence, until_ms, last_reported_at)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pool_acquire_for_route(
     store: &SqliteRouteStateStore,
     request: &PoolAcquire<'_>,
@@ -305,6 +306,7 @@ pub(crate) fn pool_acquire_for_route(
     recovered: &[striatum_store::RecoveredOrigin],
     accounts: &BTreeMap<String, String>,
     route: Option<striatum_core::RouteId<&str>>,
+    cost: Option<striatum_store::CostRestriction>,
 ) -> RouteStateResult<PoolAcquireOutcome> {
     #[cfg(test)]
     let _writer_entry =
@@ -322,9 +324,11 @@ pub(crate) fn pool_acquire_for_route(
     let accounts = accounts.clone();
     let route = route.map(|route| route.to_owned_id());
     execute(store, AccountCommandKind::Maintenance, move |tx| {
-        tx.release_expired(now_ms)?;
+        if cost.is_none() {
+            tx.release_expired(now_ms)?;
+        }
         let providers: Vec<&str> = providers.iter().map(String::as_str).collect();
-        tx.pool_acquire_for_route(
+        tx.pool_acquire_for_route_with_cost(
             &PoolAcquire {
                 provider: &provider,
                 session_id: &session,
@@ -338,6 +342,7 @@ pub(crate) fn pool_acquire_for_route(
             &recovered,
             &accounts,
             route.as_ref().map(striatum_core::RouteId::as_view),
+            cost,
         )
     })
 }

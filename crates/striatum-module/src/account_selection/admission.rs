@@ -2,7 +2,13 @@
 //! Keep advisory planning and durable replay/commit on the same request model.
 
 use super::*;
+use cortexkit_role_routing::{cost::Cost, service_tier::ServiceTier};
 use striatum_core::make_capacity_key;
+use striatum_store::{AdmissionReplayRow, COST_RESTRICTION_MEMBER};
+
+pub(crate) mod cost;
+use cost::CostFact;
+mod replay_cost;
 
 /// Hash only admission identity, using a typed struct's fixed-order JSON encoding.
 /// Each accepted request field is classified here:
@@ -18,6 +24,7 @@ use striatum_core::make_capacity_key;
 /// - `initial_input_bytes`: out; advisory demand estimate may change on retry.
 /// - `initial_input_estimated`: out; describes that advisory estimate.
 /// - `model_decision_id`: out; provenance of model choice, not the chosen model.
+/// - `cost`: in only when the request itself supplied a restriction.
 /// - `candidates` (including `view_digest`, `accounts`, `account_id` and
 ///   `credential_id`): out; the runner's vault/roster view may change on retry.
 /// - `requested_account` (`account_id`, `credential_id`): in as the effective
@@ -72,6 +79,8 @@ pub(super) fn fingerprint(params: &AccountForParams) -> String {
         warm_credential: Option<&'a str>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         head_turn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<Cost>,
     }
     let identity = AdmissionIdentity {
         fork_of: params.fork_of.as_ref(),
@@ -95,6 +104,7 @@ pub(super) fn fingerprint(params: &AccountForParams) -> String {
         service_tier: params.service_tier,
         warm_credential: params.warm_credential.as_deref(),
         head_turn: params.head_turn,
+        cost: params.explicit_cost,
     };
     let encoded = serde_json::to_vec(&identity).expect("admission identity is serializable");
     hex(&Sha256::digest(&encoded))
@@ -503,6 +513,21 @@ pub(crate) struct AccountForParams {
     /// this request found none.
     #[serde(skip)]
     pub(crate) opened: saved_reset::Opened,
+    /// Validated request input, kept apart from the rule inherited from storage.
+    #[serde(skip)]
+    explicit_cost: Option<Cost>,
+    #[serde(skip)]
+    pub(super) cost_restriction: Option<CostFact>,
+    #[serde(skip)]
+    derived_cost: Option<cost::DerivedCostSlot>,
+    #[serde(skip)]
+    named_decision_field: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) keyless: bool,
+    /// Holds the resolved parent login across saved-reset retries when there
+    /// is no call record to share it.
+    #[serde(skip)]
+    pub(super) fork_reset_login: Option<saved_reset::ForkLoginSlot>,
     /// The decision named by `model_decision_id`, as it was read for the whole
     /// request.
     #[serde(skip)]
@@ -585,8 +610,24 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
+        self.hold_wait_max_s = Some(seconds);
+    }
+
+    pub(crate) fn set_named_decision(&mut self, decision: &RequestDecision) {
+        self.decision = decision.clone();
+        self.cost_restriction = self.explicit_cost.map(CostFact::explicit).or_else(|| {
+            let id = self.model_decision_id.as_deref()?;
+            let rule = decision.if_read()?.facts().cost_restriction?;
+            Some(CostFact::inherited(id, rule))
+        });
+    }
+
     pub(super) fn recorded_decision_json(&self, decision: &Decision) -> Value {
         let mut value = wire(decision);
+        if let (Some(_), Some(fact)) = (decision.admission(), &self.cost_restriction) {
+            value[COST_RESTRICTION_MEMBER] = json!(fact);
+        }
         if let Some(agent) = self
             .call
             .as_ref()
@@ -664,6 +705,12 @@ impl AccountForParams {
             call: None,
             budget: None,
             opened: Default::default(),
+            explicit_cost: request.cost,
+            cost_restriction: None,
+            derived_cost: None,
+            named_decision_field: request.decision_id.as_ref().map(|_| "decision_id"),
+            keyless: false,
+            fork_reset_login: None,
             decision: RequestDecision::default(),
             service_tier: request.service_tier,
             service_tier_chosen: None,
@@ -770,7 +817,7 @@ impl AccountForParams {
         Ok(())
     }
 
-    fn caller_kind(&self) -> CallerKind {
+    pub(super) fn caller_kind(&self) -> CallerKind {
         if self
             .caller
             .runner
@@ -878,6 +925,12 @@ impl AccountForParams {
 }
 
 pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
+    let explicit_cost = cost::caller_cost(params, &crate::routing_v1::describe::capabilities())
+        .map_err(|refusal| {
+            admission_error(crate::routing_v1::accounts::AdmissionError::Refusal(
+                refusal,
+            ))
+        })?;
     if !params["card"].is_null() && crate::routing_v1::accounts::requested_card(params).is_none() {
         return Err(OpReply::typed(
             "invalid_request",
@@ -887,6 +940,12 @@ pub(crate) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpRe
     }
     let mut parsed: AccountForParams = serde_json::from_value(params.clone())
         .map_err(|error| invalid(format!("invalid route.account_for params: {error}")))?;
+    parsed.explicit_cost = explicit_cost;
+    parsed.named_decision_field = if parsed.model_decision_id.is_some() {
+        Some("model_decision_id")
+    } else {
+        parsed.decision_id.as_ref().map(|_| "decision_id")
+    };
     if parsed.model_decision_id.is_none() {
         parsed.model_decision_id = parsed.decision_id.clone();
     }
@@ -913,21 +972,39 @@ pub(super) fn account_for(
     decision: &RequestDecision,
     choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> OpReply {
+    account_for_with_restriction(
+        params, principal, ctx, call, budget, limits, decision, None, choice,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn account_for_with_restriction(
+    params: &Value,
+    principal: &str,
+    ctx: &Ctx<'_>,
+    call: Option<call_log::AccountCall>,
+    budget: Option<crate::routing_v1::budget::Pass>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &RequestDecision,
+    inherited_cost: Option<CostFact>,
+    choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
+) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
         Ok(parsed) => parsed,
         Err(reply) => return reply,
     };
     parsed.call = call;
-    parsed.decision = decision.clone();
-    if let Some(refusal) = budget
-        .as_ref()
-        .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
-    {
-        return <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal);
+    parsed.set_named_decision(decision);
+    if let Some(inherited) = inherited_cost {
+        parsed.cost_restriction.get_or_insert(inherited);
     }
+    parsed.track_derived_cost(Default::default);
     parsed.budget = budget;
     let (parsed_call, parsed_budget) = (parsed.call.clone(), parsed.budget.clone());
+    let fork_reset_login =
+        (parsed_call.is_none() && parsed.fork_of.is_some()).then(std::sync::Arc::default);
+    parsed.fork_reset_login.clone_from(&fork_reset_login);
     // Legacy callers keep their context; admission sets this request's probe
     // owner on its own copy.
     let own_ctx = || Ctx {
@@ -940,11 +1017,18 @@ pub(super) fn account_for(
     };
     let admission_id = parsed.admission_id.clone();
     let mode = parsed.mode;
+    // The raw body cannot recover a rule inherited from a stored decision.
+    let cost_restriction = parsed.cost_restriction.clone();
+    let derived_cost = parsed.derived_cost.clone();
     let repeat = |opened: saved_reset::Opened| {
         let mut again = parse_account_for(params)?;
         again.call.clone_from(&parsed_call);
         again.budget.clone_from(&parsed_budget);
         again.decision = decision.clone();
+        again.cost_restriction.clone_from(&cost_restriction);
+        again.derived_cost.clone_from(&derived_cost);
+        again.recover_derived_cost();
+        again.fork_reset_login.clone_from(&fork_reset_login);
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
@@ -995,6 +1079,12 @@ pub(crate) fn account_for_parsed(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     choice: Option<&cortexkit_role_routing::errors::SpendingChoice>,
 ) -> OpReply {
+    if let Some(call) = &parsed.call {
+        call.clear_fork_reset_login();
+    }
+    if let Some(slot) = &parsed.fork_reset_login {
+        *slot.lock().unwrap() = None;
+    }
     if !ctx.flags.enabled {
         return OpReply::typed(
             DISABLED_CODE,
@@ -1054,8 +1144,9 @@ pub(crate) fn account_for_parsed(
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
     // admission always replays its stored answer.
+    let replay_request = replay_cost::ReplayRequest::of(&parsed);
     if !at_dispatch {
-        match crate::account_state::open_preflight_admission(
+        match crate::account_state::open_preflight_replay(
             ctx.store,
             principal,
             &admission_id,
@@ -1077,6 +1168,7 @@ pub(crate) fn account_for_parsed(
                     request_fingerprint,
                     finish,
                     decision_id,
+                    replay_request,
                 );
             }
             Ok(None) => {}
@@ -1088,25 +1180,30 @@ pub(crate) fn account_for_parsed(
         parsed.budget = Some(pass.clone());
         pass
     });
-    if let Some(refusal) = parsed
-        .budget
-        .as_ref()
-        .and_then(|pass| pass.retry_approval())
-    {
-        return admission_error(crate::routing_v1::accounts::AdmissionError::Refusal(
-            refusal,
-        ));
-    }
     let mut finish = finish;
-    let attempt = prepare_and_admit(
-        parsed,
-        principal,
-        ctx,
-        provider,
-        request_fingerprint.clone(),
-        &mut finish,
-        limits,
-    );
+    let mut prepared_reset = None;
+    let budget_refusal = parsed.budget.as_ref().and_then(|pass| {
+        finish
+            .is_none()
+            .then(|| pass.admission_body(&request_fingerprint))
+            .flatten()
+            .or_else(|| pass.retry_approval())
+    });
+    let attempt = match budget_refusal {
+        Some(refusal) => Err(admission_error(
+            crate::routing_v1::accounts::AdmissionError::Refusal(refusal),
+        )),
+        None => prepare_and_admit(
+            parsed,
+            principal,
+            ctx,
+            provider,
+            request_fingerprint.clone(),
+            &mut finish,
+            limits,
+            &mut prepared_reset,
+        ),
+    };
     if local_probe.as_ref().is_some_and(|pass| pass.has_proposal()) {
         return replay_command(
             ctx,
@@ -1119,6 +1216,7 @@ pub(crate) fn account_for_parsed(
             request_fingerprint,
             finish,
             decision_id,
+            replay_request,
         );
     }
     match attempt {
@@ -1134,8 +1232,22 @@ pub(crate) fn account_for_parsed(
                     request_fingerprint,
                     finish,
                     decision_id,
+                    replay_request,
                 ),
-                Ok(None) => refusal,
+                Ok(None) => match prepared_reset {
+                    Some(prepared) => prepared.reset.attach(
+                        refusal,
+                        &prepared.params,
+                        ctx.classes.as_ref(),
+                        &ctx.provider_policy(&normalize(&prepared.params.provider)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        |_, _| true,
+                    ),
+                    None => refusal,
+                },
                 Err(error) => store_error(error),
             }
         }
@@ -1143,7 +1255,7 @@ pub(crate) fn account_for_parsed(
 }
 
 enum ReplaySource {
-    Known(AccountAdmissionRow),
+    Known(AdmissionReplayRow),
     Choice {
         admission_id: String,
         choice: cortexkit_role_routing::errors::SpendingChoice,
@@ -1152,6 +1264,7 @@ enum ReplaySource {
 
 /// A closed admission is immutable. Check any other admission by key in the
 /// writer so this sees every preceding grant, even one in the same batch.
+#[allow(clippy::too_many_arguments)]
 fn replay_command(
     ctx: &Ctx<'_>,
     principal: &str,
@@ -1160,13 +1273,14 @@ fn replay_command(
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
     decision_id: Option<String>,
+    replay_request: replay_cost::ReplayRequest,
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
     let (observed_match, model) = match &source {
         ReplaySource::Known(row) => (
             Some(is_same_request(
-                row,
+                &row.row,
                 &request_fingerprint,
                 model,
                 ctx.classes.as_ref(),
@@ -1186,18 +1300,18 @@ fn replay_command(
         move |tx| {
             let row = match &source {
                 ReplaySource::Known(row)
-                    if matches!(row.state.as_str(), "released" | "finished") =>
+                    if matches!(row.row.state.as_str(), "released" | "finished") =>
                 {
                     row.clone()
                 }
                 ReplaySource::Known(row) => tx
-                    .admission(&principal, &row.admission_id)?
+                    .admission_for_replay(&principal, &row.row.admission_id)?
                     .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?,
                 ReplaySource::Choice {
                     admission_id,
                     choice,
                 } => {
-                    let Some(row) = tx.admission(&principal, admission_id)? else {
+                    let Some(row) = tx.admission_for_replay(&principal, admission_id)? else {
                         return Ok(admission_error(
                             crate::routing_v1::accounts::AdmissionError::Refusal(
                                 crate::routing_v1::spending_choice::retry(choice),
@@ -1209,13 +1323,14 @@ fn replay_command(
             };
             let same_request = observed_match.unwrap_or_else(|| {
                 is_same_request(
-                    &row,
+                    &row.row,
                     &request_fingerprint,
                     model.as_deref().expect("model for choice replay"),
                     classes.as_ref(),
                 )
             });
-            let (reply, replayed_move) = replay(tx, &principal, row, same_request, now)?;
+            let (reply, replayed_move) =
+                replay(tx, &principal, row, same_request, &replay_request, now)?;
             let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
             Ok(echo_requested_decision(
                 reply,
@@ -1300,7 +1415,7 @@ pub(super) fn refuse_unread_tier_inputs(
 /// Prepare the roster and run the admission command. `Err` is a refusal made
 /// before the writer, which the caller must check against a closed admission
 /// of the same id before answering.
-pub(super) fn prepare_and_admit(
+fn prepare_and_admit(
     mut parsed: AccountForParams,
     principal: &str,
     ctx: &Ctx<'_>,
@@ -1308,8 +1423,24 @@ pub(super) fn prepare_and_admit(
     request_fingerprint: String,
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    prepared_reset: &mut Option<PreparationReset>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
+    if parsed.depends_on_expected_pin() {
+        let affinity = published.conversation_affinity(principal, &provider, |salt| {
+            conversation_hash(salt, principal, &parsed.conversation_key)
+        });
+        let pin = parsed.verified_pin(affinity.as_ref(), ctx.now_ms)?;
+        let source = CostFact::from_pin(pin).map_err(store_error)?;
+        parsed.cost_restriction = parsed.with_derived_cost(source)?;
+        parsed.remember_derived_cost();
+    }
+    if let Some(refusal) = parsed
+        .keyless_refusal()
+        .filter(|_| parsed.fork_of.is_none())
+    {
+        return Err(refusal);
+    }
     if parsed.mode == RequestMode::Renew {
         parsed.renewed_run = renewal::renewed_run(&parsed, principal, ctx, &provider, &published);
     }
@@ -1367,6 +1498,7 @@ pub(super) fn prepare_and_admit(
             request_fingerprint,
             finish,
             limits,
+            prepared_reset,
         );
     }
     checking("roster_prepare");
@@ -1377,12 +1509,13 @@ pub(super) fn prepare_and_admit(
         .or_else(|| parsed.service_tier.map(|tier| tier.as_str()));
     refuse_unread_tier_inputs(&parsed, ctx, tier)?;
     let keep_route_fenced = parsed.fork_of.is_none();
-    let (mut roster, mut route_fenced, class, bound_tier) =
-        match prepare_roster(&parsed, ctx, keep_route_fenced) {
-            Ok(prepared) => prepared,
-            Err(reply) => return Err(reply),
-        };
+    let (prepared, original) = prepare_roster_with_class(&parsed, ctx, keep_route_fenced);
+    let (mut roster, mut route_fenced, class, bound_tier) = match prepared {
+        Ok(prepared) => prepared,
+        Err(reply) => return Err(reply),
+    };
     let check_held_test = |params: &AccountForParams, reply| match &ctx.classes {
+        _ if params.cost_restriction.is_some() => reply,
         Some(classes) => classes.account_test_check_refusal(
             params,
             &provider,
@@ -1392,6 +1525,26 @@ pub(super) fn prepare_and_admit(
         ),
         None => reply,
     };
+    let reset_bound = bound_tier
+        .as_ref()
+        .filter(|bound| bound.tier.is_standard())
+        .cloned();
+    let mut finish_preparation_refusal =
+        |params: AccountForParams, reply, original, bound, tier| {
+            let reply = check_held_test(&params, reply);
+            if pool_refusal(&reply) {
+                // A saved reply for a closed admission can replace this refusal.
+                *prepared_reset = Some(PreparationReset {
+                    params,
+                    reset: AdmissionReset {
+                        original,
+                        bound,
+                        tier,
+                    },
+                });
+            }
+            Err(reply)
+        };
     checking("service_tier");
     parsed.bound_tier = bound_tier
         .filter(|bound| !bound.tier.is_standard())
@@ -1415,7 +1568,14 @@ pub(super) fn prepare_and_admit(
             let refusal =
                 bound_tier_empty_refusal(&parsed, ctx, principal, &provider, class, &roster);
             if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
-                return Err(check_held_test(&parsed, refusal));
+                let tier = bound.tier;
+                return finish_preparation_refusal(
+                    parsed,
+                    refusal,
+                    original,
+                    reset_bound,
+                    Some(tier),
+                );
             }
             route_refusal = Some(refusal);
         }
@@ -1441,9 +1601,27 @@ pub(super) fn prepare_and_admit(
             },
         ) {
             Ok(tier) => tier,
-            Err(reply) => return Err(reply),
+            Err(reply) => {
+                let tier = reset_bound
+                    .as_ref()
+                    .map(|bound| bound.tier)
+                    .or(parsed.service_tier);
+                // This helper already chose the refusal and its retry fields.
+                if pool_refusal(&reply) {
+                    *prepared_reset = Some(PreparationReset {
+                        params: parsed,
+                        reset: AdmissionReset {
+                            original,
+                            bound: reset_bound,
+                            tier,
+                        },
+                    });
+                }
+                return Err(reply);
+            }
         }
     };
+    let tier = parsed.service_tier_chosen;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,
         principal,
@@ -1459,7 +1637,7 @@ pub(super) fn prepare_and_admit(
     ) {
         let reply = because("route_fence", reply);
         if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
-            return Err(check_held_test(&parsed, reply));
+            return finish_preparation_refusal(parsed, reply, original, reset_bound, tier);
         }
         route_refusal.get_or_insert(reply);
     }
@@ -1506,7 +1684,7 @@ pub(super) fn prepare_and_admit(
                 ctx.now_ms,
                 Some(&parsed),
             ) {
-                return Err(check_held_test(&parsed, reply));
+                return finish_preparation_refusal(parsed, reply, original, reset_bound, tier);
             }
             if let Some(reply) = disjoint_candidates_refusal(&parsed, ctx, &roster, class) {
                 return Err(reply);
@@ -1566,6 +1744,11 @@ pub(super) fn prepare_and_admit(
     let parsed = std::sync::Arc::new(parsed);
     let writer_params = parsed.clone();
     let writer_provider = provider.clone();
+    let reset = AdmissionReset {
+        original,
+        bound: reset_bound,
+        tier,
+    };
     let reply = crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
@@ -1577,7 +1760,13 @@ pub(super) fn prepare_and_admit(
                     pass.resolve_before_allocation(tx)?;
                 }
                 if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
-                    record.choice_dispatch_replay(tx, pass)?;
+                    record.choice_dispatch_replay(
+                        tx,
+                        pass,
+                        &principal,
+                        &writer_params.admission_id,
+                        &writer_params.decision,
+                    )?;
                     details.public_replay_checked = true;
                 }
             }
@@ -1591,6 +1780,7 @@ pub(super) fn prepare_and_admit(
                 tx.release_expired(command_ctx.now_ms)?;
                 tx.release_expired_continuations(command_ctx.now_ms)?;
             }
+            details.reset = Some(&reset);
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -1682,7 +1872,9 @@ pub(super) fn budget_checked(
     let Some(pass) = &params.budget else {
         return Ok(());
     };
-    if result["reason"]["decision_id"] == pass.decision_id() {
+    let covered_only = params.cost_restriction.is_some();
+    let validate_approval = !covered_only && result["reason"]["decision_id"] == pass.decision_id();
+    if validate_approval {
         pass.check_exclusion(tx)?;
         if let Some(refusal) = pass.retry_approval() {
             return Err(crate::routing_v1::accounts::AdmissionError::Refusal(
@@ -1722,6 +1914,7 @@ pub(super) fn budget_checked(
             params.request_input_tokens,
             params.initial_input_bytes,
         ),
+        covered_only,
         |credential| {
             route.is_some_and(|(classes, fact)| {
                 // A plan pays for its key's usage, but not for bought credit.
@@ -1730,6 +1923,9 @@ pub(super) fn budget_checked(
             })
         },
         || {
+            if covered_only {
+                return (None, Default::default(), None);
+            }
             (
                 fact(),
                 (*route)
@@ -1741,7 +1937,7 @@ pub(super) fn budget_checked(
             )
         },
     )?;
-    if result["reason"]["decision_id"] == pass.decision_id() {
+    if validate_approval {
         pass.check_approvals(tx)?;
     }
     Ok(())
@@ -1754,6 +1950,7 @@ pub(super) fn check_plan_reply(
     // Looking for a plan instead must not store a refusal that contradicts
     // the spending limit reply that the caller will actually see.
     if matches!(reply, OpReply::Error { .. })
+        && params.cost_restriction.is_none()
         && params.budget.as_ref().is_some_and(|pass| pass.plans_only())
     {
         return Err(crate::routing_v1::accounts::AdmissionError::Budget);
@@ -1848,29 +2045,100 @@ pub(super) fn decision_class(
     }
 }
 
+pub(super) type PreparedRoster = (
+    RosterBuild,
+    BTreeMap<String, i64>,
+    striatum_core::accounts::AllowedAccountClass,
+    Option<BoundTier>,
+);
+
+pub(super) type PreparedRouteClass = class_context::IndexedRouteClass;
+
+pub(super) fn prepare_roster_with_class(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    prepare_roster_capturing_class(parsed, ctx, keep_route_fenced, RosterPayment::Ordinary)
+}
+
+pub(super) fn prepare_quota_continuation_roster(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    let payment = parsed
+        .continuation_input
+        .as_ref()
+        .map_or(RosterPayment::Ordinary, RosterPayment::QuotaContinuation);
+    prepare_roster_capturing_class(parsed, ctx, false, payment)
+}
+
+fn prepare_roster_capturing_class(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+    payment: RosterPayment<'_>,
+) -> (Result<PreparedRoster, OpReply>, Option<PreparedRouteClass>) {
+    let mut original = None;
+    let prepared = prepare_roster_for_payment(parsed, ctx, keep_route_fenced, payment, |class| {
+        original = Some(class);
+    });
+    (prepared, original)
+}
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
     keep_route_fenced: bool,
-) -> Result<
-    (
-        RosterBuild,
-        BTreeMap<String, i64>,
-        striatum_core::accounts::AllowedAccountClass,
-        Option<BoundTier>,
-    ),
-    OpReply,
-> {
+) -> Result<PreparedRoster, OpReply> {
+    prepare_roster_for_payment(
+        parsed,
+        ctx,
+        keep_route_fenced,
+        RosterPayment::Ordinary,
+        |_| {},
+    )
+}
+
+pub(super) fn prepare_billing_roster(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+) -> Result<PreparedRoster, OpReply> {
+    prepare_roster_for_payment(
+        parsed,
+        ctx,
+        true,
+        RosterPayment::BillingContinuation,
+        |_| {},
+    )
+}
+
+fn prepare_roster_for_payment(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+    payment: RosterPayment<'_>,
+    capture: impl FnOnce(PreparedRouteClass),
+) -> Result<PreparedRoster, OpReply> {
+    let payment = if parsed.cost_restriction.is_some() {
+        RosterPayment::NothingExtra
+    } else {
+        payment
+    };
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
-            let (roster, fenced) = classes.roster_before_login_conditions(
+            let (roster, fenced, original) = classes.build_route_roster_with_class(
                 &provider,
                 &parsed.model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                true,
+                payment,
             );
+            if let Some(original) = original {
+                capture(original);
+            }
             route_fenced = fenced;
             roster
         }
@@ -1899,12 +2167,33 @@ pub(super) fn prepare_roster(
                 .request_input_tokens
                 .unwrap_or_else(|| parsed.initial_input_bytes.div_ceil(4)),
         );
-        let detail = classes.filter_login_conditions(&mut roster, |account, credential| {
+        let offered = |account: &str, credential: &str| {
             parsed.offered().is_none_or(|candidates| {
                 candidates.accounts.iter().any(|candidate| {
                     candidate.account_id == account && candidate.credential_id == credential
                 })
             })
+        };
+        let covered = if parsed.cost_restriction.is_some()
+            && classes
+                .credentials
+                .listed_credentials()
+                .iter()
+                .any(|row| row.condition.is_some())
+        {
+            restricted_allocation::covered_offers(
+                classes,
+                &provider,
+                &parsed.model,
+                class,
+                &roster,
+                offered,
+            )
+        } else {
+            BTreeSet::new()
+        };
+        let detail = classes.filter_login_conditions(&mut roster, |account, credential| {
+            offered(account, credential) && (covered.is_empty() || covered.contains(credential))
         });
         if let Some(detail) = detail.filter(|_| route_fenced.is_empty()) {
             return Err(because("login_condition", OpReply::typed(
@@ -1941,6 +2230,11 @@ pub(crate) struct PreflightRefusal {
     pub code: String,
     pub message: String,
     pub reset_at_ms: Option<i64>,
+    /// An ordinary backoff deadline, not a provider quota reset.
+    pub transient_retry_at_ms: Option<i64>,
+    /// Only for no-extra-cost preflight: a plan-covered login with allowance
+    /// would serve but for a temporary backoff.
+    pub returns_soon: bool,
 }
 
 /// Keep dated account evidence separate from the legacy diagnostic message.
@@ -1954,37 +2248,139 @@ pub(crate) fn preflight_model_for_class_with_reset(
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
+    preflight_account(ctx, provider, model, priced_per_token, private, None, None).map(drop)
+}
+
+/// A read-only check for the exact route of a restricted selection. It shares
+/// the same per-login gate as the writer but never reserves a recovery test.
+pub(crate) fn preflight_without_extra_cost(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+) -> Result<(), PreflightRefusal> {
+    preflight_restricted(ctx, fact, priced_per_token, private, None).map(drop)
+}
+
+/// A cap counts slots by account, but only a login that can actually serve
+/// restricted work can make that account a candidate for another slot.
+pub(crate) fn concurrency_accounts_without_extra_cost(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    keep_free_percent: f64,
+) -> Result<Vec<(String, bool)>, PreflightRefusal> {
+    let mut accounts = BTreeMap::new();
+    for login in preflight_restricted(
+        ctx,
+        fact,
+        priced_per_token,
+        private,
+        Some(keep_free_percent),
+    )? {
+        accounts
+            .entry(login.account)
+            .and_modify(|kept| *kept &= login.kept)
+            .or_insert(login.kept);
+    }
+    Ok(accounts.into_iter().collect())
+}
+
+fn preflight_restricted(
+    ctx: &Ctx<'_>,
+    fact: &striatum_core::ModelFact,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    project_logins_with_reserve: Option<f64>,
+) -> Result<Vec<restricted_allocation::EligibleLogin>, PreflightRefusal> {
+    preflight_account(
+        ctx,
+        &fact.provider_id,
+        &fact.model_id,
+        priced_per_token,
+        private,
+        Some(fact),
+        project_logins_with_reserve,
+    )
+}
+
+fn preflight_account(
+    ctx: &Ctx<'_>,
+    provider: &str,
+    model: &str,
+    priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
+    restricted_fact: Option<&striatum_core::ModelFact>,
+    project_logins_with_reserve: Option<f64>,
+) -> Result<Vec<restricted_allocation::EligibleLogin>, PreflightRefusal> {
     if !ctx.flags.enabled {
-        return Ok(());
+        if restricted_fact.is_some() {
+            return Err(PreflightRefusal {
+                code: "account_selection_unavailable".into(),
+                message: "account allocation is disabled".into(),
+                reset_at_ms: None,
+                transient_retry_at_ms: None,
+                returns_soon: false,
+            });
+        }
+        return Ok(Vec::new());
     }
     let roster = ctx.classes.as_ref().map_or_else(
         || roster_for_model(ctx, provider, Some(model)),
-        |classes| classes.roster_for(provider, model, priced_per_token),
+        |classes| match restricted_fact {
+            Some(fact) => {
+                classes
+                    .build_roster_for_fact(
+                        Some(fact),
+                        provider,
+                        model,
+                        priced_per_token,
+                        false,
+                        RosterPayment::NothingExtra,
+                    )
+                    .0
+            }
+            None => classes.roster_for(provider, model, priced_per_token),
+        },
     );
-    // Providers outside the account allocator retain their normal credential admission.
-    if roster
+    let policy = ctx.provider_policy(provider);
+    // Providers outside the account allocator retain their normal credential
+    // admission. Restricted preflight lets the allocator diagnose a stale
+    // roster before interpreting an empty list as absent credentials.
+    if let Some(empty) = roster
         .roster
         .as_ref()
-        .is_some_and(|roster| roster.accounts.is_empty())
+        .filter(|roster| roster.accounts.is_empty())
     {
         if ctx.classes.is_some() {
-            return Err(PreflightRefusal {
-                code: "no_eligible_account".into(),
-                message: format!(
-                    "{}: no eligible account",
-                    make_capacity_key(provider, model)
-                ),
-                reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
-                    classes
-                        .blocked_reset(provider, model, priced_per_token)
-                        .flatten()
-                }),
-            });
+            if restricted_fact.is_none()
+                || ctx.now_ms - empty.fetched_at_ms < policy.roster_max_age_ms
+            {
+                return Err(PreflightRefusal {
+                    code: "no_eligible_account".into(),
+                    message: format!(
+                        "{}: no eligible account",
+                        make_capacity_key(provider, model)
+                    ),
+                    reset_at_ms: ctx
+                        .classes
+                        .as_ref()
+                        .filter(|_| restricted_fact.is_none())
+                        .and_then(|classes| {
+                            classes
+                                .blocked_reset(provider, model, priced_per_token)
+                                .flatten()
+                        }),
+                    transient_retry_at_ms: None,
+                    returns_soon: false,
+                });
+            }
+        } else if restricted_fact.is_none() {
+            return Ok(Vec::new());
         }
-        return Ok(());
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
-    let policy = ctx.provider_policy(provider);
     let inputs = ctx
         .classes
         .as_ref()
@@ -2004,6 +2400,8 @@ pub(crate) fn preflight_model_for_class_with_reset(
                     code: "account_selection_unavailable".into(),
                     message: error.to_string(),
                     reset_at_ms: None,
+                    transient_retry_at_ms: None,
+                    returns_soon: false,
                 }
             })?,
         )
@@ -2012,6 +2410,8 @@ pub(crate) fn preflight_model_for_class_with_reset(
         code: "account_selection_unavailable".into(),
         message: error.to_string(),
         reset_at_ms: None,
+        transient_retry_at_ms: None,
+        returns_soon: false,
     };
     // Fences come from the same published state as the demand, so one
     // decision never mixes two generations.
@@ -2050,22 +2450,70 @@ pub(crate) fn preflight_model_for_class_with_reset(
         }),
     }
     .map_err(unavailable)?;
-    let decision = striatum_core::accounts::decide_with_context(
-        &request,
-        &AllocatorState {
-            roster: roster.roster.clone(),
-            affinity: None,
-            fences: fences.clone(),
-            principal_exclusions: Vec::new(),
-            admissions,
-            operator_override: None,
-            policy: policy.clone(),
-        },
-        ctx.now_ms,
-        &inputs,
-    );
-    match decision.outcome {
-        Outcome::Admit(_) => Ok(()),
+    let allocator_state = AllocatorState {
+        roster: roster.roster.clone(),
+        affinity: None,
+        fences: fences.clone(),
+        principal_exclusions: Vec::new(),
+        admissions,
+        operator_override: None,
+        policy: policy.clone(),
+    };
+    let mut transient_retry_at_ms = None;
+    let mut allowance_reset_at_ms = None;
+    let decision = if let Some(fact) = restricted_fact {
+        let classes = ctx.classes.as_ref();
+        let logins = restricted_allocation::Logins::new(
+            classes,
+            Some(fact),
+            priced_per_token,
+            request.pool.as_deref(),
+            &inputs,
+            class_context::AllowanceBlocks {
+                fences: &fences,
+                rechecks: classes.map_or(&[], |classes| classes.rechecks.as_slice()),
+                principal: None,
+                admission_id: None,
+                size_class: None,
+                at_limit_opened_at: classes.and_then(|classes| classes.opened.at_limit_opened_at),
+                continuation_wall: None,
+            },
+        );
+        let decision = logins.decide(&request, &allocator_state, ctx.now_ms, &inputs);
+        if decision
+            .as_ref()
+            .map_or(true, |covered| covered.decision.admission().is_none())
+        {
+            transient_retry_at_ms =
+                logins.transient_retry_at(&request, &allocator_state, ctx.now_ms, &inputs);
+        }
+        let covered = decision.map_err(|refusal| PreflightRefusal {
+            transient_retry_at_ms,
+            returns_soon: transient_retry_at_ms.is_some(),
+            ..restricted_allocation::select_refusal(refusal)
+        })?;
+        allowance_reset_at_ms = covered.allowance_reset_at_ms;
+        let decision = covered.decision;
+        if let Some(kept) = project_logins_with_reserve.filter(|_| decision.admission().is_some()) {
+            return Ok(logins.admissible_logins(
+                &request,
+                &allocator_state,
+                ctx.now_ms,
+                &inputs,
+                kept,
+            ));
+        }
+        decision
+    } else {
+        striatum_core::accounts::decide_with_context(
+            &request,
+            &allocator_state,
+            ctx.now_ms,
+            &inputs,
+        )
+    };
+    match &decision.outcome {
+        Outcome::Admit(_) => Ok(Vec::new()),
         Outcome::Hold(hold) => Err(PreflightRefusal {
             code: "quota_exhausted".into(),
             message: format!(
@@ -2073,10 +2521,47 @@ pub(crate) fn preflight_model_for_class_with_reset(
                 make_capacity_key(provider, model),
                 rfc3339(hold.reset_at_ms)
             ),
-            reset_at_ms: Some(hold.reset_at_ms),
+            reset_at_ms: Some(hold.reset_at_ms)
+                .into_iter()
+                .chain(allowance_reset_at_ms)
+                .min(),
+            transient_retry_at_ms,
+            returns_soon: transient_retry_at_ms.is_some(),
         }),
         Outcome::Refuse(refusal) => {
             let code = refusal_code(refusal.code).to_string();
+            let timed = matches!(
+                refusal.code,
+                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
+            );
+            if restricted_fact.is_some() {
+                // Only windows that blocked a login in this decision can
+                // supply a return time.
+                let reset_at_ms = timed
+                    .then(|| {
+                        pool_recovery(
+                            &decision,
+                            roster.roster.as_ref(),
+                            &fences,
+                            &policy,
+                            model,
+                            ctx.now_ms,
+                            false,
+                        )
+                        .future_reset_at
+                        .into_iter()
+                        .chain(allowance_reset_at_ms)
+                        .min()
+                    })
+                    .flatten();
+                return Err(PreflightRefusal {
+                    message: format!("{}: {code}", make_capacity_key(provider, model)),
+                    code,
+                    reset_at_ms,
+                    transient_retry_at_ms,
+                    returns_soon: transient_retry_at_ms.is_some(),
+                });
+            }
             // A retry includes jitter/margin and is not itself a provider reset.
             // Name the published reset only for quota refusals with dated evidence.
             let family = ctx.policy.family_for_model(model);
@@ -2117,18 +2602,12 @@ pub(crate) fn preflight_model_for_class_with_reset(
                         })
                         .filter_map(|fence| fence.reset.at_ms()),
                 );
-            let reset_at_ms = if matches!(
-                refusal.code,
-                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
-            ) {
+            let reset_at_ms = if timed {
                 resets.filter(|date| *date > ctx.now_ms).min()
             } else {
                 None
             };
-            let clearing = if matches!(
-                refusal.code,
-                RefusalCode::AccountPoolExhausted | RefusalCode::AccountPoolReserveLimited
-            ) {
+            let clearing = if timed {
                 reset_at_ms
                     .map(|date| format!(" until {}", rfc3339(date)))
                     .unwrap_or_else(|| "; clearing time unknown".into())
@@ -2143,6 +2622,8 @@ pub(crate) fn preflight_model_for_class_with_reset(
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
                 }),
+                transient_retry_at_ms: None,
+                returns_soon: false,
             })
         }
     }
@@ -2205,13 +2686,20 @@ pub(crate) fn lost_probe_retry_at(
     owner: Option<&str>,
     now: i64,
 ) -> i64 {
+    future_probe_retry_at(origins, owner, now).unwrap_or(now.saturating_add(LOST_PROBE_RETRY_MS))
+}
+
+fn future_probe_retry_at(
+    origins: &[striatum_store::FenceRecheck],
+    owner: Option<&str>,
+    now: i64,
+) -> Option<i64> {
     let quota_until = striatum_store::FenceRecheck::quota_group_at(origins, owner);
     origins
         .iter()
         .map(|origin| probe_origin_retry(origin, owner, quota_until))
         .filter(|until| *until > now)
         .max()
-        .unwrap_or(now.saturating_add(LOST_PROBE_RETRY_MS))
 }
 
 fn probe_origin_retry(
@@ -2266,6 +2754,13 @@ pub(super) struct ServeDetails<'a> {
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
     pub(super) budget_select_id: Option<&'a str>,
     pub(super) public_replay_checked: bool,
+    pub(super) continuation_retry_scope: Option<&'a dyn Fn(&str) -> bool>,
+    pub(super) continuation_wall: Option<(&'a str, Option<i64>)>,
+    pub(super) other_paid_wake: Option<i64>,
+    /// The share applied to alternatives, if the request reached allocation.
+    pub(super) effective_keep_free_percent: Option<f64>,
+    // Continuation serves an inner admission but builds its own snapshot.
+    reset: Option<&'a AdmissionReset>,
 }
 
 impl ServeDetails<'_> {
@@ -2274,6 +2769,96 @@ impl ServeDetails<'_> {
             choice_checked: true,
             ..Self::default()
         }
+    }
+}
+
+struct PreparationReset {
+    params: AccountForParams,
+    reset: AdmissionReset,
+}
+
+struct AdmissionReset {
+    original: Option<PreparedRouteClass>,
+    bound: Option<BoundTier>,
+    tier: Option<ServiceTier>,
+}
+
+fn pool_refusal(reply: &OpReply) -> bool {
+    matches!(
+        reply.code(),
+        Some("account_pool_exhausted" | "account_pool_reserve_limited")
+    )
+}
+
+impl AdmissionReset {
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &self,
+        mut reply: OpReply,
+        params: &AccountForParams,
+        classes: Option<&ClassContext>,
+        policy: &AllocatorPolicy,
+        fences: Option<&[Fence]>,
+        pin: Option<&AccountAffinityRow>,
+        running_account: Option<&str>,
+        keep_free_percent: Option<f64>,
+        allows_credential: impl Fn(&str, &str) -> bool,
+    ) -> OpReply {
+        if !pool_refusal(&reply) {
+            return reply;
+        }
+        let Some((classes, class)) = classes.zip(self.original.as_ref()) else {
+            return reply;
+        };
+        let class = class.reborrow(classes);
+        let renew = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
+        let bound = params.bound_tier.as_ref().or(self.bound.as_ref());
+        let tier = bound.map(|bound| bound.tier).or(self.tier);
+        // A selected but unbound level can also have logins excluded by quota. Its
+        // admission roster keeps only currently usable logins at that tier.
+        let tier_support = tier
+            .filter(|tier| !tier.is_standard() && bound.is_none())
+            .map(|tier| pool_reset::unbound_tier_logins(classes, &class, params, tier));
+        let reset = pool_reset::collect(
+            classes,
+            pool_reset::Request {
+                params,
+                class: Some(&class),
+                policy,
+                tier,
+                fences,
+                report: None,
+                keep_free_percent: keep_free_percent
+                    .unwrap_or_else(|| params.keep_free_percent(Some(classes))),
+                running_account,
+                at_limit: Some(&params.opened.at_limit),
+                last_percent: Some(&params.opened.last_percent),
+                apply_size: !params.keeps_login(),
+            },
+            |account, credential| {
+                (!renew
+                    || pin.map_or_else(
+                        || params.renewed_run.own_login() == Some(credential),
+                        |pin| pin.account_id == account && pin.credential_id == credential,
+                    ))
+                    && bound.is_none_or(|bound| bound.supports(credential))
+                    && tier_support
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(credential))
+                    && allows_credential(account, credential)
+            },
+        );
+        if let (
+            Some(reset),
+            OpReply::Error {
+                detail: Some(Value::Object(detail)),
+                ..
+            },
+        ) = (reset, &mut reply)
+        {
+            detail.insert("pool_reset".into(), json!(reset));
+        }
+        reply
     }
 }
 
@@ -2294,6 +2879,9 @@ pub(super) fn serve_with_details(
     if let Some(call) = &params.call {
         call.reset();
     }
+    if let Some(slot) = &params.fork_reset_login {
+        *slot.lock().unwrap() = None;
+    }
     checking("admission_transaction");
     let now = ctx.now_ms;
     let policy = ctx.provider_policy(provider);
@@ -2303,18 +2891,25 @@ pub(super) fn serve_with_details(
         || route_refusal.is_some()
         || details.public_replay_checked
     {
-        tx.open_admission(principal, &params.admission_id)?
+        tx.open_admission_for_replay(principal, &params.admission_id)?
     } else {
-        tx.admission(principal, &params.admission_id)?
+        tx.admission_for_replay(principal, &params.admission_id)?
     };
     if let Some(existing) = existing {
         let same_request = is_same_request(
-            &existing,
+            &existing.row,
             request_fingerprint,
             &params.model,
             ctx.classes.as_ref(),
         );
-        let (reply, replayed_move) = replay(tx, principal, existing, same_request, now)?;
+        let (reply, replayed_move) = replay(
+            tx,
+            principal,
+            existing,
+            same_request,
+            &replay_cost::ReplayRequest::of(params),
+            now,
+        )?;
         if let Some(pass) = params
             .budget
             .as_ref()
@@ -2343,24 +2938,107 @@ pub(super) fn serve_with_details(
     if params.fork_of.is_some() && fork_parent.is_none() {
         return Ok(fork_invalid());
     }
+    let verified = if params.depends_on_expected_pin() {
+        match params.verified_pin(affinity_row.as_ref(), now) {
+            Ok(pin) => CostFact::from_pin(pin)?,
+            Err(reply) => return Ok(reply),
+        }
+    } else if let Some(parent) = &fork_parent {
+        cost::pin_rule(&parent.pin_id)?.map(|rule| CostFact {
+            rule,
+            source: cost::CostSource::ParentAdmission {
+                id: parent.admission_id.clone(),
+            },
+        })
+    } else {
+        None
+    };
+    let mut resolved = None;
+    if params.has_derived_cost_source() {
+        let effective = match params.with_derived_cost(verified) {
+            Ok(effective) => effective,
+            Err(reply) => return Ok(reply),
+        };
+        if (params.depends_on_expected_pin() || params.cost_restriction.is_some())
+            && effective.as_ref().map(|fact| fact.rule)
+                != params.cost_restriction.as_ref().map(|fact| fact.rule)
+        {
+            // Roster preparation used a verified rule. An initial fork has
+            // no such snapshot; its roster already includes its parent's login.
+            return Err(RouteStateStoreError::other(
+                "the source's cost restriction changed during admission preparation",
+            )
+            .into());
+        }
+        if effective != params.cost_restriction {
+            let mut parsed = params.clone();
+            parsed.cost_restriction = effective;
+            resolved = Some(parsed);
+        }
+    }
+    let params = resolved.as_ref().unwrap_or(params);
+    params.remember_derived_cost();
+    if let Some(refusal) = params.keyless_refusal() {
+        return Ok(refusal);
+    }
+    let restricted = params.cost_restriction.is_some();
+    let current_rule = affinity_row
+        .as_ref()
+        .map(|row| cost::pin_rule(&row.pin_id))
+        .transpose()?
+        .flatten();
+    let effective_rule = params.cost_restriction.as_ref().map(|fact| fact.rule);
+    let changed_rule_pin = affinity_row
+        .as_ref()
+        .filter(|_| current_rule != effective_rule);
+    let generation_wait = |tx: &crate::account_state::AccountCommand<'_>, decision: &Decision| {
+        pin_generation::wait(tx, changed_rule_pin, decision)
+    };
     if let Some(refusal) = fork_parent
         .as_ref()
         .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
     {
         return Ok(refusal);
     }
+    if let Some(parent) = fork_parent.as_ref().filter(|_| restricted) {
+        let login = CandidateRef {
+            account_id: parent.account_id.clone(),
+            credential_id: parent.credential_id.clone(),
+        };
+        if let Some(call) = &params.call {
+            call.note_fork_reset_login(login);
+        } else if let Some(slot) = &params.fork_reset_login {
+            *slot.lock().unwrap() = Some(login);
+        }
+    }
     let established = match affinity_row.as_ref() {
         Some(affinity) => tx.pin_has_started(affinity)?,
         None => false,
     };
     if let Some(reply) = route_refusal.filter(|_| !established) {
-        return Ok(reply.clone());
+        return Ok(match &details.reset {
+            Some(reset) => reset.attach(
+                reply.clone(),
+                params,
+                ctx.classes.as_ref(),
+                &policy,
+                None,
+                affinity_row.as_ref(),
+                None,
+                None,
+                |_, _| true,
+            ),
+            None => reply.clone(),
+        });
     }
-    let paid_roster = details.paid_candidates.map(|candidates| {
-        let mut roster = roster.clone();
-        candidates.retain(&mut roster);
-        roster
-    });
+    let paid_roster = details
+        .paid_candidates
+        .filter(|_| !restricted)
+        .map(|candidates| {
+            let mut roster = roster.clone();
+            candidates.retain(&mut roster);
+            roster
+        });
     let roster = paid_roster.as_ref().unwrap_or(roster);
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
@@ -2368,19 +3046,17 @@ pub(super) fn serve_with_details(
     let transient_pauses = ctx
         .classes
         .as_ref()
-        .filter(|_| !established && params.offered().is_none() && !params.keeps_login())
+        .filter(|_| {
+            // Billing needs the wait for each eligible key. The account-wide
+            // pause can combine clocks belonging to other keys on the account.
+            !restricted
+                && details.paid_candidates.is_none()
+                && !established
+                && params.offered().is_none()
+                && !params.keeps_login()
+        })
         .map(|classes| classes.transient_pauses(roster, provider, &params.model))
         .unwrap_or_default();
-    if let Some(expected) = &params.expected_pin {
-        let current = affinity_row
-            .as_ref()
-            .map(|row| (row.pin_id.as_str(), row.pin_generation));
-        if params.mode != RequestMode::Admit
-            && current != Some((expected.id.as_str(), expected.generation))
-        {
-            return Ok(pin_conflict(affinity_row.as_ref(), expected));
-        }
-    }
     let renewal = params.extends_running_work();
     if let Some(refusal) = affinity_row
         .as_ref()
@@ -2393,17 +3069,19 @@ pub(super) fn serve_with_details(
         .classes
         .as_ref()
         .and_then(ClassContext::quota_without_source);
-    refresh_blocks(
-        tx,
-        provider,
-        roster
-            .roster
-            .as_ref()
-            .map_or(&[][..], |roster| &roster.accounts),
-        now,
-        &policy,
-        quota_without_source,
-    )?;
+    if details.paid_candidates.is_none() {
+        refresh_blocks(
+            tx,
+            provider,
+            roster
+                .roster
+                .as_ref()
+                .map_or(&[][..], |roster| &roster.accounts),
+            now,
+            &policy,
+            quota_without_source,
+        )?;
+    }
     // The allocation context comes first: whether an account may go on paid
     // credits decides how much of its demand history the allocator can use.
     let mut inputs = ctx
@@ -2433,6 +3111,10 @@ pub(super) fn serve_with_details(
     let blocks = load_blocks(tx, provider)?;
     let bound_pool = request_pool(params.pool.as_deref(), provider, &params.model);
     let mut origins = tx.admission_fence_rechecks(provider)?;
+    let standing_origins = restricted.then(|| origins.clone());
+    if details.paid_candidates.is_some() {
+        origins.retain(|origin| !matches!(origin.kind.as_str(), "credential" | "pool_billing"));
+    }
     let owns_route_probe = |origin: &striatum_store::FenceRecheck| {
         params
             .model_decision_id
@@ -2466,16 +3148,19 @@ pub(super) fn serve_with_details(
             || passive_capacity_quota(origin)
             || direct_cooldown(origin)
     });
-    let fork_retry = fork_parent.as_mut().and_then(|parent| {
-        // The decision's own exact claim permits the fork to test its source.
-        // Keep the passive capacity wall for a different or unnamed decision.
-        let blocking: Vec<_> = origins
-            .iter()
-            .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
-            .cloned()
-            .collect();
-        fork::apply_blocking_origins(parent, &blocking, provider, params, now)
-    });
+    let fork_retry = fork_parent
+        .as_mut()
+        .filter(|_| !restricted)
+        .and_then(|parent| {
+            // The decision's own exact claim permits the fork to test its source.
+            // Keep the passive capacity wall for a different or unnamed decision.
+            let blocking: Vec<_> = origins
+                .iter()
+                .filter(|origin| origin.applies_to_probe_route(None) || !owns_route_probe(origin))
+                .cloned()
+                .collect();
+            fork::apply_blocking_origins(parent, &blocking, provider, params, now)
+        });
     inputs.fork_parent = fork_parent;
     origins.retain(|origin| {
         origin.kind != "account"
@@ -2598,15 +3283,17 @@ pub(super) fn serve_with_details(
         }
     }
     let quota_due = |account: &str, credential: &str| {
-        striatum_store::FenceRecheck::quota_group_due(
-            origins.iter().filter(|origin| {
-                targets(origin, account, credential)
-                    && origin.principal.is_none()
-                    && origin.size_class.is_none_or(|class| class == size)
-            }),
-            now,
-            params.model_decision_id.as_deref(),
-        )
+        !restricted
+            && details.paid_candidates.is_none()
+            && striatum_store::FenceRecheck::quota_group_due(
+                origins.iter().filter(|origin| {
+                    targets(origin, account, credential)
+                        && origin.principal.is_none()
+                        && origin.size_class.is_none_or(|class| class == size)
+                }),
+                now,
+                params.model_decision_id.as_deref(),
+            )
     };
     let block_fences: Vec<_> = blocks.iter().map(|(_, fence)| fence.clone()).collect();
     let binding_reading = |origin: &striatum_store::FenceRecheck, account: &str| {
@@ -2721,8 +3408,41 @@ pub(super) fn serve_with_details(
         }
     }
     let request = params.request(principal, affinity_row.is_none());
+    let restricted_allocation = standing_origins.as_ref().map(|origins| {
+        let classes = ctx.classes.as_ref();
+        restricted_allocation::Logins::new(
+            classes,
+            classes.and_then(|classes| classes.fact_for(provider, &params.model)),
+            roster.context["priced_per_token"]
+                .as_bool()
+                .unwrap_or(false),
+            bound_pool.as_deref(),
+            &inputs,
+            class_context::AllowanceBlocks {
+                fences: &block_fences,
+                rechecks: origins,
+                principal: Some(principal),
+                admission_id: Some(&params.admission_id),
+                size_class: Some(size),
+                at_limit_opened_at: params.opened.at_limit_opened_at,
+                continuation_wall: details.continuation_wall,
+            },
+        )
+    });
     let mut reserved_probe = false;
-    let mut lost_probe_fences = BTreeMap::new();
+    let mut lost_probe_fences = BTreeMap::<String, i64>::new();
+    let mut note_lost_probe = |account: &str, until: i64| {
+        if details.paid_candidates.is_some() {
+            // Either key can serve a billing replacement, so keep the earlier
+            // wake time if two keys on the same account are held independently.
+            lost_probe_fences
+                .entry(account.to_owned())
+                .and_modify(|at| *at = (*at).min(until))
+                .or_insert(until);
+        } else {
+            lost_probe_fences.insert(account.to_owned(), until);
+        }
+    };
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let decision_id = params
@@ -2730,7 +3450,62 @@ pub(super) fn serve_with_details(
         .as_ref()
         .map_or_else(|| new_id("acd"), |pass| pass.decision_id().to_owned());
     let mut prospective = None;
-    let decision = loop {
+
+    let mut full_covered = None;
+    let mut allowance_reset_at_ms = None;
+    let mut decision = loop {
+        if let Some(logins) = &restricted_allocation {
+            if established && !renewal && params.fork_of.is_none() {
+                if let Some(hold) = logins.transient_hold(&request, &state, now, &inputs) {
+                    break hold;
+                }
+            }
+            let decision = match logins.decide(&request, &state, now, &inputs) {
+                Ok(covered) => {
+                    allowance_reset_at_ms = covered.allowance_reset_at_ms;
+                    covered.decision
+                }
+                Err(refusal) => match full_covered.take() {
+                    Some(_) if gate.exhausted(&mut state) => continue,
+                    Some(decision) => break decision,
+                    None => {
+                        let provider_reset = match refusal {
+                            striatum_core::accounts::CostRefusal::Allowance { reset_at_ms } => {
+                                reset_at_ms
+                            }
+                            striatum_core::accounts::CostRefusal::NoCoverage => None,
+                        };
+                        return Ok(logins
+                            .transient_refusal(
+                                &request,
+                                params,
+                                &state,
+                                now,
+                                &inputs,
+                                provider_reset,
+                            )
+                            .unwrap_or_else(|| {
+                                restricted_allocation::admission_refusal(refusal, now)
+                            }));
+                    }
+                },
+            };
+            // Restricted work never claims a recovery test, including when a
+            // saved-reset retry reaches this same allocating pass.
+            match decision.outcome {
+                Outcome::Admit(_) => match gate.check(
+                    tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+                ) {
+                    concurrency_gate::Check::Next if !renewal => {
+                        full_covered = Some(decision);
+                        continue;
+                    }
+                    _ => break decision,
+                },
+                _ if gate.exhausted(&mut state) && !renewal => continue,
+                _ => break decision,
+            }
+        }
         let mut decision = details.paid_candidates.map_or_else(
             || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
             |candidates| candidates.decide(&request, &state, now, &inputs),
@@ -2814,6 +3589,32 @@ pub(super) fn serve_with_details(
                     classes.origin_due(origin, &admission.account_id, &params.model)
                 })
         };
+        if details.paid_candidates.is_some() && applicable.iter().any(|origin| origin.quota) {
+            // A paid replacement can wait for an independent quota wall, but
+            // is not a recovery trial for that wall.
+            if let Some(until) = applicable
+                .iter()
+                .filter_map(|origin| {
+                    if origin.quota {
+                        origin.reset_check_at
+                    } else {
+                        (!non_quota_due(origin)).then(|| origin.due_at())
+                    }
+                })
+                .filter(|at| *at > now)
+                .max()
+            {
+                note_lost_probe(&admission.account_id, until);
+            }
+            if let Some(roster) = &mut state.roster {
+                for account in &mut roster.accounts {
+                    account
+                        .credentials
+                        .retain(|record| record.credential_id != credential);
+                }
+            }
+            continue;
+        }
         let blocking_transient_until = applicable
             .iter()
             .filter(|origin| {
@@ -2861,6 +3662,13 @@ pub(super) fn serve_with_details(
             concurrency_gate::Check::Room => {}
             concurrency_gate::Check::Next => continue,
             concurrency_gate::Check::Full => break decision,
+        }
+        // Do not claim a credential probe for a grant that must wait for an
+        // earlier admission's reservation or lease.
+        if route_refusal.is_none() {
+            if let Some(reply) = generation_wait(tx, &decision)? {
+                return Ok(reply);
+            }
         }
         if let Some(classes) = &ctx.classes {
             classes.mark_early_billing_probes(&mut applicable);
@@ -2938,7 +3746,7 @@ pub(super) fn serve_with_details(
                 if let Some(classes) = &ctx.classes {
                     classes.note_probe_reserved(provider, &credential, until);
                 }
-                lost_probe_fences.insert(admission.account_id.clone(), until);
+                note_lost_probe(&admission.account_id, until);
                 lost_probe_windows.remove(&admission.account_id);
                 inputs.credential_probe_notes.remove(&credential);
                 if let Some(roster) = &mut state.roster {
@@ -2968,26 +3776,36 @@ pub(super) fn serve_with_details(
                 // (see `lost_probe_retry_at`); removing only the credential
                 // misreports missing candidates.
                 let owner = params.model_decision_id.as_deref();
-                let until = lost_probe_retry_at(&applicable, owner, now);
-                if let Some(parent) = &inputs.fork_parent {
-                    break fork::hold_after_lost_probe(decision, parent, until, now);
+                let until = if details.paid_candidates.is_some() {
+                    future_probe_retry_at(&applicable, owner, now)
+                } else {
+                    Some(lost_probe_retry_at(&applicable, owner, now))
+                };
+                if let Some(until) = until {
+                    if let Some(parent) = &inputs.fork_parent {
+                        break fork::hold_after_lost_probe(decision, parent, until, now);
+                    }
+                    note_lost_probe(&admission.account_id, until);
+                    let quota_until =
+                        striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
+                    let window = limit_window::earliest_evidence(
+                        applicable
+                            .iter()
+                            .filter(|origin| {
+                                probe_origin_retry(origin, owner, quota_until) == until
+                            })
+                            .map(|origin| {
+                                (origin.reset_check_at, limit_window::origin_window(origin))
+                            }),
+                    );
+                    lost_probe_windows.insert(admission.account_id.clone(), window);
+                    if applicable.iter().all(|origin| {
+                        matches!(origin.kind.as_str(), "observation" | "transient_route")
+                    }) {
+                        inputs.pauses.insert(admission.account_id.clone(), until);
+                    }
                 }
-                lost_probe_fences.insert(admission.account_id.clone(), until);
-                let quota_until = striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
-                let window = limit_window::earliest_evidence(
-                    applicable
-                        .iter()
-                        .filter(|origin| probe_origin_retry(origin, owner, quota_until) == until)
-                        .map(|origin| (origin.reset_check_at, limit_window::origin_window(origin))),
-                );
-                lost_probe_windows.insert(admission.account_id.clone(), window);
                 inputs.credential_probe_notes.remove(&credential);
-                if applicable
-                    .iter()
-                    .all(|origin| matches!(origin.kind.as_str(), "observation" | "transient_route"))
-                {
-                    inputs.pauses.insert(admission.account_id.clone(), until);
-                }
                 if let Some(roster) = &mut state.roster {
                     for account in &mut roster.accounts {
                         account
@@ -2998,20 +3816,61 @@ pub(super) fn serve_with_details(
             }
         }
     };
+    let keep_free_percent = if decision.explanation.kept_share_waived {
+        0.0
+    } else {
+        inputs.keep_free_percent
+    };
+    details.effective_keep_free_percent = Some(keep_free_percent);
+    let final_refusal = |reply| match &details.reset {
+        Some(reset) => reset.attach(
+            reply,
+            params,
+            ctx.classes.as_ref(),
+            &policy,
+            Some(&block_fences),
+            affinity_row.as_ref(),
+            affinity_row
+                .as_ref()
+                .filter(|_| inputs.mid_run)
+                .map(|pin| pin.account_id.as_str()),
+            Some(keep_free_percent),
+            |_, credential| {
+                !state.principal_exclusions.iter().any(|exclusion| {
+                    exclusion.principal == principal
+                        && exclusion.credential_id == credential
+                        && now - exclusion.recorded_at_ms
+                            < policy
+                                .principal_exclusion_max_ms
+                                .min(striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS)
+                        && state
+                            .roster
+                            .as_ref()
+                            .is_none_or(|roster| roster.view_digest == exclusion.roster_view_digest)
+                        && request.candidates.as_ref().is_none_or(|candidates| {
+                            candidates.view_digest == exclusion.runner_view_digest
+                        })
+                })
+            },
+        ),
+        None => reply,
+    };
     if let Some(reply) = route_refusal {
         if !matches!(&decision.outcome, Outcome::Hold(hold) if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff)
         {
-            return Ok(reply.clone());
+            return Ok(final_refusal(reply.clone()));
         }
     }
-    let prepared_refusal = if !matches!(decision.outcome, Outcome::Admit(_))
-        || matches!(
-            decision.explanation.affinity,
-            striatum_core::accounts::AffinityNote::Invalidated {
-                reason: striatum_core::accounts::InvalidationReason::IdentityWithdrawn,
-                ..
-            }
-        ) {
+    let prepared_refusal = if !restricted
+        && details.paid_candidates.is_none()
+        && (!matches!(decision.outcome, Outcome::Admit(_))
+            || matches!(
+                decision.explanation.affinity,
+                striatum_core::accounts::AffinityNote::Invalidated {
+                    reason: striatum_core::accounts::InvalidationReason::IdentityWithdrawn,
+                    ..
+                }
+            )) {
         prepared_bound_refusal(
             params,
             ctx.classes.as_ref(),
@@ -3026,10 +3885,34 @@ pub(super) fn serve_with_details(
     };
     // Credit was held back for a paused account with free quota, which can come
     // back before any quota resets.
-    let prepared_until = prepared_reset(prepared_refusal.as_ref(), now)
-        .into_iter()
-        .chain(decision.explanation.free_again_at_ms)
-        .min();
+    let prepared_until = (!restricted)
+        .then(|| {
+            prepared_reset(prepared_refusal.as_ref(), now)
+                .into_iter()
+                .chain(decision.explanation.free_again_at_ms)
+                .min()
+        })
+        .flatten();
+    if details.paid_candidates.is_some() && !matches!(decision.outcome, Outcome::Admit(_)) {
+        // The returned code may describe a full account or just one short
+        // hold. Keep other eligible keys' clocks, including quota walls that
+        // prevented a key from reaching the probe or concurrency gate.
+        let quota = pool_recovery(
+            &decision,
+            state.roster.as_ref(),
+            &state.fences,
+            &policy,
+            &params.model,
+            now,
+            false,
+        );
+        details.other_paid_wake = lost_probe_fences
+            .values()
+            .copied()
+            .filter(|at| *at > now)
+            .chain(quota.future_reset_at)
+            .min();
+    }
     if let Some(pin) = affinity_row
         .as_ref()
         .filter(|_| params.bound_tier.is_some())
@@ -3047,17 +3930,36 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, provider, &decision, roster,
         )?);
     }
+    if let Some(reply) = generation_wait(tx, &decision)? {
+        return Ok(reply);
+    }
+    let in_retry_scope = |id: &str| {
+        details
+            .continuation_retry_scope
+            .is_none_or(|allows| allows(id))
+    };
     // An account the class context left out because another selection holds
     // its probe reserved is a lost race as well.
-    if !params.keeps_login() && !matches!(decision.outcome, Outcome::Admit(_)) {
+    if !restricted
+        && details.paid_candidates.is_none()
+        && !params.keeps_login()
+        && !matches!(decision.outcome, Outcome::Admit(_))
+    {
         if let Some(classes) = &ctx.classes {
-            for (account, until) in classes.reserved_probe_accounts(provider, &params.model, params)
-            {
+            for (account, until) in classes.reserved_probe_accounts_scoped(
+                provider,
+                &params.model,
+                params,
+                in_retry_scope,
+            ) {
                 lost_probe_fences.entry(account).or_insert(until);
             }
         }
     }
-    if !matches!(decision.outcome, Outcome::Admit(_)) && !lost_probe_fences.is_empty() {
+    if details.paid_candidates.is_none()
+        && !matches!(decision.outcome, Outcome::Admit(_))
+        && !lost_probe_fences.is_empty()
+    {
         let mut remaining = state.roster.clone();
         if let Some(roster) = &mut remaining {
             roster
@@ -3091,15 +3993,18 @@ pub(super) fn serve_with_details(
                 ),
                 _ => None,
             };
-            return Ok(because(
+            return Ok(final_refusal(because(
                 "route_fence",
                 limit_window::pool_reply(reply, window, provider, now),
-            ));
+            )));
         }
     }
-    if reserved_probe && !matches!(decision.outcome, Outcome::Admit(_)) {
+    if details.paid_candidates.is_none()
+        && reserved_probe
+        && !matches!(decision.outcome, Outcome::Admit(_))
+    {
         if let Some(classes) = &ctx.classes {
-            if let Some(reply) = empty_roster_refusal(
+            if let Some(reply) = empty_roster_refusal_scoped(
                 classes,
                 provider,
                 &params.model,
@@ -3109,36 +4014,39 @@ pub(super) fn serve_with_details(
                 &BTreeMap::new(),
                 now,
                 Some(params),
+                in_retry_scope,
             ) {
                 // A reserved probe is a lost race too: the timed rule below
                 // applies, whatever the emptied roster's own code says.
-                return Ok(match lost_probe_fences.values().copied().min() {
-                    Some(lost) => {
-                        let (decision_id, exclusions, reset) = match &reply {
-                            OpReply::Error {
-                                detail: Some(detail),
-                                ..
-                            } => (
-                                detail["decision_id"].clone(),
-                                detail["exclusions"].clone(),
-                                detail["reset_at_ms"].as_i64(),
-                            ),
-                            _ => (Value::Null, json!([]), None),
-                        };
-                        let exclusions = if exclusions.is_null() {
-                            json!([])
-                        } else {
-                            exclusions
-                        };
-                        lost_probe_refusal(
-                            reset.map_or(lost, |reset| reset.min(lost)),
-                            now,
-                            decision_id,
-                            exclusions,
-                        )
-                    }
-                    None => reply,
-                });
+                return Ok(final_refusal(
+                    match lost_probe_fences.values().copied().min() {
+                        Some(lost) => {
+                            let (decision_id, exclusions, reset) = match &reply {
+                                OpReply::Error {
+                                    detail: Some(detail),
+                                    ..
+                                } => (
+                                    detail["decision_id"].clone(),
+                                    detail["exclusions"].clone(),
+                                    detail["reset_at_ms"].as_i64(),
+                                ),
+                                _ => (Value::Null, json!([]), None),
+                            };
+                            let exclusions = if exclusions.is_null() {
+                                json!([])
+                            } else {
+                                exclusions
+                            };
+                            lost_probe_refusal(
+                                reset.map_or(lost, |reset| reset.min(lost)),
+                                now,
+                                decision_id,
+                                exclusions,
+                            )
+                        }
+                        None => reply,
+                    },
+                ));
             }
         }
     }
@@ -3147,6 +4055,17 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, &decision, &state, &inputs,
         );
     }
+    // Admission charges its prompt once and renewal charges nothing. A
+    // reassignment that would have retained its login need not charge its
+    // prompt again just because it records a new cost rule.
+    let charged = match params.mode {
+        RequestMode::Admit => true,
+        RequestMode::Renew => false,
+        RequestMode::Reassign => decision
+            .admission()
+            .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::New { .. })),
+    };
+    pin_generation::roll(changed_rule_pin, &mut decision)?;
     let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     if let Outcome::Admit(admission) = &decision.outcome {
         if prospective.is_none() {
@@ -3248,6 +4167,7 @@ pub(super) fn serve_with_details(
                 admission,
                 request_fingerprint,
                 prospective.expect("the chosen admission was checked"),
+                charged,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -3257,17 +4177,27 @@ pub(super) fn serve_with_details(
             Ok(reply)
         }
         Outcome::Hold(hold) => {
+            if let Some(reset_at_ms) =
+                allowance_reset_at_ms.filter(|at| hold.pin_id.is_empty() && *at < hold.reset_at_ms)
+            {
+                return Ok(final_refusal(restricted_allocation::admission_refusal(
+                    striatum_core::accounts::CostRefusal::Allowance {
+                        reset_at_ms: Some(reset_at_ms),
+                    },
+                    now,
+                )));
+            }
             // Keep the hold on an existing pin. When there is no pin to keep,
             // another allowed login may come off its preflight block sooner.
             if let Some(until) =
                 prepared_until.filter(|until| hold.pin_id.is_empty() && *until < hold.reset_at_ms)
             {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
             tx.insert_hold(&AccountHoldRow {
                 decision_id: decision_id.clone(),
@@ -3302,6 +4232,9 @@ pub(super) fn serve_with_details(
             });
             if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
                 detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
+            }
+            if details.paid_candidates.is_some() {
+                detail["reset_at_ms"] = json!(hold.reset_at_ms);
             }
             if !params.moves_a_run() {
                 use crate::causes::accounts;
@@ -3368,36 +4301,58 @@ pub(super) fn serve_with_details(
                 now,
                 explain_quota,
             );
-            let reset = recovery.retry_at;
+            // Restricted work and moves onto a paid login do not report
+            // a quota recheck as a provider reset.
+            let reset = if restricted {
+                recovery
+                    .future_reset_at
+                    .into_iter()
+                    .chain(allowance_reset_at_ms)
+                    .min()
+            } else if details.paid_candidates.is_some() {
+                recovery.future_reset_at
+            } else {
+                recovery.retry_at
+            };
+            if let Some(reply) = restricted_allocation.as_ref().and_then(|logins| {
+                logins.transient_refusal(&request, params, &state, now, &inputs, reset)
+            }) {
+                return Ok(final_refusal(reply));
+            }
             if let Some(until) =
                 prepared_until.filter(|until| reset.is_none_or(|reset| *until < reset))
             {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     until,
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
             // A request that lost a probe race to another request is never
             // refused untimed, whatever refused the accounts it had left: the
             // probe it lost is retried at a known time, and an untimed code
             // such as `auth_required` would make the runner stop for a login.
             if let Some(lost) = lost_probe_fences.values().copied().min() {
-                return Ok(lost_probe_refusal(
+                return Ok(final_refusal(lost_probe_refusal(
                     reset.map_or(lost, |reset| reset.min(lost)),
                     now,
                     json!(decision_id),
                     json!(exclusions()),
-                ));
+                )));
             }
+            let retry_after_s = refusal
+                .retry_after_s
+                .filter(|_| timed || code == "account_selection_unavailable");
+            let allowance_retry = allowance_reset_at_ms.filter(|_| timed).map(|at| {
+                striatum_core::accounts::evidence::base_retry_after_s(at.saturating_sub(now))
+                    .saturating_add(policy.pool_retry_margin_s)
+            });
             let mut detail = json!({
                 "code": code,
                 // The allocator names a time for this code only while the
                 // vault's list of logins is missing or too old.
-                "retry_after_s": refusal
-                    .retry_after_s
-                    .filter(|_| timed || code == "account_selection_unavailable"),
+                "retry_after_s": retry_after_s.into_iter().chain(allowance_retry).min(),
                 "decision_id": decision_id,
                 "exclusions": exclusions(),
                 "reset_at_ms": timed.then_some(reset).flatten(),
@@ -3433,11 +4388,11 @@ pub(super) fn serve_with_details(
                     detail = accounts::detail(detail, entries);
                 }
             }
-            Ok(OpReply::typed(
+            Ok(final_refusal(OpReply::typed(
                 code,
                 format!("no account admitted: {code}"),
                 detail,
-            ))
+            )))
         }
     }
 }
@@ -3462,14 +4417,25 @@ fn is_same_request(
 /// A duplicate admission id with the same identity replays without charging;
 /// different identity fields are a conflict. The flag marks a replay of a
 /// used continuation rather than of the original admission.
-pub(super) fn replay(
+fn replay(
     tx: &mut crate::account_state::AccountCommand<'_>,
     principal: &str,
-    existing: AccountAdmissionRow,
+    existing: AdmissionReplayRow,
     same_request: bool,
+    request: &replay_cost::ReplayRequest,
     now: i64,
 ) -> RouteStateResult<(OpReply, bool)> {
-    if !same_request {
+    use replay_cost::Comparison;
+    let comparison = if same_request {
+        request.compare(tx, &existing, now)?
+    } else {
+        Comparison::Conflict
+    };
+    let existing = existing.row;
+    if let Some(refusal) = comparison.refusal() {
+        return Ok((refusal, false));
+    }
+    if matches!(comparison, Comparison::Conflict) {
         checking("admission_fingerprint");
         return Ok((
             OpReply::typed(
@@ -3488,6 +4454,7 @@ pub(super) fn replay(
             false,
         ));
     }
+    let stored_rule = cost::pin_rule(&existing.pin_id)?;
     let mut state = existing.state.clone();
     if state == "reserved" && now >= existing.admission_valid_until {
         tx.mark_admission_expired(principal, &existing.admission_id)?;
@@ -3499,6 +4466,7 @@ pub(super) fn replay(
     let mut replayed_move = false;
     if existing.request_mode == "admit" && state == "started" {
         if let Some(current) = tx.latest_used_continuation(principal, &existing.admission_id)? {
+            cost::check_decision_rule(stored_rule, cost::pin_rule(&current.pin_id)?)?;
             replayed_move = true;
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
                 RouteStateStoreError::other(format!(
@@ -3506,6 +4474,9 @@ pub(super) fn replay(
                 ))
             })?;
             reply["admission"]["id"] = json!(existing.admission_id);
+            if let Some(cost) = request.explicit_cost {
+                reply["cost"] = json!(cost);
+            }
         }
     }
     reply["admission"]["state"] = json!(state);
@@ -3566,7 +4537,11 @@ fn check_admission(
             return Err(RouteStateStoreError::other(STALE_VAULT_ACCOUNT).into());
         }
     }
-    if let Some(budget) = &params.budget {
+    if let Some(budget) = params
+        .budget
+        .as_ref()
+        .filter(|_| params.cost_restriction.is_none())
+    {
         budget.note_paid_credits(admission.uses_paid_credits);
         if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {
             // A card can keep a run silent for hours. If it is still open,
@@ -3605,7 +4580,7 @@ fn check_admission(
     };
     let lease_valid_until = now + LEASE_MS;
     let admission_valid_until = now + ADMISSION_VALID_MS;
-    let (pin_id, pin_generation, affinity_expires_at, moved) = match &admission.affinity {
+    let (pin_id, pin_generation, affinity_expires_at) = match &admission.affinity {
         AffinityOutcome::Retained {
             pin_id,
             pin_generation,
@@ -3620,18 +4595,13 @@ fn check_admission(
             } else {
                 row.expires_at
             };
-            (pin_id.clone(), *pin_generation, expires_at, false)
+            (pin_id.clone(), *pin_generation, expires_at)
         }
-        AffinityOutcome::New { pin_generation, .. } => {
-            (new_id("pin"), *pin_generation, now + AFFINITY_IDLE_MS, true)
-        }
-    };
-    // Admission charges its prompt once; a renewal charges nothing; a
-    // reassignment charges only when it actually moved the conversation.
-    let charged = match params.mode {
-        RequestMode::Admit => true,
-        RequestMode::Renew => false,
-        RequestMode::Reassign => moved,
+        AffinityOutcome::New { pin_generation, .. } => (
+            cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule)),
+            *pin_generation,
+            now + AFFINITY_IDLE_MS,
+        ),
     };
     let refresh_adapter = refresh_adapter_for(roster, &admission.account_id);
     let mut reply = json!({
@@ -3661,6 +4631,9 @@ fn check_admission(
     });
     if let Some(tier) = params.service_tier_chosen {
         reply["service_tier_chosen"] = json!(tier);
+    }
+    if let Some(cost) = params.explicit_cost {
+        reply["cost"] = json!(cost);
     }
     if let Some(limits) = &ctx.reply_limits {
         // An admit that resumes a moved run reuses the reservation's reply.
@@ -3697,7 +4670,6 @@ fn check_admission(
         affinity_expires_at,
         admission_valid_until,
         lease_valid_until,
-        charged,
     })
 }
 
@@ -3709,7 +4681,6 @@ struct ProspectiveAdmission {
     affinity_expires_at: i64,
     admission_valid_until: i64,
     lease_valid_until: i64,
-    charged: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3726,6 +4697,7 @@ fn commit_admission(
     admission: &striatum_core::accounts::Admission,
     request_fingerprint: &str,
     prospective: ProspectiveAdmission,
+    charged: bool,
 ) -> RouteStateResult<OpReply> {
     let ProspectiveAdmission {
         reply,
@@ -3735,7 +4707,6 @@ fn commit_admission(
         affinity_expires_at,
         admission_valid_until,
         lease_valid_until,
-        charged,
     } = prospective;
     let now = ctx.now_ms;
     let updated = match &admission.affinity {
@@ -3832,6 +4803,10 @@ fn commit_admission(
         admission_valid_until,
         lease_valid_until,
         reply_json: reply.to_string(),
+        replay_cost_fact: params
+            .cost_restriction
+            .as_ref()
+            .map(|fact| json!(fact).to_string()),
         run_id: None,
         started_at: None,
         started_late: false,
@@ -3879,3 +4854,5 @@ pub(super) fn synthetic_request(provider: &str, model: &str, key: String) -> Acc
         pool: request_pool(None, provider, model),
     }
 }
+mod pin_generation;
+mod restricted_allocation;

@@ -206,6 +206,89 @@ fn an_ordered_model_stands_for_its_variants_and_no_longer_model_id() {
 }
 
 #[tokio::test]
+async fn nothing_extra_classifier_does_not_append_automatic_models_to_the_settings_order() {
+    use cortexkit_claustrum_client::{ChargeBasis, ListedCredential, ScopedCredentialListing};
+    use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
+
+    const NOW: u64 = 1_800_000_000_000;
+    const PAID: &str = "apikey:typesafe:fixture-paid-key";
+    const PLAN: &str = "apikey:cloudflare-workers-ai:fixture-plan-key";
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = rig(|_| {}, |_| {});
+    super::conformance_tests::declare_fixture_decision_accounts(
+        &mut harness.credentials().lock().unwrap(),
+        "broca",
+    );
+    let listing = ScopedCredentialListing {
+        view: "fixture-classifier-order-cost".into(),
+        credentials: [
+            ("typesafe", PAID, ChargeBasis::MeteredApi),
+            (
+                "cloudflare-workers-ai",
+                PLAN,
+                ChargeBasis::SubscriptionIncluded,
+            ),
+        ]
+        .into_iter()
+        .map(|(provider, id, charge_basis)| ListedCredential {
+            id: id.into(),
+            account_id: Some(id.into()),
+            state: "active".into(),
+            categories: vec!["llm-provider".into()],
+            credential_type: "apikey".into(),
+            auth_method: Some("apikey".into()),
+            provider_ids: vec![provider.into()],
+            serves: vec![provider.into()],
+            charge_basis,
+            ..Default::default()
+        })
+        .collect(),
+        grant_tuples: crate::broca_credentials::every_permission(),
+        ..Default::default()
+    };
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .apply_listing(&listing, NOW);
+    crate::account_quota::apply_roster_listing(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &listing,
+        NOW as i64,
+    );
+    super::select::key_readings(
+        &harness,
+        "cloudflare-workers-ai",
+        &[(PLAN, NOW, 20, Some(NOW + 600_000))],
+    );
+    let caller = harness.bind(reserved("broca"), None).await;
+    let mut restricted = request(json!({"iq":0,"questions":1}));
+    restricted["cost"] = json!("nothing_extra");
+    super::describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        assert_eq!(
+            route_key(&result(caller.call("route.select", &restricted).await)),
+            FLASH
+        );
+        harness.edit_config(|config| {
+            config["consumers"][CONSUMER]["mode"] = json!("ladder");
+            config["consumers"][CONSUMER]["ladder"] = json!([JEV]);
+        });
+        assert_eq!(
+            route_key(&selected(&caller, json!({"iq":0,"questions":1})).await),
+            JEV
+        );
+        let (kind, body) = caller.call("route.select", &restricted).await;
+        assert_eq!(kind, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "no_route", "{body}");
+        assert_eq!(
+            body["detail"]["reason"], "none_without_extra_cost",
+            "{body}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn native_listing_routes_without_chat_wire_families_and_input_price_ignores_iq() {
     let harness = rig(|_| {}, |_| {});
     let route = harness.bind(reserved("broca"), None).await;

@@ -123,6 +123,81 @@ async fn after_account_has_room_requests_find_out_and_the_next_question_helps() 
 }
 
 #[tokio::test]
+async fn at_limit_hard_floor_retry_returns_the_original_pool_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = standing_at(&[FIRST], "seven_day", 100.0).await;
+    rig.harness.edit_config(|config| {
+        config["providers"][PROVIDER]["accounts"]["floors"] =
+            json!([{"window_minutes":10080,"remaining_percent":8.0}]);
+    });
+    let snapshot = json!({"accounts":1,"resets_at_ms":RESET,"limit_window":"seven_day"});
+
+    rig.switch("by_hand");
+    let baseline = rig.ask_id("without-retry").await;
+    assert_eq!(baseline.0, FrameType::Error, "{baseline:?}");
+    assert_eq!(baseline.1["detail"]["pool_reset"], snapshot, "{baseline:?}");
+    rig.no_question();
+
+    rig.switch("when_work_stops");
+    waits(&rig.ask_id("with-retry").await);
+    let asked = rig.question();
+    rig.answer(&asked, NONE("account_has_room"));
+    let reply = rig.ask_id("with-retry").await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "account_pool_reserve_limited", "{reply:?}");
+    assert_eq!(reply.1["detail"]["pool_reset"], snapshot, "{reply:?}");
+    assert_eq!(
+        reply.1["detail"]["retry_after_s"], baseline.1["detail"]["retry_after_s"],
+        "baseline: {baseline:?}; with retry: {reply:?}"
+    );
+
+    // The test must distinguish a rejected retry from never trying the account.
+    let rows = rig.harness.store().account_decisions("serve", 10).unwrap();
+    let returned_id = reply.1["detail"]["decision_id"].as_str().unwrap();
+    let [retry, first, ..] = rows.as_slice() else {
+        panic!("expected both allocator attempts: {rows:?}");
+    };
+    assert_eq!(first.decision_id, returned_id, "{rows:?}");
+    assert_ne!(retry.decision_id, returned_id, "{rows:?}");
+    assert_eq!(retry.admission_id.as_deref(), Some("with-retry"));
+    assert_eq!(retry.code, "account_pool_reserve_limited", "{retry:?}");
+    let decision: Value = serde_json::from_str(&retry.decision_json).unwrap();
+    assert_eq!(
+        decision["explanation"]["accounts"][0]["exclusions"],
+        json!([{"reason":"quota_missing"},{"reason":"policy_floor"}]),
+        "{decision}"
+    );
+    rig.no_question();
+}
+
+#[tokio::test]
+async fn at_limit_retry_without_a_hard_floor_grants_the_account() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = standing_at(&[FIRST], "seven_day", 100.0).await;
+    waits(&rig.ask_id("work").await);
+    let asked = rig.question();
+    rig.answer(&asked, NONE("account_has_room"));
+    given(&rig.ask_id("work").await, FIRST);
+    rig.no_question();
+}
+
+#[tokio::test]
+async fn a_hard_floor_on_a_second_window_stops_the_at_limit_question() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = Rig::new(&[FIRST]).await;
+    rig.read(Reading {
+        five_hours: json!({"usedPercent":95.0}),
+        ..at(FIRST, "seven_day", 100.0)
+    });
+    rig.harness.edit_config(|config| {
+        config["providers"][PROVIDER]["accounts"]["floors"] =
+            json!([{"window_minutes":300,"remaining_percent":8.0}]);
+    });
+    refused(&rig.ask_id("work").await);
+    rig.no_question();
+}
+
+#[tokio::test]
 async fn an_account_that_was_refused_already_isnt_tried_again() {
     let _clock = crate::InjectedClock::set(NOW);
     let mut rig = Rig::new(&[FIRST]).await;

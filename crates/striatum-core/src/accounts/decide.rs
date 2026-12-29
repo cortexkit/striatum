@@ -12,11 +12,14 @@ use super::decision::{
     Outcome, OverrideNote, PreviousPin, Refusal, RefusalCode, RequestedAccountIgnored,
     RequestedAccountNote, RosterNote,
 };
-use super::eligibility::{evaluate_quota, fable_freshly_exhausted, QuotaEval};
+use super::eligibility::{
+    evaluate_quota, fable_freshly_exhausted, general_window_fails_floor, inside_weekly_share,
+    whole_window_fails_floor, QuotaEval,
+};
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
 use super::pools::{block_end, PoolKey};
-use super::quota_now::{age_band, reset_over, StatedWindow};
+use super::quota_now::{age_band, reset_over};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
     ConversationAffinity, CredentialRecord, EpochMs, Fence, GeneralWindow, ModelFamily,
@@ -80,6 +83,29 @@ fn decide_internal(
     context: &AllocationContext,
     kept_share_probe: Option<(f64, &std::cell::Cell<bool>)>,
 ) -> Decision {
+    let allocator = allocator(request, state, now, context, kept_share_probe);
+    if context.fork_parent.is_none()
+        && !context.renewal
+        && !context.renewal_without_run
+        && state.roster.is_some()
+        && allocator.views.is_empty()
+    {
+        return refuse(
+            allocator.explanation,
+            RefusalCode::AccountSelectionUnsupported,
+            None,
+        );
+    }
+    allocator.run()
+}
+
+fn allocator<'a>(
+    request: &'a AccountRequest,
+    state: &'a AllocatorState,
+    now: EpochMs,
+    context: &'a AllocationContext,
+    kept_share_probe: Option<(f64, &'a std::cell::Cell<bool>)>,
+) -> Allocator<'a> {
     let policy = &state.policy;
     let provider = normalize_provider(&request.provider);
     // Model names arrive in the catalog's spelling and are compared exactly.
@@ -123,6 +149,7 @@ fn decide_internal(
         operator_override: None,
         requested_account: None,
         accounts: Vec::new(),
+        kept_share_waived: false,
         free_again_at_ms: None,
     };
     let views: Vec<_> = state
@@ -131,14 +158,6 @@ fn decide_internal(
         .flat_map(|roster| roster.accounts.iter())
         .filter(|view| view.routing_provider == provider)
         .collect();
-    if context.fork_parent.is_none()
-        && !context.renewal
-        && !context.renewal_without_run
-        && state.roster.is_some()
-        && views.is_empty()
-    {
-        return refuse(explanation, RefusalCode::AccountSelectionUnsupported, None);
-    }
     Allocator {
         request,
         state,
@@ -155,8 +174,13 @@ fn decide_internal(
         views,
         explanation,
     }
-    .run()
 }
+
+#[path = "restricted.rs"]
+mod restricted;
+pub use restricted::{
+    decide_without_extra_cost, decide_without_extra_cost_with_timing, CostRefusal, CoveredDecision,
+};
 
 fn refuse(explanation: Explanation, code: RefusalCode, retry_after_s: Option<u64>) -> Decision {
     let retryable = matches!(
@@ -895,11 +919,6 @@ impl<'a> Allocator<'a> {
 
     fn reading_fails_floor(&self, view: &AccountView) -> bool {
         view.quota.as_ref().is_some_and(|reading| {
-            let over = |minutes: u32| {
-                reading
-                    .observed_at_ms
-                    .is_none_or(|at| at.saturating_add(i64::from(minutes) * 60_000) <= self.now)
-            };
             self.policy.pool_floors.iter().any(|floor| {
                 floor.key.scope.applies_to(&self.model, self.family)
                     && (reading
@@ -908,24 +927,19 @@ impl<'a> Allocator<'a> {
                         .into_iter()
                         .flatten()
                         .any(|window| {
-                            floor.key.name == window.pool
-                                && floor
-                                    .key
-                                    .window_minutes
-                                    .is_none_or(|minutes| minutes == window.window_minutes)
-                                && !over(window.window_minutes)
-                                && 100.0 - window.used_percent < floor.remaining_percent
+                            whole_window_fails_floor(
+                                floor,
+                                window,
+                                reading.observed_at_ms,
+                                self.now,
+                            )
                         })
                         || (floor.key.name.is_none()
                             && reading
                                 .required_windows()
                                 .iter()
                                 .filter_map(|id| reading.window(*id))
-                                .any(|window| {
-                                    floor.key.window_minutes == Some(window.window_minutes)
-                                        && !reset_over(window.resets_at, self.now)
-                                        && 100.0 - window.used_percent < floor.remaining_percent
-                                })))
+                                .any(|window| general_window_fails_floor(floor, window, self.now))))
             })
         })
     }
@@ -939,9 +953,10 @@ impl<'a> Allocator<'a> {
 
     /// The account's bought credit, when a recent reading says that it can pay.
     fn spendable_credit(&self, account: &str) -> Option<&super::policy::CreditReading> {
-        self.context.credits.get(account).filter(|credit| {
-            credit.spendable && (0..15 * 60_000).contains(&(self.now - credit.observed_at_ms))
-        })
+        self.context
+            .credits
+            .get(account)
+            .filter(|credit| credit.spendable && credit.is_recent_at(self.now))
     }
 
     /// The account passes every hard filter, but its reading keeps it from
@@ -1109,19 +1124,9 @@ impl<'a> Allocator<'a> {
             && !runs_here
             && reading_counts
             && view.quota.as_ref().is_some_and(|reading| {
-                reading.window(GeneralWindow::SevenDay).is_some_and(|week| {
-                    let used = if StatedWindow::from(week).is_over(reading.observed_at_ms, self.now)
-                    {
-                        0.0
-                    } else {
-                        // The figure that the choice of the model reads.
-                        week.measured()
-                    };
-                    // Of a week that is used up nothing is left to keep: the
-                    // limit itself decides about that account.
-                    let left = 100.0 - used;
-                    left > 0.0 && left <= kept
-                })
+                reading
+                    .window(GeneralWindow::SevenDay)
+                    .is_some_and(|week| inside_weekly_share(reading, week, kept, self.now))
             })
     }
 
@@ -1162,17 +1167,7 @@ impl<'a> Allocator<'a> {
     /// A full-band reading routing can trust: no entry-level error, a valid
     /// timestamp under the full-band age, and a covered `stale.class`.
     fn fresh_full(&self, reading: &QuotaReading) -> bool {
-        let stale_ok = reading
-            .stale
-            .as_ref()
-            .and_then(|stale| stale.class.as_deref())
-            .is_none_or(|class| class == "upstream_failed");
-        reading.error_class.is_none()
-            && stale_ok
-            && matches!(
-                age_band(reading.observed_at_ms, self.now, self.policy),
-                Ok((super::decision::AgeBand::Full, _, _))
-            )
+        super::quota_now::fresh_full(reading, self.now, self.policy)
     }
 
     /// Step 2: retain the affinity unless an invalidation rule applies. A
@@ -1853,6 +1848,7 @@ impl<'a> Allocator<'a> {
         if self.context.finishes_work && !evals.iter().any(ColdEval::may_serve) {
             // Work that has begun should end, if need be on the kept share.
             evals = open.iter().map(|view| self.evaluate_cold(view)).collect();
+            self.explanation.kept_share_waived = true;
         }
         if evals.is_empty() {
             return refuse(

@@ -5,6 +5,8 @@ use serde_json::json;
 use striatum_core::route_state_store::CredentialRefusal;
 use striatum_store::{AccountCommandKind, BillingContinuationMarker, ObservationEvidence};
 
+mod dormant_tests;
+
 const PRINCIPAL: &str = "runner-a";
 const RUN: &str = "run-a";
 const KEY: &str = "key-a";
@@ -427,6 +429,48 @@ fn run_evidence_publishes_all_answers_rolls_back_and_reopens() {
 }
 
 #[test]
+fn direct_pruning_one_billing_answer_keeps_the_other_answers_exclusion() {
+    let scratch = ScratchDir::new("direct-run-evidence-duplicate");
+    let desc =
+        striatum_store::dev_descriptor("run-evidence", scratch.path().join("db").to_string_lossy());
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, false, |tx| {
+        open_admission(tx, PRINCIPAL, "admission", KEY, Some(RUN))?;
+        for selection in ["first", "second"] {
+            answer(
+                tx,
+                selection,
+                "admission",
+                KEY,
+                "billing_exhausted",
+                "hold",
+                Some(false),
+            )?;
+        }
+        assert!(tx.mark_admission_finished(PRINCIPAL, "admission", NOW + 1)?);
+        Ok(())
+    })
+    .unwrap();
+    let prune = |store: &SqliteRouteStateStore| {
+        store
+            .account_transaction(|tx| tx.prune_account_continuations(NOW + 2, 1))
+            .unwrap()
+    };
+    assert_eq!(prune(&store), 1);
+    drop(store);
+
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    assert_eq!(
+        evidence(&store, false).billing_exclusions(PRINCIPAL, RUN),
+        [KEY.to_owned()].into()
+    );
+    assert_eq!(prune(&store), 1);
+    assert!(evidence(&store, false)
+        .billing_exclusions(PRINCIPAL, RUN)
+        .is_empty());
+}
+
+#[test]
 fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
     let mut index = run_evidence::RunEvidence::default();
     let marker = BillingContinuationMarker {
@@ -441,11 +485,32 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
         credential_id: "key-b".into(),
         ..marker.clone()
     };
-    index.record_billing(PRINCIPAL, RUN, "a1", "first", &marker);
-    index.record_billing(PRINCIPAL, RUN, "a1", "second", &block);
-    index.record_billing(PRINCIPAL, "other-run", "a1", "other-key", &other_key);
-    index.record_billing(PRINCIPAL, "other-run", "a2", "other-id", &marker);
-    index.record_billing("runner-b", "other-run", "a1", "other-owner", &marker);
+    index.record_billing(PRINCIPAL, RUN, "a1", "first", "account-a", &marker);
+    index.record_billing(PRINCIPAL, RUN, "a1", "second", "account-a", &block);
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a1",
+        "other-key",
+        "account-a",
+        &other_key,
+    );
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a2",
+        "other-id",
+        "account-a",
+        &marker,
+    );
+    index.record_billing(
+        "runner-b",
+        "other-run",
+        "a1",
+        "other-owner",
+        "account-a",
+        &marker,
+    );
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
     assert_eq!(
         index.billing_marker_run(PRINCIPAL, "a1", "key-b"),
@@ -454,8 +519,21 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
     assert_eq!(index.billing_marker_run(PRINCIPAL, "none", KEY), None);
     assert_eq!(index.billing_marker_run("runner-c", "a1", KEY), None);
 
-    index.record_billing(PRINCIPAL, "other-run", "a1", "ambiguous", &marker);
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a1",
+        "ambiguous",
+        "account-b",
+        &marker,
+    );
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
+    assert!(index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-b"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", "key-b", "account-a"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a2", KEY, "account-a"));
+    assert!(!index.billing_marker_matches_account("runner-b", RUN, "a1", KEY, "account-a"));
+    assert!(index.billing_marker_matches_account(PRINCIPAL, "other-run", "a1", KEY, "account-b"));
 
     let deleted = |selection: &str, run: &str| striatum_store::PrunedContinuation {
         rowid: 0,
@@ -468,10 +546,12 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
         used: false,
     };
     index.prune_continuations(&[deleted("first", RUN)]);
+    assert!(index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
     index.prune_continuations(&[deleted("ambiguous", "other-run")]);
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
     index.prune_continuations(&[deleted("second", RUN)]);
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
     assert_eq!(
         index.billing_marker_run(PRINCIPAL, "a1", "key-b"),
@@ -807,13 +887,14 @@ fn run_evidence_prunes_individual_markers_and_keeps_uncovered_reports() {
         .find(|row| row.selection_id == "blocked")
         .unwrap()
         .rowid;
-    let mut planned = store.plan_account_continuations(cutoff, 128).unwrap();
-    assert_eq!(planned.len(), 3);
-    assert!(planned.contains(&blocked));
-    planned.retain(|rowid| *rowid != blocked);
+    let planned = store.plan_account_continuations(cutoff, 128).unwrap();
+    assert_eq!(planned.len(), 2);
+    assert!(!planned.contains(&blocked));
     write(&store, true, move |tx| {
-        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 1);
-        assert!(!tx
+        // A stale plan must not delete the block marker while the matching exclusion remains.
+        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 0);
+        assert_eq!(tx.delete_account_continuations(cutoff, &planned)?, 2);
+        assert!(tx
             .run_evidence()?
             .billing_block_written(PRINCIPAL, RUN, Some("a2"), KEY));
         assert!(tx
@@ -827,8 +908,15 @@ fn run_evidence_prunes_individual_markers_and_keeps_uncovered_reports() {
         evidence(&store, true).billing_exclusions(PRINCIPAL, RUN),
         [KEY.to_owned()].into()
     );
+    assert_eq!(
+        store.plan_account_continuations(cutoff, 128).unwrap(),
+        [blocked]
+    );
     write(&store, true, move |tx| {
-        assert_eq!(tx.delete_account_continuations(cutoff, &planned)?, 2);
+        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 1);
+        assert!(!tx
+            .run_evidence()?
+            .billing_block_written(PRINCIPAL, RUN, Some("a2"), KEY));
         Ok(())
     })
     .unwrap();

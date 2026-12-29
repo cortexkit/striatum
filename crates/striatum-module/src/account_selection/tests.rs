@@ -3638,6 +3638,7 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
                     admission_valid_until: committed_at + 60_000,
                     lease_valid_until: committed_at + 120_000,
                     reply_json: "{}".into(),
+                    replay_cost_fact: None,
                     run_id: None,
                     started_at: None,
                     started_late: false,

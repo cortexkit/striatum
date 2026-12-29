@@ -349,6 +349,10 @@ struct AutomaticRoute {
 }
 
 impl OrderableRoutes {
+    pub(super) fn keep_named_entries(&mut self) {
+        self.automatic.clear();
+    }
+
     pub(super) fn new(
         credentials: Option<&BrocaCredentials>,
         mut facts: Vec<&ModelFact>,

@@ -12,7 +12,7 @@ pub(super) struct Attempt {
     /// The tier the settings give each model, when the request names none.
     pub configured_tiers: HashMap<CapacityId, ServiceTier>,
     pub keyless_routes: HashSet<RouteId>,
-    pub other_harness_routes: HashSet<RouteId>,
+    pub unavailable_placements: HashSet<RouteId>,
     pub statically_available: HashSet<RouteId>,
     pub available: RouteSet,
     /// The available routes that an account can serve right now.
@@ -20,6 +20,7 @@ pub(super) struct Attempt {
     pub rejections: AvailabilityRejections,
     pub runtime_unavailable: RouteSet,
     pub account_blocks: HashMap<RouteId, AccountBlock>,
+    pub cost_blocks: restricted_cost::Blocks,
     pub subscription_keys: RouteSet,
     pub key_plan_covered: RouteSet,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
@@ -39,7 +40,7 @@ pub(super) fn take_classes(
 /// provider. The account allocator knows more: another sign-in without usable
 /// figures, or an API key that this request may pay with. While it has an
 /// account for the route, the readings only weigh in on the ranking.
-struct ReadingWalls<'a> {
+pub(in crate::routing_v1) struct ReadingWalls<'a> {
     deps: &'a Deps<'a>,
     config: &'a crate::config_overrides::LiveConfig,
     now: f64,
@@ -48,7 +49,44 @@ struct ReadingWalls<'a> {
     windows: std::cell::OnceCell<Vec<striatum_core::ProviderUsage>>,
 }
 
-impl ReadingWalls<'_> {
+impl<'a> ReadingWalls<'a> {
+    pub(in crate::routing_v1) fn new(
+        deps: &'a Deps<'a>,
+        config: &'a config_overrides::LiveConfig,
+        operator: &'a config_overrides::LiveConfig,
+        now: f64,
+        listed: Option<&'a str>,
+    ) -> Self {
+        Self {
+            deps,
+            config,
+            now,
+            purchased_credit: purchased_credit::Rule {
+                config: operator,
+                credentials: deps.broca_credentials,
+                listed,
+                view: Default::default(),
+            },
+            reported: Default::default(),
+            windows: Default::default(),
+        }
+    }
+
+    pub(in crate::routing_v1) fn open_for_covered(
+        &self,
+        snapshot: &mut ModelRouteStateSnapshot,
+        fact: &ModelFact,
+    ) {
+        // Preflight tested the covered logins, rather than the fallback
+        // class's combined credential status.
+        if let Some(state) = snapshot.capacity_state_mut(*fact.route_id().capacity()) {
+            state.credential_refusal = None;
+        }
+        if self.stand(snapshot, fact) {
+            self.open(snapshot, fact, true);
+        }
+    }
+
     /// Whether anything closes the route, so that it's worth looking further.
     fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
         snapshot
@@ -247,6 +285,9 @@ pub(super) fn prepare(
         },
     };
     let classifier = crate::routing_v1::classifier::matches_consumer(consumer);
+    if let Some(classes) = &mut priced.classes {
+        classes.restricted_selection = request.cost.is_some();
+    }
     let tier_consumer = tier_consumer(params, request);
     if !inputs.opened.is_empty() {
         if let Some(classes) = &mut priced.classes {
@@ -310,7 +351,16 @@ pub(super) fn prepare(
         runners,
         consumer_policy.runner.as_deref(),
         &runs,
-    );
+    )
+    .into_iter()
+    .filter(|route| {
+        request.cost.is_none()
+            || !runners.iter().any(|runner| {
+                runs(runner, route.as_view())
+                    && !restricted_cost::keyless(registry, runner, route.as_view())
+            })
+    })
+    .collect();
     keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
     let available_capacities = request
         .available_routes
@@ -344,7 +394,7 @@ pub(super) fn prepare(
         &mut facts,
         available_fact,
         runners,
-        registry,
+        inputs.unrestricted_registry.as_ref().unwrap_or(registry),
         (!classifier)
             .then_some(requirements.context_window)
             .flatten(),
@@ -431,7 +481,7 @@ pub(super) fn prepare(
                 .pin
                 .as_deref()
                 .or(inputs.slot_pin.as_deref())
-                .filter(|_| request.pin_fallback != Some(PinFallback::Route))
+                .filter(|_| !restricted_cost::pin_falls_back(request))
                 .and_then(|text| {
                     let parts = inputs
                         .panel_pin
@@ -455,20 +505,31 @@ pub(super) fn prepare(
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
 
-    // A route served on a different harness can explain why the requested
-    // harness has no candidates, but cannot be selected there.
-    let other_harness_routes: HashSet<RouteId> = capable
+    // A route served only by another harness or a runner without the needed
+    // decision capability can explain a refusal, but cannot be ranked.
+    let unavailable_placements: HashSet<RouteId> = capable
         .iter()
         .filter_map(|fact| {
             let route = fact.route_id();
-            (!runners.iter().any(|runner| registry.can_run(runner, route)))
-                .then(|| route.to_owned_id())
+            if runners.iter().any(|runner| registry.can_run(runner, route)) {
+                return None;
+            }
+            if inputs
+                .unrestricted_registry
+                .as_ref()
+                .is_some_and(|ordinary| {
+                    runners.iter().any(|runner| ordinary.can_run(runner, route))
+                })
+            {
+                runner_rejections.insert_row(route, restricted_cost::RUNNER_UNAVAILABLE.into());
+            }
+            Some(route.to_owned_id())
         })
         .collect();
     let statically_available: HashSet<RouteId> = capable
         .iter()
         .map(|fact| fact.route_id())
-        .filter(|route| !other_harness_routes.contains(route as &dyn RouteLookup))
+        .filter(|route| !unavailable_placements.contains(route as &dyn RouteLookup))
         .map(|route| route.to_owned_id())
         .collect();
     let available: RouteSet = capable
@@ -484,7 +545,7 @@ pub(super) fn prepare(
     if available.is_empty()
         && runner_rejections.is_empty()
         && !eligible_catalog_empty
-        && other_harness_routes.is_empty()
+        && unavailable_placements.is_empty()
     {
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
@@ -534,23 +595,51 @@ pub(super) fn prepare(
         })
         .collect();
     let mut account_blocks = HashMap::new();
+    let private = evaluation
+        .filter(|view| {
+            request.cost.is_some() && (view.task.is_some() || view.accounts.assumes_limits())
+        })
+        .map(|view| view.accounts.state());
+    let cost_blocks = restricted_cost::check_candidates(
+        request.cost,
+        deps,
+        live_config,
+        operator_config,
+        priced.classes.as_ref(),
+        private.as_ref(),
+        &facts,
+        &available,
+        &keyless_routes,
+        priced_per_token,
+        now,
+    );
+    for route in cost_blocks.keys().map(RouteId::as_view) {
+        if usable.contains_exact(route) && rejections.exact_reason(route).is_none() {
+            // Removing a login does not lower the quality floor for another model.
+            runtime_unavailable.insert_row(route);
+        }
+    }
+    usable.retain(|route| !cost_blocks.contains_key(&route as &dyn RouteLookup));
     if let Some(classes) = &priced.classes {
-        let walls = ReadingWalls {
+        let walls = ReadingWalls::new(
             deps,
-            config: live_config,
+            live_config,
+            operator_config,
             now,
-            purchased_credit: purchased_credit::Rule {
-                config: operator_config,
-                credentials: deps.broca_credentials,
-                listed: inputs.purchased_credit_provider.as_deref(),
-                view: Default::default(),
-            },
-            reported: Default::default(),
-            windows: Default::default(),
-        };
+            inputs.purchased_credit_provider.as_deref(),
+        );
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact.route_id() as &dyn RouteLookup) {
+                continue;
+            }
+            if request.cost.is_some() {
+                let route = fact.route_id();
+                if available.contains_exact(route)
+                    && !cost_blocks.contains_key(&route as &dyn RouteLookup)
+                {
+                    walls.open_for_covered(&mut snapshot, fact);
+                }
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
@@ -629,13 +718,14 @@ pub(super) fn prepare(
         priced,
         configured_tiers,
         keyless_routes,
-        other_harness_routes,
+        unavailable_placements,
         statically_available,
         available,
         usable,
         rejections,
         runtime_unavailable,
         account_blocks,
+        cost_blocks,
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
         paid_over_cap,

@@ -245,6 +245,19 @@ impl Registry {
 }
 
 impl EffectiveRunner {
+    pub(super) fn exclude_unrouted_pools(
+        &mut self,
+        pools: &std::sync::Arc<std::collections::HashSet<striatum_core::CapacityId>>,
+    ) {
+        self.unrouted_pools = Some(pools.clone());
+        if let Some(baseline) = &mut self.placement_baseline {
+            baseline.exclude_unrouted_pools(pools);
+        }
+        for choice in self.harness_choices.iter_mut().flatten() {
+            choice.runner.exclude_unrouted_pools(pools);
+        }
+    }
+
     fn task_harnesses(&self, requested: Option<&str>) -> Vec<&str> {
         if let Some(requested) = requested {
             return self
@@ -296,8 +309,13 @@ impl EffectiveRunner {
                 .iter()
                 .any(|candidate| candidate.admits(route, models));
         }
-        models(self)
-            .contains(route.capacity() as &dyn striatum_core::model_identity::CapacityLookup)
+        let capacity = route.capacity() as &dyn striatum_core::model_identity::CapacityLookup;
+        (self
+            .unrouted_pools
+            .as_ref()
+            .is_none_or(|pools| !pools.contains(capacity))
+            || self.keyless_models.contains(capacity))
+            && models(self).contains(capacity)
             && self
                 .route_policy
                 .as_ref()

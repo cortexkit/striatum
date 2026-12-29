@@ -1,0 +1,414 @@
+use super::*;
+
+mod late_middle_key_tests;
+
+const A: &str = "fixture-paid-first";
+const B: &str = "fixture-paid-sibling";
+const C: &str = "fixture-paid-other";
+const MISSING: &str = "fixture-missing";
+const BLOCKED: &str = "fixture-blocked";
+const EMPTY: &str = "fixture-empty";
+const SHARED: &str = "fixture-shared-account";
+const NOW: u64 = 1_800_000_000_000;
+
+pub(super) fn catalog(ids: &[&str]) -> Catalog {
+    let mut catalog = fixture::continue_catalog();
+    catalog
+        .models
+        .iter_mut()
+        .find(|model| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap()
+        .priced_per_token = true;
+    let template = catalog
+        .accounts
+        .iter()
+        .find(|row| row.account_id == "account-1")
+        .unwrap()
+        .clone();
+    catalog.accounts = ids
+        .iter()
+        .map(|&id| {
+            let mut row = template.clone();
+            row.credential_id = id.into();
+            row.account_id = if matches!(id, A | B) { SHARED } else { id }.into();
+            row.method = "apikey".into();
+            row
+        })
+        .collect();
+    catalog
+}
+
+pub(super) fn credit(key: &str, at: u64, expiry: u64, cents: i64) {
+    // Give each key its own Console organization so a reading cannot fund
+    // another key, including either of the two logins on the same account.
+    let org = format!("console-{key}");
+    let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+    quota.credential_orgs.insert(key.into(), org.clone());
+    let reading = json!({
+        "result":[{"provider":"fixture-console", "account":org, "source":"vault",
+            "fetchedAt":account_selection::rfc3339(at as i64),
+            "spend":[{"id":"fixture-credit", "label":"Console credit", "funding":"purchased", "basis":"reported",
+                "expiresAt":account_selection::rfc3339(expiry as i64),
+                "remaining":{"minor":cents,"exponent":2,"unit":"USD"}}]}],
+        "completeProviders":[],
+    });
+    account_quota::apply_provider_reply(
+        &mut quota,
+        "fixture-console",
+        &serde_json::to_vec(&reading).unwrap(),
+        at as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        account_quota::console_credit::live_total_micros(&quota, key, at as i64),
+        Some(cents * 10_000)
+    );
+}
+
+async fn start(subject: &KitSubject, runner: &Route, selected: bool) -> Value {
+    subject.configure_catalog(&catalog(&[A])).await.unwrap();
+    let mut admission = request(RUN);
+    if selected {
+        let owner = subject
+            .harness()
+            .bind(reserved(fixture::CONSUMER), None)
+            .await;
+        admission["decision_id"] = answer(owner.call("route.select", &json!({
+            "consumer":fixture::SUMMARY,"pin":fixture::HOLD_FIRST,"requirements":{"iq":50},
+            "task_ref":"fixture-paid-chain",
+        })).await)["decision_id"].clone();
+        assert!(admission["decision_id"].is_string());
+    }
+    let served = answer(runner.call("route.account_for", &admission).await);
+    assert_eq!(served["account"]["credential_id"], A, "{served}");
+    answer(runner.call("route.account_observe", &json!({
+        "kind":"admission_started", "event_id":"fixture-original-start", "admission_id":RUN, "run_id":RUN,
+    })).await);
+    json!({"mode":"continue", "admission_id":RUN,"run_id":RUN,"conversation_key":RUN,
+        "previous_decision_id":admission.get("decision_id").unwrap_or(&served["reason"]["decision_id"]),
+        "selection_id":"fixture-replace-first",
+        "exhausted":{"credential_id":A,"account":SHARED,"limit_window":BILLING_EXHAUSTED,"observed_at_ms":NOW}})
+}
+
+#[tokio::test]
+async fn billing_replacement_offer_replays_after_reopen_without_another_extension() {
+    let (subject, runner) = setup_billing(true, false, false).await;
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        running_owner(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let question = started_billing(&runner).await;
+    let offer = answer(ask(&runner, &question).await);
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    assert_ne!(
+        offer["credential_id"],
+        question["exhausted"]["credential_id"]
+    );
+    {
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let extension = &calls[1]["params"];
+        assert_eq!(extension["credential_id"], offer["credential_id"]);
+        assert_eq!(extension["hold_id"], HOLD);
+        assert_eq!(
+            extension["request_id"],
+            continuation_extension(RUN, extension)
+        );
+    }
+
+    let reopened = spend_kit_tests::reopen_checkpoint(&harness, "reopen-checked-paid-offer");
+    let (subject, runner) = setup_with_harness(reopened, true, false).await;
+    let owner = Provider::register(&subject.harness(), running_owner(), vec![]).await;
+    assert_eq!(answer(ask(&runner, &question).await), offer);
+    let mut different = question.clone();
+    different["exhausted"]["observed_at_ms"] =
+        json!(question["exhausted"]["observed_at_ms"].as_u64().unwrap() - 1);
+    invalid(ask(&runner, &different).await, "selection_id");
+    assert_eq!(answer(ask(&runner, &question).await), offer);
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
+
+fn next(question: &Value, offer: &Value, selection: &str) -> Value {
+    let mut next = question.clone();
+    next["selection_id"] = json!(selection);
+    next["previous_decision_id"] = offer["decision_id"].clone();
+    next["exhausted"]["credential_id"] = offer["credential_id"].clone();
+    next["exhausted"]["account"] = offer["account"].clone();
+    next
+}
+
+fn used(harness: &Harness, offer: &Value) -> (Option<i64>, String) {
+    let db = rusqlite::Connection::open(harness.store_path()).unwrap();
+    db.query_row("SELECT c.used_at_ms,a.state FROM account_continue c
+        JOIN account_admission a ON a.principal=c.principal AND a.admission_id=c.reservation_id WHERE c.decision_id=?1",
+        [offer["decision_id"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+}
+
+async fn report(
+    runner: &Route,
+    event: &str,
+    kind: &str,
+    account: &Value,
+    credential: Option<&Value>,
+) -> Value {
+    let mut body = json!({"kind":kind,"event_id":event,"admission_id":RUN,"run_id":RUN,"served_account_id":account});
+    if let Some(credential) = credential {
+        body["credential_id"] = credential.clone();
+    }
+    answer(runner.call("route.account_observe", &body).await)
+}
+
+#[tokio::test]
+async fn billing_keeps_the_paid_sibling_when_ordinary_admissions_prefer_a_plan() {
+    use cortexkit_claustrum_client::ChargeBasis;
+
+    const OAUTH: &str = "fixture-plan-oauth";
+    const PLAN_KEY: &str = "fixture-plan-apikey";
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let original = start(&subject, &runner, true).await;
+    let mut roster = catalog(&[A, B, OAUTH, PLAN_KEY]);
+    roster.accounts[2].method = "oauth".into();
+    subject.configure_catalog(&roster).await.unwrap();
+    let harness = subject.harness();
+    harness.edit_config(|config| {
+        // Let the listing distinguish a plan key from the two pay-per-use keys.
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]
+            .as_object_mut()
+            .unwrap()
+            .remove("subscription");
+    });
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let mut rows = credentials.listed_credentials().to_vec();
+        rows.iter_mut()
+            .find(|row| row.id == PLAN_KEY)
+            .unwrap()
+            .charge_basis = ChargeBasis::SubscriptionIncluded;
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                credentials: rows,
+                view: "fixture-mixed-payment-classes".into(),
+                ..Default::default()
+            },
+            NOW,
+        );
+    }
+
+    async fn ordinary_prefers_a_plan(runner: &Route, admission: &str) {
+        let admitted = answer(runner.call("route.account_for", &request(admission)).await);
+        assert!(
+            matches!(
+                admitted["account"]["credential_id"].as_str(),
+                Some(OAUTH | PLAN_KEY)
+            ),
+            "{admitted}"
+        );
+    }
+
+    ordinary_prefers_a_plan(&runner, "fixture-before-billing").await;
+    let replacement = answer(ask(&runner, &original).await);
+    assert_eq!(replacement["kind"], "offer", "{replacement}");
+    assert_eq!(replacement["credential_id"], B);
+    assert_eq!(replacement["account"], SHARED);
+    ordinary_prefers_a_plan(&runner, "fixture-after-billing").await;
+
+    report(
+        &runner,
+        "fixture-paid-sibling-started",
+        "admission_started",
+        &replacement["account"],
+        Some(&replacement["credential_id"]),
+    )
+    .await;
+    let exhausted = next(&original, &replacement, "fixture-paid-sibling-empty");
+    assert_eq!(
+        answer(ask(&runner, &exhausted).await),
+        json!({"kind":"hold","routing_code":"account_pool_exhausted","detail":"no compatible account is available"})
+    );
+}
+
+#[tokio::test]
+async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let ids = [A, B, C, MISSING, BLOCKED, EMPTY];
+    for selected in [false, true] {
+        let (subject, runner) = setup_billing(true, false, true).await;
+        let original = start(&subject, &runner, selected).await;
+        subject.configure_catalog(&catalog(&ids)).await.unwrap();
+        let harness = subject.harness();
+        // The conformance fixture loads vault and quota views independently.
+        // A paid reading is usable only when both name the same listing.
+        let view = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .listing_version()
+            .unwrap()
+            .0
+            .to_owned();
+        crate::ACCOUNT_QUOTA
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .roster
+            .as_mut()
+            .unwrap()
+            .view = view;
+        for (i, key) in [A, B, C, EMPTY].into_iter().enumerate() {
+            credit(
+                key,
+                NOW,
+                NOW + (i as u64 + 1) * 60_000,
+                if key == EMPTY { 0 } else { 100 },
+            );
+        }
+        crate::account_writer::record_credential_entitlement_fence(
+            harness.store(),
+            &striatum_core::route_state_store::CredentialRefusal {
+                provider_id: fixture::SUBSCRIPTION_PROVIDER.into(),
+                credential_id: BLOCKED.into(),
+                code: "credential_refused".into(),
+            },
+            None,
+            NOW as i64,
+        )
+        .unwrap();
+
+        // A separate reservation for this conversation has moved its affinity
+        // since the run started. That missing balance must not win the switch.
+        let mut stale = request("fixture-stale-affinity");
+        stale["conversation_key"] = json!(RUN);
+        stale["candidates"] = json!({"view_digest":"fixture-roster","accounts":[{
+            "account_id":MISSING,"credential_id":MISSING
+        }]});
+        let stale = answer(runner.call("route.account_for", &stale).await);
+        assert_eq!(stale["account"]["credential_id"], MISSING, "{stale}");
+
+        let first = answer(ask(&runner, &original).await);
+        assert_eq!(first["kind"], "offer", "{first}");
+        assert_eq!(first["credential_id"], B);
+        assert_eq!(first["account"], SHARED);
+        assert_eq!(used(&harness, &first), (None, "reserved".into()));
+        report(
+            &runner,
+            "fixture-wrong-login",
+            "admission_started",
+            &first["account"],
+            Some(&json!(A)),
+        )
+        .await;
+        assert_eq!(used(&harness, &first), (None, "reserved".into()));
+
+        let (kind, credential) = if selected {
+            ("attempt", None)
+        } else {
+            ("admission_started", Some(&first["credential_id"]))
+        };
+        report(
+            &runner,
+            "fixture-first-use",
+            kind,
+            &first["account"],
+            credential,
+        )
+        .await;
+        let recorded = used(&harness, &first);
+        assert!(recorded.0.is_some());
+        assert_eq!(recorded.1, "started");
+        let duplicate = report(
+            &runner,
+            "fixture-first-use",
+            kind,
+            &first["account"],
+            credential,
+        )
+        .await;
+        assert_eq!(duplicate["observation"]["duplicate"], true, "{duplicate}");
+        report(
+            &runner,
+            "fixture-late-login",
+            "attempt",
+            &first["account"],
+            Some(&json!(A)),
+        )
+        .await;
+        assert_eq!(used(&harness, &first), recorded);
+
+        let _after = crate::InjectedClock::set(NOW + 1_000);
+        credit(A, NOW + 1_000, NOW + 60_000, 500);
+        assert!(!crate::account_writer::clear_blocks_for_login(
+            harness.store(),
+            A,
+            &[],
+            NOW as i64 + 1_000
+        )
+        .unwrap()
+        .is_empty());
+        let next_question = next(&original, &first, "fixture-replace-second");
+        let second = answer(ask(&runner, &next_question).await);
+        assert_eq!(second["kind"], "offer", "{second}");
+        assert_eq!(second["credential_id"], C);
+        report(
+            &runner,
+            "fixture-second-use",
+            "admission_started",
+            &second["account"],
+            Some(&second["credential_id"]),
+        )
+        .await;
+        assert_eq!(used(&harness, &second).1, "started");
+
+        let third_question = next(&next_question, &second, "fixture-replace-third");
+        let third = answer(ask(&runner, &third_question).await);
+        assert_eq!(third["kind"], "offer", "{third}");
+        assert_eq!(third["credential_id"], MISSING);
+        report(
+            &runner,
+            "fixture-third-use",
+            "attempt",
+            &third["account"],
+            None,
+        )
+        .await;
+        assert_eq!(used(&harness, &third).1, "started");
+        let exhausted = answer(
+            ask(
+                &runner,
+                &next(&third_question, &third, "fixture-replace-empty"),
+            )
+            .await,
+        );
+        assert_eq!(
+            exhausted,
+            json!({"kind":"hold","routing_code":"account_pool_exhausted","detail":"no compatible account is available"})
+        );
+
+        let reopened = spend_kit_tests::reopen_checkpoint(&harness, "reopen-paid-chain");
+        let (reopened, restarted) = setup_with_harness(reopened, true, true).await;
+        assert_eq!(answer(ask(&restarted, &original).await), first);
+        let mut changed = original;
+        changed["exhausted"]["observed_at_ms"] = json!(NOW - 1);
+        invalid(ask(&restarted, &changed).await, "selection_id");
+        changed["exhausted"]["observed_at_ms"] = json!(NOW);
+        assert_eq!(answer(ask(&restarted, &changed).await), first);
+
+        report(
+            &restarted,
+            "fixture-chain-finished",
+            "run_finished",
+            &third["account"],
+            None,
+        )
+        .await;
+        for offer in [first, second, third] {
+            assert_eq!(used(&reopened.harness(), &offer).1, "finished");
+        }
+    }
+}

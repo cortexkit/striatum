@@ -22,7 +22,7 @@ mod withdrawal;
 
 const DEADLINE: Duration = Duration::from_millis(300);
 /// The reason when the owner turns down the strict form of a placement.
-const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement";
+pub(super) const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement";
 const INCONSISTENT_LIMITS: &str = "owner_limits_require_strict_placement";
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
 

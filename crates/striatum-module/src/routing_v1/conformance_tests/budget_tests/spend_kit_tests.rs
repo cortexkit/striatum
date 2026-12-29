@@ -1,5 +1,6 @@
 use super::*;
-use cortexkit_role_routing_conformance::SpendCheckEffects;
+use cortexkit_role_routing::SPENDING_UNSETTLED_CONSUMER;
+use cortexkit_role_routing_conformance::{SpendCheckEffects, SpendingQuestion};
 use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
 pub(in super::super) const OWNER: &str = BUDGET_MODULE;
@@ -7,7 +8,17 @@ pub(in super::super) const OWNER: &str = BUDGET_MODULE;
 #[derive(Default)]
 pub(in super::super) struct Fixture {
     catalog: Mutex<Option<Catalog>>,
-    owner: tokio::sync::Mutex<Option<Provider>>,
+    owner: tokio::sync::Mutex<Option<(Provider, Arc<cortexkit_test_support::ScratchDir>)>>,
+    response: Arc<Mutex<SpendResponse>>,
+    questions: Arc<Mutex<Vec<SpendingQuestion>>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum SpendResponse {
+    #[default]
+    Allow,
+    DenyExtension,
+    Unanswered,
 }
 
 impl Fixture {
@@ -15,9 +26,12 @@ impl Fixture {
         *self.catalog.lock().unwrap() = Some(catalog.clone());
     }
 
-    pub(in super::super) async fn active_catalog(&self) -> Option<Catalog> {
-        self.owner.lock().await.as_ref()?;
+    pub(in super::super) fn catalog(&self) -> Option<Catalog> {
         self.catalog.lock().unwrap().clone()
+    }
+
+    pub(in super::super) async fn has_owner(&self) -> bool {
+        self.owner.lock().await.is_some()
     }
 
     pub(in super::super) async fn start_owner(&self, harness: &Harness) -> Result<(), String> {
@@ -42,41 +56,92 @@ impl Fixture {
         .map_err(|error| error.to_string())?;
         harness.credentials().lock().unwrap().spending_tracker = budget;
 
-        let mut held = allow();
-        held["limits"] = json!("set");
+        let response = self.response.clone();
+        let questions = self.questions.clone();
         let owner = Provider::script_tracking_bindings(
             harness,
             wait_answer_tests::capable(),
-            vec![
-                Reply::Now(held.clone()),
-                Reply::Extend {
-                    hold: HOLD,
-                    answer: held,
-                },
-            ],
+            vec![Reply::Repeat(Arc::new(move |call, capabilities| {
+                assert_eq!(call["method"], "budget.verdict", "{call}");
+                let params = &call["params"];
+                let key = params["credential_id"]
+                    .as_str()
+                    .expect("budget question key");
+                let accepts_wait = capabilities.as_array().is_some_and(|words| {
+                    words.iter().any(|word| word == SPENDING_UNSETTLED_CONSUMER)
+                });
+                questions
+                    .lock()
+                    .unwrap()
+                    .push(SpendingQuestion::new(key, accepts_wait));
+                let extension = params.get("hold_id").is_some();
+                if extension {
+                    assert_eq!(params["hold_id"], HOLD, "{call}");
+                }
+                match *response.lock().unwrap() {
+                    SpendResponse::Unanswered => Reply::Never,
+                    SpendResponse::DenyExtension if extension => {
+                        Reply::Now(json!({"decision":"refuse", "limit":limit(), "limits":"set"}))
+                    }
+                    _ => {
+                        let mut held = allow();
+                        held["limits"] = json!("set");
+                        Reply::Now(held)
+                    }
+                }
+            }))],
         )
         .await;
-        *slot = Some(owner);
+        // The daemon's connection file must outlive a restarted router.
+        *slot = Some((owner, harness._scratch.clone()));
         Ok(())
     }
 
-    pub(in super::super) async fn set_away(&self, harness: &Harness, away: bool) -> bool {
+    pub(in super::super) async fn reconnect_owner(&self, harness: &Harness) -> Result<(), String> {
         let slot = self.owner.lock().await;
-        let Some(owner) = slot.as_ref() else {
-            return false;
+        let Some((owner, _)) = slot.as_ref() else {
+            return Ok(());
         };
-        let mut modules = wait_answer_tests::capable();
-        if away {
-            modules[0]["state"] = json!("stopped");
+        let store = Arc::clone(harness.store());
+        let budget =
+            tokio::task::spawn_blocking(move || crate::routing_v1::budget::Budget::restore(&store))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        budget.replace_catalog(&wait_answer_tests::capable(), &owner.consumer);
+        harness.credentials().lock().unwrap().spending_tracker = budget;
+        Ok(())
+    }
+
+    pub(in super::super) async fn set_away(&self, away: bool) -> bool {
+        if !self.has_owner().await {
+            return false;
         }
-        let budget = harness
-            .credentials()
-            .lock()
-            .unwrap()
-            .spending_tracker
-            .clone();
-        budget.observe_catalog(&modules, Some(true), &owner.consumer);
+        // Keep the owner discoverable so the unanswered question reaches it.
+        *self.response.lock().unwrap() = if away {
+            SpendResponse::Unanswered
+        } else {
+            SpendResponse::Allow
+        };
         true
+    }
+
+    pub(in super::super) async fn set_denial(&self, deny: bool) -> bool {
+        if !self.has_owner().await {
+            return false;
+        }
+        *self.response.lock().unwrap() = if deny {
+            SpendResponse::DenyExtension
+        } else {
+            SpendResponse::Allow
+        };
+        true
+    }
+
+    pub(in super::super) async fn questions(&self) -> Option<Vec<SpendingQuestion>> {
+        self.has_owner()
+            .await
+            .then(|| self.questions.lock().unwrap().clone())
     }
 }
 

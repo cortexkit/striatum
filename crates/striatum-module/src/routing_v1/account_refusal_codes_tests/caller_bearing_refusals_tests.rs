@@ -225,7 +225,12 @@ async fn capture_pool_exhausted() -> Vec<u8> {
     assert_eq!(refusal.detail["retry_after_s"].as_u64(), Some(300));
     assert_decision_id(&refusal);
     assert_no_legacy_detail(&refusal);
-    body
+    assert_eq!(refusal.detail["pool_reset"], json!({"accounts":1}));
+    // pool_exhausted.json records the reply before the optional display field.
+    let raw = String::from_utf8(body).unwrap();
+    let member = r#""pool_reset":{"accounts":1},"#;
+    assert_eq!(raw.matches(member).count(), 1, "{raw}");
+    raw.replacen(member, "", 1).into_bytes()
 }
 
 async fn capture_quota_unknown() -> Vec<u8> {

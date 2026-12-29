@@ -688,23 +688,25 @@ enum Outdated {
     Runner,
 }
 
-fn update_needed(outdated: Outdated) -> Refusal {
+fn update_needed(outdated: Outdated, retry_ms: Option<u64>) -> Refusal {
     let (module, cause) = match outdated {
         Outdated::SpendingTracker => ("Spending Tracker", causes::spending::TRACKER_UPDATE.code),
         Outdated::Runner => ("runner", causes::spending::RUNNER_UPDATE.code),
     };
-    Refusal::with(
-        RefusalCode::AccountSelectionUnavailable,
-        format!("The {module} needs an update before routing can check the spending limit of the key that this run would use. Update it on the Modules page; the run then goes on by itself."),
-        &json!({
-            "code": "account_selection_unavailable",
-            "cause": cause,
-            "retry_after_s": UPDATE_RETRY_S,
-            "retry_after_ms": UPDATE_RETRY_S * 1000,
-            "decision_id": null,
-            "exclusions": [],
-        }),
-    )
+    let mut detail = json!({
+        "code": "account_selection_unavailable",
+        "cause": cause,
+        "decision_id": null,
+        "exclusions": [],
+    });
+    let mut message = format!("The {module} needs an update before routing can check the spending limit of the key that this run would use. Update it on the Modules page");
+    if let Some(retry_ms) = retry_ms {
+        detail["retry_after_s"] = json!(retry_ms / 1000);
+        detail["retry_after_ms"] = json!(retry_ms);
+        message.push_str("; the run then goes on by itself");
+    }
+    message.push('.');
+    Refusal::with(RefusalCode::AccountSelectionUnavailable, message, &detail)
 }
 
 /// The Spending Tracker's earlier answer under this request id was for another
@@ -1231,6 +1233,7 @@ impl Pass {
         select_task_usd: Option<f64>,
         route_terms: (&str, &str, Option<&str>),
         input_tokens: u64,
+        covered_only: bool,
         subscription_covers: impl FnOnce(&str) -> bool,
         price_inputs: impl FnOnce() -> (
             Option<ModelFact>,
@@ -1243,6 +1246,13 @@ impl Pass {
         if result["reason"]["decision_id"] != self.decision_id {
             return Ok(());
         }
+        if covered_only {
+            match self.phase {
+                Phase::Commit { .. } => return Err(AdmissionError::Budget),
+                _ if !self.is_choice_probe() => return Ok(()),
+                _ => {}
+            }
+        }
         let account = &result["account"];
         let credential_id = account["credential_id"].as_str().unwrap_or_default();
         let account_id = account["account_id"].as_str().unwrap_or_default();
@@ -1251,10 +1261,12 @@ impl Pass {
         let metered = may_pay_by_use(method);
         // API keys and gateways can draw included quota instead of paying per token.
         let pays_for_use = |uses_paid_credits| {
-            uses_paid_credits
-                || metered
-                    && (!method.is_some_and(striatum_core::billing::is_api_metered_auth_method)
-                        || !subscription_covers(credential_id))
+            !covered_only
+                && (uses_paid_credits
+                    || metered
+                        && (!method
+                            .is_some_and(striatum_core::billing::is_api_metered_auth_method)
+                            || !subscription_covers(credential_id)))
         };
         match &self.phase {
             Phase::Propose {
@@ -2031,6 +2043,10 @@ impl Budget {
             && !caller
                 .attested_module()
                 .is_some_and(super::consumers::is_media_provider);
+        let billing = continuation_question.is_some_and(|request| {
+            request.exhausted.limit_window
+                == cortexkit_role_routing::account_continue::BILLING_EXHAUSTED
+        });
         let kept_scope = (!continuation || continuation_question.is_some()).then_some(KeptScope {
             original: &original,
             continuation: continuation_question,
@@ -2115,6 +2131,7 @@ impl Budget {
             caller,
             selection,
             continuation,
+            billing,
             connected,
             on_pin,
             kept_scope,
@@ -2128,13 +2145,44 @@ impl Budget {
             Ok(probed) => probed,
             Err(answer) => return Attempt::Answered(answer),
         };
-        let replay = previous.as_ref().filter(|prior| !prior.recovery);
+        let replay = previous
+            .as_ref()
+            .filter(|prior| !billing && !prior.recovery);
         let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         let strict_card = previous
             .as_ref()
-            .filter(|prior| prior.request.strict_placement.is_some());
+            .filter(|prior| !billing && prior.request.strict_placement.is_some());
         let kept_placement =
             replay.filter(|prior| kept_generation.is_some() && prior.request.hold_id.is_none());
+        if let Some(mut pass) = free_retry.filter(|_| !proposal.requires_verdict) {
+            // A settings change can make the new placement free. Let it commit
+            // only after settling the hold from the previous paid proposal.
+            settle_unused!(self.release_unused(store, &turn, &original, allowed));
+            if let Phase::Propose { probe, .. } = &mut pass.phase {
+                *probe = false;
+            }
+            let reply = allocate(pass);
+            if reply.placed(continuation) {
+                approval_retry.grant_check(None).committed();
+                self.forget_kept(kept_scope);
+            }
+            return Attempt::Answered(reply);
+        }
+        let inherited = proposal.inherited.take();
+        let (agent_id, project_id) = spending_scope(caller);
+        // A billing question checks the key the allocator would offer now.
+        // Leave an older card with its issuer, but don't send its question
+        // unless its terms still describe this move.
+        let previous = previous.as_ref().filter(|prior| {
+            !billing
+                || prior.matches_billing_move(
+                    &proposal,
+                    existing_hold.as_ref(),
+                    agent_id,
+                    project_id,
+                    now,
+                )
+        });
         let choice_form = if let Some(echo) = echo {
             match Box::pin(self.prepare_choice(
                 store,
@@ -2151,7 +2199,7 @@ impl Budget {
                 },
                 own_card.as_ref(),
                 card_owner.as_deref(),
-                previous.as_ref(),
+                previous,
             ))
             .await
             {
@@ -2163,6 +2211,7 @@ impl Budget {
                     return self.wait_for_update(
                         Outdated::SpendingTracker,
                         continuation,
+                        billing,
                         proposal,
                         allocate,
                     );
@@ -2171,24 +2220,10 @@ impl Budget {
         } else {
             None
         };
-        if let Some(mut pass) = free_retry.filter(|_| !proposal.requires_verdict) {
-            // A settings change can make the new placement free. Let it commit
-            // only after settling the hold from the previous paid proposal.
-            settle_unused!(self.release_unused(store, &turn, &original, allowed));
-            if let Phase::Propose { probe, .. } = &mut pass.phase {
-                *probe = false;
-            }
-            let reply = allocate(pass);
-            if reply.placed(continuation) {
-                approval_retry.grant_check(None).committed();
-                self.forget_kept(kept_scope);
-            }
-            return Attempt::Answered(reply);
-        }
-        let inherited = proposal.inherited.take();
+
         let live_on_credit = proposal.on_credit;
         let live = (strict_card.is_some() || kept_placement.is_some()).then(|| proposal.clone());
-        if let Some(prior) = &previous {
+        if let Some(prior) = previous.as_ref().filter(|_| !billing) {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 settle_unused!(self.release_unused(store, &turn, &original, allowed));
                 return Attempt::Answered(R::refused(admission_conflict()));
@@ -2231,6 +2266,9 @@ impl Budget {
         let saved_owner = inherited
             .as_ref()
             .map(|saved| saved.hold.owner().to_owned());
+        let kept_generation = kept_generation.filter(|_| previous.is_some());
+        let replay = previous.filter(|prior| !prior.recovery);
+        let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         let (endpoint, mut attempt_generation) = self.1.verdict_endpoint(caller.spend_check_wait);
         // A catalog change during allocation must not re-stamp a question from
         // an ended installation as though it had been sent to the new one.
@@ -2445,7 +2483,6 @@ impl Budget {
                 .is_none_or(|allowed| allowed.asked.hold_id.is_some())
         })
         .map(|run| run.hold.hold_id.clone());
-        let (agent_id, project_id) = spending_scope(caller);
         let replay_terms_changed = extension_replay.is_some_and(|prior| {
             prior.request.agent_id.as_deref() != agent_id
                 || prior.request.project_id.as_deref() != project_id
@@ -2521,7 +2558,7 @@ impl Budget {
                 }
             };
             if let Some(outdated) = wait {
-                return self.wait_for_update(outdated, continuation, proposal, allocate);
+                return self.wait_for_update(outdated, continuation, billing, proposal, allocate);
             }
         }
         let compare_card = strict_card.zip(live.as_ref()).filter(|_| strict);
@@ -2669,6 +2706,12 @@ impl Budget {
                 (request, estimate.nanos.is_none(), estimate, Some(quote))
             }
         };
+        // An unanswered question can still open a card, so use the current
+        // continuation's choice without changing the saved terms or request id.
+        // An open card keeps the original question.
+        if continuation && kept_generation.is_some() && replay.is_some() {
+            request.card = card;
+        }
         if let Some(omitted) = choice_form {
             unpriced = omitted;
         }
@@ -2979,7 +3022,13 @@ impl Budget {
                     // The run's ID may already name a placement on the old key.
                     // Only ask if the owner can compare the placement terms.
                     if let Some(outdated) = outdated.filter(|_| found_hold.is_none()) {
-                        return self.wait_for_update(outdated, continuation, proposal, allocate);
+                        return self.wait_for_update(
+                            outdated,
+                            continuation,
+                            billing,
+                            proposal,
+                            allocate,
+                        );
                     }
                     self.note_allowed(
                         &original.0,
@@ -3055,6 +3104,7 @@ impl Budget {
             .and_then(|allowed| allowed.recovery_flight.clone());
         let carried_unused = allowed.as_ref().is_some_and(|allowed| allowed.releasable);
         let mut carried_resolution = None;
+        let checks_with_tracker = endpoint.is_ok();
         let (endpoint, mut reply, mut observation) = match (allowed, recovered) {
             (Some(allowed), _) => {
                 let terms = ApprovedTerms::new(&allowed.proposal, &allowed.asked, allowed.unpriced);
@@ -3153,6 +3203,7 @@ impl Budget {
             return self.wait_for_update(
                 Outdated::SpendingTracker,
                 continuation,
+                billing,
                 proposal,
                 allocate,
             );
@@ -3503,6 +3554,51 @@ impl Budget {
         if caller.spend_check_wait && (readable || reply.is_some()) {
             self.forget_kept(kept_scope);
         }
+        if billing && echo.is_none() && checks_with_tracker && reply.is_none() {
+            if request.strict_placement.is_some()
+                && observation.unavailable.as_deref() == Some(transport::CANNOT_READ_STRICT)
+            {
+                return self.wait_for_update(
+                    Outdated::SpendingTracker,
+                    continuation,
+                    billing,
+                    proposal,
+                    allocate,
+                );
+            }
+            // The live replacement needs its own verdict. Silence must not
+            // reuse an earlier denial or discard an approval that's still
+            // pending with its Tracker.
+            if let (true, false, Some(scope), Some(sent)) = (
+                caller.spend_check_wait,
+                readable,
+                kept_scope,
+                &observation.question,
+            ) {
+                self.keep_unanswered(
+                    scope,
+                    sent,
+                    QuestionTerms {
+                        proposal,
+                        request,
+                        unpriced,
+                        estimate: quoted_estimate,
+                        paid,
+                        recovery: recovering,
+                    },
+                    kept_watch.as_ref(),
+                );
+            }
+            let refusal = if caller.spend_check_wait {
+                spend_check_unavailable()
+            } else {
+                Refusal::new(
+                    RefusalCode::AccountSelectionUnavailable,
+                    "Routing could not check the spending limit. Retry the same account request.",
+                )
+            };
+            return Attempt::Answered(R::refused(refusal));
+        }
         let placement = (original.0.clone(), request.request_id.clone());
         let placement_owner = answered_owner.or(current.as_ref().map(transport::Endpoint::module));
         let mismatch = match reply.as_ref().map(|reply| &reply.verdict) {
@@ -3575,6 +3671,7 @@ impl Budget {
             return self.wait_for_update(
                 Outdated::SpendingTracker,
                 continuation,
+                billing,
                 proposal,
                 allocate,
             );
@@ -4159,51 +4256,56 @@ impl Budget {
                 },
             };
         }
-        Box::pin(self.finish_grant(
-            finish_grant::Grant {
-                store,
-                settings,
-                choice: echo.map(|echo| choice_commit::Request {
-                    echo,
-                    credentials,
-                    generation: accepted_generation,
-                    omitted: unpriced,
-                }),
-                turn: &turn,
-                original: original.clone(),
-                caller,
-                continuation,
-                endpoint,
-                proposal,
-                request,
-                hold,
-                returned_hold_id,
-                estimate,
-                extension_check: extension_replay.map(|prior| ExtensionCheck {
-                    now,
-                    nanos: prior.estimate.nanos,
-                    paid_credits: Arc::default(),
-                }),
-                run_hold,
-                existing_hold,
-                saved_owner: saved_owner.as_deref(),
-                card_owner: card_owner.as_deref(),
-                has_answer,
-                releasable,
-                resolution,
-                paid_binding,
-                run_key: run_key.clone(),
-                watched_run,
-                moving: moving.is_some(),
-                kept_scope,
-                recovery_run,
-                recovery_flight,
-                watch: watch.as_ref(),
-                approved_terms,
-                unavailable: observation.unavailable,
-            },
-            &allocate_current,
-        ))
+        Box::pin(
+            self.finish_grant(
+                finish_grant::Grant {
+                    store,
+                    settings,
+                    choice: echo.map(|echo| choice_commit::Request {
+                        echo,
+                        credentials,
+                        generation: accepted_generation,
+                        omitted: unpriced,
+                    }),
+                    turn: &turn,
+                    original: original.clone(),
+                    caller,
+                    continuation,
+                    endpoint,
+                    proposal,
+                    request,
+                    hold,
+                    returned_hold_id,
+                    estimate,
+                    extension_check: extension_replay
+                        .map(|prior| prior.estimate)
+                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
+                        .map(|estimate| ExtensionCheck {
+                            now,
+                            nanos: estimate.nanos,
+                            paid_credits: Arc::default(),
+                        }),
+                    run_hold,
+                    existing_hold,
+                    saved_owner: saved_owner.as_deref(),
+                    card_owner: card_owner.as_deref(),
+                    has_answer,
+                    releasable,
+                    resolution,
+                    paid_binding,
+                    run_key: run_key.clone(),
+                    watched_run,
+                    moving: moving.is_some(),
+                    kept_scope,
+                    recovery_run,
+                    recovery_flight,
+                    watch: watch.as_ref(),
+                    approved_terms,
+                    unavailable: observation.unavailable,
+                },
+                &allocate_current,
+            ),
+        )
         .await
     }
 
@@ -4294,10 +4396,13 @@ impl Budget {
         &self,
         outdated: Outdated,
         continuation: bool,
+        billing: bool,
         proposal: Proposal,
         allocate: impl Fn(Pass) -> R,
     ) -> Attempt<R> {
-        let refusal = update_needed(outdated);
+        let retry_ms = (!(billing && matches!(outdated, Outdated::SpendingTracker)))
+            .then_some(UPDATE_RETRY_S * 1000);
+        let refusal = update_needed(outdated, retry_ms);
         if !continuation {
             let cause = refusal
                 .detail
@@ -4309,7 +4414,7 @@ impl Budget {
         let mut detail = refusal.detail;
         detail.insert("message".into(), json!(refusal.message));
         let mut hold = ContinueHold::new(refusal.code.as_str(), json!(detail));
-        hold.until_ms = Some(crate::now_ms().saturating_add(UPDATE_RETRY_S * 1000));
+        hold.until_ms = retry_ms.map(|delay| crate::now_ms().saturating_add(delay));
         Attempt::Answered(allocate(Pass {
             decision_id: proposal.decision_id,
             phase: Phase::Continue(ContinueAnswer::Hold(hold), None, None),

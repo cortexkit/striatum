@@ -179,4 +179,20 @@ impl ClassContext {
             .collect();
         Some((pools, entry.usage.as_ref()))
     }
+
+    /// A time window can fund work again only when a money balance isn't what
+    /// pays for the plan. An exhausted balance does not recover by resetting usage.
+    pub(in crate::account_selection) fn plan_can_pay_after_reset(
+        &self,
+        row: &ListedCredential,
+        provider: &str,
+    ) -> bool {
+        self.latest_balances(row, provider)
+            .is_some_and(|(spend, usage)| {
+                !spend.iter().any(SpendPool::has_supported_funding)
+                    && usage.is_some_and(|usage| {
+                        !striatum_core::accounts::unmetered::usage_names_unmetered_pools(usage)
+                    })
+            })
+    }
 }

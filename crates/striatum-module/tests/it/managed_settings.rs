@@ -435,13 +435,23 @@ async fn repeat_admission_before_settings(trust: Option<&[u8]>) -> (Frame, Value
         parse_account_for_request_serving, Account, AccountForAnswer, AccountPin, AccountReason,
         AccountReasonCode, Admission,
     };
-    use striatum_store::{dev_descriptor, SqliteRouteStateStore, V1Recorded};
+    use sha2::{Digest, Sha256};
+    use striatum_store::{
+        dev_descriptor, AccountAdmissionRow, AccountAffinityRow, AccountPinRow,
+        SqliteRouteStateStore, V1Recorded,
+    };
 
     const RUNNER: &str = "settings-test-runner";
+    const ACCOUNT: &str = "account";
+    const CREDENTIAL: &str = "apikey:deepseek";
+    const PIN: &str = "pin";
+    const DECISION: &str = "decision";
     let params = json!({"provider":"deepseek", "model":"model", "conversation_key":"conversation",
-        "admission_id":"admission", "decision_id":"decision"});
+        "admission_id":"admission", "decision_id":DECISION});
     let request = parse_account_for_request_serving::<&str>(&params, &[]).unwrap();
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let admission_valid_until = now + 60_000;
+    let lease_valid_until = now + 120_000;
     let expected = serde_json::to_value(AccountForAnswer::new(
         Admission {
             id: request.admission_id.clone(),
@@ -449,21 +459,21 @@ async fn repeat_admission_before_settings(trust: Option<&[u8]>) -> (Frame, Value
         },
         Account {
             provider: request.provider.clone(),
-            account_id: "account".into(),
-            credential_id: "apikey:deepseek".into(),
+            account_id: ACCOUNT.into(),
+            credential_id: CREDENTIAL.into(),
             method: "apikey".into(),
         },
         AccountPin::new(
-            "pin",
+            PIN,
             1,
-            now + 120_000,
-            now + 60_000,
-            now + 120_000,
+            lease_valid_until,
+            admission_valid_until,
+            lease_valid_until,
             request.mode(),
         ),
         AccountReason {
             code: AccountReasonCode::parse("cold_scored"),
-            decision_id: "decision".into(),
+            decision_id: DECISION.into(),
             policy_version: "2".into(),
             quota_fetched_at_ms: None,
             quota_age_band: "unknown".into(),
@@ -478,16 +488,96 @@ async fn repeat_admission_before_settings(trust: Option<&[u8]>) -> (Frame, Value
             root.join("store.db").to_str().unwrap(),
         ))
         .unwrap();
+        let principal = format!("reserved:{RUNNER}");
         store
-            .v1_record_admission(
-                &format!("reserved:{RUNNER}"),
-                &request.admission_id,
-                &V1Recorded {
-                    body_json: serde_json::to_string(&request.normalized()).unwrap(),
-                    answer_json: expected.to_string(),
-                },
-                now as i64,
-            )
+            .account_transaction(|tx| {
+                let now = now as i64;
+                let salt = tx.salt(now, || "managed-settings-test-salt".into())?;
+                let conversation_hash = format!(
+                    "{:x}",
+                    Sha256::digest(format!("{salt}\0{principal}\0{}\0", request.conversation_key))
+                );
+                // The allocator hashes the request identity in a fixed field order.
+                let identity = concat!(
+                    r#"{"provider":"deepseek","model":"model","affinity_model":"model","conversation_key":"conversation","#,
+                    r#""caller":"plugin","mode":"admit","expected_pin":null,"requested_account":null,"preferred_existing_account":null}"#,
+                );
+                tx.insert_pin(&AccountPinRow {
+                    pin_id: PIN.into(),
+                    principal: principal.clone(),
+                    conversation_hash: conversation_hash.clone(),
+                    provider: request.provider.clone(),
+                    pin_generation: 1,
+                    affinity_model: request.model.clone(),
+                    account_id: ACCOUNT.into(),
+                    credential_id: CREDENTIAL.into(),
+                    pin_mode: "conversation_lease".into(),
+                    previous_pin_id: None,
+                    decision_id: DECISION.into(),
+                    created_at: now,
+                })?;
+                assert!(tx.put_affinity(
+                    &AccountAffinityRow {
+                        principal: principal.clone(),
+                        conversation_hash: conversation_hash.clone(),
+                        provider: request.provider.clone(),
+                        affinity_model: request.model.clone(),
+                        pin_id: PIN.into(),
+                        pin_generation: 1,
+                        account_id: ACCOUNT.into(),
+                        credential_id: CREDENTIAL.into(),
+                        credential_binding_revision: 1,
+                        policy_version: 2,
+                        initial_demand_bytes: 0,
+                        created_at: now,
+                        last_used_at: now,
+                        expires_at: lease_valid_until as i64,
+                        lease_valid_until: Some(lease_valid_until as i64),
+                    },
+                    None,
+                )?);
+                let answer_json = expected.to_string();
+                // A named replay needs its original allocation as well as the wire reply.
+                tx.insert_admission(&AccountAdmissionRow {
+                    principal: principal.clone(),
+                    admission_id: request.admission_id.clone(),
+                    request_fingerprint: format!("{:x}", Sha256::digest(identity)),
+                    request_mode: request.mode().as_str().into(),
+                    decision_id: DECISION.into(),
+                    conversation_hash,
+                    provider: request.provider.clone(),
+                    model: request.model.clone(),
+                    account_id: ACCOUNT.into(),
+                    credential_id: CREDENTIAL.into(),
+                    pin_id: PIN.into(),
+                    pin_generation: 1,
+                    state: "reserved".into(),
+                    charged: true,
+                    request_bytes: 0,
+                    request_bytes_estimated: false,
+                    committed_at: now,
+                    admission_valid_until: admission_valid_until as i64,
+                    lease_valid_until: lease_valid_until as i64,
+                    reply_json: answer_json.clone(),
+                    replay_cost_fact: None,
+                    run_id: None,
+                    started_at: None,
+                    started_late: false,
+                    released_at: None,
+                    finished_at: None,
+                    last_observed_at: None,
+                })?;
+                tx.v1_record_admission(
+                    &principal,
+                    &request.admission_id,
+                    &V1Recorded {
+                        body_json: serde_json::to_string(&request.normalized()).unwrap(),
+                        answer_json,
+                    },
+                    now,
+                )?;
+                Ok(())
+            })
             .unwrap();
         if let Some(trust) = trust {
             let folder = root.join("data/cortexkit/fusiform");

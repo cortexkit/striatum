@@ -15,6 +15,13 @@ pub struct AdmissionStateRow {
     pub rowid: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AdmissionReplayRow {
+    pub row: AccountAdmissionRow,
+    /// The original decision was absent when the probe scope was recorded.
+    pub original_without_model_decision: bool,
+}
+
 /// The newest admission of one conversation, ordered exactly like
 /// `parent_used_account`: `committed_at DESC, rowid DESC`, finished and
 /// released rows included.
@@ -169,8 +176,10 @@ const LATEST_COLUMNS: &str = "principal, conversation_hash, provider, admission_
 /// outright when the index is missing or no longer fits, and routing can't start
 /// without this load. The plan tests below notice when SQLite stops using them.
 fn open_admissions_sql(scope: &str) -> String {
+    let proof =
+        admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id");
     format!(
-        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid FROM account_admission \
+        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, {proof} FROM account_admission \
          WHERE rowid IN (SELECT rowid FROM account_admission WHERE state IN {OPEN_STATES}) \
          ORDER BY rowid"
     )
@@ -314,7 +323,7 @@ impl AccountTx<'_> {
             };
             let open = collect(conn, &open_admissions_sql(scope), [], |row| {
                 Ok(AdmissionStateRow {
-                    row: admission_from_row(row)?,
+                    row: admission_with_proof(row, row.as_ref().column_count() - 1)?,
                     input_size_class: row
                         .get::<_, Option<i64>>(ADMISSION_COLUMN_COUNT)?
                         .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
@@ -572,6 +581,12 @@ pub fn keyed_exception_reads() -> u64 {
     KEYED_EXCEPTION_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn admission_with_proof(row: &Row<'_>, at: usize) -> rusqlite::Result<AccountAdmissionRow> {
+    let mut admission = admission_from_row(row)?;
+    admission.replay_cost_fact = row.get(at)?;
+    Ok(admission)
+}
+
 fn fork_parent_sql() -> String {
     format!(
         "SELECT {ADMISSION_COLUMNS}, EXISTS(SELECT 1 FROM account_continue c
@@ -644,14 +659,47 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::admission_by_key",
         );
+        self.read_admission_by_key(principal, admission_id, "", admission_from_row)
+    }
+
+    pub fn admission_for_replay(
+        &self,
+        principal: &str,
+        admission_id: &str,
+    ) -> RouteStateResult<Option<AdmissionReplayRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::admission_for_replay",
+        );
+        // The size class and model decision are written together. A NULL
+        // decision alone cannot prove absence on a row with no recorded scope.
+        let proof = format!(
+            ", {}, (input_size_class IS NOT NULL AND model_decision_id IS NULL)",
+            admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id")
+        );
+        self.read_admission_by_key(principal, admission_id, &proof, |row| {
+            Ok(AdmissionReplayRow {
+                row: admission_with_proof(row, ADMISSION_COLUMN_COUNT)?,
+                original_without_model_decision: row.get(ADMISSION_COLUMN_COUNT + 1)?,
+            })
+        })
+    }
+
+    fn read_admission_by_key<T>(
+        &self,
+        principal: &str,
+        admission_id: &str,
+        proof: &str,
+        decode: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> RouteStateResult<Option<T>> {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {ADMISSION_COLUMNS} FROM account_admission {KEYED_EXCEPTION} \
+                    "SELECT {ADMISSION_COLUMNS}{proof} FROM account_admission {KEYED_EXCEPTION} \
                      WHERE principal = ?1 AND admission_id = ?2"
                 ),
                 params![principal, admission_id],
-                admission_from_row,
+                decode,
             )
             .optional()
             .map_err(err)

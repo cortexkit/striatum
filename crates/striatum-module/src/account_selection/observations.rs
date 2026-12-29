@@ -298,9 +298,16 @@ pub(super) fn record_observation(
         Some(id) => tx.admission(admission_principal, id)?,
         None => None,
     };
+    let billing_move = billing_move_binding(tx, ctx, principal, parsed, admission.as_ref())?;
     // Inserting the first report we recognize by run and credential, without an
     // admission, immediately makes it count as prior evidence. Check first.
-    let refusal = refusal_evidence(tx, principal, parsed, admission.as_ref())?;
+    let refusal = if billing_move == BillingMoveBinding::Unverified {
+        // An unrelated account report can still refuse a key globally, but
+        // cannot reuse the evidence for the account that served the run.
+        Some(ObservationEvidence::None)
+    } else {
+        refusal_evidence(tx, principal, parsed, admission.as_ref())?
+    };
     let row = AccountObservationRow {
         observation_id: observation_id.clone(),
         principal: principal.to_owned(),
@@ -371,33 +378,10 @@ pub(super) fn record_observation(
             if parsed.kind == "attempt" {
                 tx.observe_admission(row, now)?;
             }
-            let matches_account = |admission: &AccountAdmissionRow, served: &str| {
-                served == admission.account_id
-                    || ctx.classes.as_ref().is_some_and(|classes| {
-                        // A workspace id without a credential names each of
-                        // its seats, including the admitted one.
-                        classes.credentials.seat_accounts.names(
-                            served,
-                            parsed.credential_id.as_deref(),
-                            &admission.account_id,
-                        )
-                    })
-                    || ctx.classes.as_ref().is_some_and(|classes| {
-                        parsed
-                            .credential_id
-                            .as_deref()
-                            .is_none_or(|id| id == admission.credential_id)
-                            && classes.quota.matches_account_report(
-                                &admission.credential_id,
-                                &admission.account_id,
-                                served,
-                            )
-                    })
-            };
             let account_mismatch = parsed
                 .served_account_id
                 .as_deref()
-                .is_some_and(|served| !matches_account(row, served));
+                .is_some_and(|served| !matches_reported_account(ctx, parsed, row, served));
             // Account evidence can follow a used offer, but a run finish still
             // closes the original admission and the whole chain of reservations.
             let latest = match (&parsed.served_account_id, &parsed.credential_id) {
@@ -410,20 +394,31 @@ pub(super) fn record_observation(
                 _ => None,
             };
             let has_used_offer = latest.is_some();
-            continued_admission = latest.filter(|current| {
-                parsed
-                    .served_account_id
-                    .as_deref()
-                    .is_some_and(|served| matches_account(current, served))
-                    && parsed.credential_id.as_deref() == Some(current.credential_id.as_str())
-            });
+            continued_admission =
+                latest.filter(|current| {
+                    parsed.served_account_id.as_deref().is_some_and(|served| {
+                        matches_reported_account(ctx, parsed, current, served)
+                    }) && parsed.credential_id.as_deref() == Some(current.credential_id.as_str())
+                        && (!is_billing_refusal(parsed)
+                            || parsed
+                                .run_id
+                                .as_deref()
+                                .is_none_or(|run| current.run_id.as_deref() == Some(run)))
+                });
             if let Some(current) = &continued_admission {
                 bound = true;
                 if parsed.attempt_outcome.is_some() {
                     success_admission =
                         tx.admission_for_success(&current.principal, &current.admission_id)?;
                 }
-            } else if account_mismatch || has_used_offer {
+            } else if billing_move == BillingMoveBinding::Verified {
+                // Attach billing evidence to the admission named by the marker,
+                // not to a historical reservation that retention can remove.
+                bound = true;
+            } else if account_mismatch
+                || has_used_offer
+                || billing_move == BillingMoveBinding::Unverified
+            {
                 tracing::warn!(
                     admission = %row.admission_id,
                     selected = %row.account_id,
@@ -526,6 +521,74 @@ pub(super) fn record_observation(
     Ok(OpReply::Result(result))
 }
 
+fn matches_reported_account(
+    ctx: &CommandContext,
+    parsed: &ObserveParams,
+    admission: &AccountAdmissionRow,
+    served: &str,
+) -> bool {
+    let credential = parsed.credential_id.as_deref();
+    served == admission.account_id
+        || ctx.classes.as_ref().is_some_and(|classes| {
+            // A workspace id without a credential names each of its seats,
+            // including the admitted one.
+            classes
+                .credentials
+                .seat_accounts
+                .names(served, credential, &admission.account_id)
+                || (credential.is_none_or(|id| id == admission.credential_id)
+                    && classes.quota.matches_account_report(
+                        &admission.credential_id,
+                        &admission.account_id,
+                        served,
+                    ))
+        })
+}
+
+#[derive(PartialEq, Eq)]
+enum BillingMoveBinding {
+    NotMoved,
+    Verified,
+    Unverified,
+}
+
+fn billing_move_binding(
+    tx: &AccountCommand<'_>,
+    ctx: &CommandContext,
+    principal: &str,
+    parsed: &ObserveParams,
+    original: Option<&AccountAdmissionRow>,
+) -> RouteStateResult<BillingMoveBinding> {
+    use BillingMoveBinding::{NotMoved, Unverified, Verified};
+    if !is_billing_refusal(parsed) {
+        return Ok(NotMoved);
+    }
+    let (Some(row), Some(credential)) = (original, parsed.credential_id.as_deref()) else {
+        return Ok(NotMoved);
+    };
+    let account = parsed.served_account_id.as_deref();
+    if credential == row.credential_id
+        && account.is_none_or(|account| matches_reported_account(ctx, parsed, row, account))
+    {
+        return Ok(NotMoved);
+    }
+    let run = parsed
+        .run_id
+        .as_deref()
+        .filter(|run| row.principal == principal && row.run_id.as_deref() == Some(*run));
+    let (Some(account), Some(run)) = (account, run) else {
+        return Ok(Unverified);
+    };
+    let matches = tx.run_evidence()?.billing_marker_matches_account(
+        principal,
+        run,
+        &row.admission_id,
+        credential,
+        account,
+    );
+    Ok(if matches { Verified } else { Unverified })
+}
+
 /// The end of an admission that no run used. Cleanup checks the writer's
 /// latest state before giving back a hold, because another grant may follow.
 fn unused_end(row: &AccountAdmissionRow) -> End {
@@ -547,6 +610,11 @@ fn used_end(row: &AccountAdmissionRow) -> End {
     }
 }
 
+fn is_billing_refusal(parsed: &ObserveParams) -> bool {
+    parsed.kind == "credential_refused"
+        && parsed.provider_code.as_deref() == Some(BILLING_EXHAUSTED)
+}
+
 /// `None` stores the report without repeating its billing-block effect.
 fn refusal_evidence(
     tx: &AccountCommand<'_>,
@@ -555,9 +623,7 @@ fn refusal_evidence(
     original: Option<&AccountAdmissionRow>,
 ) -> RouteStateResult<Option<ObservationEvidence>> {
     let ordinary = Some(ObservationEvidence::None);
-    if parsed.kind != "credential_refused"
-        || parsed.provider_code.as_deref() != Some(BILLING_EXHAUSTED)
-    {
+    if !is_billing_refusal(parsed) {
         return Ok(ordinary);
     }
     let Some(credential) = parsed

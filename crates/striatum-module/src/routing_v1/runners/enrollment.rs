@@ -33,6 +33,33 @@ pub(crate) async fn describe(
     settings: &[RunnerPolicy],
     credentials: &crate::SharedBrocaCredentials,
 ) -> Result<Vec<u8>, DescribeError> {
+    describe_with_identity(
+        consumer,
+        module,
+        identity,
+        body,
+        options,
+        settings,
+        credentials,
+    )
+    .await
+    .map(|reply| reply.bytes)
+}
+
+pub(super) struct DescribeReply {
+    pub(super) bytes: Vec<u8>,
+    pub(super) attested: Option<Identity>,
+}
+
+pub(super) async fn describe_with_identity(
+    consumer: &subc_client_rs::SubcConsumer,
+    module: &str,
+    identity: subc_protocol::BindIdentity,
+    body: Vec<u8>,
+    options: subc_client_rs::CallOptions,
+    settings: &[RunnerPolicy],
+    credentials: &crate::SharedBrocaCredentials,
+) -> Result<DescribeReply, DescribeError> {
     let expected = credentials
         .lock()
         .expect("credentials lock")
@@ -40,34 +67,72 @@ pub(crate) async fn describe(
         .get(module)
         .cloned()
         .filter(|_| !settings.iter().any(|policy| policy.module == module));
-    let target = subc_protocol::RouteTarget::ManagementSurface {
-        module_id: module.to_owned(),
-    };
     let Some(expected) = expected else {
         // Explicit settings keep the managed-call path, including its retry policy.
         return consumer
-            .call(target, identity, body, options)
+            .call(management_target(module), identity, body, options)
             .await
+            .map(|bytes| DescribeReply {
+                bytes,
+                attested: None,
+            })
             .map_err(DescribeError::Call);
     };
+    let bytes = describe_attested(
+        consumer,
+        module,
+        identity,
+        body,
+        options,
+        &expected,
+        Some(credentials),
+    )
+    .await?;
+    Ok(DescribeReply {
+        bytes,
+        attested: Some(expected),
+    })
+}
+
+fn management_target(module: &str) -> subc_protocol::RouteTarget {
+    subc_protocol::RouteTarget::ManagementSurface {
+        module_id: module.to_owned(),
+    }
+}
+
+pub(super) async fn describe_attested(
+    consumer: &subc_client_rs::SubcConsumer,
+    module: &str,
+    identity: subc_protocol::BindIdentity,
+    body: Vec<u8>,
+    options: subc_client_rs::CallOptions,
+    expected: &Identity,
+    discovery: Option<&crate::SharedBrocaCredentials>,
+) -> Result<Vec<u8>, DescribeError> {
     let handle = consumer
-        .open_route(target, identity, options.clone())
+        .open_route(management_target(module), identity, options.clone())
         .await
         .map_err(DescribeError::Call)?;
     if !expected.accepts(consumer.route_target(&handle).as_ref()) {
-        if let Ok(credentials) = credentials.lock() {
-            credentials.runner_catalog_wake.notify_one();
+        if let Some(credentials) = discovery {
+            if let Ok(credentials) = credentials.lock() {
+                credentials.runner_catalog_wake.notify_one();
+            }
+            crate::warn_operator(format!("runner call refused: module={module:?} never_sent=true retryable=true target_attestation_mismatch"));
         }
-        crate::warn_operator(format!("runner call refused: module={module:?} never_sent=true retryable=true target_attestation_mismatch"));
         let _ = consumer.close_handle(&handle, Default::default()).await;
         return Err(DescribeError::TargetChangedNeverSent);
     }
     // A handle cannot reopen on another connection: no automatic retry may bypass
     // the target check when the daemon replaces the route or the module restarts.
-    consumer
+    let reply = consumer
         .request(&handle, body, options)
         .await
-        .map_err(DescribeError::Call)
+        .map_err(DescribeError::Call);
+    if discovery.is_none() {
+        let _ = consumer.close_handle(&handle, Default::default()).await;
+    }
+    reply
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +142,27 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
+    pub(super) fn verified_entry(entry: &Value) -> Option<(&str, Self)> {
+        if !super::verified_present_entry(entry) {
+            return None;
+        }
+        Some((
+            entry["module_id"].as_str()?,
+            Self {
+                incarnation: Some(entry["incarnation"].as_str()?.to_owned()),
+                spawn: Some(entry["spawn"].as_u64()?),
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            incarnation: Some("fixture-incarnation".into()),
+            spawn: Some(1),
+        }
+    }
+
     pub(super) fn accepts(&self, target: Option<&RouteOpenTarget>) -> bool {
         target.is_some_and(|target| {
             target.kind == RouteOpenTargetKind::Spawn

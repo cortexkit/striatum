@@ -167,13 +167,14 @@ through_sql! {
         now_ms: i64,
         fingerprint: Option<&str>,
     ) -> RouteStateResult<()>;
-    fn pool_acquire_for_route(
+    fn pool_acquire_for_route_with_cost(
         request: &PoolAcquire<'_>,
         providers: &[&str],
         model: &str,
         recovered: &[RecoveredOrigin],
         accounts: &BTreeMap<String, String>,
         route: Option<striatum_core::RouteId<&str>>,
+        cost: Option<striatum_store::CostRestriction>,
     ) -> RouteStateResult<PoolAcquireOutcome>;
     fn repair_pool_billing_listing(
         wall: &PoolBillingWall,
