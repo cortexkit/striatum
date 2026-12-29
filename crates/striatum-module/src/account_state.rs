@@ -26,7 +26,10 @@ mod shared_text;
 pub(crate) use shared_text::SharedText;
 mod spending_records;
 pub(crate) use spending_records::ReleaseWrite;
-pub(crate) use spending_records::{published_run_has_other_hold_issuer, RecoveryWrite};
+pub(crate) use spending_records::{
+    published_run_binding, published_run_has_other_hold_issuer, snapshot_run_binding,
+    RecoveryWrite, RunBinding,
+};
 mod waiters;
 
 pub(crate) use admissions::AdmissionState;

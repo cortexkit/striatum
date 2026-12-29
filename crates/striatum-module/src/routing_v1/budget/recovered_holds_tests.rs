@@ -44,7 +44,7 @@ async fn a_dropped_paid_flight_leaves_a_guard_until_the_recovered_hold_commits()
         .unwrap();
     waiting.await.unwrap();
     let marker = budget
-        .accept_paid_recovery(&store, &run, &work, &hold, &endpoint, None)
+        .accept_paid_recovery(&store, &run, &work, &hold, &endpoint, None, None)
         .ok()
         .unwrap();
     assert!(!budget.hold_owner_changed(&store, &run, &work, owner));

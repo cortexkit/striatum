@@ -528,7 +528,7 @@ async fn account_for_under(
     decision: &RequestDecision,
     reached: Option<Reached>,
 ) -> Attempt<Result<Value, Refusal>> {
-    let budget = super::budget::Budget::for_account(deps.broca_credentials);
+    let budget = super::budget::Budget::for_account(deps.broca_credentials, deps.store);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     let selection = authority
@@ -569,6 +569,7 @@ async fn account_for_under(
             return budget
                 .admit(
                     Question {
+                        renewal: params["mode"] == "renew",
                         connected: *connected,
                         store: deps.store,
                         surface,

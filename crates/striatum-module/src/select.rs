@@ -731,7 +731,7 @@ async fn answer_account_request(
         return reply;
     }
     let budget = routing_v1::budget::asks_before_answering(params)
-        .then(|| Budget::for_account(deps.broca_credentials))
+        .then(|| Budget::for_account(deps.broca_credentials, deps.store))
         .flatten()
         .zip(params["admission_id"].as_str());
     let mut settings = deps.settings.clone();
@@ -768,6 +768,7 @@ async fn answer_account_request(
         let attempt = match &budget {
             Some(((budget, connected), id)) => {
                 let question = Question {
+                    renewal: params["mode"] == "renew",
                     connected: *connected,
                     store: deps.store,
                     surface: Surface::CallerBearing,

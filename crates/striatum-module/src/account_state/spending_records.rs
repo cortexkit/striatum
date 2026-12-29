@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use cortexkit_role_routing::account::BudgetHold;
 use striatum_core::route_state_store::RouteStateResult;
 use striatum_store::{
     AccountTx, ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion,
@@ -60,6 +61,25 @@ pub(crate) enum RecoveryWrite {
     Conflict,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RunBinding {
+    pub(crate) row: RecoveredRunHold,
+    // A row carries no expiry. An expiry in the original answer describes
+    // only the exact hold that answer named.
+    pub(crate) saved: Option<BudgetHold>,
+}
+
+impl RunBinding {
+    pub(crate) fn matches(&self, hold: &BudgetHold) -> bool {
+        self.row.issuer == hold.owner() && self.row.hold_id.as_deref() == Some(&hold.hold_id)
+    }
+
+    pub(crate) fn same(left: Option<&Self>, right: Option<&Self>) -> bool {
+        left.map(|binding| (&binding.row.issuer, &binding.row.hold_id))
+            == right.map(|binding| (&binding.row.issuer, &binding.row.hold_id))
+    }
+}
+
 fn is_move(row: &OpenAdmission) -> bool {
     matches!(row.row.request_mode.as_str(), "renew" | "reassign")
 }
@@ -77,6 +97,42 @@ impl AccountState {
         self.admissions.open_admission(&principal, &id)
     }
 
+    fn run_binding(&self, run: &budget::Key) -> Option<RunBinding> {
+        let open = self.spending_run(run)?;
+        let saved = budget::saved_hold(open.row.request_mode.as_str(), &open.row.reply_json)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let principal = open.row.principal.as_str();
+                let reservation = self
+                    .admissions
+                    .latest_used_reservation(principal, &open.row.admission_id)?;
+                let current = self.admissions.open_admission(principal, &reservation)?;
+                budget::saved_hold(current.row.request_mode.as_str(), &current.row.reply_json)
+                    .ok()
+                    .flatten()
+            });
+        if let Some(row) = self.spending_records.recovered().get(run) {
+            let mut binding = RunBinding {
+                row: row.clone(),
+                saved: None,
+            };
+            binding.saved = saved
+                .map(|(hold, _)| hold)
+                .filter(|hold| binding.matches(hold));
+            return Some(binding);
+        }
+        saved.map(|(hold, inherited)| RunBinding {
+            row: RecoveredRunHold {
+                run: run.clone(),
+                issuer: hold.owner().to_owned(),
+                hold_id: Some(hold.hold_id.clone()),
+                inherited,
+            },
+            saved: Some(hold),
+        })
+    }
+
     fn run_has_other_hold_issuer(&self, run: &budget::Key, issuer: &str) -> bool {
         let Some(open) = self.spending_run(run) else {
             return false;
@@ -88,13 +144,38 @@ impl AccountState {
         self.spending_records
             .recovered()
             .get(run)
-            .map_or_else(|| differs(open), |row| row.issuer != issuer)
+            .map_or_else(|| differs(open) || self.run_binding(run).is_some_and(|binding| binding.row.issuer != issuer), |row| row.issuer != issuer)
             // A move's answer can be the only recorded hold for its previous
             // run. That answer does not identify which older step it moved.
             || self.admissions.open.iter().any(|(_, moved)| {
-                is_move(moved) && precedes(open, moved) && differs(moved)
+                is_move(moved) && precedes(open, moved) && {
+                    let moved_key = accounts::recorded_admission_key((
+                        moved.row.principal.to_string(), moved.row.admission_id.clone(),
+                    ));
+                    moved_key.as_ref().and_then(|key| self.spending_records.recovered().get(key))
+                        .map_or_else(|| differs(moved), |row| row.issuer != issuer)
+                }
             })
     }
+}
+
+pub(crate) fn published_run_binding(
+    store: &striatum_store::SqliteRouteStateStore,
+    run: &budget::Key,
+) -> Option<RunBinding> {
+    snapshot_run_binding(store.account_state_bridge()?.as_ref(), run)
+}
+
+pub(crate) fn snapshot_run_binding(
+    bridge: &dyn striatum_store::AccountStateBridge,
+    run: &budget::Key,
+) -> Option<RunBinding> {
+    bridge
+        .snapshot()
+        .ok()?
+        .downcast::<AccountState>()
+        .ok()?
+        .run_binding(run)
 }
 
 pub(crate) fn published_run_has_other_hold_issuer(
@@ -110,6 +191,67 @@ pub(crate) fn published_run_has_other_hold_issuer(
 }
 
 impl AccountCommand<'_> {
+    pub(crate) fn run_binding(&self, run: &budget::Key) -> Option<RunBinding> {
+        self.state.as_ref()?.run_binding(run)
+    }
+
+    pub(crate) fn set_run_binding(&mut self, row: &RecoveredRunHold) -> RouteStateResult<bool> {
+        let previous = self.spending_records()?.recovered().get(&row.run).cloned();
+        match previous {
+            Some(previous) if previous.issuer != row.issuer => Ok(false),
+            Some(previous) => {
+                self.replace_recovered_run_hold(&previous, row.hold_id.clone(), row.inherited)
+            }
+            None => self.insert_recovered_run_hold(row),
+        }
+    }
+
+    pub(crate) fn save_lookup_binding(
+        &mut self,
+        run: &budget::Key,
+        expected: Option<&RunBinding>,
+        had_binding: bool,
+        issuer: &str,
+        found: Option<&BudgetHold>,
+    ) -> RouteStateResult<RecoveryWrite> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(RecoveryWrite::RunEnded);
+        };
+        if state.spending_run(run).is_none() {
+            return Ok(RecoveryWrite::RunEnded);
+        }
+        let current = state.run_binding(run);
+        let current = current.as_ref();
+        if !RunBinding::same(current, expected)
+            || state.run_has_other_hold_issuer(run, issuer)
+            || found.is_some_and(|hold| hold.owner() != issuer)
+        {
+            return Ok(RecoveryWrite::Conflict);
+        }
+        if let Some(hold) = found {
+            if self.release_is_excluded(issuer, &hold.hold_id)? {
+                return Ok(RecoveryWrite::Conflict);
+            }
+        }
+        let id = found.map(|hold| hold.hold_id.clone());
+        if current.map_or(id.is_none() && !had_binding, |binding| {
+            binding.row.hold_id == id && !binding.row.inherited
+        }) {
+            return Ok(RecoveryWrite::Recorded);
+        }
+        let saved = self.set_run_binding(&RecoveredRunHold {
+            run: run.clone(),
+            issuer: issuer.to_owned(),
+            hold_id: id,
+            inherited: false,
+        })?;
+        Ok(if saved {
+            RecoveryWrite::Saved
+        } else {
+            RecoveryWrite::Conflict
+        })
+    }
+
     pub(crate) fn run_has_other_hold_issuer(&self, run: &budget::Key, issuer: &str) -> bool {
         self.state
             .as_ref()
@@ -140,7 +282,13 @@ impl AccountCommand<'_> {
             });
         }
         match budget::stored_hold(&open.row.reply_json) {
-            Ok(Some(_)) => return Ok(RecoveryWrite::Recorded),
+            Ok(Some(old)) => {
+                return Ok(if budget::same_hold(&old, hold) {
+                    RecoveryWrite::Recorded
+                } else {
+                    RecoveryWrite::Conflict
+                })
+            }
             Ok(None) => {}
             _ => return Ok(RecoveryWrite::Conflict),
         }
@@ -151,6 +299,31 @@ impl AccountCommand<'_> {
             inherited: false,
         })?;
         Ok(RecoveryWrite::Saved)
+    }
+
+    pub(crate) fn save_paid_run_hold(
+        &mut self,
+        run: &budget::Key,
+        expected: Option<&RunBinding>,
+        hold: &BudgetHold,
+    ) -> RouteStateResult<RecoveryWrite> {
+        let current = self.run_binding(run);
+        if current
+            .as_ref()
+            .is_some_and(|binding| binding.matches(hold))
+        {
+            return Ok(RecoveryWrite::Recorded);
+        }
+        if !RunBinding::same(current.as_ref(), expected) {
+            return Ok(RecoveryWrite::Conflict);
+        }
+        if current
+            .as_ref()
+            .is_some_and(|binding| binding.row.hold_id.is_none())
+        {
+            return self.save_lookup_binding(run, expected, true, hold.owner(), Some(hold));
+        }
+        self.save_first_run_hold(run, hold)
     }
 
     pub(super) fn retain_closing_move_hold(
@@ -177,7 +350,9 @@ impl AccountCommand<'_> {
         else {
             return Ok(());
         };
-        let Ok(Some(hold)) = budget::stored_hold(&moved.row.reply_json) else {
+        let Some(binding) = accounts::recorded_admission_key((principal.to_owned(), id.to_owned()))
+            .and_then(|key| state.run_binding(&key))
+        else {
             return Ok(());
         };
         // The move is about to drop the only record of this hold. Keep the
@@ -201,9 +376,9 @@ impl AccountCommand<'_> {
                 ))?;
                 (!state.spending_records.recovered().contains_key(&key)).then(|| RecoveredRunHold {
                     run: key,
-                    issuer: hold.owner().to_owned(),
-                    hold_id: Some(hold.hold_id.clone()),
-                    inherited: true,
+                    issuer: binding.row.issuer.clone(),
+                    hold_id: binding.row.hold_id.clone(),
+                    inherited: binding.row.hold_id.is_some(),
                 })
             })
             .collect::<Vec<_>>();

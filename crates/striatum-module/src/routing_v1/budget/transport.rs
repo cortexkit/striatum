@@ -148,7 +148,7 @@ pub(super) struct Observation {
 
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
-    pub(super) can_send: &'a (dyn Fn(&str) -> bool + Sync),
+    pub(super) can_send: &'a (dyn Fn(&str, &VerdictRequest) -> bool + Sync),
     pub(super) stamp_approval:
         &'a (dyn Fn(&str, &str) -> Option<super::approval_resolution::Stamp> + Sync),
     pub(super) read_reply: &'a (dyn Fn(
@@ -379,7 +379,7 @@ impl Endpoint {
             observation.superseded_before_send = true;
             return Err(Refused::new("selected_owner_changed"));
         };
-        if !(hooks.can_send)(self.module()) {
+        if !(hooks.can_send)(self.module(), request) {
             return Err(Refused::new("approval_issuer_changed"));
         }
         observation.approval_stamp = (hooks.stamp_approval)(self.module(), &request.request_id);
@@ -509,6 +509,10 @@ impl Owner {
 }
 
 impl Transport {
+    pub(super) fn is_current(&self, endpoint: &Endpoint) -> bool {
+        self.0.lock().unwrap().still_routes_to(endpoint)
+    }
+
     #[cfg(test)]
     pub(super) fn set_before_final_send(&self, action: impl FnOnce() + Send + 'static) {
         self.0.lock().unwrap().before_final_send = Some(Box::new(action));
@@ -674,7 +678,7 @@ impl Transport {
             unchanged,
             expected_generation,
             VerdictHooks {
-                can_send: &|_| true,
+                can_send: &|_, _| true,
                 stamp_approval: &|_, _| None,
                 read_reply: &|_, _, _| Ok(None),
             },

@@ -346,6 +346,7 @@ pub(super) struct Retry {
     pub(super) paid: Arc<AtomicBool>,
     pub(super) rejected: Arc<AtomicBool>,
     pub(super) inherited: Arc<Mutex<Vec<ApprovalIssuer>>>,
+    pub(super) inherited_hold: Arc<Mutex<Option<super::RunHold>>>,
 }
 
 impl Retry {
@@ -376,7 +377,9 @@ impl Retry {
             free: !self.paid.load(Ordering::Relaxed),
             wait: self.wait,
             inherited: self.inherited.clone(),
+            inherited_hold: self.inherited_hold.clone(),
             rejected: self.rejected.clone(),
+            paid_binding: None,
         }
     }
 }
@@ -390,13 +393,17 @@ pub(super) struct GrantCheck {
     pub(super) free: bool,
     pub(super) wait: bool,
     pub(super) inherited: Arc<Mutex<Vec<ApprovalIssuer>>>,
+    pub(super) inherited_hold: Arc<Mutex<Option<super::RunHold>>>,
     pub(super) rejected: Arc<AtomicBool>,
+    pub(super) paid_binding: Option<super::bound_hold::Paid>,
 }
 
 impl GrantCheck {
     pub(super) fn apply(&self, tx: &mut AccountCommand<'_>) -> Result<(), AdmissionError> {
         let mut inherited = self.inherited.lock().unwrap();
+        let mut inherited_memory = self.inherited_hold.lock().unwrap();
         inherited.clear();
+        *inherited_memory = None;
         self.rejected.store(false, Ordering::Relaxed);
         let state = self.budget.0.lock().unwrap();
         let refusal = || {
@@ -404,6 +411,8 @@ impl GrantCheck {
             AdmissionError::Refusal(spending_owner_changed(self.wait))
         };
         let issuer = self.issuer.as_deref();
+        let mut binding_change = None;
+        let mut inherited_hold = None;
         if let Some(run) = &self.run {
             let current = self.budget.1.endpoint().ok();
             let other = |issuer: &str| {
@@ -423,6 +432,55 @@ impl GrantCheck {
                 || current.as_ref().is_some_and(|owner| other(owner.module()))
             {
                 return Err(refusal());
+            }
+            let recorded = tx.run_binding(run);
+            let effective = state.effective_binding(run, recorded.clone());
+            if !self.free
+                && effective.as_ref().is_some_and(|binding| {
+                    binding.row.hold_id.is_none()
+                        && (issuer != Some(binding.row.issuer.as_str())
+                            || current
+                                .as_ref()
+                                .is_none_or(|owner| owner.module() != binding.row.issuer))
+                })
+            {
+                return Err(refusal());
+            }
+            if let Some(paid) = &self.paid_binding {
+                binding_change = paid
+                    .check_on_writer(run, recorded.as_ref(), effective.as_ref())
+                    .map_err(|()| refusal())?;
+                if binding_change.as_ref().is_some_and(|row| {
+                    current
+                        .as_ref()
+                        .is_none_or(|owner| owner.module() != row.issuer)
+                }) {
+                    return Err(refusal());
+                }
+            }
+            if self.work != *run
+                && self
+                    .paid_binding
+                    .as_ref()
+                    .is_none_or(|paid| paid.hold.is_none())
+            {
+                inherited_hold = effective.map(|binding| {
+                    *inherited_memory = state
+                        .holds
+                        .get(run)
+                        .filter(|known| binding.matches(&known.hold))
+                        .cloned()
+                        .map(|known| super::RunHold {
+                            placed_by: None,
+                            run_owned: true,
+                            unannounced: true,
+                            ..known
+                        });
+                    let mut row = binding.row;
+                    row.run = self.work.clone();
+                    row.inherited = row.hold_id.is_some();
+                    row
+                });
             }
         }
         let mut known = false;
@@ -474,6 +532,12 @@ impl GrantCheck {
             }
         }
         drop(records);
+        if let Some(row) = binding_change {
+            tx.set_run_binding(&row)?;
+        }
+        if let Some(row) = inherited_hold {
+            tx.insert_recovered_run_hold(&row)?;
+        }
         for row in rows.into_values() {
             if tx.save_approval_issuer(&row)? {
                 inherited.push(row);
@@ -484,9 +548,13 @@ impl GrantCheck {
 
     pub(super) fn committed(&self) {
         let rows = std::mem::take(&mut *self.inherited.lock().unwrap());
+        let hold = self.inherited_hold.lock().unwrap().take();
         let mut state = self.budget.0.lock().unwrap();
         for row in rows {
             state.approvals.insert(row, true);
+        }
+        if let Some(hold) = hold {
+            state.holds.entry(self.work.clone()).or_insert(hold);
         }
     }
 }

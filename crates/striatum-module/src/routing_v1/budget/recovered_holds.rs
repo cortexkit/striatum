@@ -21,6 +21,7 @@ pub(super) struct PaidRecovery {
     hold: BudgetHold,
     endpoint: transport::Endpoint,
     flight: Weak<()>,
+    binding: super::bound_hold::Stamp,
 }
 
 impl PaidRecovery {
@@ -96,9 +97,14 @@ impl Budget {
         hold: &BudgetHold,
         endpoint: &transport::Endpoint,
         watch: Option<&EndWatch>,
+        expected: Option<&super::bound_hold::Stamp>,
     ) -> Result<Arc<()>, HoldRejected> {
         let mut state = self.0.lock().unwrap();
         state.check_arriving_hold(store, run, hold, watch)?;
+        let binding = state.stamp_binding(store, run);
+        if expected.is_some_and(|expected| !expected.agrees_with(&binding)) {
+            return Err(HoldRejected::OtherOwner);
+        }
         if state.paid_recoveries.contains_key(run) || state.unsaved_holds.contains_key(run) {
             return Err(HoldRejected::OtherOwner);
         }
@@ -110,6 +116,7 @@ impl Budget {
                 hold: hold.clone(),
                 endpoint: endpoint.clone(),
                 flight: Arc::downgrade(&flight),
+                binding,
             },
         );
         Ok(flight)
@@ -151,27 +158,37 @@ impl Budget {
             {
                 return Ok(RecoveryWrite::Conflict);
             }
-            let paid_flight = state
+            let paid = state
                 .paid_recoveries
                 .get(run)
-                .and_then(|paid| same_hold(&paid.hold, hold).then(|| paid.flight.clone()));
+                .filter(|paid| same_hold(&paid.hold, hold));
+            let paid_flight = paid.map(|paid| paid.flight.clone());
+            let paid_binding = paid.map(|paid| paid.binding.clone());
             if let Some(record) = account_state::published_spending_records(store)
                 .as_ref()
                 .and_then(|records| records.recovered().get(run))
             {
-                return Ok(
-                    if record.issuer == hold.owner()
-                        && record.hold_id.as_deref() == Some(&hold.hold_id)
-                    {
-                        state.unsaved_holds.remove(run);
-                        if let Some(flight) = &paid_flight {
-                            state.finish_recovery(run, flight, true);
-                        }
-                        RecoveryWrite::Recorded
-                    } else {
-                        RecoveryWrite::Conflict
-                    },
-                );
+                if record.issuer != hold.owner()
+                    || (record.hold_id.is_some()
+                        && record.hold_id.as_deref() != Some(&hold.hold_id))
+                    || (record.hold_id.is_none()
+                        && !paid_binding.as_ref().is_some_and(|binding| {
+                            binding
+                                .effective
+                                .as_ref()
+                                .is_some_and(|old| old.row.hold_id.is_none())
+                        }))
+                {
+                    return Ok(RecoveryWrite::Conflict);
+                }
+                if record.issuer == hold.owner() && record.hold_id.as_deref() == Some(&hold.hold_id)
+                {
+                    state.unsaved_holds.remove(run);
+                    if let Some(flight) = &paid_flight {
+                        state.finish_recovery(run, flight, true);
+                    }
+                    return Ok(RecoveryWrite::Recorded);
+                }
             }
             state.unsaved_holds.insert(run.clone(), hold.clone());
             let budget = self.clone();
@@ -183,7 +200,16 @@ impl Budget {
                 store,
                 AccountCommandKind::Repair,
                 flight,
-                move |tx| tx.save_first_run_hold(&command_key, &command_hold),
+                move |tx| {
+                    if let Some(binding) = &paid_binding {
+                        return tx.save_paid_run_hold(
+                            &command_key,
+                            binding.recorded(),
+                            &command_hold,
+                        );
+                    }
+                    tx.save_first_run_hold(&command_key, &command_hold)
+                },
                 move |result| {
                     if let Ok(outcome) = result {
                         let mut state = budget.0.lock().unwrap();

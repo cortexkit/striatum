@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 mod approval_bound_tests;
 mod approval_resolution_tests;
+mod bound_hold_tests;
 mod generation_tests;
 mod issuer_tests;
 mod recovered_hold_tests;
@@ -442,10 +443,13 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
     }
     replies.extend([
         Reply::Now(initial.clone()),
-        Reply::Now(initial),
+        Reply::Now(initial.clone()),
         Reply::Wait(waiting),
         Reply::Now(refuse()),
     ]);
+    if !expired {
+        replies.push(Reply::Now(refuse()));
+    }
     // Without the expired hold the move has to place one.
     let (runner, owner, modules) = if expired {
         let (runner, owner) = strict_pair(&subject, replies).await;
@@ -475,24 +479,18 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
         while owner.calls.lock().unwrap().len() <= prior {
             owner.received.notified().await;
         }
-        // The new key has a limit against a held extension. A lookup without
-        // the shared hold finds nothing under the new admission's id.
         let ask = &calls(&owner)[prior]["params"];
+        assert_eq!(ask["request_id"], INHERITED);
+        assert!(ask.get("hold_id").is_none(), "{ask}");
+        // The issuer can affirm the shared hold under the new admission, or
+        // report that there is no longer a hold to extend.
         verdict
-            .send(if ask["hold_id"] == HOLD {
-                refuse()
-            } else {
-                no_hold()
-            })
+            .send(if expired { no_hold() } else { initial })
             .unwrap();
     });
     assert_eq!(detail, json!({"limit":limit()}));
     let asked = calls(&owner);
-    assert_eq!(
-        asked.len(),
-        prior + if expired { 2 } else { 1 },
-        "{asked:?}"
-    );
+    assert_eq!(asked.len(), prior + 2, "{asked:?}");
     assert_eq!(releases(&owner), 0);
     let ask = asked.last().unwrap();
     checks_new_key(ask, &inherited);
@@ -502,6 +500,7 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
         assert_eq!(ask["request_id"], INHERITED);
         assert!(ask.get("hold_id").is_none(), "{ask}");
     } else {
+        assert_eq!(ask["hold_id"], HOLD);
         assert_ne!(ask["request_id"], INHERITED, "{ask}");
         assert_ne!(ask["request_id"], "fixture-inherited-move", "{ask}");
         assert_ne!(ask["request_id"], RUN, "{ask}");
@@ -519,13 +518,13 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
         let retry = again(form, &params, 2);
         assert_eq!(refused(&runner, form, &retry).await, detail);
         let asked = calls(&owner);
-        assert_eq!(asked.len(), prior + 2, "{asked:?}");
-        assert_eq!(asked[prior + 1]["params"]["hold_id"], HOLD);
+        assert_eq!(asked.len(), prior + 3, "{asked:?}");
+        assert_eq!(asked[prior + 2]["params"]["hold_id"], HOLD);
         finish(&runner, INHERITED, "fixture-inherited-finished").await;
         assert_eq!(
             calls(&owner).len(),
-            prior + 2,
-            "finishing must not release the shared hold"
+            prior + 3,
+            "the original stored grant was not replaced or released"
         );
         if form == Continue {
             let (_, closed) = runner
@@ -534,7 +533,7 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
             assert_ne!(closed["result"]["kind"], "offer", "{closed}");
             assert_eq!(
                 calls(&owner).len(),
-                prior + 2,
+                prior + 3,
                 "a closed run must not check spending"
             );
         }
@@ -574,6 +573,7 @@ async fn check_late_extension(subject: &KitSubject, runner: &Route) {
         vec![
             Reply::Now(allow()),
             Reply::Now(allow()),
+            Reply::Now(allow()),
             Reply::Wait(waiting),
         ],
     )
@@ -582,17 +582,20 @@ async fn check_late_extension(subject: &KitSubject, runner: &Route) {
     restart(subject, &owner);
     let params = move_from_inherited(runner, &inherited, Reassign).await;
     let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
-        while owner.calls.lock().unwrap().len() < 3 {
+        while owner.calls.lock().unwrap().len() < 4 {
             owner.received.notified().await;
         }
-        assert_eq!(calls(&owner)[2]["params"]["hold_id"], HOLD);
+        let asked = calls(&owner);
+        assert_eq!(asked[2]["params"]["request_id"], INHERITED);
+        assert!(asked[2]["params"].get("hold_id").is_none());
+        assert_eq!(asked[3]["params"]["hold_id"], HOLD);
         finish(runner, INHERITED, "fixture-inherited-finished-during-move").await;
         verdict.send(allow()).unwrap();
     });
     login_changed(&answer);
     assert_eq!(
         calls(&owner).len(),
-        3,
+        4,
         "a late reply must not release the shared hold"
     );
 }

@@ -20,7 +20,7 @@ pub(super) fn records(subject: &KitSubject) -> Vec<RecoveredRunHold> {
         .unwrap()
 }
 
-async fn reopen(subject: &KitSubject, wait: bool) -> (KitSubject, Route) {
+pub(super) async fn reopen(subject: &KitSubject, wait: bool) -> (KitSubject, Route) {
     let h = reopen_checkpoint(&subject.harness(), "recovered-run-hold");
     let (fresh, legacy) = setup_with_harness(h.clone(), true, false).await;
     h.credentials().lock().unwrap().spending_tracker =
@@ -33,13 +33,13 @@ async fn reopen(subject: &KitSubject, wait: bool) -> (KitSubject, Route) {
     (fresh, route)
 }
 
-async fn owner(subject: &KitSubject, module: &str, answers: Vec<Reply>) -> Provider {
+pub(super) async fn owner(subject: &KitSubject, module: &str, answers: Vec<Reply>) -> Provider {
     let mut list = capable();
     list[0]["module_id"] = json!(module);
     Provider::script_tracking_bindings(&subject.harness(), list, answers).await
 }
 
-async fn sees(owner: &Provider, count: usize) {
+pub(super) async fn sees(owner: &Provider, count: usize) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let wake = owner.received.notified();
@@ -79,7 +79,7 @@ fn reject_inserts(subject: &KitSubject, reject: bool) {
         .unwrap();
 }
 
-fn assert_issuer((ty, body): (FrameType, Value), wait: bool) {
+pub(super) fn assert_issuer((ty, body): (FrameType, Value), wait: bool) {
     if wait {
         assert_wait((ty, body));
     } else {

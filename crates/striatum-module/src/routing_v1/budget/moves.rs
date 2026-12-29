@@ -228,6 +228,11 @@ impl Budget {
         if state.paid_recoveries.contains_key(run) {
             return Err(HoldRejected::OtherOwner);
         }
+        if crate::account_state::published_run_binding(store, run)
+            .is_some_and(|binding| !binding.matches(hold))
+        {
+            return Err(HoldRejected::OtherOwner);
+        }
         let kept = state
             .holds
             .entry(run.clone())
