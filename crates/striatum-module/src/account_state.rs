@@ -228,13 +228,19 @@ impl AccountState {
     // The writer loads inside a read transaction, with no attached working
     // state. Quota readings and the vault roster are deliberately absent.
     fn load_at(tx: &AccountTx<'_>, now: i64) -> RouteStateResult<Self> {
+        Self::load_at_with_run_evidence(tx, now, AdmissionRunEvidenceRows::load_for_mirror)
+    }
+
+    fn load_at_with_run_evidence(
+        tx: &AccountTx<'_>,
+        now: i64,
+        load_run_evidence: impl FnOnce(&AccountTx<'_>) -> RouteStateResult<AdmissionRunEvidenceRows>,
+    ) -> RouteStateResult<Self> {
         let mut rows = tx.load_admission_group()?;
         let sources = std::mem::take(&mut rows.continuation_sources);
         let admissions = AdmissionState::from_rows(rows);
-        let (run_evidence, dormant_run_evidence) = run_evidence::RunEvidence::from_rows(
-            AdmissionRunEvidenceRows::load_for_mirror(tx)?,
-            &admissions,
-        );
+        let (run_evidence, dormant_run_evidence) =
+            run_evidence::RunEvidence::from_rows(load_run_evidence(tx)?, &admissions);
         let inflight = InflightLedger::from_admissions(&admissions, sources, now);
         Ok(Self {
             generation: 0,

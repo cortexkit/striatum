@@ -112,17 +112,28 @@ pub struct AdmissionRunEvidenceRows {
 impl AdmissionRunEvidenceRows {
     /// Read all evidence alongside the admission-group load, in the same startup transaction.
     pub fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
-        Self::load_scoped(tx, false)
+        Self::load_scoped(tx, None)
     }
 
     /// Also load retained observations that may become visible on a later start.
     /// Each query is driven by open admissions or a sparse evidence index.
     pub fn load_for_mirror(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
-        Self::load_scoped(tx, true)
+        Self::load_scoped(tx, Some(PRE_START_BILLING_REFUSALS_SQL))
     }
 
-    fn load_scoped(tx: &AccountTx<'_>, include_dormant: bool) -> RouteStateResult<Self> {
+    /// Keep the mirror's predicates when a fixture deliberately drops the open-admission index.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_for_mirror_without_open_index_for_test(
+        tx: &AccountTx<'_>,
+    ) -> RouteStateResult<Self> {
+        let sql =
+            PRE_START_BILLING_REFUSALS_SQL.replacen(" INDEXED BY account_admission_open", "", 1);
+        Self::load_scoped(tx, Some(&sql))
+    }
+
+    fn load_scoped(tx: &AccountTx<'_>, pre_start_sql: Option<&str>) -> RouteStateResult<Self> {
         let conn = tx.conn;
+        let include_dormant = pre_start_sql.is_some();
         let billing_continuations = if continuations_exist(conn).map_err(err)? {
             load_billing_continuations(conn)?
         } else {
@@ -133,8 +144,8 @@ impl AdmissionRunEvidenceRows {
             load_billing_refusals(conn, &billing_continuations, include_dormant).map_err(err)?;
         let run_only_billing_refusals =
             load_run_only_billing_refusals(conn, include_dormant).map_err(err)?;
-        let pre_start_billing_refusals = if include_dormant {
-            load_pre_start_billing_refusals(conn).map_err(err)?
+        let pre_start_billing_refusals = if let Some(sql) = pre_start_sql {
+            load_pre_start_billing_refusals(conn, sql).map_err(err)?
         } else {
             Vec::new()
         };
@@ -384,8 +395,9 @@ const PRE_START_BILLING_REFUSALS_SQL: &str = "SELECT o.observation_id, a.princip
 
 fn load_pre_start_billing_refusals(
     conn: &Connection,
+    sql: &str,
 ) -> rusqlite::Result<Vec<PreStartBillingRefusalRow>> {
-    let rows = collect(conn, PRE_START_BILLING_REFUSALS_SQL, [], |row| {
+    let rows = collect(conn, sql, [], |row| {
         let body: String = row.get(3)?;
         let Ok(body) = serde_json::from_str::<Value>(&body) else {
             return Ok(None);

@@ -1765,7 +1765,7 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
             )
         })
         .unwrap();
-    let load = || {
+    let load = |open_index_present| {
         store
             .account_transaction(|tx| {
                 let order: Vec<i64> = tx
@@ -1774,12 +1774,20 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
                     .iter()
                     .map(|row| row.latest.rowid)
                     .collect();
-                let state = AccountState::load_at(tx, 100)?;
+                let state = if open_index_present {
+                    AccountState::load_at(tx, 100)?
+                } else {
+                    AccountState::load_at_with_run_evidence(
+                        tx,
+                        100,
+                        AdmissionRunEvidenceRows::load_for_mirror_without_open_index_for_test,
+                    )?
+                };
                 Ok((order, state.admissions, state.inflight))
             })
             .unwrap()
     };
-    let (index_order, admissions, inflight) = load();
+    let (index_order, admissions, inflight) = load(true);
     store
         .with_writer_for_test(|conn| {
             conn.execute_batch(
@@ -1787,7 +1795,7 @@ fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
             )
         })
         .unwrap();
-    let (table_order, table_admissions, table_inflight) = load();
+    let (table_order, table_admissions, table_inflight) = load(false);
     assert_eq!(table_order, (1..=400).collect::<Vec<_>>());
     assert_ne!(
         index_order, table_order,
