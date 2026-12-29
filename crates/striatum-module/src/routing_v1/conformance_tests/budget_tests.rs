@@ -989,12 +989,24 @@ async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
         "{answer}"
     );
     no_admission(&subject, id);
+    wait_for_release_dispatch(&owner.received, &owner.calls).await;
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(
         calls[1],
         json!({"method":"budget.release","params":{"hold_id":HOLD}})
     );
+}
+
+async fn wait_for_release_dispatch<T>(received: &tokio::sync::Notify, calls: &Mutex<Vec<T>>) {
+    // The refusal waits for the exclusion to commit, not for the release RPC.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.lock().unwrap().len() < 2 {
+            received.notified().await;
+        }
+    })
+    .await
+    .expect("the spending owner did not receive the release");
 }
 
 fn withdraw_credential(subject: &KitSubject, chosen: &str) {

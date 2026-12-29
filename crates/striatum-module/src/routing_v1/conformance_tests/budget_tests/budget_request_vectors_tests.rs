@@ -634,6 +634,7 @@ async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
     });
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    wait_for_release_dispatch(&owner.received, &owner.requests).await;
     let requests = owner.requests.lock().unwrap().clone();
     let calls = parsed(&requests);
     assert_eq!(calls.len(), 2, "{calls:?}");
