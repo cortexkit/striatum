@@ -585,6 +585,7 @@ impl SqliteRouteStateStore {
     /// continuation naming its decision, so restart resolves the same source.
     /// Marked billing answers instead use every started admission of the run
     /// and the last close, even when the answer had no offer clock of its own.
+    /// A block-writing marker also outlives matching exclusion-only markers.
     #[cfg(any(test, feature = "test-support"))]
     pub fn prune_account_continuations(
         &self,
@@ -793,9 +794,10 @@ fn continuation_candidates(keyed: bool) -> String {
     // original admission to disappear would pin the answer and its close
     // clock to each other when the original admission closed last.
     let keeps_evidence = run_evidence::run_keeps_evidence("c.principal", "c.run_id");
+    let covers_exclusion = run_evidence::billing_marker_covers_exclusion("c");
     format!(
         "SELECT c.rowid FROM account_continue c {source} {CONTINUATION_LAST_TIME} < ?1
-          AND CASE WHEN {HAS_BILLING_MARKER} THEN NOT {keeps_evidence} ELSE
+          AND CASE WHEN {HAS_BILLING_MARKER} THEN NOT {keeps_evidence} AND NOT {covers_exclusion} ELSE
           NOT (c.used_at_ms IS NOT NULL AND EXISTS (
             SELECT 1 FROM account_admission parent
             WHERE parent.principal=c.principal AND parent.admission_id=c.admission_id

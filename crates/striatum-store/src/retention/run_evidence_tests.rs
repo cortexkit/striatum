@@ -109,6 +109,189 @@ const OBSERVATION_INSERT: &str = "INSERT INTO account_observation (
     SELECT id, principal, 'example-runner', 'event-'||id, kind, admission, bound, body, effects, 5 FROM fixtures;";
 
 #[test]
+fn split_billing_marker_retention_preserves_late_start_projection() {
+    use crate::{BillingContinuationMarker, ContinuationRecord, V1Recorded};
+
+    let scratch = ScratchDir::new("split-billing-retention");
+    let desc = crate::dev_descriptor("split-billing", scratch.path().join("db").to_string_lossy());
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    write(&store, true, |tx| {
+        tx.conn
+            .execute_batch(&format!(
+                "{PIN_INSERT}
+             WITH fixtures(principal,id,run,state,finish,model_decision) AS (VALUES
+                ('owner','source','run','started',NULL,NULL),
+                ('owner','offer',NULL,'reserved',NULL,'d-offer'),
+                ('owner','late',NULL,'reserved',NULL,NULL))
+             {ADMISSION_INSERT}"
+            ))
+            .map_err(err)?;
+        for (selection, block_written, offer) in [
+            ("blocked", true, None),
+            ("excluded", false, Some(("d-offer", "offer", CLOSE))),
+        ] {
+            let record = V1Recorded {
+                body_json: serde_json::json!({
+                    "run_id": "run", "admission_id": "source",
+                    "exhausted": {"account": "account-a", "credential_id": "key-a", "limit_window": "billing_exhausted"}
+                }).to_string(),
+                answer_json: serde_json::json!({"kind": if offer.is_some() { "offer" } else { "hold" }}).to_string(),
+            };
+            tx.record_continuation(
+                "owner",
+                selection,
+                ContinuationRecord::Billing {
+                    record: &record,
+                    marker: &BillingContinuationMarker {
+                        credential_id: "key-a".into(),
+                        block_written,
+                    },
+                },
+                "run",
+                "source",
+                "d-source",
+                offer,
+            )?;
+        }
+        tx.conn.execute_batch(&format!(
+            "INSERT INTO account_continue (principal,selection_id,request_json,answer_json,run_id,admission_id,previous_decision_id)
+             VALUES ('owner','ordinary','{{}}','{{}}','other-run','gone','d-other');
+             WITH fixtures(id,principal,kind,admission,bound,body,effects) AS (VALUES
+                ('covered','owner','credential_refused','source',1,
+                 '{{\"provider_code\":\"billing_exhausted\",\"run_id\":\"run\",\"credential_id\":\"key-a\"}}','[]'))
+             {OBSERVATION_INSERT}"
+        )).map_err(err)
+    });
+    let mut live = evidence(&store);
+    assert_eq!(live.billing_continuations.len(), 2);
+    assert!(live.billing_refusals.is_empty());
+
+    write(&store, true, |tx| {
+        assert!(tx.mark_admission_finished("owner", "source", 10)?);
+        tx.finish_continuations("owner", "source", "run", 10, None)?;
+        assert!(tx.mark_admission_expired("owner", "late")?);
+        Ok(())
+    });
+    assert_eq!(prune_observations(&store, true, 5), 0);
+    assert_eq!(values::<String>(&store, OBSERVATIONS), ["covered"]);
+
+    let planned = store.plan_account_continuations(OLD, 1).unwrap();
+    let deleted = write(&store, true, move |tx| {
+        tx.delete_account_continuations_returning(OLD, &planned)
+    });
+    let deleted_selections: Vec<_> = deleted
+        .iter()
+        .map(|row| row.selection_id.as_str())
+        .collect();
+    // The live index drops the writer's returned rows. A late start on another
+    // admission does not replay reports previously suppressed by a true marker.
+    live.billing_continuations
+        .retain(|marker| !deleted.iter().any(|row| row.rowid == marker.rowid));
+    write(&store, true, |tx| {
+        assert!(tx.mark_admission_started("owner", "late", Some("run"), OLD + 1, true)?);
+        Ok(())
+    });
+    drop(store);
+
+    let store = SqliteRouteStateStore::open(&desc).unwrap();
+    let mut reopened = evidence(&store);
+    live.billing_continuations.sort_by_key(|row| row.rowid);
+    reopened.billing_continuations.sort_by_key(|row| row.rowid);
+    assert_eq!(reopened, live, "first batch deleted {deleted_selections:?}");
+    assert_eq!(deleted_selections, ["ordinary"]);
+
+    let blocked = reopened
+        .billing_continuations
+        .iter()
+        .find(|row| row.selection_id == "blocked")
+        .unwrap()
+        .rowid;
+    write(&store, true, |tx| {
+        assert!(tx.mark_admission_finished("owner", "late", OLD + 2)?);
+        Ok(())
+    });
+    assert!(store
+        .plan_account_continuations(CLOSE, 1)
+        .unwrap()
+        .is_empty());
+    assert!(write(&store, true, move |tx| {
+        // A stale plan cannot delete the block, even once its partner is due.
+        tx.delete_account_continuations_returning(CLOSE + 1, &[blocked])
+    })
+    .is_empty());
+    for expected in ["excluded", "blocked"] {
+        let planned = store.plan_account_continuations(CLOSE + 1, 1).unwrap();
+        assert_eq!(planned.len(), 1);
+        let deleted = write(&store, true, move |tx| {
+            tx.delete_account_continuations_returning(CLOSE + 1, &planned)
+        });
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].selection_id, expected);
+    }
+    assert!(store
+        .plan_account_continuations(CLOSE + 1, 1)
+        .unwrap()
+        .is_empty());
+    assert!(evidence(&store).billing_continuations.is_empty());
+}
+
+#[test]
+fn split_billing_marker_retention_ignores_nonmatching_and_invalid_markers() {
+    let scratch = ScratchDir::new("split-billing-exact");
+    for keyed in [false, true] {
+        let desc = crate::dev_descriptor(
+            "split-billing-exact",
+            scratch.path().join(keyed.to_string()).to_string_lossy(),
+        );
+        let store = SqliteRouteStateStore::open(&desc).unwrap();
+        write(&store, keyed, |tx| {
+            tx.conn.execute_batch(&format!(
+                "WITH fixtures(principal,selection,run,admission,previous,decision,reservation,deadline,used,wrote) AS (VALUES
+                    ('owner','block','run','source','d',NULL,NULL,NULL,NULL,'true'),
+                    ('owner','wrong-run','other-run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','wrong-source','run','other-source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('other-owner','wrong-owner','run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','wrong-key','run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','wrong-question','run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','wrong-type','run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','invalid-json','run','source','d',NULL,NULL,{CLOSE},NULL,'false'),
+                    ('owner','invalid-block','run','last-source','d',NULL,NULL,NULL,NULL,'true'),
+                    ('owner','valid-exclusion','run','last-source','d',NULL,NULL,{CLOSE},NULL,'false'))
+                 {MARKER_INSERT}
+                 UPDATE account_continue SET request_json=json_set(request_json,
+                   '$.exhausted.credential_id','key-b','$.routing_billing.credential_id','key-b')
+                 WHERE selection_id='wrong-key';
+                 UPDATE account_continue SET request_json=json_set(request_json, '$.admission_id','other-source')
+                 WHERE selection_id='wrong-question';
+                 UPDATE account_continue SET request_json=json_set(request_json, '$.routing_billing.block_written',0)
+                 WHERE selection_id='wrong-type';
+                 UPDATE account_continue SET request_json=substr(request_json,1,length(request_json)-1)
+                 WHERE selection_id='invalid-json';
+                 UPDATE account_continue SET request_json=json_set(request_json, '$.exhausted.credential_id','key-b')
+                 WHERE selection_id='invalid-block';"
+            )).map_err(err)
+        });
+        assert_eq!(prune_continuations(&store, keyed, OLD), 2);
+        assert_eq!(
+            values::<String>(
+                &store,
+                "SELECT selection_id FROM account_continue ORDER BY selection_id"
+            ),
+            [
+                "invalid-json",
+                "valid-exclusion",
+                "wrong-key",
+                "wrong-owner",
+                "wrong-question",
+                "wrong-run",
+                "wrong-source",
+                "wrong-type"
+            ]
+        );
+    }
+}
+
+#[test]
 fn run_evidence_retention_keeps_the_open_lineage_and_the_last_close() {
     let scratch = ScratchDir::new("run-evidence-retention-clock");
     for keyed in [false, true] {
@@ -353,7 +536,13 @@ fn closed_bound_billing_report_survives_admission_first_prune() {
         assert_eq!(prune_observations(&store, keyed, OLD), 1);
         assert!(evidence(&store).billing_refusals.is_empty());
         assert_eq!(prune_continuations(&store, keyed, CLOSE), 0);
-        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 6);
+        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 5);
+        assert_eq!(
+            values::<String>(&store, "SELECT selection_id FROM account_continue"),
+            ["covered-true"]
+        );
+        assert_eq!(prune_continuations(&store, keyed, CLOSE + 1), 1);
+        assert!(values::<String>(&store, "SELECT selection_id FROM account_continue").is_empty());
         assert_eq!(prune_admissions(&store, keyed, NOW), 1);
     }
 }
@@ -502,7 +691,8 @@ fn run_evidence_retention_recheck_seeks_past_unrelated_closed_runs() {
                 ('owner','sign-in','sign-in-run','finished',90,NULL))
              {ADMISSION_INSERT}
              WITH fixtures(principal,selection,run,admission,previous,decision,reservation,deadline,used,wrote) AS (VALUES
-                ('owner','hold','billing-run','billing','d-first',NULL,NULL,NULL,NULL,'true'))
+                 ('owner','hold','billing-run','billing','d-first',NULL,NULL,NULL,NULL,'true'),
+                 ('owner','block','noisy-run','source','d-first',NULL,NULL,NULL,NULL,'true'))
              {MARKER_INSERT}
              WITH fixtures(id,principal,kind,admission,bound,body,effects) AS (VALUES
                 ('trusted','owner','signed_out','gone',1,
@@ -522,6 +712,9 @@ fn run_evidence_retention_recheck_seeks_past_unrelated_closed_runs() {
             let writer = AccountTx::sql(&tx);
             assert!(writer.delete_account_admissions_returning(OLD, &[1, 2], NOW).unwrap().is_empty());
             assert!(writer.delete_account_continuations_returning(90, &[1]).unwrap().is_empty());
+            let deleted = writer.delete_account_continuations_returning(90, &[2]).unwrap();
+            assert_eq!(deleted.len(), 1);
+            assert_eq!(deleted[0].selection_id, "block");
             let measured = steps.load(Ordering::Relaxed);
             tx.rollback()?;
             conn.progress_handler(0, None::<fn() -> bool>)?;
@@ -537,6 +730,10 @@ fn run_evidence_retention_recheck_seeks_past_unrelated_closed_runs() {
                 SELECT principal,admission_id,run_id,admission_id,'d-extra',NULL,NULL,NULL,NULL,'false'
                 FROM account_admission WHERE admission_id LIKE 'extra-%')
              {MARKER_INSERT}
+             WITH fixtures(principal,selection,run,admission,previous,decision,reservation,deadline,used,wrote) AS (
+                 SELECT principal,'noisy-'||admission_id,'noisy-run',admission_id,'d-extra',NULL,NULL,NULL,NULL,'false'
+                 FROM account_admission WHERE admission_id LIKE 'extra-%')
+             {MARKER_INSERT}
              WITH fixtures(id,principal,kind,admission,bound,body,effects) AS (
                 SELECT admission_id,principal,'signed_out',admission_id,1,
                   json_object('run_id',run_id,'exhausted',json_object('credential_id','key-extra')),
@@ -545,7 +742,7 @@ fn run_evidence_retention_recheck_seeks_past_unrelated_closed_runs() {
              {OBSERVATION_INSERT}"
         ))?;
         let grown = measure(conn)?;
-        assert!(grown <= base + 100, "unrelated marked and signed-out runs: {base} -> {grown} VM steps");
+        assert!(grown <= base + 100, "unrelated admissions and marked runs: {base} -> {grown} VM steps");
         Ok(())
     }).unwrap();
 }
