@@ -249,6 +249,7 @@ pub(super) async fn panel_seat(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &RequestInputs,
+    echo_cost: bool,
 ) -> Result<Value, Refusal> {
     select_with_profile_lookup_kind(
         params,
@@ -257,12 +258,14 @@ pub(super) async fn panel_seat(
         &live_profile_lookup,
         Some(panel_pin),
         Some(shared),
+        echo_cost,
     )
     .await
 }
 
 async fn select_kind(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, None, None).await
+    select_with_profile_lookup_kind(params, caller, deps, &live_profile_lookup, None, None, true)
+        .await
 }
 
 pub(super) fn live_profile_lookup(
@@ -395,7 +398,7 @@ pub(super) async fn select_with_profile_lookup(
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
 ) -> Result<Value, Refusal> {
-    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, None, None).await
+    select_with_profile_lookup_kind(params, caller, deps, profile_lookup, None, None, true).await
 }
 
 fn validate_select_shape(params: &Value) -> Result<(), Refusal> {
@@ -430,6 +433,7 @@ async fn select_with_profile_lookup_kind(
     profile_lookup: &ProfileLookup,
     panel_pin: Option<RouteId<&str>>,
     shared: Option<&RequestInputs>,
+    echo_cost: bool,
 ) -> Result<Value, Refusal> {
     let panel_seat = panel_pin.is_some();
     validate_select_shape(params)?;
@@ -475,6 +479,7 @@ async fn select_with_profile_lookup_kind(
             panel_pin,
         )
         .await?;
+        inputs.echo_cost = echo_cost;
         effective_request = inputs.request.clone();
         select_with_tier_fallback(
             params,
@@ -825,6 +830,8 @@ pub(super) fn take_input_builds(harness: &super::conformance_tests::Harness) -> 
 /// Every tier attempt clones it before applying tier or sticky-account filters.
 struct SelectionInputs {
     request: SelectRequest,
+    // Replacements enforce their original panel's cost without echoing it.
+    echo_cost: bool,
     panel_pin: Option<RouteId>,
     slot_pin: Option<String>,
     /// The consumer's settings pin, for when the request's own pin falls back.
@@ -1354,6 +1361,7 @@ async fn prepare_selection(
     count_input_build(&shared.operator_config, 1);
     Ok(SelectionInputs {
         request,
+        echo_cost: true,
         panel_pin: panel_pin.map(|pin| pin.to_owned_id()),
         slot_pin,
         fallback_pin,
@@ -2386,7 +2394,7 @@ async fn select_at_tier_attempt(
     if let Some(price) = price {
         answer = answer.with_price(price);
     }
-    if let Some(cost) = request.cost {
+    if let Some(cost) = request.cost.filter(|_| inputs.echo_cost) {
         answer = answer.with_cost(cost);
     }
     let mut detail = (request.detail == Some(true)).then(|| {

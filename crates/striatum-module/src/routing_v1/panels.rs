@@ -52,6 +52,12 @@ pub(super) async fn select_panel(
     let capabilities = super::describe::capabilities();
     restricted_cost::check_group(params, &capabilities)?;
     if params.get("replace").is_some() {
+        if params.get("cost").is_some() {
+            return Err(Refusal::invalid_request(
+                "cost",
+                "not a panel replacement member",
+            ));
+        }
         super::shapes::closed(params, "replace", &["panel_id", "slot"])?;
         let request = parse_panel_replacement_request(params)?;
         return replace(request, caller, deps, || panel_inputs(deps, None)).await;
@@ -389,7 +395,7 @@ async fn seat_panel_once(
         let top = policy.top_k as u64;
         let seat = seat_select(request, member)?;
         let admission = match dry {
-            None => admit_seat(seat, request, member, slot, top, caller, deps, shared)
+            None => admit_seat(seat, request, member, slot, top, caller, deps, shared, true)
                 .await?
                 .map(Seat::Live),
             Some(dry) => {
@@ -464,6 +470,7 @@ async fn seat_panel_once(
                     caller,
                     deps,
                     shared,
+                    true,
                 )
                 .await?
                 .map(Seat::Live),
@@ -669,6 +676,7 @@ async fn admit_seat(
     caller: &Caller,
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
+    echo_cost: bool,
 ) -> Result<SeatAdmission, Refusal> {
     let answer = match super::select::panel_seat(
         &select,
@@ -676,6 +684,7 @@ async fn admit_seat(
         caller,
         deps,
         shared,
+        echo_cost,
     )
     .await
     {
@@ -773,12 +782,7 @@ async fn replace(
         .map_err(store_refusal)?
         .ok_or_else(Refusal::unknown_decision)?;
     let mut state: StoredPanel = serde_json::from_str(&raw).map_err(store_refusal)?;
-    if state.request.cost.is_some() {
-        return Err(super::provider_refusal(
-            "account_selection_unavailable",
-            "this panel's cost restriction cannot be applied to a replacement",
-        ));
-    }
+    let restricted = state.request.cost.is_some();
     let slot = request.replace.slot;
     if slot >= state.answer.policy.size {
         return Err(Refusal::invalid_request(
@@ -831,7 +835,7 @@ async fn replace(
                 ReplacementCause::NoCandidate
             },
         );
-        let mut plan_full = false;
+        let mut try_spares = false;
         let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
         let phase = scoring_phase(slot, state.answer.policy.top);
         let spares = panel
@@ -840,12 +844,12 @@ async fn replace(
             .filter(|spare| spare.phase == phase)
             .map(|spare| std::borrow::Cow::Owned(spare_member(spare)));
         for (index, member) in members.chain(spares).enumerate() {
-            // Normally replacement considers the scored seats. A busy plan
-            // warrants looking for another ready option outside those seats.
-            if index >= panel.members.len() && !plan_full {
+            // Try spares only when a ranked seat failed for a reason another
+            // eligible route might avoid.
+            if index >= panel.members.len() && !try_spares {
                 break;
             }
-            if plan_full && catalog.metered_routes.contains(&member.route_id) {
+            if !restricted && try_spares && catalog.metered_routes.contains(&member.route_id) {
                 continue;
             }
             match admit_seat(
@@ -857,12 +861,13 @@ async fn replace(
                 caller,
                 deps,
                 &shared,
+                false,
             )
             .await?
             {
                 SeatAdmission::Rejected(candidate) => {
-                    plan_full |=
-                        candidate.refillable && catalog.plan_routes.contains(&member.route_id);
+                    try_spares |= candidate.refillable
+                        && (restricted || catalog.plan_routes.contains(&member.route_id));
                     rejected.push(candidate);
                 }
                 SeatAdmission::Seated(seat) => {
@@ -2096,6 +2101,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap() else {
@@ -2193,6 +2199,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap_err();
@@ -2207,6 +2214,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
+            true,
         )
         .await
         .unwrap_err();
