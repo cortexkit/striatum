@@ -1740,8 +1740,15 @@ pub(crate) fn preflight_model_for_class(
     model: &str,
     priced_per_token: bool,
 ) -> Result<(), (String, String)> {
-    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token, None)
-        .map_err(|refusal| (refusal.code, refusal.message))
+    preflight_model_for_class_with_reset(
+        ctx,
+        ctx.classes.as_ref(),
+        provider,
+        model,
+        priced_per_token,
+        None,
+    )
+    .map_err(|refusal| (refusal.code, refusal.message))
 }
 pub(crate) struct PreflightRefusal {
     pub code: String,
@@ -1755,6 +1762,7 @@ pub(crate) struct PreflightRefusal {
 /// limits nobody reported.
 pub(crate) fn preflight_model_for_class_with_reset(
     ctx: &Ctx<'_>,
+    classes: Option<&ClassContext>,
     provider: &str,
     model: &str,
     priced_per_token: bool,
@@ -1763,7 +1771,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
     if !ctx.flags.enabled {
         return Ok(());
     }
-    let roster = ctx.classes.as_ref().map_or_else(
+    let roster = classes.map_or_else(
         || roster_for_model(ctx, provider, Some(model)),
         |classes| classes.roster_for(provider, model, priced_per_token),
     );
@@ -1773,14 +1781,14 @@ pub(crate) fn preflight_model_for_class_with_reset(
         .as_ref()
         .is_some_and(|roster| roster.accounts.is_empty())
     {
-        if ctx.classes.is_some() {
+        if classes.is_some() {
             return Err(PreflightRefusal {
                 code: "no_eligible_account".into(),
                 message: format!(
                     "{}: no eligible account",
                     make_capacity_key(provider, model)
                 ),
-                reset_at_ms: ctx.classes.as_ref().and_then(|classes| {
+                reset_at_ms: classes.and_then(|classes| {
                     classes
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
@@ -1790,13 +1798,13 @@ pub(crate) fn preflight_model_for_class_with_reset(
         return Ok(());
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
-    let policy = ctx.provider_policy(provider);
-    let inputs = ctx
-        .classes
-        .as_ref()
-        .map_or_else(Default::default, |classes| {
-            classes.allocation_context(provider, model)
-        });
+    let policy = classes.map_or_else(
+        || ctx.policy.clone(),
+        |classes| seated_policy(classes, provider),
+    );
+    let inputs = classes.map_or_else(Default::default, |classes| {
+        classes.allocation_context(provider, model)
+    });
     // Demand comes from the published account state; a private projection
     // has none and reads SQL.
     let state = if let Some(private) = private {
@@ -1822,7 +1830,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
     // Fences come from the same published state as the demand, so one
     // decision never mixes two generations.
     let fences = match &state {
-        Some(state) if state.blocks.enabled() => load_fences(
+        Some(state) if private.is_some() || state.blocks.enabled() => load_fences(
             &crate::account_state::Published::State {
                 state: std::sync::Arc::clone(state),
                 now_ms: ctx.now_ms,

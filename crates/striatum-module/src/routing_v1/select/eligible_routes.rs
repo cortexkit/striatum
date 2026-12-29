@@ -49,20 +49,14 @@ impl Selection<'_> {
         pin: &str,
         selected: &SelectedModelRoute,
         explicit: Option<&str>,
+        first: Option<&ModelFact>,
     ) -> Result<(), Refusal> {
         let Some(eligible) = self.eligible_routes else {
             return Ok(());
         };
         // Pin admission can synthesize a variant absent from catalog rows. Test
         // its actual served identity, not the variant-less capacity key.
-        let fact = self
-            .facts
-            .iter()
-            .find(|fact| {
-                fact.provider_id == selected.model.provider_id
-                    && fact.model_id == selected.model.model_id
-            })
-            .expect("pin admission selected a catalog fact");
+        let fact = first.expect("pin admission selected a catalog fact");
         let choice = self
             .effort(
                 fact,
