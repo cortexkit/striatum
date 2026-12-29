@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Repository source censuses run before the standalone routing suite.
+# Arguments go to the test run, e.g. `--partition count:1/2` for half of it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -39,5 +40,5 @@ python3 -m unittest scripts/tests/test_release_paths.py
 # The tests build with test-support features, which hide code that only
 # compiles there. Check the shipped binary as it is built for deploy.
 cargo check --locked -p striatum-module --bin ck-striatum
-cargo nextest run --locked --lib --bins --tests
+cargo nextest run --locked --lib --bins --tests "$@"
 printf 'gate summary: source checks and routing tests passed\n'
