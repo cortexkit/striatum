@@ -18,6 +18,7 @@ mod recovered_hold_tests;
 mod scoped_move_tests;
 mod strict_placement_tests;
 mod superseded_lookup_tests;
+mod unsettled_replay_tests;
 
 const RUN: &str = "fixture-run";
 const SILENT: Reply = Reply::Refuse("internal");

@@ -1677,6 +1677,7 @@ impl RoutingSubject for KitSubject {
 
     async fn configure_catalog(&self, catalog: &Catalog) -> Result<(), String> {
         let harness = self.harness();
+        let spend_connection = harness.kit_spend.active_connection(&harness).await;
         if harness.kit_template.is_some() {
             harness.kit_spend.remember_catalog(catalog);
         }
@@ -1699,6 +1700,7 @@ impl RoutingSubject for KitSubject {
             .map_err(|e| e.to_string())?;
         }
         install_verified_catalog(&harness, catalog);
+        budget_tests::spend_kit_tests::restore_connection(&harness, spend_connection);
         if catalog.accounts.is_empty() {
             harness.credentials().lock().unwrap().apply_listing(
                 &ScopedCredentialListing {
@@ -1743,14 +1745,7 @@ impl RoutingSubject for KitSubject {
     ) -> Result<(), String> {
         let harness = self.harness();
         let spend_catalog = harness.kit_spend.active_catalog().await;
-        let spend_connection = spend_catalog.as_ref().map(|_| {
-            let shared = harness.credentials();
-            let credentials = shared.lock().unwrap();
-            (
-                credentials.spending_tracker.clone(),
-                credentials.connection_file_path.clone(),
-            )
-        });
+        let spend_connection = harness.kit_spend.active_connection(&harness).await;
         let mut catalog = spend_catalog.unwrap_or_else(fixture::continue_catalog);
         // The supplied roster can remove spares to test sign-in exclusion or
         // add accounts for chained continuations. Install it exactly rather
@@ -1760,14 +1755,7 @@ impl RoutingSubject for KitSubject {
             .map(|credential| credential.account.clone())
             .collect();
         install_verified_catalog(&harness, &catalog);
-        if let Some((budget, path)) = spend_connection {
-            // The refresh changes the roster, not the owner or the holds it
-            // already issued. The fixture's catalog installer replaces both.
-            let shared = harness.credentials();
-            let mut state = shared.lock().unwrap();
-            state.spending_tracker = budget;
-            state.connection_file_path = path;
-        }
+        budget_tests::spend_kit_tests::restore_connection(&harness, spend_connection);
         for credential in credentials {
             for model in catalog.models.iter().filter(|model| {
                 model.provider == credential.account.provider
@@ -2417,7 +2405,17 @@ impl RoutingSubject for KitSubject {
 
     async fn configure_spend_check_outage(&self, away: bool) -> Result<bool, String> {
         let harness = self.harness();
-        Ok(harness.kit_spend.set_away(&harness, away).await)
+        Ok(harness.kit_spend.set_away(away).await)
+    }
+
+    async fn configure_spending_unsettled(&self, delay: Option<i64>) -> Result<bool, String> {
+        Ok(self.harness().kit_spend.set_wait(delay).await)
+    }
+
+    async fn spending_unsettled_checks(
+        &self,
+    ) -> Result<Option<Vec<cortexkit_role_routing_conformance::SpendingQuestion>>, String> {
+        Ok(Some(self.harness().kit_spend.questions()))
     }
 
     async fn spend_check_effects(
@@ -2532,12 +2530,32 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
+    // The adapter does not install the pool-reset fixture's per-sign-in
+    // blocking windows or provide its independent recheck time.
+    "pool_reset_distinct_accounts",
+    "pool_reset_earliest_account",
+    "pool_reset_hold_keeps_recheck",
+    "pool_reset_last_window",
+    "pool_reset_provider_time_only",
+    "pool_reset_quota_only",
+    "pool_reset_refusal_keeps_recheck",
+    "pool_reset_time_needs_window",
+    "pool_reset_unknown_count",
+    "pool_reset_working_sign_ins",
 ];
 
-// Consumer priority is read for classification. concurrency_full is a refusal
-// reason, not a capability: `route.account_for` serves it only with
-// concurrency enforcement on, and `select` does not serve it yet.
-const PENDING_READERS: &[(&str, &[&str])] = &[];
+// The billing continuation reader has not been activated. The kit's check
+// for rejecting the undeclared window still applies.
+const PENDING_READERS: &[(&str, &[&str])] = &[(
+    cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_BILLING,
+    &[
+        "continue_billing",
+        "continue_billing_chain",
+        "continue_billing_never_returns",
+        "continue_billing_without_another_key",
+        "continue_billing_asks_for_the_new_key",
+    ],
+)];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
 
 fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
@@ -2740,6 +2758,12 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "spend_check_only_opted_in",
         "spend_check_admission_not_recorded",
         "spend_check_continuation_not_recorded",
+        "spending_unsettled_opt_in",
+        "spending_unsettled_admission",
+        "spending_unsettled_continuation",
+        "spending_unsettled_changed_choice",
+        "spending_unsettled_unanswered_choice",
+        "continue_billing_undeclared_refuses_window",
     ] {
         assert_eq!(
             report.outcome(check),

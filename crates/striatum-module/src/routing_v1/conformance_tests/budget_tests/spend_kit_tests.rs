@@ -1,13 +1,60 @@
 use super::*;
-use cortexkit_role_routing_conformance::SpendCheckEffects;
+use cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER;
+use cortexkit_role_routing_conformance::{SpendCheckEffects, SpendingQuestion};
 use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
 pub(in super::super) const OWNER: &str = BUDGET_MODULE;
+type Connection = (crate::routing_v1::budget::Budget, Option<PathBuf>);
 
 #[derive(Default)]
 pub(in super::super) struct Fixture {
     catalog: Mutex<Option<Catalog>>,
     owner: tokio::sync::Mutex<Option<Provider>>,
+    verdicts: Arc<Mutex<Verdicts>>,
+}
+
+#[derive(Default)]
+struct Verdicts {
+    silent: bool,
+    delay: Option<i64>,
+    questions: Vec<SpendingQuestion>,
+    last_allowed_hold: Option<Value>,
+    expected_extension: Option<Value>,
+}
+
+impl Verdicts {
+    fn answer(&mut self, call: &Value, capabilities: &Value) -> Option<Value> {
+        assert_eq!(call["method"], "budget.verdict", "{call}");
+        let ask = &call["params"];
+        let accepts_wait = capabilities
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|word| word == SPENDING_UNSETTLED_CONSUMER);
+        self.questions.push(SpendingQuestion::new(
+            // A run-hold lookup has no credential. The kit's observation
+            // type uses a string even for questions without one.
+            ask["credential_id"].as_str().unwrap_or_default(),
+            accepts_wait,
+        ));
+        if self.silent {
+            return None;
+        }
+        if let Some(delay) = self.delay.filter(|_| accepts_wait) {
+            return Some(first_wait_tests::wait(json!(delay)));
+        }
+        if let Some(hold) = self.expected_extension.take() {
+            assert_eq!(ask.get("hold_id"), Some(&hold), "{call}");
+        }
+        let mut held = allow();
+        held["limits"] = json!("set");
+        held["hold_id"] = ask
+            .get("hold_id")
+            .cloned()
+            .unwrap_or_else(|| json!(format!("{HOLD}/{}", ask["request_id"].as_str().unwrap())));
+        self.last_allowed_hold = held.get("hold_id").cloned();
+        Some(held)
+    }
 }
 
 impl Fixture {
@@ -18,6 +65,19 @@ impl Fixture {
     pub(in super::super) async fn active_catalog(&self) -> Option<Catalog> {
         self.owner.lock().await.as_ref()?;
         self.catalog.lock().unwrap().clone()
+    }
+
+    pub(in super::super) async fn active_connection(
+        &self,
+        harness: &Harness,
+    ) -> Option<Connection> {
+        self.owner.lock().await.as_ref()?;
+        let shared = harness.credentials();
+        let credentials = shared.lock().unwrap();
+        Some((
+            credentials.spending_tracker.clone(),
+            credentials.connection_file_path.clone(),
+        ))
     }
 
     pub(in super::super) async fn start_owner(&self, harness: &Harness) -> Result<(), String> {
@@ -42,41 +102,54 @@ impl Fixture {
         .map_err(|error| error.to_string())?;
         harness.credentials().lock().unwrap().spending_tracker = budget;
 
-        let mut held = allow();
-        held["limits"] = json!("set");
+        let verdicts = Arc::clone(&self.verdicts);
         let owner = Provider::script_tracking_bindings(
             harness,
             wait_answer_tests::capable(),
-            vec![
-                Reply::Now(held.clone()),
-                Reply::Extend {
-                    hold: HOLD,
-                    answer: held,
-                },
-            ],
+            vec![Reply::Verdicts(Arc::new(move |call, capabilities| {
+                verdicts.lock().unwrap().answer(call, capabilities)
+            }))],
         )
         .await;
         *slot = Some(owner);
         Ok(())
     }
 
-    pub(in super::super) async fn set_away(&self, harness: &Harness, away: bool) -> bool {
-        let slot = self.owner.lock().await;
-        let Some(owner) = slot.as_ref() else {
+    pub(in super::super) async fn set_away(&self, away: bool) -> bool {
+        if self.owner.lock().await.is_none() {
             return false;
-        };
-        let mut modules = wait_answer_tests::capable();
-        if away {
-            modules[0]["state"] = json!("stopped");
         }
-        let budget = harness
-            .credentials()
-            .lock()
-            .unwrap()
-            .spending_tracker
-            .clone();
-        budget.observe_catalog(&modules, Some(true), &owner.consumer);
+        let mut verdicts = self.verdicts.lock().unwrap();
+        if verdicts.silent && !away {
+            // The outage continuation already has a hold. Its recovery must
+            // extend that hold rather than place another one.
+            verdicts.expected_extension = verdicts.last_allowed_hold.clone();
+        }
+        verdicts.silent = away;
         true
+    }
+
+    pub(in super::super) async fn set_wait(&self, delay: Option<i64>) -> bool {
+        if self.owner.lock().await.is_none() {
+            return false;
+        }
+        self.verdicts.lock().unwrap().delay = delay;
+        true
+    }
+
+    pub(in super::super) fn questions(&self) -> Vec<SpendingQuestion> {
+        self.verdicts.lock().unwrap().questions.clone()
+    }
+}
+
+pub(in super::super) fn restore_connection(harness: &Harness, connection: Option<Connection>) {
+    if let Some((budget, path)) = connection {
+        // Only the account roster changed. Keep the owner and the holds it
+        // already issued when the catalog fixture resets the credentials.
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.spending_tracker = budget;
+        credentials.connection_file_path = path;
     }
 }
 

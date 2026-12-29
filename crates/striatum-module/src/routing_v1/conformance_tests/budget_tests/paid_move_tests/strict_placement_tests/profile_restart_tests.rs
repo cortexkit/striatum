@@ -1,3 +1,5 @@
+use super::super::super::first_wait_tests::{choice, opted_in, wait};
+use super::super::approval_resolution_tests::approvals;
 use super::*;
 use crate::task_profile_refresh::{
     cache, publish_snapshot_for_test, refresh_cache, reset_snapshot_for_test,
@@ -245,4 +247,116 @@ async fn only_a_step_card_comparison_needs_profiles_and_empty_history_is_ready()
         granted(&runner, Reassign, &params).await;
         assert_eq!(calls(&owner), [original.clone(), original]);
     }
+}
+
+#[tokio::test]
+async fn unsettled_step_card_waits_for_usage_history_after_reopen() {
+    step_card_across_reopen(false).await;
+}
+
+#[tokio::test]
+async fn unsettled_step_card_echo_keeps_its_choice_while_usage_history_loads() {
+    step_card_across_reopen(true).await;
+}
+
+async fn step_card_across_reopen(echo: bool) {
+    let _clock = crate::InjectedClock::set(NOW);
+    let _profiles = ClearProfiles;
+    let (subject, _) = setup_with_rates(true, [Some(5.0), Some(25.0)], &PRICES).await;
+    let harness = subject.harness();
+    let modules = owner_with(&["budget-limits-known/v1", BUDGET_STRICT_PLACEMENT_CAPABILITY]);
+    let runner = opted_in(&subject).await;
+    let mut replies = Vec::new();
+    if echo {
+        replies.push(Reply::Now(wait(json!(1731))));
+    }
+    replies.push(Reply::Now(card()));
+    let tracker = Provider::script_tracking_bindings(&harness, modules.clone(), replies).await;
+    seed_closed_history(&harness);
+    let fact = harness
+        .store()
+        .get_facts()
+        .unwrap()
+        .into_iter()
+        .find(|fact| {
+            fact.provider_id == fixture::SUBSCRIPTION_PROVIDER && fact.model_id == "model-c"
+        })
+        .unwrap();
+    publish_history(&harness, &fact);
+
+    let id = "fixture-step-card-reopen";
+    let mut params = request(id);
+    if echo {
+        params["choice"] = choice(runner.call("route.account_for", &params).await, Some(1731));
+    }
+    assert_eq!(
+        refused(&runner, Reassign, &params).await["card_id"],
+        "fixture-card"
+    );
+    let asked = calls(&tracker);
+    assert_eq!(asked.len(), if echo { 2 } else { 1 });
+    let initial = asked.last().unwrap();
+    assert!(is_strict(initial));
+    assert_eq!(initial["params"]["request_id"], id);
+    assert_eq!(initial["params"]["est_cost_nanos"], STEP_WITH_HISTORY);
+    assert!(initial["params"].get("est_covers").is_none());
+    let bound = approvals(&subject);
+    assert_eq!(bound.len(), 1);
+    assert!(!bound[0].resolved);
+
+    let reopened = spend_kit_tests::reopen_checkpoint(&harness, "step-card-reopen");
+    assert_ne!(harness.store_path(), reopened.store_path());
+    drop((subject, harness, runner, tracker));
+    let (subject, _) = setup_with_harness(reopened.clone(), true, true).await;
+    set_rates(&subject, [Some(5.0), Some(25.0)], &PRICES);
+    reopened.credentials().lock().unwrap().spending_tracker =
+        crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
+    let runner = opted_in(&subject).await;
+    let replies = if echo {
+        vec![]
+    } else {
+        vec![Reply::Now(card())]
+    };
+    let tracker = Provider::script_tracking_bindings(&reopened, modules, replies).await;
+    reset_snapshot_for_test();
+    assert!(cache().published_snapshot().is_none());
+    let cold = runner.call("route.account_for", &params).await;
+    if echo {
+        assert_eq!(choice(cold, Some(1000)), params["choice"]);
+    } else {
+        assert_eq!(
+            retry_class("account_selection_unavailable", &cold.1["detail"]),
+            RetryClass::Transient
+        );
+        assert_prices_pending(cold);
+    }
+    assert!(calls(&tracker).is_empty());
+    assert_eq!(approvals(&subject), bound);
+    no_admission(&subject, id);
+
+    publish_history(&reopened, &fact);
+    if echo {
+        // Publication makes the step price available, but doesn't establish
+        // the restored card's terms. An echo must not poll that card.
+        let warm = runner.call("route.account_for", &params).await;
+        assert_eq!(choice(warm, Some(1000)), params["choice"]);
+        assert!(calls(&tracker).is_empty());
+    } else {
+        assert_eq!(
+            refused(&runner, Reassign, &params).await["card_id"],
+            "fixture-card"
+        );
+        let repeated = calls(&tracker);
+        assert_eq!(repeated.len(), 1, "{repeated:?}");
+        let terms = |mut call: Value| {
+            call["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("decision_id");
+            call
+        };
+        assert_eq!(terms(repeated[0].clone()), terms(initial.clone()));
+    }
+    assert_eq!(approvals(&subject), bound);
+    no_admission(&subject, id);
 }

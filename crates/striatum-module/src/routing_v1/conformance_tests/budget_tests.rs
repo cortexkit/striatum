@@ -46,6 +46,7 @@ const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
 
 type BindingTrace = Arc<Mutex<Vec<(String, (u16, u32), Value)>>>;
+type VerdictHandler = Arc<dyn Fn(&Value, &Value) -> Option<Value> + Send + Sync>;
 type OpenGate =
     tokio::sync::mpsc::UnboundedSender<(Value, (u16, u32), tokio::sync::oneshot::Sender<()>)>;
 
@@ -235,7 +236,7 @@ impl Provider {
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
-                                        let target = if let Some(trace) = &binding_trace {
+                                        let (capabilities, target) = if let Some(trace) = &binding_trace {
                                             let key = (frame.header.channel, frame.header.epoch);
                                             let (capabilities, target) = &bindings[&key];
                                             trace.lock().unwrap().push((
@@ -243,11 +244,11 @@ impl Provider {
                                                 key,
                                                 capabilities.clone(),
                                             ));
-                                            target.clone()
+                                            (Some(capabilities), target.clone())
                                         } else {
                                             assert_eq!(frame.header.channel, 7);
                                             assert_eq!(frame.header.epoch, route_epoch);
-                                            module.clone()
+                                            (None, module.clone())
                                         };
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
@@ -256,16 +257,21 @@ impl Provider {
                                             continue;
                                         }
                                         captured_targets.lock().unwrap().push(target);
-                                        captured.lock().unwrap().push(body);
+                                        captured.lock().unwrap().push(body.clone());
                                         notify.notify_one();
-                                        let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
-                                        let answer = match answer {
-                                            Reply::Now(value) => Some(value),
-                                            Reply::Extend { hold, answer } => {
-                                                let calls = captured.lock().unwrap();
-                                                assert_eq!(calls.last().unwrap()["params"]["hold_id"], hold);
-                                                Some(answer)
+                                        let answer = {
+                                            let mut answers = answers.lock().unwrap();
+                                            match answers.front() {
+                                                Some(Reply::Verdicts(handler)) => Reply::Verdicts(handler.clone()),
+                                                _ => answers.pop_front().expect("unexpected budget call"),
                                             }
+                                        };
+                                        let answer = match answer {
+                                            Reply::Verdicts(handler) => handler(
+                                                &body,
+                                                capabilities.expect("verdict handler needs binding tracking"),
+                                            ),
+                                            Reply::Now(value) => Some(value),
                                             Reply::Lookup { previous, hit, miss } => {
                                                 let calls = captured.lock().unwrap();
                                                 let id = |call: &Value| call["params"]["request_id"].clone();
@@ -369,10 +375,7 @@ impl Provider {
 
 enum Reply {
     Now(Value),
-    Extend {
-        hold: &'static str,
-        answer: Value,
-    },
+    Verdicts(VerdictHandler),
     Lookup {
         previous: usize,
         hit: Value,
