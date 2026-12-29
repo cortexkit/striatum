@@ -1230,9 +1230,10 @@ async fn a_move_goes_on_when_the_tracker_doesnt_answer_the_search() {
 }
 
 /// The reassignment waits under its own admission id, so the end of the run
-/// doesn't wait for it. The hold that arrives afterwards has no run any more.
+/// doesn't wait for it. The lookup cannot place a hold, and a late answer does
+/// not establish that the hold it found was unused.
 #[tokio::test]
-async fn a_run_that_ends_during_the_search_leaves_no_hold_behind() {
+async fn a_hold_found_after_the_run_ended_is_left_to_its_issuer() {
     for form in [Reassign, CallerBearing] {
         for named in [false, true] {
             let (subject, runner) = setup(true, false).await;
@@ -1242,11 +1243,14 @@ async fn a_run_that_ends_during_the_search_leaves_no_hold_behind() {
                 vec![
                     if named { Reply::Now(allow()) } else { SILENT },
                     Reply::Wait(waiting),
-                    Reply::Now(has_released()),
                 ],
             )
             .await;
-            let (_, params) = start(&runner, form).await;
+            let (first, params) = start(&runner, form).await;
+            assert_eq!(
+                first["budget_hold"]["hold_id"].as_str(),
+                named.then_some(HOLD)
+            );
             restart(&subject, &owner);
             let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
                 while owner.calls.lock().unwrap().len() < 2 {
@@ -1257,8 +1261,16 @@ async fn a_run_that_ends_during_the_search_leaves_no_hold_behind() {
             });
             login_changed(&answer);
             no_admission(&subject, "fixture-moved");
-            assert_eq!(calls(&owner).len(), 2 + usize::from(!named), "{form:?}");
-            assert_eq!(releases(&owner), usize::from(!named), "{form:?}");
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), 2, "{form:?} named={named}: {asked:?}");
+            looks_for_hold(&asked[1]);
+            assert_eq!(releases(&owner), 0, "{form:?} named={named}");
+            let records = subject
+                .harness()
+                .store()
+                .account_read(|tx| tx.load_spending_records())
+                .unwrap();
+            assert!(records.exclusions().is_empty(), "{form:?} named={named}");
         }
     }
 }
