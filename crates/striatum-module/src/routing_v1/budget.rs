@@ -2257,94 +2257,43 @@ impl Budget {
             }
             return Attempt::Answered(reply);
         };
-        let mut choice_form = None;
-        if let Some(echo) = echo {
-            let run = if continuation {
-                Some(original.clone())
-            } else {
-                proposal
-                    .run_id()
-                    .map(|run| (original.0.clone(), run.to_owned()))
-            };
-            let moving = continuation || proposal.run.as_ref().is_some_and(|run| !run.stays);
-            let (endpoint, _) = self.1.verdict_endpoint(caller.spend_check_wait);
-            let endpoint = endpoint.as_ref().ok().filter(|_| connected);
-            let bound_hold = run
-                .as_ref()
-                .and_then(|run| self.0.lock().unwrap().stamp_binding(store, run).effective)
-                .and_then(|bound| bound.row.hold_id);
-            if proposal.requires_verdict
-                && !proposal.login_prices_loaded
-                && endpoint.is_some_and(transport::Endpoint::accepts_strict_placement)
-                && (run.is_none() || (moving && bound_hold.is_none()))
-            {
-                return Attempt::Answered(R::refused(choice_attempt::prices_pending()));
-            }
-            let Some(omitted) = echo.live_form(&proposal, endpoint, now) else {
-                return Attempt::Answered(R::refused(echo.retry()));
-            };
-            choice_form = Some(omitted);
-            if !matches!(
-                self.retry_approvals(store, &turn, &original, run.as_ref())
-                    .await,
-                Ok(true)
-            ) || !matches!(
-                self.retry_run_hold(store, &turn, run.as_ref().unwrap_or(&original))
-                    .await,
-                Ok(true)
-            ) {
-                return Attempt::Answered(R::refused(echo.unavailable(self)));
-            }
-            let Some(endpoint) = endpoint else {
-                return Attempt::Answered(R::refused(echo.unavailable(self)));
-            };
-            if inheritance
-                .as_ref()
-                .is_some_and(|found| found.lock().unwrap().is_err())
-                || self.approval_blocks(store, &original, run.as_ref(), Some(endpoint.module()))
-                || run.as_ref().is_some_and(|run| {
-                    self.hold_owner_changed(store, run, &original, endpoint.module())
-                })
-                || card_owner
-                    .as_deref()
-                    .is_some_and(|issuer| issuer != endpoint.module())
-            {
-                return Attempt::Answered(R::refused(echo.unavailable(self)));
-            }
-            if !self.choice_separate(
-                store,
-                echo,
-                &proposal,
-                run.as_ref(),
-                endpoint.module(),
-                own_card.as_ref(),
-                bound_hold.as_deref(),
-            ) {
-                return Attempt::Answered(R::refused(echo.retry()));
-            }
-            if endpoint.inconsistent_limits() {
-                return self.wait_for_update(
-                    Outdated::SpendingTracker,
+        let choice_form = if let Some(echo) = echo {
+            match self
+                .prepare_choice(
+                    store,
+                    &turn,
+                    echo,
+                    &proposal,
                     continuation,
-                    proposal,
-                    allocate,
-                );
-            }
-            if previous
-                .as_ref()
-                .is_some_and(|prior| !echo.kept_matches(prior))
+                    connected,
+                    now,
+                    || {
+                        inheritance
+                            .as_ref()
+                            .is_some_and(|found| found.lock().unwrap().is_err())
+                    },
+                    own_card.as_ref(),
+                    card_owner.as_deref(),
+                    previous.as_ref(),
+                )
+                .await
             {
-                return Attempt::Answered(R::refused(echo.retry()));
+                Ok(omitted) => Some(omitted),
+                Err(choice_attempt::ChoiceBlocked::Refused(refusal)) => {
+                    return Attempt::Answered(R::refused(refusal));
+                }
+                Err(choice_attempt::ChoiceBlocked::TrackerUpdate) => {
+                    return self.wait_for_update(
+                        Outdated::SpendingTracker,
+                        continuation,
+                        proposal,
+                        allocate,
+                    );
+                }
             }
-            if !continuation
-                && previous.as_ref().is_some_and(|prior| {
-                    prior.proposal.fingerprint != proposal.fingerprint
-                        || prior.proposal.admission_body != proposal.admission_body
-                })
-            {
-                return Attempt::Answered(R::refused(admission_conflict()));
-            }
-        }
+        } else {
+            None
+        };
         if let Some(mut pass) = free_retry.filter(|_| !proposal.requires_verdict) {
             // A settings change can make the new placement free. Let it commit
             // only after settling the hold from the previous paid proposal.
@@ -2521,6 +2470,7 @@ impl Budget {
                     owner.module(),
                     own_card.as_ref(),
                     hold.as_deref(),
+                    (!only_looks_for_hold(request)).then_some(request),
                 ) {
                     return Err(transport::CHOICE_CHANGED);
                 }
@@ -3115,6 +3065,7 @@ impl Budget {
                             endpoint.module(),
                             own_card.as_ref(),
                             found_hold.as_deref(),
+                            None,
                         ) {
                             return Attempt::Answered(R::refused(echo.retry()));
                         }

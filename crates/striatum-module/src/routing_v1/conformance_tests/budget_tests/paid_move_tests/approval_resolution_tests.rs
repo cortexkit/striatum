@@ -4,7 +4,7 @@ use striatum_store::ApprovalIssuer;
 
 const OTHER: &str = "fixture-replacement-owner";
 
-fn approvals(subject: &KitSubject) -> Vec<ApprovalIssuer> {
+pub(super) fn approvals(subject: &KitSubject) -> Vec<ApprovalIssuer> {
     subject
         .harness()
         .store()

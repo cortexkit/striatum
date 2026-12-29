@@ -169,20 +169,26 @@ impl Echo<'_> {
     }
 
     pub(super) fn unavailable(self, budget: &Budget) -> Refusal {
-        if budget
-            .0
-            .lock()
-            .unwrap()
-            .refused
-            .get(self.original)
-            .is_some_and(|last| {
-                last.card_issuer.is_some() && last.selection.as_deref() != self.selection
+        let now = crate::now_ms();
+        let older_card = {
+            let state = budget.0.lock().unwrap();
+            state.refused.get(self.original).is_some_and(|last| {
+                last.card_issuer.as_deref().is_some_and(|issuer| {
+                    last.selection.as_deref() != self.selection
+                        || state
+                            .approvals
+                            .verified_standing(self.original, self.selection, now)
+                            .is_none_or(|own| {
+                                own.owner != issuer || own.card_id != last.limit.card_id
+                            })
+                })
             })
-        {
+        };
+        if older_card {
             return self.retry();
         }
         budget
-            .last_refusal(self.original, crate::now_ms(), self.caller.spend_check_wait)
+            .last_refusal(self.original, now, self.caller.spend_check_wait)
             .map_or_else(|| self.retry(), |limit| refusal(&limit, self.caller))
     }
 }
@@ -196,7 +202,105 @@ pub(super) fn prices_pending() -> Refusal {
     )
 }
 
+pub(super) enum ChoiceBlocked {
+    Refused(Refusal),
+    TrackerUpdate,
+}
+
 impl Budget {
+    pub(super) async fn prepare_choice(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        echo: Echo<'_>,
+        proposal: &Proposal,
+        continuation: bool,
+        connected: bool,
+        now: u64,
+        inheritance_failed: impl FnOnce() -> bool,
+        own_card: Option<&(String, String)>,
+        card_owner: Option<&str>,
+        previous: Option<&QuestionTerms>,
+    ) -> Result<bool, ChoiceBlocked> {
+        use ChoiceBlocked::Refused;
+
+        let original = echo.original;
+        let run = if continuation {
+            Some(original.clone())
+        } else {
+            proposal
+                .run_id()
+                .map(|run| (original.0.clone(), run.to_owned()))
+        };
+        let moving = continuation || proposal.run.as_ref().is_some_and(|run| !run.stays);
+        let (endpoint, _) = self.1.verdict_endpoint(echo.caller.spend_check_wait);
+        let endpoint = endpoint.as_ref().ok().filter(|_| connected);
+        let bound_hold = run
+            .as_ref()
+            .and_then(|run| self.0.lock().unwrap().stamp_binding(store, run).effective)
+            .and_then(|bound| bound.row.hold_id);
+        if proposal.requires_verdict
+            && !proposal.login_prices_loaded
+            && endpoint.is_some_and(transport::Endpoint::accepts_strict_placement)
+            && (run.is_none() || (moving && bound_hold.is_none()))
+        {
+            return Err(Refused(prices_pending()));
+        }
+        let omitted = echo
+            .live_form(proposal, endpoint, now)
+            .ok_or_else(|| Refused(echo.retry()))?;
+        if !matches!(
+            self.retry_approvals(store, turn, original, run.as_ref())
+                .await,
+            Ok(true)
+        ) || !matches!(
+            self.retry_run_hold(store, turn, run.as_ref().unwrap_or(original))
+                .await,
+            Ok(true)
+        ) {
+            return Err(Refused(echo.unavailable(self)));
+        }
+        let endpoint = endpoint.ok_or_else(|| Refused(echo.unavailable(self)))?;
+        if inheritance_failed()
+            || self.approval_blocks(store, original, run.as_ref(), Some(endpoint.module()))
+            || run
+                .as_ref()
+                .is_some_and(|run| self.hold_owner_changed(store, run, original, endpoint.module()))
+            || card_owner.is_some_and(|issuer| issuer != endpoint.module())
+        {
+            return Err(Refused(echo.unavailable(self)));
+        }
+        if !self.choice_separate(
+            store,
+            echo,
+            proposal,
+            run.as_ref(),
+            endpoint.module(),
+            own_card,
+            bound_hold.as_deref(),
+            previous
+                .filter(|prior| !prior.recovery)
+                .map(|prior| &prior.request),
+        ) {
+            return Err(Refused(echo.retry()));
+        }
+        if endpoint.inconsistent_limits() {
+            return Err(ChoiceBlocked::TrackerUpdate);
+        }
+        if previous.is_some_and(|prior| !echo.kept_matches(prior)) {
+            return Err(Refused(echo.retry()));
+        }
+        if !continuation
+            && previous.is_some_and(|prior| {
+                prior.proposal.fingerprint != proposal.fingerprint
+                    || prior.proposal.admission_body != proposal.admission_body
+            })
+        {
+            return Err(Refused(admission_conflict()));
+        }
+        Ok(omitted)
+    }
+
     fn older_choice_cards(
         &self,
         store: &striatum_store::SqliteRouteStateStore,
@@ -211,16 +315,14 @@ impl Budget {
                     *issuer != row.key.issuer || *card != row.key.card_id
                 })
         };
-        let mut test_row = |row: &striatum_store::ApprovalIssuer| {
-            is_older(row)
-                && test(
-                    &row.key.issuer,
-                    &row.key.card_id,
-                    row.spending_request_id.as_deref(),
-                )
+        let mut test_row = |row: &striatum_store::ApprovalIssuer, request: Option<&str>| {
+            is_older(row) && test(&row.key.issuer, &row.key.card_id, request)
         };
         let state = self.0.lock().unwrap();
-        if state.approvals.work_rows(work, run).any(&mut test_row) {
+        if state
+            .approvals
+            .any_choice_question(work, run, &mut test_row)
+        {
             return true;
         }
         crate::account_state::published_spending_records(store).is_some_and(|records| {
@@ -230,7 +332,7 @@ impl Budget {
                 };
                 row.key.principal == work.0
                     && (covers(work) || run.is_some_and(covers))
-                    && test_row(row)
+                    && test_row(row, row.spending_request_id.as_deref())
             })
         })
     }
@@ -244,6 +346,7 @@ impl Budget {
         issuer: &str,
         own: Option<&(String, String)>,
         hold: Option<&str>,
+        paid_question: Option<&VerdictRequest>,
     ) -> bool {
         let extension = run
             .zip(hold)
@@ -251,6 +354,12 @@ impl Budget {
                 echo.selection.is_some() || proposal.run.as_ref().is_some_and(|run| !run.stays)
             })
             .and_then(|(run, hold)| {
+                // A kept placement still asks under the run's ID, even if a
+                // different move found a hold in the meantime.
+                if let Some(question) = paid_question {
+                    return (question.hold_id.as_deref() == Some(hold))
+                        .then(|| question.request_id.clone());
+                }
                 let mut question = VerdictRequest::new("", Kind::Model, 0);
                 let (agent, project) = spending_scope(echo.caller);
                 question.agent_id = agent.map(str::to_owned);

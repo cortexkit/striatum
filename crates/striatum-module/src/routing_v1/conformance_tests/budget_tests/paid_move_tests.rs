@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 mod approval_bound_tests;
 mod approval_resolution_tests;
 mod bound_hold_tests;
+mod choice_card_tests;
 mod first_wait_tests;
 mod generation_tests;
 mod issuer_tests;

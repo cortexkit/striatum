@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -14,6 +14,10 @@ use crate::account_state::AccountCommand;
 use crate::routing_v1::accounts::AdmissionError;
 use crate::routing_v1::Caller;
 
+#[cfg(test)]
+#[path = "approval_alias_tests.rs"]
+mod approval_alias_tests;
+
 #[derive(Debug, Default)]
 pub(super) struct Approvals {
     by_principal: HashMap<String, BTreeMap<ApprovalIssuerKey, Binding>>,
@@ -28,6 +32,23 @@ struct Binding {
     received: Weak<()>,
     cleanup_attempted: bool,
     verified: Option<super::Standing>,
+    observed_request_ids: BTreeSet<String>,
+}
+
+// An issuer may return one card for many questions. Once the alias limit is
+// reached, no question can be proved separate; do not evict observed IDs.
+const MAX_OBSERVED_REQUEST_IDS: usize = 16;
+
+impl Binding {
+    fn observe_request(&mut self, request_id: &str) {
+        if self.row.spending_request_id.as_deref() != Some(request_id)
+            && self.observed_request_ids.len() < MAX_OBSERVED_REQUEST_IDS
+        {
+            // A reply can associate this question with the older card,
+            // but cannot change which question may resolve that card.
+            self.observed_request_ids.insert(request_id.to_owned());
+        }
+    }
 }
 
 impl Approvals {
@@ -72,6 +93,7 @@ impl Approvals {
                 received: Weak::new(),
                 cleanup_attempted: false,
                 verified: None,
+                observed_request_ids: BTreeSet::new(),
             });
         if binding.row.spending_request_id.is_none() && row.spending_request_id.is_some() {
             binding.row.spending_request_id = row.spending_request_id;
@@ -98,12 +120,25 @@ impl Approvals {
             })
     }
 
-    pub(super) fn work_rows<'a>(
-        &'a self,
-        work: &'a Key,
-        run: Option<&'a Key>,
-    ) -> impl Iterator<Item = &'a ApprovalIssuer> {
-        self.for_work(work, run).map(|binding| &binding.row)
+    pub(super) fn any_choice_question(
+        &self,
+        work: &Key,
+        run: Option<&Key>,
+        mut test: impl FnMut(&ApprovalIssuer, Option<&str>) -> bool,
+    ) -> bool {
+        self.for_work(work, run).any(|binding| {
+            let row = &binding.row;
+            if binding.observed_request_ids.len() == MAX_OBSERVED_REQUEST_IDS {
+                // There may be further aliases. No question can be proved
+                // separate from this card until its binding is gone.
+                return test(row, None);
+            }
+            test(row, row.spending_request_id.as_deref())
+                || binding
+                    .observed_request_ids
+                    .iter()
+                    .any(|request| test(row, Some(request)))
+        })
     }
 
     pub(super) fn verified_standing(
@@ -709,6 +744,7 @@ impl Budget {
                 && !crate::account_state::published_spending_records(store)
                     .is_some_and(|records| records.approvals().values().any(known));
             let binding = state.approvals.insert(row, false);
+            binding.observe_request(request_id);
             binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);
             binding.received = Arc::downgrade(&arrival);
             (binding.row.clone(), new_card)
