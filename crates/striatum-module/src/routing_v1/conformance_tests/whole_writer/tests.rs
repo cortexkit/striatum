@@ -805,6 +805,7 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // Drive the refusal, then reserve and release the alternate pin once
         // the holding conversation frees its slot.
         crate::routing_v1::engines_tests::other_key_search::full_alternate_witness().await;
+        crate::routing_v1::engines_tests::other_key_lifecycle::writer_witness().await;
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);
         world.assert_semantic_coverage();

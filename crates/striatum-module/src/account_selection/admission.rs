@@ -2586,7 +2586,11 @@ fn evaluate_admission(
     }
     if let (Some(parent), Some(salt)) = (&params.parent_conversation_key, &salt) {
         let hash = conversation_hash(salt, principal, parent);
-        inputs.parent_account_id = tx.parent_used_account(principal, &hash, provider, now)?;
+        inputs.parent_account_id = if params.media.is_some() {
+            tx.media_parent_used_account(principal, &hash, provider, now)?
+        } else {
+            tx.parent_used_account(principal, &hash, provider, now)?
+        };
     }
     let blocks = if search_conversation.is_some() {
         block_recovery::preview_blocks(

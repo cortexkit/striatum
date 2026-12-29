@@ -1,0 +1,567 @@
+use super::super::describe::with_candidate_capabilities;
+use super::other_key_grant::{
+    active_affinity, grant, original, release, serving, FIRST, SECOND, THIRD,
+};
+use super::other_key_original::{admission, alternate, ok, reopen, stored, PRINCIPAL, START};
+use super::*;
+use striatum_store::{AccountAdmissionRow, AccountCommandKind};
+
+fn listing(h: &Harness) {
+    h.set_credentials(media_credentials(vec![key(FIRST), key(SECOND), key(THIRD)]));
+}
+
+fn backup_request(original: &Value, id: &str) -> Value {
+    let mut request = alternate(original, id);
+    request["other_key"]["limited_keys"] = json!([FIRST, THIRD]);
+    request
+}
+
+fn report(row: &Value, kind: &str, event: &str) -> Value {
+    json!({"kind":kind,"event_id":event,"admission_id":row["admission_id"]})
+}
+
+async fn observe(route: &Route, report: &Value) -> Value {
+    let response = ok(route, "route.account_observe", report).await;
+    assert_eq!(response["observation"]["bound"], true, "{response}");
+    let mut observation = response["observation"].clone();
+    for effect in observation["effects"].as_array_mut().unwrap() {
+        if let Some(encoded) = effect.as_str() {
+            *effect = serde_json::from_str::<Value>(encoded).unwrap();
+        }
+    }
+    observation
+}
+
+fn assert_no_slot(h: &Harness, row: &AccountAdmissionRow, now: i64) {
+    let (provider, account) = (row.provider.clone(), row.account_id.clone());
+    let count =
+        crate::account_writer::execute(h.store(), AccountCommandKind::Maintenance, move |tx| {
+            Ok(tx.inflight_count(
+                &provider,
+                &account,
+                crate::account_state::InflightScope::Account,
+                now,
+            ))
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+fn parent(h: &Harness, row: &AccountAdmissionRow, expected: Option<&str>, started: bool) {
+    let now = crate::routing_clock::now_ms() as i64;
+    let (principal, hash, provider) = (&row.principal, &row.conversation_hash, &row.provider);
+    let expected = expected.map(str::to_owned);
+    h.store()
+        .account_read(|tx| {
+            assert_eq!(
+                tx.media_parent_used_account(principal, hash, provider, now)?,
+                expected
+            );
+            let affinity = tx.affinity(principal, hash, provider)?.unwrap();
+            assert_eq!(tx.pin_has_started(&affinity)?, started);
+            Ok(())
+        })
+        .unwrap();
+    let (principal, hash, provider) = (principal.clone(), hash.clone(), provider.clone());
+    crate::account_writer::execute(h.store(), AccountCommandKind::Maintenance, move |tx| {
+        assert_eq!(
+            tx.media_parent_used_account(&principal, &hash, &provider, now)?,
+            expected
+        );
+        let affinity = tx.affinity(&principal, &hash, &provider)?.unwrap();
+        assert_eq!(tx.pin_has_started(&affinity)?, started);
+        Ok(())
+    })
+    .unwrap();
+    crate::account_state::assert_published_equals_fresh_load(
+        h.store(),
+        "media parent and pin start state",
+    );
+}
+
+#[tokio::test]
+async fn chained_start_promotes_after_original_and_intermediate_releases() {
+    let _clock = crate::InjectedClock::set(START);
+    for restart in [false, true] {
+        let h = setup(vec![engine("remote", false)]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let a = original(&h, &route).await;
+        listing(&h);
+        with_candidate_capabilities(&["media_other_key"], async {
+            let b = backup_request(&a, "intermediate-grant");
+            grant(&h, &route, &b, SECOND).await;
+            let base = stored(&h, &a);
+            parent(&h, &base, Some(&base.account_id), false);
+            release(&route, "original", true, true).await;
+            let mut c = alternate(&b, "chained-grant");
+            c["other_key"]["limited_keys"] = json!([FIRST, SECOND]);
+            grant(&h, &route, &c, THIRD).await;
+            release(&route, "intermediate-grant", true, true).await;
+            let h = if restart { reopen(&h) } else { h.clone() };
+            listing(&h);
+            let route = h.bind(reserved("colliculus"), None).await;
+            parent(&h, &base, None, false);
+            let before = stored(&h, &c);
+            let at = START + 1_234;
+            let _clock = crate::InjectedClock::set(at);
+            let mut start = report(&c, "admission_started", "start-chain");
+            if !restart {
+                start["caller"] = json!({"runner":"colliculus"});
+            }
+            let observation = observe(&route, &start).await;
+            assert_eq!(
+                observation["effects"],
+                json!([{"effect":"admission_started","late":false}])
+            );
+            let row = stored(&h, &c);
+            assert_eq!(row.state, "started");
+            assert_eq!(row.started_at, Some(at as i64));
+            let active = active_affinity(&h, &row);
+            assert_eq!(active[0], row.pin_id);
+            assert_eq!(active[1], row.pin_generation);
+            assert_eq!(active[8], row.request_bytes);
+            assert_eq!(active[10], at);
+            assert_eq!(active[12], before.lease_valid_until);
+            assert_eq!(serving(&h, &a)["credentialId"], THIRD);
+            assert_eq!(serving(&h, &a)["accountRef"], row.account_id);
+            parent(&h, &row, Some(&row.account_id), true);
+            assert_eq!(observe(&route, &start).await["duplicate"], true);
+            assert_eq!(
+                observe(&route, &report(&c, "admission_started", "again-chain")).await["effects"]
+                    [0]["effect"],
+                "none"
+            );
+            assert_eq!(active_affinity(&h, &row), active);
+            assert_eq!(stored(&h, &c), row);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn siblings_start_once_without_regressing_affinity_or_rebinding_on_redelivery() {
+    let _clock = crate::InjectedClock::set(START);
+    for (restart, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = setup(vec![engine("remote", false)]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let a = original(&h, &route).await;
+        listing(&h);
+        with_candidate_capabilities(&["media_other_key"], async {
+            let b = backup_request(&a, "sibling-b");
+            let mut c = alternate(&a, "sibling-c");
+            c["other_key"]["limited_keys"] = json!([FIRST, SECOND]);
+            grant(&h, &route, &b, SECOND).await;
+            grant(&h, &route, &c, THIRD).await;
+            let e = admission("ordinary-before-start", &Value::Null);
+            ok(&route, "route.account_for", &e).await;
+            assert_eq!(stored(&h, &e).pin_id, stored(&h, &a).pin_id);
+            observe(&route, &report(&a, "admission_started", "start-original")).await;
+            let h = if restart { reopen(&h) } else { h.clone() };
+            listing(&h);
+            let route = h.bind(reserved("colliculus"), None).await;
+            let (winner, other) = if reverse { (&c, &b) } else { (&b, &c) };
+            let start = report(winner, "admission_started", "start-sibling-one");
+            observe(&route, &start).await;
+            let winner_row = stored(&h, winner);
+            let active = active_affinity(&h, &winner_row);
+            assert_eq!(active[0], winner_row.pin_id);
+            parent(&h, &winner_row, Some(&winner_row.account_id), true);
+            observe(
+                &route,
+                &report(other, "admission_started", "start-sibling-two"),
+            )
+            .await;
+            let other_row = stored(&h, other);
+            assert_eq!(other_row.state, "started");
+            assert_ne!(other_row.pin_id, winner_row.pin_id);
+            assert_eq!(active_affinity(&h, &other_row), active);
+            let other_binding = serving(&h, &a);
+            assert_eq!(other_binding["credentialId"], other_row.credential_id);
+            assert_eq!(other_binding["accountRef"], other_row.account_id);
+            assert_eq!(observe(&route, &start).await["duplicate"], true);
+            observe(
+                &route,
+                &report(winner, "admission_started", "redeliver-sibling"),
+            )
+            .await;
+            assert_eq!(serving(&h, &a), other_binding);
+            observe(&route, &report(other, "run_finished", "finish-off-pin")).await;
+            parent(&h, &winner_row, Some(&winner_row.account_id), true);
+            assert_eq!(active_affinity(&h, &other_row), active);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn finish_before_start_binds_the_engine_without_reopening_the_admission() {
+    for (restart, newer, with_run, removed_decision) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, false, false),
+        (true, false, true, true),
+    ] {
+        let _clock = crate::InjectedClock::set(START);
+        let h = setup(vec![engine("remote", false)]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let a = original(&h, &route).await;
+        listing(&h);
+        with_candidate_capabilities(&["media_other_key"], async {
+            let b = backup_request(&a, "finish-first");
+            grant(&h, &route, &b, SECOND).await;
+            let held_grant = stored(&h, &b);
+            assert_ne!(json!(held_grant.decision_id), a["decision_id"]);
+            if newer {
+                let mut move_to = admission("ordinary-new-pin", &Value::Null);
+                move_to["candidates"] = json!({
+                    "view_digest": format!("synthetic-{FIRST},{SECOND},{THIRD}-true"),
+                    "accounts": [{"account_id":THIRD,"credential_id":THIRD}]
+                });
+                ok(&route, "route.account_for", &move_to).await;
+                let moved = stored(&h, &move_to);
+                assert!(moved.pin_generation > held_grant.pin_generation);
+                assert_eq!(active_affinity(&h, &moved)[0], moved.pin_id);
+            }
+            let before = active_affinity(&h, &held_grant);
+            let finish_at = START + 15_000;
+            {
+                let _clock = crate::InjectedClock::set(finish_at);
+                let mut finish = report(&b, "run_finished", "finish-held-grant");
+                if with_run { finish["run_id"] = json!("finish-before-start-run"); }
+                let observed = observe(&route, &finish).await;
+                assert_eq!(observed["effects"], json!([{"effect":"admission_finished"},{"effect":"lease_ended","lease_ended":true}]));
+                let finished = stored(&h, &b);
+                assert_eq!(finished.finished_at, Some(finish_at as i64));
+                assert_eq!(finished.lease_valid_until, finish_at as i64);
+                assert_eq!(finished.run_id, None);
+                assert_eq!(active_affinity(&h, &held_grant), before);
+                assert_eq!(serving(&h, &a)["credentialId"], FIRST);
+                crate::account_state::assert_published_equals_fresh_load(h.store(), "grant finished before start");
+            }
+            let h = if restart { reopen(&h) } else { h.clone() };
+            listing(&h);
+            let route = h.bind(reserved("colliculus"), None).await;
+            if removed_decision {
+                h.store().with_writer_for_test(|conn| conn.execute(
+                    "DELETE FROM model_route_decisions WHERE id=?1", [a["decision_id"].as_str().unwrap()]
+                )).unwrap();
+            }
+            let start_at = START + 125_000;
+            let _clock = crate::InjectedClock::set(start_at);
+            let mut start = report(&b, "admission_started", "start-after-finish");
+            if with_run { start["run_id"] = json!("finish-before-start-run"); }
+            crate::account_state::initialize(h.store()).unwrap();
+            let sql_reads = h.store().trace_admission_group_reads_for_test().unwrap();
+            sql_reads.take();
+            observe(&route, &start).await;
+            let (ordinary, keyed) = sql_reads.take();
+            assert!(ordinary.is_empty(), "{ordinary:#?}");
+            assert_eq!(keyed.len(), 1, "{keyed:#?}");
+            assert!(keyed[0].contains("model_decision_id"), "{keyed:#?}");
+            let row = stored(&h, &b);
+            assert_eq!(row.state, "finished");
+            assert_eq!(row.started_at, Some(start_at as i64));
+            assert_eq!(row.finished_at, Some(finish_at as i64));
+            assert_eq!(row.lease_valid_until, finish_at as i64);
+            assert!(!row.started_late);
+            assert_no_slot(&h, &row, start_at as i64);
+            let active = active_affinity(&h, &row);
+            if newer {
+                assert_eq!(active, before);
+            } else {
+                assert_eq!(active[0], row.pin_id);
+                assert_eq!(active[12], finish_at);
+            }
+            if !removed_decision {
+                assert_eq!(serving(&h, &a)["accountRef"], row.account_id);
+                assert_eq!(serving(&h, &a)["credentialId"], SECOND);
+            }
+            parent(&h, &row, None, !newer);
+            assert_eq!(observe(&route, &start).await["duplicate"], true);
+            start["event_id"] = json!("start-after-finish-again");
+            observe(&route, &start).await;
+            assert_eq!(stored(&h, &b), row);
+            assert_eq!(active_affinity(&h, &row), active);
+        }).await;
+    }
+}
+
+fn advance_for_writer(event: &str, at: u64) {
+    crate::account_selection::admission::after_roster_prepared(
+        &format!("observation-prepared:{event}"),
+        move || crate::routing_clock::INJECTED_NOW_MS.with(|clock| clock.set(Some(at))),
+    );
+}
+
+#[tokio::test]
+async fn stale_grant_starts_cannot_move_a_pin_or_create_start_evidence() {
+    for (restart, state) in [false, true].into_iter().flat_map(|restart| {
+        ["released", "swept", "reserved", "finished-at-deadline"].map(|state| (restart, state))
+    }) {
+        let _clock = crate::InjectedClock::set(START);
+        let h = setup(vec![engine("remote", false)]);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let a = original(&h, &route).await;
+        listing(&h);
+        with_candidate_capabilities(&["media_other_key"], async {
+            let b = backup_request(&a, "stale-grant");
+            grant(&h, &route, &b, SECOND).await;
+            let grant = stored(&h, &b);
+            let deadline = grant.admission_valid_until as u64;
+            match state {
+                "released" => {
+                    release(&route, "stale-grant", true, true).await;
+                    observe(&route, &report(&b, "run_finished", "finish-after-release")).await;
+                }
+                "swept" => crate::account_writer::tick(h.store(), deadline as i64).unwrap(),
+                "finished-at-deadline" => {
+                    let _received = crate::InjectedClock::set(deadline - 1);
+                    advance_for_writer("finish-at-deadline", deadline);
+                    observe(&route, &report(&b, "run_finished", "finish-at-deadline")).await;
+                    assert_eq!(stored(&h, &b).finished_at, Some(deadline as i64));
+                }
+                _ => {}
+            }
+            let h = if restart { reopen(&h) } else { h.clone() };
+            listing(&h);
+            let route = h.bind(reserved("colliculus"), None).await;
+            let before = active_affinity(&h, &grant);
+            let before_row = stored(&h, &b);
+            let before_bind = serving(&h, &a);
+            let _received = crate::InjectedClock::set(if state == "released" {
+                START
+            } else {
+                deadline - 1
+            });
+            if state != "released" {
+                advance_for_writer("stale-start", deadline);
+            }
+            let observation =
+                observe(&route, &report(&b, "admission_started", "stale-start")).await;
+            assert_eq!(
+                observation["effects"],
+                json!([{"effect":"none","state":before_row.state}])
+            );
+            assert_eq!(stored(&h, &b), before_row);
+            let _after =
+                crate::InjectedClock::set(if state == "released" { START } else { deadline });
+            observe(&route, &report(&b, "attempt", "attempt-after-stale-start")).await;
+            observe(
+                &route,
+                &report(&b, "run_finished", "finish-after-stale-start"),
+            )
+            .await;
+            assert_eq!(
+                observe(
+                    &route,
+                    &report(&b, "admission_started", "stale-start-again")
+                )
+                .await["effects"][0]["effect"],
+                "none"
+            );
+            let after = stored(&h, &b);
+            assert_eq!(after.started_at, None);
+            assert_eq!(after.run_id, None);
+            assert_no_slot(&h, &after, crate::routing_clock::now_ms() as i64);
+            assert_eq!(active_affinity(&h, &grant), before);
+            assert_eq!(serving(&h, &a), before_bind);
+            parent(
+                &h,
+                &grant,
+                (state == "released").then(|| before[4].as_str().unwrap()),
+                false,
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rolled_back_promotion_leaves_the_original_current_and_can_retry() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    let base = stored(&h, &a);
+    let baseline = active_affinity(&h, &base);
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "start-rollback");
+        grant(&h, &route, &b, SECOND).await;
+        let before = stored(&h, &b);
+        let start = report(&b, "admission_started", "start-to-retry");
+        h.store().with_writer_for_test(|conn| conn.execute_batch(
+            "CREATE TRIGGER reject_binding BEFORE UPDATE OF provider_identity_json ON model_route_decisions
+             BEGIN SELECT RAISE(ABORT, 'forced binding failure'); END;"
+        )).unwrap();
+        let (frame, answer) = route.call("route.account_observe", &start).await;
+        assert_eq!(frame, FrameType::Error, "{answer}");
+        assert_eq!(stored(&h, &b), before);
+        assert_eq!(active_affinity(&h, &base), baseline);
+        assert_eq!(serving(&h, &a)["credentialId"], FIRST);
+        parent(&h, &base, Some(&base.account_id), false);
+        h.store().with_writer_for_test(|conn| conn.execute_batch("DROP TRIGGER reject_binding")).unwrap();
+        assert_eq!(observe(&route, &start).await["duplicate"], false);
+        assert_eq!(serving(&h, &a)["credentialId"], SECOND);
+        parent(&h, &before, Some(&before.account_id), true);
+    }).await;
+}
+
+#[tokio::test]
+async fn closed_rows_on_the_current_pin_can_be_pruned_while_the_grant_runs() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "running-parent");
+        grant(&h, &route, &b, SECOND).await;
+        observe(&route, &report(&b, "admission_started", "start-running-parent")).await;
+        let b_row = stored(&h, &b);
+        let _clock = crate::InjectedClock::set(START + 1_000);
+        let e = admission("later-on-current-pin", &Value::Null);
+        ok(&route, "route.account_for", &e).await;
+        assert_eq!(stored(&h, &e).pin_id, b_row.pin_id);
+        observe(&route, &report(&e, "run_finished", "close-later-admission")).await;
+        let _clock = crate::InjectedClock::set(START + 2_000);
+        let mut c = alternate(&a, "newest-off-pin");
+        c["other_key"]["limited_keys"] = json!([FIRST,SECOND]);
+        grant(&h, &route, &c, THIRD).await;
+        release(&route, "newest-off-pin", true, true).await;
+        parent(&h, &b_row, Some(&b_row.account_id), true);
+        let h = reopen(&h);
+        listing(&h);
+        let route = h.bind(reserved("colliculus"), None).await;
+        parent(&h, &b_row, Some(&b_row.account_id), true);
+        let mut child = admission("child-of-running-grant", &Value::Null);
+        child["parent_conversation_key"] = a["conversation_key"].clone();
+        child["conversation_key"] = json!("child");
+        let c_row = stored(&h, &c);
+        child["candidates"] = json!({"view_digest": format!("synthetic-{FIRST},{SECOND},{THIRD}-true"), "accounts":[
+            {"credential_id":SECOND,"account_id":b_row.account_id},
+            {"credential_id":THIRD,"account_id":c_row.account_id}
+        ]});
+        assert_eq!(ok(&route, "route.account_for", &child).await["account"]["credential_id"], THIRD);
+        let closed = h.store().account_read(|tx| tx.admission_success_by_key(PRINCIPAL, "later-on-current-pin")).unwrap().unwrap();
+        let cutoff = closed.row.lease_valid_until + 1;
+        let _retention_clock = crate::InjectedClock::set(cutoff as u64);
+        assert_eq!(crate::account_writer::execute(h.store(), AccountCommandKind::Maintenance, move |tx| {
+            tx.delete_account_admissions(cutoff, &[closed.rowid], cutoff)
+        }).unwrap(), 1);
+        assert!(h.store().account_read(|tx| tx.admission(PRINCIPAL, "later-on-current-pin")).unwrap().is_none());
+        assert_eq!(stored(&h, &c).state, "released");
+        parent(&h, &b_row, None, true);
+    }).await;
+}
+
+#[tokio::test]
+async fn lapsed_grant_returns_its_recovery_probe_without_blocking_the_key_again() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    h.set_credentials(media_credentials(vec![key(SECOND)]));
+    let route = h.bind(reserved("colliculus"), None).await;
+    let mut seed = admission("probe-source", &Value::Null);
+    seed["conversation_key"] = json!("probe-source-conversation");
+    ok(&route, "route.account_for", &seed).await;
+    let mut limit = report(&seed, "account_limit_exhausted", "probe-source-limit");
+    limit["limit_window"] = json!("credit");
+    limit["retry_at_ms"] = json!(START + 20_000);
+    observe(&route, &limit).await;
+    let origin = |h: &Harness| {
+        h.store()
+            .fence_rechecks()
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.credential_id.as_deref() == Some(SECOND) && row.kind == "non_quota_route"
+            })
+            .unwrap()
+    };
+    let before = origin(&h);
+    let owner = json!(["account_admission", PRINCIPAL, "probe-grant"]).to_string();
+    let owners = |h: &Harness| {
+        h.store()
+            .account_read(|tx| tx.probe_authorization_owners())
+            .unwrap()
+    };
+    let _clock = crate::InjectedClock::set(before.next_recheck_at as u64 + 1);
+    h.set_credentials(media_credentials(vec![key(FIRST)]));
+    let a = original(&h, &route).await;
+    let baseline = active_affinity(&h, &stored(&h, &a));
+    h.set_credentials(media_credentials(vec![key(FIRST), key(SECOND)]));
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = alternate(&a, "probe-grant");
+        let answer = grant(&h, &route, &b, SECOND).await;
+        assert_eq!(answer["reason"]["code"], "credential_fence_probe");
+        let claimed = origin(&h);
+        assert!(owners(&h).contains(&owner));
+        let deadline = stored(&h, &b).admission_valid_until;
+        let _clock = crate::InjectedClock::set(deadline as u64);
+        let h = reopen(&h);
+        h.set_credentials(media_credentials(vec![key(FIRST), key(SECOND)]));
+        let route = h.bind(reserved("colliculus"), None).await;
+        crate::account_writer::tick(h.store(), deadline).unwrap();
+        assert_eq!(stored(&h, &b).state, "expired");
+        let freed = origin(&h);
+        assert!(!owners(&h).contains(&owner));
+        assert_eq!(freed.evidence, claimed.evidence);
+        assert!(freed.next_recheck_at <= deadline);
+        assert_eq!(active_affinity(&h, &stored(&h, &a)), baseline);
+        let stale = observe(
+            &route,
+            &report(&b, "admission_started", "lapsed-probe-start"),
+        )
+        .await;
+        assert_eq!(stale["effects"][0]["effect"], "none");
+        assert_eq!(origin(&h), freed);
+        // A clean key would be preferred over a recovery probe for a cold admission.
+        h.set_credentials(media_credentials(vec![key(SECOND)]));
+        let mut next = admission("next-probe", &Value::Null);
+        next["conversation_key"] = json!("fresh-probe-conversation");
+        let next = ok(&route, "route.account_for", &next).await;
+        assert_eq!(next["account"]["credential_id"], SECOND);
+        assert_eq!(next["reason"]["code"], "credential_fence_probe");
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "lapsed grant probe reused on a different admission",
+        );
+    })
+    .await;
+}
+
+pub(in crate::routing_v1) async fn writer_witness() {
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "finished-writer-grant");
+        grant(&h, &route, &b, SECOND).await;
+        observe(&route, &report(&b, "run_finished", "writer-finished-grant")).await;
+        observe(
+            &route,
+            &report(&b, "admission_started", "writer-late-grant-report"),
+        )
+        .await;
+        let c = backup_request(&a, "running-writer-grant");
+        grant(&h, &route, &c, SECOND).await;
+        observe(
+            &route,
+            &report(&c, "admission_started", "writer-started-grant"),
+        )
+        .await;
+        let mut d = alternate(&a, "lapsed-writer-grant");
+        d["other_key"]["limited_keys"] = json!([FIRST, SECOND]);
+        grant(&h, &route, &d, THIRD).await;
+        let _clock = crate::InjectedClock::set(stored(&h, &d).admission_valid_until as u64);
+        observe(
+            &route,
+            &report(&d, "admission_started", "writer-lapsed-grant"),
+        )
+        .await;
+        parent(&h, &stored(&h, &c), Some(&stored(&h, &c).account_id), true);
+    })
+    .await;
+}

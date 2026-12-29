@@ -9,7 +9,7 @@ use cortexkit_role_routing::service_tier::ServiceTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use striatum_store::AccountAffinityRow;
+use striatum_store::{AccountAffinityRow, AdmissionStateRow};
 
 const MEMBER: &str = "_media_admission";
 
@@ -161,6 +161,98 @@ pub(crate) fn has_provisional_pin(reply: &str) -> bool {
     reply.contains(MEMBER)
         && serde_json::from_str::<Value>(reply)
             .is_ok_and(|reply| reply[MEMBER]["provisional_pin"].is_object())
+}
+
+/// A grant may start from its reservation or report a start that preceded a
+/// finish already recorded while it was held. Neither case can resurrect a
+/// grant whose reservation lapsed or was released before the job ran.
+pub(super) fn start_grant(
+    tx: &mut AccountCommand<'_>,
+    grant: &AdmissionStateRow,
+    run: Option<&str>,
+) -> RouteStateResult<bool> {
+    let row = &grant.row;
+    let now = tx.now_ms();
+    let held = row.state == "reserved" && now < row.admission_valid_until;
+    let finished_while_held = row.state == "finished"
+        && row.run_id.is_none()
+        && row
+            .finished_at
+            .is_some_and(|at| at < row.admission_valid_until);
+    if row.started_at.is_some() || row.released_at.is_some() || !(held || finished_while_held) {
+        return Ok(false);
+    }
+
+    let reply: Value = serde_json::from_str(&row.reply_json).map_err(invalid_metadata)?;
+    let pin: ProvisionalPin = serde_json::from_value(reply[MEMBER]["provisional_pin"].clone())
+        .map_err(invalid_metadata)?;
+    let current = tx.affinity(&row.principal, &row.conversation_hash, &row.provider)?;
+    let baseline = pin
+        .baseline
+        .as_ref()
+        .map(|pin| (pin.id.as_str(), pin.generation));
+    let current_pin = current
+        .as_ref()
+        .map(|pin| (pin.pin_id.as_str(), pin.pin_generation));
+    if current_pin == baseline
+        && current_pin.is_none_or(|(_, generation)| generation < row.pin_generation)
+    {
+        let binding_revision = match current {
+            Some(ref pin) if pin.credential_id == row.credential_id => {
+                pin.credential_binding_revision
+            }
+            Some(ref pin) => pin.credential_binding_revision + 1,
+            None => 1,
+        };
+        // Install the pin before recording start evidence so the writer's
+        // started count is keyed to the same pin a fresh load would see.
+        if !tx.promote_grant_pin(
+            &AccountAffinityRow {
+                principal: row.principal.clone(),
+                conversation_hash: row.conversation_hash.clone(),
+                provider: row.provider.clone(),
+                affinity_model: pin.affinity_model,
+                pin_id: row.pin_id.clone(),
+                pin_generation: row.pin_generation,
+                account_id: row.account_id.clone(),
+                credential_id: row.credential_id.clone(),
+                credential_binding_revision: binding_revision,
+                policy_version: pin.policy_version,
+                initial_demand_bytes: row.request_bytes,
+                created_at: row.committed_at,
+                last_used_at: now,
+                expires_at: now + super::AFFINITY_IDLE_MS,
+                lease_valid_until: Some(
+                    row.finished_at
+                        .map_or(row.lease_valid_until, |at| at.min(row.lease_valid_until)),
+                ),
+            },
+            baseline,
+            grant,
+        )? {
+            return Err(RouteStateStoreError::other(
+                "conversation pin changed inside the grant start transaction",
+            ));
+        }
+    }
+    let decision = grant.model_decision_id.as_deref().ok_or_else(|| {
+        RouteStateStoreError::other("stored alternate-key grant has no model decision ID")
+    })?;
+    tx.bind_model_account(
+        decision,
+        &row.provider,
+        &row.model,
+        &row.account_id,
+        &row.credential_id,
+    )?;
+    tx.start_admission(
+        &row.principal,
+        &row.admission_id,
+        run,
+        now,
+        false,
+        Some(row),
+    )
 }
 
 /// A provisional pin's lease cannot outlive an unstarted reservation. The

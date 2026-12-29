@@ -1050,6 +1050,23 @@ impl AccountCommand<'_> {
         }
     }
 
+    pub(crate) fn media_parent_used_account(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+        now: i64,
+    ) -> RouteStateResult<Option<String>> {
+        match self.admission_state() {
+            Some(state) => Ok(state
+                .media_parent_used_account(principal, hash, provider, now)
+                .inspect(|account| self.visit_account(provider, account))),
+            None => self
+                .sql
+                .media_parent_used_account(principal, hash, provider, now),
+        }
+    }
+
     pub(crate) fn demand(
         &self,
         provider: &str,
@@ -1496,16 +1513,34 @@ impl AccountCommand<'_> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::mark_admission_started");
-        let terminal_start = if self
+        self.start_admission(principal, admission_id, run_id, at, late, None)
+    }
+
+    pub(crate) fn start_admission(
+        &mut self,
+        principal: &str,
+        admission_id: &str,
+        run_id: Option<&str>,
+        at: i64,
+        late: bool,
+        known: Option<&AccountAdmissionRow>,
+    ) -> RouteStateResult<bool> {
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::start_admission");
+        let closed;
+        let terminal_start = if known.is_some() {
+            known
+        } else if self
             .admission_state()
             .is_some_and(|state| state.open_admission(principal, admission_id).is_none())
         {
-            self.admission(principal, admission_id)?.filter(|row| {
-                row.state == "finished" && row.run_id.is_none() && row.started_at.is_none()
-            })
+            closed = self.admission(principal, admission_id)?;
+            closed.as_ref()
         } else {
             None
-        };
+        }
+        .filter(|row| row.state == "finished" && row.run_id.is_none() && row.started_at.is_none());
         let changed = self
             .sql
             .mark_admission_started(principal, admission_id, run_id, at, late)?;
@@ -1524,7 +1559,7 @@ impl AccountCommand<'_> {
             }
         }
         if let Some(row) = terminal_start {
-            self.mirror(|state| state.record_terminal_start(&row));
+            self.mirror(|state| state.record_terminal_start(row));
         }
         Ok(changed)
     }
@@ -1641,6 +1676,18 @@ impl AccountCommand<'_> {
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::finish_run");
         let principal = &admission.principal;
+        if crate::account_selection::media_admission::has_provisional_pin(&admission.reply_json) {
+            if !self.mark_admission_finished(observer, &admission.admission_id, now)? {
+                return Ok(None);
+            }
+            // End the grant's own lease even off the current pin. If its pin
+            // is current, other admissions on it may still be using affinity.
+            let current_ended = self.end_lease_after_finish(admission, now)?;
+            let grant_held_lease = admission.lease_valid_until > now
+                && (admission.started_at.is_some()
+                    || (admission.state == "reserved" && admission.admission_valid_until > now));
+            return Ok(Some(grant_held_lease || current_ended));
+        }
         let run = admission.run_id.as_deref();
         // Find the cutoff before the finish removes the named row from the open set.
         let earlier = match run {
@@ -1728,6 +1775,22 @@ impl AccountCommand<'_> {
         self.mirror_checked(changed, "put_affinity", |state| {
             state.put_affinity(row, expected)
         })?;
+        Ok(changed)
+    }
+
+    pub(crate) fn promote_grant_pin(
+        &mut self,
+        row: &AccountAffinityRow,
+        baseline: Option<(&str, u64)>,
+        grant: &striatum_store::AdmissionStateRow,
+    ) -> RouteStateResult<bool> {
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::promote_grant_pin");
+        let changed = self.put_affinity(row, baseline)?;
+        if changed {
+            self.mirror(|state| state.seed_promoted_pin(grant));
+        }
         Ok(changed)
     }
 
@@ -2100,14 +2163,44 @@ impl AccountCommand<'_> {
         }
         let sql = self.sql;
         if let Some(state) = self.admissions() {
-            for conversation in state.prune_admissions(&deleted) {
-                MAINTENANCE_READS.fetch_add(1, Ordering::Relaxed);
-                let latest = sql.latest_admission_for_conversation(
-                    &conversation.0,
-                    &conversation.1.to_string(),
-                    &conversation.2,
-                )?;
-                state.set_latest(conversation, latest);
+            for (conversation, (global, current)) in state.prune_admissions(&deleted) {
+                let hash = conversation.1.to_string();
+                let latest = if global {
+                    MAINTENANCE_READS.fetch_add(1, Ordering::Relaxed);
+                    sql.latest_admission_for_conversation(
+                        &conversation.0,
+                        &hash,
+                        &conversation.2,
+                        None,
+                    )?
+                } else {
+                    None
+                };
+                if current {
+                    let affinity = state
+                        .affinity(&conversation.0, &hash, &conversation.2)
+                        .expect("a current-pin entry has an affinity");
+                    let pin = (affinity.pin_id.as_str(), affinity.pin_generation);
+                    let on_pin = match latest.as_ref() {
+                        Some(row) if (row.pin_id.as_str(), row.pin_generation) == pin => {
+                            Some(row.clone())
+                        }
+                        None if global => None,
+                        _ => {
+                            MAINTENANCE_READS.fetch_add(1, Ordering::Relaxed);
+                            sql.latest_admission_for_conversation(
+                                &conversation.0,
+                                &hash,
+                                &conversation.2,
+                                Some(pin),
+                            )?
+                        }
+                    };
+                    state.set_latest(conversation.clone(), on_pin, true);
+                }
+                if global {
+                    state.set_latest(conversation, latest, false);
+                }
             }
             state.pending.clear();
         }

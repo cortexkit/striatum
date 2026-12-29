@@ -1072,6 +1072,42 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
+    /// Media children inherit the current pin, not a newer provisional pin.
+    /// Its running grant can still be live when a later row on that pin closed.
+    pub fn media_parent_used_account(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+        now_ms: i64,
+    ) -> RouteStateResult<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::media_parent_used_account",
+        );
+        let live = "((a.state='reserved' AND a.admission_valid_until>?4)
+                  OR (a.state='started' AND a.lease_valid_until>?4))";
+        let on_current = "a.pin_id=f.pin_id AND a.pin_generation=f.pin_generation
+                  AND a.principal=f.principal AND a.conversation_hash=f.conversation_hash
+                  AND a.provider=f.provider";
+        let grant = provisional_pin_sql("a");
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT f.account_id FROM account_affinity f
+                WHERE f.principal=?1 AND f.conversation_hash=?2 AND f.provider=?3
+                AND (EXISTS (SELECT 1 FROM account_admission a INDEXED BY account_admission_by_pin
+                    WHERE {on_current} AND {live} AND {grant})
+                    OR (SELECT {live} FROM account_admission a INDEXED BY account_admission_by_pin
+                         WHERE {on_current} ORDER BY a.committed_at DESC, a.rowid DESC LIMIT 1))"
+                ),
+                params![principal, hash, provider, now_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)
+    }
+
     /// A reserved first send has no prompt cache yet. A started admission on
     /// this pin establishes account affinity even after that run has finished.
     pub fn pin_has_started(&self, affinity: &AccountAffinityRow) -> RouteStateResult<bool> {
@@ -2007,12 +2043,16 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_finished",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'finished', finished_at = ?3, \
+                &format!("UPDATE account_admission SET state = 'finished', finished_at = ?3, \
+                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
+                    ELSE lease_valid_until END, \
                    charged = CASE WHEN started_at IS NULL AND run_id IS NULL THEN 0 ELSE charged END \
                  WHERE principal = ?1 AND admission_id = ?2 \
-                   AND state IN ('reserved', 'expired', 'started')",
+                    AND state IN ('reserved', 'expired', 'started')"),
                 params![principal, admission_id, at],
             )
             .map(|changed| changed == 1)

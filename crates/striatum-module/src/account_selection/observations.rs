@@ -111,7 +111,10 @@ const OBSERVATION_KINDS: &[&str] = &[
 ];
 
 pub(super) fn observe(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply {
-    observe_authorized(params, principal, principal, false, ctx)
+    let media_caller = principal
+        .strip_prefix("reserved:")
+        .is_some_and(crate::routing_v1::consumers::is_media_provider);
+    observe_authorized(params, principal, principal, false, media_caller, ctx)
 }
 
 /// `routing_v1::accounts::account_observe` may authorize a decision owner to
@@ -121,6 +124,7 @@ pub(crate) fn observe_authorized(
     principal: &str,
     admission_principal: &str,
     allow_served_account: bool,
+    media_caller: bool,
     ctx: &Ctx<'_>,
 ) -> OpReply {
     checking("account_selection_enabled");
@@ -207,6 +211,8 @@ pub(crate) fn observe_authorized(
         .collect();
     checking("observation_transaction");
     let command_ctx = ctx.command_context();
+    #[cfg(test)]
+    super::admission::run_after_roster_hook(&format!("observation-prepared:{}", parsed.event_id));
     let principal = principal.to_owned();
     let admission_principal = admission_principal.to_owned();
     let params = params.clone();
@@ -220,6 +226,7 @@ pub(crate) fn observe_authorized(
                 &principal,
                 &admission_principal,
                 allow_served_account,
+                media_caller,
                 false,
                 &parsed,
                 &params,
@@ -239,6 +246,7 @@ pub(super) fn record_observation(
     principal: &str,
     admission_principal: &str,
     allow_served_account: bool,
+    media_caller: bool,
     fresh_event: bool,
     parsed: &ObserveParams,
     raw: &Value,
@@ -287,14 +295,16 @@ pub(super) fn record_observation(
     let observation_id = new_id("aco");
     // `routing_v1::accounts` resolves the admission's principal before the
     // transaction; a decision owner's event stays under the owner's principal.
-    let mut success_admission = match (&parsed.attempt_outcome, &parsed.admission_id) {
-        (Some(_), Some(id)) => tx.admission_for_success(admission_principal, id)?,
+    // A media start can bind the original engine decision even after finish.
+    // Fetch its ID with the admission to avoid a second closed-row lookup.
+    let needs_decision =
+        parsed.attempt_outcome.is_some() || (media_caller && parsed.kind == "admission_started");
+    let mut success_admission = match (needs_decision, &parsed.admission_id) {
+        (true, Some(id)) => tx.admission_for_success(admission_principal, id)?,
         _ => None,
     };
     let admission = match &parsed.admission_id {
-        Some(_) if parsed.attempt_outcome.is_some() => {
-            success_admission.as_ref().map(|r| r.row.clone())
-        }
+        Some(_) if needs_decision => success_admission.as_ref().map(|r| r.row.clone()),
         Some(id) => tx.admission(admission_principal, id)?,
         None => None,
     };
@@ -901,18 +911,37 @@ fn apply_bound_observation(
     let id = &admission.admission_id;
     match parsed.kind.as_str() {
         "admission_started" => {
-            let late = now >= admission.admission_valid_until;
-            if tx.mark_admission_started(principal, id, parsed.run_id.as_deref(), now, late)? {
+            let run = parsed.run_id.as_deref();
+            let (started, late) =
+                if super::media_admission::has_provisional_pin(&admission.reply_json) {
+                    let started = match success_admission {
+                        Some(grant) => super::media_admission::start_grant(tx, grant, run)?,
+                        None => false,
+                    };
+                    (started, false)
+                } else {
+                    let late = now >= admission.admission_valid_until;
+                    (
+                        tx.mark_admission_started(principal, id, run, now, late)?,
+                        late,
+                    )
+                };
+            if started {
                 effects.push(json!({ "effect": "admission_started", "late": late }));
             } else {
                 effects.push(json!({ "effect": "none", "state": admission.state }));
             }
         }
         "run_finished" => {
+            let finish_at = if super::media_admission::has_provisional_pin(&admission.reply_json) {
+                tx.now_ms()
+            } else {
+                now
+            };
             // Read while the admission is still open: finishing closes it.
             let size_class = tx.admission_size_class(principal, id)?;
             let release_unanswered = if let Some(lease_ended) =
-                tx.finish_run(principal, admission, parsed.run_id.as_deref(), now)?
+                tx.finish_run(principal, admission, parsed.run_id.as_deref(), finish_at)?
             {
                 effects.push(json!({ "effect": "admission_finished" }));
                 effects.push(json!({ "effect": "lease_ended", "lease_ended": lease_ended }));

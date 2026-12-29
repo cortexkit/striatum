@@ -2198,12 +2198,16 @@ fn account_observe_inner(
         parse_account_observe_request_serving(params, &super::describe::capabilities())?;
     let owner_decision;
     let admission_principal;
+    let media_caller;
     let authority = match runner_authority {
         Ok(authority) => {
             admission_principal = authority.principal.clone();
+            media_caller = authority.session.is_none()
+                && super::consumers::is_media_provider(authority.module);
             authority
         }
         Err(refusal) => {
+            media_caller = false;
             if request.kind == cortexkit_role_routing::observe::ObserveKind::ModelRetired {
                 return Err(refusal);
             }
@@ -2306,13 +2310,15 @@ fn account_observe_inner(
         &authority.principal,
         &admission_principal,
         admission_principal == authority.principal,
+        media_caller,
         &ctx,
     );
     match reply {
         OpReply::Result(mut result) => {
-            if let (Some(end), Some(id)) =
-                (super::budget::End::take(&mut result), request.admission_id)
-            {
+            if let (Some(end), Some(id)) = (
+                super::budget::End::take(&mut result).filter(|_| !media_caller),
+                request.admission_id,
+            ) {
                 let principal = if authority.session.is_some() {
                     authority.recorded_principal()
                 } else {
@@ -2347,6 +2353,13 @@ pub(crate) async fn cleanup_legacy_budget(
     ) else {
         return;
     };
+    if method == ACCOUNT_OBSERVE_OP
+        && caller
+            .attested_module()
+            .is_some_and(super::consumers::is_media_provider)
+    {
+        return;
+    }
     let principal = match method {
         ACCOUNT_OBSERVE_OP => caller.principal.clone(),
         ACCOUNT_RELEASE_OP if caller.binding_is_current() => {

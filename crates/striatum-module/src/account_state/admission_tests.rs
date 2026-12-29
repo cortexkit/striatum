@@ -313,6 +313,13 @@ fn admit(
 ) -> RouteStateResult<()> {
     let current = tx.affinity(&admission.principal, &admission.hash, PROVIDER)?;
     tx.insert_pin(&admission.pin_row())?;
+    if install {
+        // Ordinary admissions install the new pin before inserting its row.
+        let expected = current
+            .as_ref()
+            .map(|row| (row.pin_id.as_str(), row.pin_generation));
+        tx.put_affinity(&admission.affinity(admission.committed_at), expected)?;
+    }
     tx.insert_admission(&admission.row())?;
     tx.record_admission_probe_scope(
         &admission.principal,
@@ -320,12 +327,6 @@ fn admit(
         admission.bytes as u32 % 7,
         Some(&format!("model-decision-{}", admission.id)),
     )?;
-    if install {
-        let expected = current
-            .as_ref()
-            .map(|row| (row.pin_id.as_str(), row.pin_generation));
-        tx.put_affinity(&admission.affinity(admission.committed_at), expected)?;
-    }
     Ok(())
 }
 

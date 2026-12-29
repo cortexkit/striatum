@@ -474,11 +474,21 @@ impl AccountTx<'_> {
         principal: &str,
         conversation_hash: &str,
         provider: &str,
+        pin: Option<(&str, u64)>,
     ) -> RouteStateResult<Option<LatestAdmissionRow>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::latest_admission_for_conversation",
         );
+        if let Some((id, generation)) = pin {
+            return self.conn.query_row(
+                &format!("SELECT {LATEST_COLUMNS} FROM account_admission INDEXED BY account_admission_by_pin
+                 WHERE pin_id = ?1 AND pin_generation = ?2 AND principal = ?3 AND conversation_hash = ?4 AND provider = ?5
+                 ORDER BY committed_at DESC, rowid DESC LIMIT 1"),
+                params![id, generation as i64, principal, conversation_hash, provider],
+                latest_from_row,
+            ).optional().map_err(err);
+        }
         self.conn
             .query_row(
                 &latest_admission_for_conversation_sql(),

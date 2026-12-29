@@ -19,6 +19,10 @@ pub(super) const READ_ONLY: &[(&str, &str)] = &[
         "selects the latest live account and its matching affinity",
     ),
     (
+        "account_tx::account_selection::media_parent_used_account",
+        "selects a media parent's account from its current pin on a store copy",
+    ),
+    (
         "account_tx::account_selection::pin_has_started",
         "tests whether a matching pin has a started admission",
     ),

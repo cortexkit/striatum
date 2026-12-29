@@ -4,9 +4,9 @@ use super::other_key_original::{
 };
 use super::*;
 
-const FIRST: &str = "opaque-media";
-const SECOND: &str = "opaque-backup";
-const THIRD: &str = "opaque-third";
+pub(super) const FIRST: &str = "opaque-media";
+pub(super) const SECOND: &str = "opaque-backup";
+pub(super) const THIRD: &str = "opaque-third";
 
 fn read_value(h: &Harness, sql: &str, params: impl rusqlite::Params) -> Value {
     let conn = rusqlite::Connection::open(h.store_path()).unwrap();
@@ -14,7 +14,10 @@ fn read_value(h: &Harness, sql: &str, params: impl rusqlite::Params) -> Value {
     serde_json::from_str(&value).unwrap()
 }
 
-fn active_affinity(h: &Harness, original: &striatum_store::AccountAdmissionRow) -> Value {
+pub(super) fn active_affinity(
+    h: &Harness,
+    original: &striatum_store::AccountAdmissionRow,
+) -> Value {
     read_value(
         h,
         "SELECT json_array(pin_id, pin_generation, provider, affinity_model, account_id,
@@ -29,7 +32,7 @@ fn active_affinity(h: &Harness, original: &striatum_store::AccountAdmissionRow) 
     )
 }
 
-fn serving(h: &Harness, original: &Value) -> Value {
+pub(super) fn serving(h: &Harness, original: &Value) -> Value {
     read_value(
         h,
         "SELECT provider_identity_json FROM model_route_decisions WHERE id=?1",
@@ -85,7 +88,7 @@ pub(super) async fn release(route: &Route, id: &str, released: bool, lease_ended
     assert_eq!(answer["release"]["lease_ended"], lease_ended, "{answer}");
 }
 
-async fn original(h: &Harness, route: &Route) -> Value {
+pub(super) async fn original(h: &Harness, route: &Route) -> Value {
     let decision = selected(route, &request()).await;
     let params = admission("original", &decision["decision_id"]);
     assert_eq!(

@@ -404,6 +404,10 @@ pub(crate) struct AdmissionState {
     /// Keyed by (provider, account id).
     pub(crate) demand: ShardedMap<(SharedText, SharedText), Arc<AccountDemand>>,
     pub(crate) latest: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
+    /// The newest row on the current pin, even if a newer off-pin grant exists.
+    latest_on_current_pin: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
+    /// Each grant issues a unique pin. Keep only the open grant's admission key.
+    open_grant_by_pin: ShardedMap<String, RowKey>,
     pub(crate) affinity: ShardedMap<ConversationKey, Arc<compact_rows::Affinity>>,
     /// Highest stored pin generation, including pins that never became current.
     pub(super) pin_generations: ShardedMap<ConversationKey, u64>,
@@ -517,38 +521,29 @@ impl AdmissionState {
                 state.index_started(&open.row, open.rowid);
             }
             state.add_open_pin(&open.row.pin_id, open.row.pin_generation, 1);
+            state.index_open_grant(&open.row);
             state.open.insert(
                 key(&open.row.principal, &open.row.admission_id),
                 Arc::new(open),
             );
         }
-        // The affinity indexes and the pass over every admission row are
-        // independent, so they are built on two threads; a live-sized load is
-        // about 200,000 rows of each. Started rows are matched to their
-        // conversation's current pin afterwards.
-        let ((affinity, affinity_by_pin), (conversations, demand)) = std::thread::scope(|scope| {
-            let affinity = scope.spawn(move || Self::affinity_indexes(affinities));
-            let scanned = Self::scan_admissions(admissions);
-            (affinity.join().expect("affinity index build"), scanned)
-        });
+        // Build affinity first so the same narrow history scan can identify
+        // the newest row on the current pin without decoding closed replies.
+        let (affinity, affinity_by_pin) = Self::affinity_indexes(affinities);
+        let (conversations, demand) = Self::scan_admissions(admissions, &affinity);
         state.affinity = affinity;
         state.affinity_by_pin = affinity_by_pin;
         state.demand = demand;
-        for (conversation, (newest, started)) in conversations {
-            // A started row counts toward `pin_has_started` only while it
-            // names its conversation's current pin and generation.
-            let count = state.affinity.get(&conversation).map_or(0, |affinity| {
-                started
-                    .iter()
-                    .filter(|(pin, generation)| {
-                        *pin == affinity.pin_id && *generation == affinity.pin_generation
-                    })
-                    .count() as u64
-            });
-            if count > 0 {
-                state.pin_started.insert(conversation.clone(), count);
+        for (conversation, (newest, on_pin, started)) in conversations {
+            if started > 0 {
+                state.pin_started.insert(conversation.clone(), started);
             }
-            state.latest.insert(conversation, Arc::new(newest));
+            if let Some(on_pin) = on_pin {
+                state
+                    .latest_on_current_pin
+                    .insert(conversation.clone(), on_pin);
+            }
+            state.latest.insert(conversation, newest);
         }
         state.load_continuations(offers, chains);
         for row in signed_out {
@@ -588,28 +583,39 @@ impl AdmissionState {
         (affinity, affinity_by_pin)
     }
 
-    /// One pass over every admission row: per conversation, its newest row
-    /// and the (pin, generation) of each of its started rows; and the charged
-    /// demand. Indexes are built in plain maps and wrapped once, so loading
-    /// is linear in the rows read.
+    /// One pass over every admission row builds demand and the newest rows
+    /// overall and on the current pin, and counts starts on the current pin.
     #[allow(clippy::type_complexity)]
     fn scan_admissions(
         admissions: Vec<AdmissionScanRow>,
+        affinity: &ShardedMap<ConversationKey, Arc<compact_rows::Affinity>>,
     ) -> (
-        FastMap<ConversationKey, (compact_rows::Latest, Vec<(String, u64)>)>,
+        FastMap<
+            ConversationKey,
+            (
+                Arc<compact_rows::Latest>,
+                Option<Arc<compact_rows::Latest>>,
+                u64,
+            ),
+        >,
         ShardedMap<(SharedText, SharedText), Arc<AccountDemand>>,
     ) {
         let mut conversations: FastMap<
             ConversationKey,
-            (compact_rows::Latest, Vec<(String, u64)>),
+            (
+                Arc<compact_rows::Latest>,
+                Option<Arc<compact_rows::Latest>>,
+                u64,
+            ),
         > = FastMap::default();
         let mut demand: HashMap<SharedText, HashMap<SharedText, AccountDemand>> = HashMap::new();
         for scanned in admissions {
             let row = compact_rows::latest(scanned.latest);
             let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
-            let started = scanned
-                .started
-                .then(|| (row.pin_id.clone(), row.pin_generation));
+            let on_current = affinity.get(&conversation).is_some_and(|pin| {
+                pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
+            });
+            let started = u64::from(on_current && scanned.started);
             if scanned.charged && row.state != "released" {
                 // Look the account up by reference; its key strings are
                 // copied only for the first row of each account.
@@ -637,14 +643,26 @@ impl AdmissionState {
             }
             match conversations.entry(conversation) {
                 Entry::Occupied(mut entry) => {
-                    let (newest, pins) = entry.get_mut();
-                    pins.extend(started);
-                    if (row.committed_at, row.rowid) > (newest.committed_at, newest.rowid) {
-                        *newest = row;
+                    let (newest, on_pin, starts) = entry.get_mut();
+                    *starts += started;
+                    let newer = |old: &compact_rows::Latest| {
+                        (row.committed_at, row.rowid) > (old.committed_at, old.rowid)
+                    };
+                    let update_global = newer(newest);
+                    let update_current = on_current && on_pin.as_deref().is_none_or(newer);
+                    if update_global || update_current {
+                        let row = Arc::new(row);
+                        if update_global {
+                            *newest = row.clone();
+                        }
+                        if update_current {
+                            *on_pin = Some(row);
+                        }
                     }
                 }
                 Entry::Vacant(slot) => {
-                    slot.insert((row, started.into_iter().collect()));
+                    let row = Arc::new(row);
+                    slot.insert((row.clone(), on_current.then_some(row), started));
                 }
             }
         }
@@ -842,17 +860,22 @@ impl AdmissionState {
             self.set_demand(&row.provider, &row.account_id, entry, demand);
         }
         let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
-        if let Some(latest) = self.latest.get_mut(&conversation) {
-            if latest.admission_id == row.admission_id {
+        for index in [&mut self.latest, &mut self.latest_on_current_pin] {
+            if let Some(latest) = index
+                .get_mut(&conversation)
+                .filter(|latest| latest.admission_id == row.admission_id)
+            {
                 let latest = Arc::make_mut(latest);
                 latest.state = row.state.clone();
+                latest.account_id = row.account_id.clone();
+                latest.admission_valid_until = row.admission_valid_until;
                 latest.lease_valid_until = row.lease_valid_until;
             }
         }
     }
 
-    pub(crate) fn insert_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
-        let candidate = LatestAdmissionRow {
+    fn latest_projection(row: &AccountAdmissionRow, rowid: i64) -> Arc<compact_rows::Latest> {
+        Arc::new(compact_rows::latest(LatestAdmissionRow {
             principal: row.principal.clone(),
             conversation_hash: row.conversation_hash.clone(),
             provider: row.provider.clone(),
@@ -865,14 +888,49 @@ impl AdmissionState {
             admission_valid_until: row.admission_valid_until,
             lease_valid_until: row.lease_valid_until,
             account_id: row.account_id.clone(),
-        };
+        }))
+    }
+
+    pub(crate) fn seed_promoted_pin(&mut self, grant: &striatum_store::AdmissionStateRow) {
+        let row = &grant.row;
         let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
-        let newer = self.latest.get(&conversation).is_none_or(|latest| {
-            (candidate.committed_at, candidate.rowid) > (latest.committed_at, latest.rowid)
-        });
-        if newer {
-            self.latest
-                .insert(conversation, Arc::new(compact_rows::latest(candidate)));
+        self.latest_on_current_pin
+            .insert(conversation, Self::latest_projection(row, grant.rowid));
+    }
+
+    fn index_open_grant(&mut self, row: &compact_rows::Admission) {
+        if crate::account_selection::media_admission::has_provisional_pin(&row.reply_json) {
+            self.open_grant_by_pin
+                .insert(row.pin_id.clone(), key(&row.principal, &row.admission_id));
+        }
+    }
+
+    fn unindex_open_grant(&mut self, row: &compact_rows::Admission, id: &RowKey) {
+        if self.open_grant_by_pin.get(&row.pin_id) == Some(id) {
+            self.open_grant_by_pin.remove(&row.pin_id);
+        }
+    }
+
+    pub(crate) fn insert_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
+        let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
+        let newer = |old: &Arc<compact_rows::Latest>| {
+            (row.committed_at, rowid) > (old.committed_at, old.rowid)
+        };
+        let update_global = self.latest.get(&conversation).is_none_or(newer);
+        let update_current = self.affinity.get(&conversation).is_some_and(|pin| {
+            pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
+        }) && self
+            .latest_on_current_pin
+            .get(&conversation)
+            .is_none_or(newer);
+        if update_global || update_current {
+            let candidate = Self::latest_projection(row, rowid);
+            if update_global {
+                self.latest.insert(conversation.clone(), candidate.clone());
+            }
+            if update_current {
+                self.latest_on_current_pin.insert(conversation, candidate);
+            }
         }
         if row.charged && row.state != "released" {
             self.set_demand(
@@ -908,6 +966,7 @@ impl AdmissionState {
                 rowid,
             };
             self.add_open_pin(&row.pin_id, row.pin_generation, 1);
+            self.index_open_grant(&open.row);
             if row.state == "started" {
                 self.index_started(&open.row, rowid);
             }
@@ -1029,6 +1088,7 @@ impl AdmissionState {
         });
         if matches!(row.state.as_str(), "released" | "finished") {
             self.open.remove(&id);
+            self.unindex_open_grant(&row, &id);
             self.add_open_pin(&row.pin_id, row.pin_generation, -1);
             self.closing.push(id);
         } else if let Some(open) = self.open.get_mut(&id) {
@@ -1151,6 +1211,18 @@ impl AdmissionState {
             |row| {
                 row.state = "finished".into();
                 row.finished_at = Some(at);
+                use crate::account_selection::media_admission::{
+                    has_provisional_pin, provisional_lease_end,
+                };
+                if has_provisional_pin(&row.reply_json) {
+                    row.lease_valid_until = provisional_lease_end(
+                        row.lease_valid_until.min(at),
+                        row.admission_valid_until,
+                        row.started_at,
+                        None,
+                        at,
+                    );
+                }
                 if row.started_at.is_none() && row.run_id.is_none() {
                     row.charged = false;
                 }
@@ -1177,9 +1249,10 @@ impl AdmissionState {
         }
         if let Some(current) = &current {
             if current.pin_id != row.pin_id || current.pin_generation != row.pin_generation {
-                // A newly issued pin generation has no admissions yet, so
-                // its started count starts at zero.
+                // A new pin starts with no start evidence. A promoted grant's
+                // start records its evidence after the pin is installed.
                 self.pin_started.remove(&conversation);
+                self.latest_on_current_pin.remove(&conversation);
             }
             self.unindex_pin(&current.pin_id, &conversation);
         } else {
@@ -1248,14 +1321,6 @@ impl AdmissionState {
             );
         }
         self.restate(row);
-        let key = conversation(&row.principal, &row.conversation_hash, &row.provider);
-        if let Some(latest) = self
-            .latest
-            .get_mut(&key)
-            .filter(|latest| latest.admission_id == admission)
-        {
-            Arc::make_mut(latest).account_id = row.account_id.clone();
-        }
         Ok(open)
     }
 
@@ -1688,13 +1753,17 @@ impl AdmissionState {
             .map(|(_, offer)| offer.decision_id.clone())
     }
 
-    /// Drop the rows retention deleted. Returns the conversations whose newest
-    /// admission was deleted; the caller must recheck them with a keyed read.
-    pub(crate) fn prune_admissions(&mut self, deleted: &[PrunedAdmission]) -> Vec<ConversationKey> {
-        let mut recheck = Vec::new();
+    /// Return the conversations whose newest row was deleted in either index,
+    /// so retention can refresh those entries from the surviving rows.
+    pub(crate) fn prune_admissions(
+        &mut self,
+        deleted: &[PrunedAdmission],
+    ) -> FastMap<ConversationKey, (bool, bool)> {
+        let mut recheck = FastMap::default();
         for row in deleted {
             let id = key(&row.principal, &row.admission_id);
             if let Some(open) = self.open.remove(&id) {
+                self.unindex_open_grant(&open.row, &id);
                 self.add_open_pin(&open.row.pin_id, open.row.pin_generation, -1);
                 if open.row.state == "started" {
                     self.unindex_started(&open.row, open.rowid);
@@ -1725,13 +1794,19 @@ impl AdmissionState {
                 -1,
             );
             let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
-            if self
+            let global = self
                 .latest
                 .get(&conversation)
-                .is_some_and(|latest| latest.rowid == row.rowid)
-                && !recheck.contains(&conversation)
-            {
-                recheck.push(conversation);
+                .is_some_and(|latest| latest.rowid == row.rowid);
+            let current = self
+                .latest_on_current_pin
+                .get(&conversation)
+                .is_some_and(|latest| latest.rowid == row.rowid);
+            if global || current {
+                let (check_global, check_current) =
+                    recheck.entry(conversation).or_insert((false, false));
+                *check_global |= global;
+                *check_current |= current;
             }
             self.forget_reservation(&row.principal, &row.admission_id);
         }
@@ -1789,14 +1864,19 @@ impl AdmissionState {
         &mut self,
         conversation: ConversationKey,
         latest: Option<LatestAdmissionRow>,
+        current_pin: bool,
     ) {
+        let index = if current_pin {
+            &mut self.latest_on_current_pin
+        } else {
+            &mut self.latest
+        };
         match latest {
             Some(latest) => {
-                self.latest
-                    .insert(conversation, Arc::new(compact_rows::latest(latest)));
+                index.insert(conversation, Arc::new(compact_rows::latest(latest)));
             }
             None => {
-                self.latest.remove(&conversation);
+                index.remove(&conversation);
             }
         }
     }
@@ -1809,6 +1889,7 @@ impl AdmissionState {
                 self.unindex_pin(&row.pin_id, conversation);
             }
             self.pin_started.remove(conversation);
+            self.latest_on_current_pin.remove(conversation);
         }
     }
 
@@ -2064,6 +2145,38 @@ impl AdmissionState {
         let holds = (latest.state == "reserved" && latest.admission_valid_until > now)
             || (latest.state == "started" && latest.lease_valid_until > now);
         holds.then(|| latest.account_id.to_string())
+    }
+
+    pub(crate) fn media_parent_used_account(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+        now: i64,
+    ) -> Option<String> {
+        let conversation = conversation(principal, hash, provider);
+        let affinity = self.affinity.get(&conversation)?;
+        let holds = |state: &str, admission_until, lease_until| {
+            (state == "reserved" && admission_until > now)
+                || (state == "started" && lease_until > now)
+        };
+        let grant_holds = self
+            .open_grant_by_pin
+            .get(&affinity.pin_id)
+            .and_then(|id| self.open.get(id))
+            .is_some_and(|grant| {
+                let row = &grant.row;
+                row.principal == principal
+                    && row.conversation_hash == affinity.conversation_hash
+                    && row.provider == provider
+                    && row.pin_generation == affinity.pin_generation
+                    && holds(&row.state, row.admission_valid_until, row.lease_valid_until)
+            });
+        let latest_holds = self
+            .latest_on_current_pin
+            .get(&conversation)
+            .is_some_and(|row| holds(&row.state, row.admission_valid_until, row.lease_valid_until));
+        (grant_holds || latest_holds).then(|| affinity.account_id.to_string())
     }
 
     /// `has_expired_continuations`: an unused, unreleased offer past its deadline.
