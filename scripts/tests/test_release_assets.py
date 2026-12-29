@@ -278,7 +278,7 @@ class ReleaseManifestTests(unittest.TestCase):
             name: max(int(path.name[:3]) for path in (crate / folder).glob("*.sql"))
             for name, folder in (("store.db", "migrations"), ("history.db", "history-migrations"))
         }
-        self.assertEqual(newest, {"store.db": 118, "history.db": 1})
+        self.assertEqual(newest, {"store.db": 120, "history.db": 1})
         self.assertEqual(manifest, {
             "binaries": {"ck-striatum": {"reports": REVISION}},
             "requires_core": "0.25.19",
