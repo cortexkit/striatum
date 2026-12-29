@@ -230,9 +230,9 @@ async fn every_billing_answer_keeps_the_key_excluded_after_the_first_admission_c
                     .unwrap(),
                 1
             );
-            assert!(saved_question(&harness, &first).is_none());
+            assert!(saved_question(&harness, &first).is_some());
             let repeat = reask(&first, "second-marker-for-the-same-key");
-            assert!(saved_question(&harness, &repeat).is_some());
+            assert!(saved_question(&harness, &repeat).is_none());
             assert!(
                 exclusions(&harness).contains(KEY),
                 "pruning one row cannot remove the other row's exclusion"
@@ -298,8 +298,12 @@ async fn lapsed_run_resumes_from_its_used_offer_after_a_full_sweep_and_reopen() 
     assert_eq!(admission(&harness, &reservation).unwrap().state, "finished");
     sweep(&harness, LAPSED + 40 * DAY).await;
     assert!(saved_question(&harness, &first).is_none());
-    assert!(saved_question(&harness, &waiting).is_none());
+    // The first refusal must outlive the later exclusion for the same key.
+    assert!(saved_question(&harness, &waiting).is_some());
     assert!(saved_question(&harness, &again).is_none());
+    sweep(&harness, LAPSED + 40 * DAY).await;
+    assert!(saved_question(&harness, &waiting).is_none());
+    assert!(exclusions(&harness).is_empty());
     sweep(&harness, LAPSED + 40 * DAY).await;
     assert!(admission(&harness, FIRST).is_none());
     assert!(admission(&harness, &reservation).is_none());

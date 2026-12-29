@@ -887,13 +887,14 @@ fn run_evidence_prunes_individual_markers_and_keeps_uncovered_reports() {
         .find(|row| row.selection_id == "blocked")
         .unwrap()
         .rowid;
-    let mut planned = store.plan_account_continuations(cutoff, 128).unwrap();
-    assert_eq!(planned.len(), 3);
-    assert!(planned.contains(&blocked));
-    planned.retain(|rowid| *rowid != blocked);
+    let planned = store.plan_account_continuations(cutoff, 128).unwrap();
+    assert_eq!(planned.len(), 2);
+    assert!(!planned.contains(&blocked));
     write(&store, true, move |tx| {
-        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 1);
-        assert!(!tx
+        // A stale plan must not delete the block marker while the matching exclusion remains.
+        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 0);
+        assert_eq!(tx.delete_account_continuations(cutoff, &planned)?, 2);
+        assert!(tx
             .run_evidence()?
             .billing_block_written(PRINCIPAL, RUN, Some("a2"), KEY));
         assert!(tx
@@ -907,8 +908,15 @@ fn run_evidence_prunes_individual_markers_and_keeps_uncovered_reports() {
         evidence(&store, true).billing_exclusions(PRINCIPAL, RUN),
         [KEY.to_owned()].into()
     );
+    assert_eq!(
+        store.plan_account_continuations(cutoff, 128).unwrap(),
+        [blocked]
+    );
     write(&store, true, move |tx| {
-        assert_eq!(tx.delete_account_continuations(cutoff, &planned)?, 2);
+        assert_eq!(tx.delete_account_continuations(cutoff, &[blocked])?, 1);
+        assert!(!tx
+            .run_evidence()?
+            .billing_block_written(PRINCIPAL, RUN, Some("a2"), KEY));
         Ok(())
     })
     .unwrap();
