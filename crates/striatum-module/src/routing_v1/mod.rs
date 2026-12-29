@@ -80,6 +80,7 @@ pub(crate) mod request_cpu_bench;
 pub(crate) mod resolved_limits;
 #[cfg(test)]
 mod resolved_limits_samples_tests;
+mod row_details;
 pub(crate) mod runners;
 #[cfg(test)]
 mod search_tests;
