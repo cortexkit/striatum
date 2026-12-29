@@ -897,9 +897,11 @@ fn has_succeeded_started_admission(keyed: bool) -> String {
 // not remove a still-open reservation or a recently observed started run.
 fn admission_due_by_values(a: &str) -> String {
     let open_evidence = run_evidence::admission_keeps_open_evidence(a);
+    let provisional = crate::account_selection::provisional_pin_sql(a);
     format!(
         "{a}.committed_at < ?1
-         AND {a}.admission_valid_until < ?1 AND {a}.lease_valid_until < ?1
+         AND {a}.admission_valid_until < ?1
+         AND ({a}.lease_valid_until < ?1 OR ({a}.started_at IS NULL AND {provisional}))
          AND COALESCE({a}.started_at,0) < ?1
          AND COALESCE({a}.released_at,0) < ?1
          AND COALESCE({a}.finished_at,0) < ?1

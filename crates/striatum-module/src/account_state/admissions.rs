@@ -844,7 +844,9 @@ impl AdmissionState {
         let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
         if let Some(latest) = self.latest.get_mut(&conversation) {
             if latest.admission_id == row.admission_id {
-                Arc::make_mut(latest).state = row.state.clone();
+                let latest = Arc::make_mut(latest);
+                latest.state = row.state.clone();
+                latest.lease_valid_until = row.lease_valid_until;
             }
         }
     }
@@ -1038,6 +1040,18 @@ impl AdmissionState {
     pub(crate) fn expire(&mut self, principal: &str, admission_id: &str) -> bool {
         self.transition(principal, admission_id, &["reserved"], |row| {
             row.state = "expired".into();
+            use crate::account_selection::media_admission::{
+                has_provisional_pin, provisional_lease_end,
+            };
+            if has_provisional_pin(&row.reply_json) {
+                row.lease_valid_until = provisional_lease_end(
+                    row.lease_valid_until,
+                    row.admission_valid_until,
+                    row.started_at,
+                    row.released_at,
+                    row.admission_valid_until,
+                );
+            }
         })
     }
 
@@ -1062,6 +1076,18 @@ impl AdmissionState {
         self.transition(principal, admission_id, &["reserved", "expired"], |row| {
             row.state = "released".into();
             row.released_at = Some(at);
+            use crate::account_selection::media_admission::{
+                has_provisional_pin, provisional_lease_end,
+            };
+            if has_provisional_pin(&row.reply_json) {
+                row.lease_valid_until = provisional_lease_end(
+                    row.lease_valid_until,
+                    row.admission_valid_until,
+                    row.started_at,
+                    row.released_at,
+                    at,
+                );
+            }
         })
     }
 

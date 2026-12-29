@@ -1550,6 +1550,18 @@ const ADMISSION_COLUMNS: &str = "principal, admission_id, request_fingerprint, r
 /// column moves them all at once instead of leaving a stale literal index.
 const ADMISSION_COLUMN_COUNT: usize = 26;
 
+/// A provisional pin has no affinity row of its own. Its lease lives in the
+/// admission and lapses with an unstarted reservation. Older replies may not
+/// carry media metadata at all.
+pub(crate) fn provisional_pin_sql(admission: &str) -> String {
+    format!(
+        "CASE WHEN instr({admission}.reply_json, '_media_admission') = 0 THEN 0 \
+         WHEN json_valid({admission}.reply_json) \
+         THEN json_type({admission}.reply_json, '$._media_admission.provisional_pin') = 'object' \
+         ELSE 0 END"
+    )
+}
+
 fn admission_from_row(row: &Row<'_>) -> rusqlite::Result<AccountAdmissionRow> {
     Ok(AccountAdmissionRow {
         principal: row.get(0)?,
@@ -1899,10 +1911,15 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_expired",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'expired' \
-                 WHERE principal = ?1 AND admission_id = ?2 AND state = 'reserved'",
+                &format!(
+                    "UPDATE account_admission SET state = 'expired', lease_valid_until = \
+                    CASE WHEN started_at IS NULL AND {provisional} \
+                    THEN MIN(lease_valid_until, admission_valid_until) ELSE lease_valid_until END \
+                    WHERE principal = ?1 AND admission_id = ?2 AND state = 'reserved'"
+                ),
                 params![principal, admission_id],
             )
             .map(|changed| changed == 1)
@@ -1964,10 +1981,14 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::mark_admission_released",
         );
+        let provisional = provisional_pin_sql("account_admission");
         self.conn
             .execute(
-                "UPDATE account_admission SET state = 'released', released_at = ?3 \
-                 WHERE principal = ?1 AND admission_id = ?2 AND state IN ('reserved', 'expired')",
+                &format!("UPDATE account_admission SET state = 'released', released_at = ?3, \
+                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
+                    ELSE lease_valid_until END WHERE principal = ?1 AND admission_id = ?2 \
+                    AND state IN ('reserved', 'expired')"),
                 params![principal, admission_id, at],
             )
             .map(|changed| changed == 1)

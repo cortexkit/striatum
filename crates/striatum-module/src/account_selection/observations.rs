@@ -1607,11 +1607,28 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                 End::Unknown.mark(&mut result);
                 return Ok(OpReply::Result(result));
             };
+            use super::media_admission::{has_provisional_pin, provisional_lease_end};
+            let provisional = has_provisional_pin(&row.reply_json);
+            let now = if provisional { tx.now_ms() } else { now };
             let released = tx.mark_admission_released(&principal, &row.admission_id, now)?;
             // Only a successful cancellation ends a lease. A run that already
             // started owns its lease and any pending continuation card until
             // run_finished. A repeated cancellation may find a newer lease.
-            let lease_ended = released && tx.end_lease(&row.pin_id, now)?;
+            let lease_ended = if !released {
+                false
+            } else if provisional {
+                // A provisional pin has no affinity lease to end. Cancellation
+                // ends its reservation's own lease, unless it already lapsed.
+                now < provisional_lease_end(
+                    row.lease_valid_until,
+                    row.admission_valid_until,
+                    row.started_at,
+                    row.released_at,
+                    now,
+                )
+            } else {
+                tx.end_lease(&row.pin_id, now)?
+            };
             let state = tx
                 .admission(&principal, &row.admission_id)?
                 .map_or(row.state.clone(), |current| current.state);

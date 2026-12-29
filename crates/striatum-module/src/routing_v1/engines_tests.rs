@@ -27,6 +27,9 @@ pub(in crate::routing_v1) mod other_key_original;
 #[path = "media_other_key_search_tests.rs"]
 pub(in crate::routing_v1) mod other_key_search;
 
+#[path = "media_other_key_grant_tests.rs"]
+mod other_key_grant;
+
 #[path = "attributed_agent_tests.rs"]
 mod attributed_agent;
 

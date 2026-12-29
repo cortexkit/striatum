@@ -802,6 +802,8 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // Use a separate fixture for media declarations while retaining the
         // seed's writer trace so the coverage check includes the media writes.
         crate::routing_v1::engines_tests::other_key_original::writer_witness().await;
+        // Drive the refusal, then reserve and release the alternate pin once
+        // the holding conversation frees its slot.
         crate::routing_v1::engines_tests::other_key_search::full_alternate_witness().await;
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);

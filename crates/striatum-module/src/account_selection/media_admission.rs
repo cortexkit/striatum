@@ -9,6 +9,7 @@ use cortexkit_role_routing::service_tier::ServiceTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use striatum_store::AccountAffinityRow;
 
 const MEMBER: &str = "_media_admission";
 
@@ -122,6 +123,62 @@ struct Metadata {
     pool: Option<String>,
     restriction: Restriction,
     contacted_provider: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional_pin: Option<ProvisionalPin>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ProvisionalPin {
+    baseline: Option<Baseline>,
+    affinity_model: String,
+    policy_version: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Baseline {
+    id: String,
+    generation: u64,
+}
+
+impl ProvisionalPin {
+    pub(super) fn new(
+        affinity: Option<&AccountAffinityRow>,
+        affinity_model: &str,
+        policy_version: u32,
+    ) -> Self {
+        Self {
+            baseline: affinity.map(|row| Baseline {
+                id: row.pin_id.clone(),
+                generation: row.pin_generation,
+            }),
+            affinity_model: affinity_model.to_owned(),
+            policy_version,
+        }
+    }
+}
+
+pub(crate) fn has_provisional_pin(reply: &str) -> bool {
+    reply.contains(MEMBER)
+        && serde_json::from_str::<Value>(reply)
+            .is_ok_and(|reply| reply[MEMBER]["provisional_pin"].is_object())
+}
+
+/// A provisional pin's lease cannot outlive an unstarted reservation. The
+/// advertised lease remains available for exact replay of the grant.
+pub(crate) fn provisional_lease_end(
+    mut end: i64,
+    admission_valid_until: i64,
+    started_at: Option<i64>,
+    released_at: Option<i64>,
+    now: i64,
+) -> i64 {
+    if started_at.is_none() && now >= admission_valid_until {
+        end = end.min(admission_valid_until);
+    }
+    if let Some(released) = released_at {
+        end = end.min(released);
+    }
+    end
 }
 
 pub(super) fn stored_reply(
@@ -129,6 +186,7 @@ pub(super) fn stored_reply(
     params: &AccountForParams,
     provider: &str,
     admission: &striatum_core::accounts::Admission,
+    provisional_pin: Option<ProvisionalPin>,
 ) -> String {
     let Some(mut request) = params.media.clone() else {
         return reply.to_string();
@@ -156,6 +214,7 @@ pub(super) fn stored_reply(
         pool: request_pool(params.pool.as_deref(), provider, &params.model),
         restriction,
         contacted_provider: false,
+        provisional_pin,
     });
     reply.to_string()
 }
@@ -271,7 +330,7 @@ pub(crate) fn original(
 pub(crate) struct SearchContext(CommandContext);
 
 pub(crate) enum Search {
-    Available,
+    Grant(Value),
     Empty { keys_exhausted: bool },
     Unavailable(OpReply),
 }
@@ -284,6 +343,10 @@ impl SearchContext {
         Self(ctx.command_context())
     }
 
+    pub(crate) fn classes(&self) -> Option<&super::ClassContext> {
+        self.0.classes.as_ref()
+    }
+
     pub(crate) fn search(
         &mut self,
         tx: &mut AccountCommand<'_>,
@@ -294,6 +357,11 @@ impl SearchContext {
     ) -> RouteStateResult<Search> {
         let ctx = &mut self.0;
         ctx.now_ms = tx.now_ms();
+        // The v1 ledger compares the normalized public request, including its
+        // nested other_key. This prefix keeps the allocator's fingerprint
+        // distinct from an ordinary admit racing for the same ID.
+        let fingerprint = format!("other_key:{}", super::admission::fingerprint(&params));
+        params.use_catalog_spelling(ctx.classes.as_ref());
         let hash = original.conversation_hash.clone();
         let classes = ctx
             .classes
@@ -391,7 +459,7 @@ impl SearchContext {
         );
         classes.filter_login_conditions(&mut roster, |_, _| true);
         Ok(
-            match super::admission::search_other_key(
+            match super::admission::admit_other_key(
                 tx,
                 ctx,
                 principal,
@@ -400,12 +468,13 @@ impl SearchContext {
                 &roster,
                 &route_fenced,
                 &hash,
+                &fingerprint,
             )? {
-                Ok(Some(_)) => Search::Available,
-                Ok(None) => Search::Empty {
+                Some(OpReply::Result(answer)) => Search::Grant(answer),
+                None => Search::Empty {
                     keys_exhausted: false,
                 },
-                Err(error) => Search::Unavailable(error),
+                Some(error) => Search::Unavailable(error),
             },
         )
     }

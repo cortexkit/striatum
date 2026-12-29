@@ -2365,17 +2365,17 @@ pub(super) fn serve_with_details(
         None,
     )? {
         Evaluation::Reply(reply) => Ok(reply),
-        Evaluation::Search(_) => unreachable!("ordinary admission commits its selection"),
+        Evaluation::NoOtherKey => unreachable!("ordinary admission has its own refusals"),
     }
 }
 
 enum Evaluation {
     Reply(OpReply),
-    Search(Option<Decision>),
+    NoOtherKey,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn search_other_key(
+pub(super) fn admit_other_key(
     tx: &mut crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
     principal: &str,
@@ -2384,7 +2384,8 @@ pub(super) fn search_other_key(
     roster: &RosterBuild,
     route_fenced: &BTreeMap<String, i64>,
     conversation_hash: &str,
-) -> RouteStateResult<Result<Option<Decision>, OpReply>> {
+    request_fingerprint: &str,
+) -> RouteStateResult<Option<OpReply>> {
     Ok(
         match evaluate_admission(
             tx,
@@ -2396,18 +2397,19 @@ pub(super) fn search_other_key(
             Some(route_fenced),
             None,
             None,
-            "",
+            request_fingerprint,
             &mut ServeDetails::default(),
             Some(conversation_hash),
         )? {
-            Evaluation::Search(decision) => Ok(decision),
-            Evaluation::Reply(error) => Err(error),
+            Evaluation::NoOtherKey => None,
+            Evaluation::Reply(reply) => Some(reply),
         },
     )
 }
 
-/// A media alternate-key search uses its inherited roster without consulting
-/// conversation affinity or writing the ordinary admission's effects.
+/// A media alternate-key search scores its inherited roster without using
+/// conversation affinity. It reads the current pin only to freeze a grant's
+/// promotion baseline after a key has been selected.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_admission(
     tx: &mut crate::account_state::AccountCommand<'_>,
@@ -2454,7 +2456,7 @@ fn evaluate_admission(
     if !params.extends_running_work() && tx.model_is_retired(provider, &params.model)? {
         // A report may have committed between request preparation and this admit.
         if search_conversation.is_some() {
-            return Ok(Evaluation::Search(None));
+            return Ok(Evaluation::NoOtherKey);
         }
         return Ok(Evaluation::Reply(retired_model_refusal(
             provider,
@@ -3092,7 +3094,6 @@ fn evaluate_admission(
                 non_quota_due(origin)
             })
         };
-        let owner = params.model_decision_id.as_deref();
         let claim = || {
             Ok(
                 if ready()
@@ -3109,27 +3110,7 @@ fn evaluate_admission(
                 },
             )
         };
-        let claimed = if search_conversation.is_some() {
-            probe_reservations::ProbeClaim::Store(
-                if ready()
-                    && striatum_store::FenceRecheck::admission_can_claim(&applicable, now, owner)
-                    && ctx.classes.as_ref().is_none_or(|classes| {
-                        probe_reservations::blocked_until(
-                            &classes.probe_scope,
-                            provider,
-                            &credential,
-                            owner,
-                            now,
-                        )
-                        .is_none()
-                    })
-                {
-                    striatum_store::CredentialProbeClaim::Claimed
-                } else {
-                    striatum_store::CredentialProbeClaim::Blocked
-                },
-            )
-        } else if let Some(classes) = &ctx.classes {
+        let claimed = if let Some(classes) = &ctx.classes {
             probe_reservations::claim(
                 &classes.probe_scope,
                 provider,
@@ -3223,12 +3204,11 @@ fn evaluate_admission(
             }
         }
     };
-    if search_conversation.is_some() {
-        // Neither the allocator's provisional answer nor the concurrency gate
-        // is allowed to create a reservation, waiter, or allocator decision.
-        return Ok(Evaluation::Search(
-            (!gate.refused() && decision.admission().is_some()).then_some(decision),
-        ));
+    let provisional = search_conversation.is_some();
+    if provisional && (gate.refused() || decision.admission().is_none()) {
+        // A spending refusal won't be retried by a waiter, and must not
+        // leave any admission or allocator decision behind.
+        return Ok(Evaluation::NoOtherKey);
     }
     let keep_free_percent = if decision.explanation.kept_share_waived {
         0.0
@@ -3591,6 +3571,11 @@ fn evaluate_admission(
                 provider,
                 &admission.account_id,
             );
+            let baseline = if provisional {
+                tx.affinity(principal, &hash, provider)?
+            } else {
+                None
+            };
             let reply = commit_admission(
                 tx,
                 ctx,
@@ -3598,12 +3583,13 @@ fn evaluate_admission(
                 params,
                 provider,
                 &hash,
-                affinity_row.as_ref(),
+                baseline.as_ref().or(affinity_row.as_ref()),
                 &decision_id,
                 &decision,
                 admission,
                 request_fingerprint,
                 roster,
+                provisional,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -3915,8 +3901,9 @@ fn commit_admission(
     admission: &striatum_core::accounts::Admission,
     request_fingerprint: &str,
     roster: &RosterBuild,
+    provisional: bool,
 ) -> RouteStateResult<OpReply> {
-    let now = ctx.now_ms;
+    let now = if provisional { tx.now_ms() } else { ctx.now_ms };
     let pin_mode = match params.caller_kind() {
         CallerKind::Broca => "run_frozen",
         CallerKind::Plugin => "conversation_lease",
@@ -3929,6 +3916,11 @@ fn commit_admission(
             pin_id,
             pin_generation,
         } => {
+            if provisional {
+                return Err(RouteStateStoreError::other(
+                    "the allocator retained a pin for an alternate-key search",
+                ));
+            }
             let row = affinity_row.ok_or_else(|| {
                 RouteStateStoreError::other("allocator retained an affinity routing does not hold")
             })?;
@@ -3966,44 +3958,52 @@ fn commit_admission(
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
                 pin_mode: pin_mode.to_string(),
-                previous_pin_id: previous.as_ref().map(|pin| pin.pin_id.clone()),
+                previous_pin_id: if provisional {
+                    affinity_row.map(|row| row.pin_id.clone())
+                } else {
+                    previous.as_ref().map(|pin| pin.pin_id.clone())
+                },
                 decision_id: decision_id.to_string(),
                 created_at: now,
             })?;
-            let binding_revision = match affinity_row {
-                Some(row) if row.credential_id == admission.credential_id => {
-                    row.credential_binding_revision
+            if provisional {
+                (pin_id, pin_generation, lease_valid_until, false)
+            } else {
+                let binding_revision = match affinity_row {
+                    Some(row) if row.credential_id == admission.credential_id => {
+                        row.credential_binding_revision
+                    }
+                    Some(row) => row.credential_binding_revision + 1,
+                    None => 1,
+                };
+                let expires_at = now + AFFINITY_IDLE_MS;
+                let applied = tx.put_affinity(
+                    &AccountAffinityRow {
+                        principal: principal.to_string(),
+                        conversation_hash: hash.to_string(),
+                        provider: provider.to_string(),
+                        affinity_model: params.affinity_model().to_owned(),
+                        pin_id: pin_id.clone(),
+                        pin_generation,
+                        account_id: admission.account_id.clone(),
+                        credential_id: admission.credential_id.clone(),
+                        credential_binding_revision: binding_revision,
+                        policy_version: decision.explanation.policy_version,
+                        initial_demand_bytes: admission.request_bytes,
+                        created_at: now,
+                        last_used_at: now,
+                        expires_at,
+                        lease_valid_until: Some(lease_valid_until),
+                    },
+                    expected,
+                )?;
+                if !applied {
+                    return Err(RouteStateStoreError::other(
+                        "conversation pin changed inside the admission transaction",
+                    ));
                 }
-                Some(row) => row.credential_binding_revision + 1,
-                None => 1,
-            };
-            let expires_at = now + AFFINITY_IDLE_MS;
-            let applied = tx.put_affinity(
-                &AccountAffinityRow {
-                    principal: principal.to_string(),
-                    conversation_hash: hash.to_string(),
-                    provider: provider.to_string(),
-                    affinity_model: params.affinity_model().to_owned(),
-                    pin_id: pin_id.clone(),
-                    pin_generation,
-                    account_id: admission.account_id.clone(),
-                    credential_id: admission.credential_id.clone(),
-                    credential_binding_revision: binding_revision,
-                    policy_version: decision.explanation.policy_version,
-                    initial_demand_bytes: admission.request_bytes,
-                    created_at: now,
-                    last_used_at: now,
-                    expires_at,
-                    lease_valid_until: Some(lease_valid_until),
-                },
-                expected,
-            )?;
-            if !applied {
-                return Err(RouteStateStoreError::other(
-                    "conversation pin changed inside the admission transaction",
-                ));
+                (pin_id, pin_generation, expires_at, true)
             }
-            (pin_id, pin_generation, expires_at, true)
         }
     };
     // Admission charges its prompt once; a renewal charges nothing; a
@@ -4014,6 +4014,7 @@ fn commit_admission(
         RequestMode::Reassign => moved,
     };
     let refresh_adapter = refresh_adapter_for(roster, &admission.account_id);
+    let pin_time = if provisional { rfc3339_millis } else { rfc3339 };
     let mut reply = json!({
         "admission": { "id": params.admission_id, "state": "reserved" },
         "account": {
@@ -4026,9 +4027,9 @@ fn commit_admission(
         "pin": {
             "id": pin_id,
             "generation": pin_generation,
-            "affinity_expires_at": rfc3339(affinity_expires_at),
-            "admission_valid_until": rfc3339(admission_valid_until),
-            "lease_valid_until": rfc3339(lease_valid_until),
+            "affinity_expires_at": pin_time(affinity_expires_at),
+            "admission_valid_until": pin_time(admission_valid_until),
+            "lease_valid_until": pin_time(lease_valid_until),
             "mode": pin_mode,
         },
         "reason": {
@@ -4063,7 +4064,7 @@ fn commit_admission(
     if let Some(note) = &decision.explanation.credential_fence_probe {
         reply["reason"]["fence_probe"] = json!(note);
     }
-    if let Some(model_decision) = &params.model_decision_id {
+    if let Some(model_decision) = params.model_decision_id.as_ref().filter(|_| !provisional) {
         tx.bind_model_account(
             model_decision,
             provider,
@@ -4092,7 +4093,19 @@ fn commit_admission(
         committed_at: now,
         admission_valid_until,
         lease_valid_until,
-        reply_json: media_admission::stored_reply(&reply, params, provider, admission),
+        reply_json: media_admission::stored_reply(
+            &reply,
+            params,
+            provider,
+            admission,
+            provisional.then(|| {
+                media_admission::ProvisionalPin::new(
+                    affinity_row,
+                    params.affinity_model(),
+                    decision.explanation.policy_version,
+                )
+            }),
+        ),
         run_id: None,
         started_at: None,
         started_late: false,

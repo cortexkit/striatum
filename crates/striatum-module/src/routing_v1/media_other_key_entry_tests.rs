@@ -194,9 +194,12 @@ async fn other_key_accepts_both_media_selection_surfaces_and_keeps_replay_first(
                 "admission_id": original_id,
                 "limited_keys": [reply["result"]["account"]["credential_id"]]
             });
-            let before = admission_rows(&h);
-            refused(&route, &params, "account_selection_unavailable", None).await;
-            assert_eq!(admission_rows(&h), before);
+            let credential = if reply["result"]["account"]["credential_id"] == "opaque-media" {
+                "opaque-backup"
+            } else {
+                "opaque-media"
+            };
+            super::other_key_grant::grant(&h, &route, &params, credential).await;
 
             let mut conflict = params.clone();
             conflict["admission_id"] = json!(original_id);
@@ -206,16 +209,18 @@ async fn other_key_accepts_both_media_selection_surfaces_and_keeps_replay_first(
                 route.call("route.account_for", &original).await,
                 (frame, reply)
             );
-            alternatives.push(params);
+            alternatives.push((params, credential));
         }
 
         let mut credentials = media_credentials(keys());
         credentials.engine_clock_offset_ms = 600001;
         h.set_credentials(credentials);
-        let mut expired = alternatives.remove(0);
-        let before = admission_rows(&h);
-        refused(&route, &expired, "account_selection_unavailable", None).await;
+        let (mut expired, credential) = alternatives.remove(0);
+        expired["admission_id"] = json!("alternate-after-decision-expired");
+        super::other_key_grant::grant(&h, &route, &expired, credential).await;
         expired.as_object_mut().unwrap().remove("other_key");
+        expired["admission_id"] = json!("ordinary-after-decision-expired");
+        let before = admission_rows(&h);
         refused(&route, &expired, "unknown_decision", None).await;
         assert_eq!(admission_rows(&h), before);
     })

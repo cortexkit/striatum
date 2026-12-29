@@ -1,4 +1,5 @@
 use super::super::describe::with_candidate_capabilities;
+use super::other_key_grant::{grant, release};
 use super::other_key_original::{
     admission, alternate, ok, refused, reopen, stored, PRINCIPAL, START,
 };
@@ -88,18 +89,9 @@ async fn current_empty_listing_is_a_durable_refusal_but_a_stale_snapshot_is_not(
             .v1_admission(PRINCIPAL, "retry")
             .unwrap()
             .is_none());
-        let (_, available) = route.call("route.account_for", &retry).await;
-        assert_eq!(available["code"], "account_selection_unavailable");
-        assert_eq!(
-            available["message"],
-            "Routing can't choose another media key yet"
-        );
-        assert!(h
-            .store()
-            .v1_admission(PRINCIPAL, "retry")
-            .unwrap()
-            .is_none());
         assert_eq!(state(&h), before);
+        grant(&h, &route, &retry, BACKUP).await;
+        let before = state(&h);
 
         let mut unlisted = crate::broca_credentials::BrocaCredentials::default();
         let mut denied = listing(vec![], false);
@@ -162,22 +154,43 @@ pub(in crate::routing_v1) async fn full_alternate_witness() {
         let full = alternate(&original, "full-alternate");
         let detail = refused(&route, &full, "no_other_key").await;
         assert!(detail.get("keys_exhausted").is_none());
-        assert!(h.store().v1_admission(PRINCIPAL, "full-alternate").unwrap().is_some());
-        assert_eq!(state(&h), before, "a search refusal must not enqueue a waiter or change a pin, lease or block");
+        assert!(h
+            .store()
+            .v1_admission(PRINCIPAL, "full-alternate")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state(&h),
+            before,
+            "a search refusal must not enqueue a waiter or change a pin, lease or block"
+        );
 
-        assert_eq!(ok(&route, "route.account_release", &json!({"admission_id":"holder"})).await["release"]["released"], true);
+        assert_eq!(
+            ok(
+                &route,
+                "route.account_release",
+                &json!({"admission_id":"holder"})
+            )
+            .await["release"]["released"],
+            true
+        );
         let free = alternate(&original, "free-alternate");
-        let before = state(&h);
-        refused(&route, &free, "account_selection_unavailable").await;
-        assert!(h.store().v1_admission(PRINCIPAL, "free-alternate").unwrap().is_none());
-        assert_eq!(state(&h), before, "a successful search must not reserve or claim anything before the grant is implemented");
+        grant(&h, &route, &free, BACKUP).await;
+        release(&route, "free-alternate", true, true).await;
         assert_eq!(refused(&route, &full, "no_other_key").await, detail);
         h.set_credentials(media_credentials(vec![key(BACKUP)]));
         let mut next = admission("next", &Value::Null);
         next["conversation_key"] = json!("next-job");
-        assert_eq!(ok(&route, "route.account_for", &next).await["account"]["credential_id"], BACKUP);
-        crate::account_state::assert_published_equals_fresh_load(h.store(), "after full and free alternate searches");
-    }).await;
+        assert_eq!(
+            ok(&route, "route.account_for", &next).await["account"]["credential_id"],
+            BACKUP
+        );
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "after full and free alternate searches",
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -222,17 +235,8 @@ async fn omitted_or_repeated_requested_tier_searches_at_the_originals_chosen_tie
             if let Some(tier) = requested {
                 params["service_tier"] = json!(tier);
             }
-            let (frame, refusal) = route.call("route.account_for", &params).await;
-            assert_eq!(frame, FrameType::Error, "{refusal}");
-            assert_eq!(
-                refusal["code"], "account_selection_unavailable",
-                "{refusal}"
-            );
-            assert_eq!(
-                refusal["message"],
-                "Routing can't choose another media key yet"
-            );
-            assert!(h.store().v1_admission(PRINCIPAL, id).unwrap().is_none());
+            let answer = grant(&h, &route, &params, BACKUP).await;
+            assert_eq!(answer["service_tier_chosen"], "standard");
         }
         let mut unrelated = alternate(&original, "unrelated-tier");
         unrelated["service_tier"] = json!("ultrafast");
@@ -335,7 +339,6 @@ async fn only_applicable_media_keys_count_and_either_request_can_narrow_them() {
         let route = h.bind(reserved("colliculus"), None).await;
         assert_eq!(refused(&route, &alternate(&restricted, "inherited"), "no_other_key").await["keys_exhausted"], true);
         let available = alternate(&original, "unrestricted-sibling");
-        refused(&route, &available, "account_selection_unavailable").await;
-        assert!(h.store().v1_admission(PRINCIPAL, "unrestricted-sibling").unwrap().is_none());
+        grant(&h, &route, &available, BACKUP).await;
     }).await;
 }

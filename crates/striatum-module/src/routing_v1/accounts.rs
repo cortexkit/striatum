@@ -1249,10 +1249,13 @@ fn search_other_key(
                         original,
                         &other.limited_keys,
                     )? {
-                        Search::Available => {
-                            return Err(AdmissionError::Refusal(account_unavailable(
-                                "Routing can't choose another media key yet",
-                            )))
+                        Search::Grant(answer) => {
+                            return record.finish(
+                                tx,
+                                OpReply::Result(answer),
+                                tx.now_ms(),
+                                search.classes(),
+                            );
                         }
                         Search::Unavailable(reply) => {
                             return Err(AdmissionError::Refusal(op_refusal(reply)))
