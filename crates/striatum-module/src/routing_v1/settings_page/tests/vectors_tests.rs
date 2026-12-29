@@ -324,6 +324,28 @@ fn paid_keys_schema_of_set_two() -> BTreeMap<String, Value> {
     schema
 }
 
+#[test]
+fn personal_models_schema_matches_its_published_shape() {
+    let schema = crate::managed_settings::emitted_schema();
+    let excerpt = [
+        "/properties/personal_models",
+        "/$defs/PersonalModelProfile",
+        "/$defs/PersonalModelHarness",
+        "/$defs/PersonalModelProject",
+        "/$defs/PersonalModelChoice",
+        "/$defs/PersonalProjectModelChoice",
+        "/$defs/PersonalNamedModel",
+        "/$defs/PersonalChatModel",
+    ]
+    .into_iter()
+    .map(|path| (path.to_owned(), schema.pointer(path).unwrap().clone()))
+    .collect();
+    record_set(
+        "route-settings-page-v1.7",
+        [("config-schema.json", excerpt)],
+    );
+}
+
 #[tokio::test]
 async fn settings_page_frames_match_the_desktop_samples() {
     let _clock = crate::InjectedClock::set(NOW);

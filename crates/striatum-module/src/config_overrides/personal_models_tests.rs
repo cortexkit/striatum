@@ -1,0 +1,249 @@
+use super::PersonalModelHarness;
+use crate::config_overrides::{compile_unpublished, validate_document};
+use serde_json::{json, Value};
+use striatum_core::personal_models::{ModelChoice, SummaryChoice};
+use subc_config::{Layer, RefusalCode, Schema, ValidationContext};
+
+fn profile(choices: Value) -> Value {
+    json!({"harness": "pi", "profile_id": "daily", "choices": choices})
+}
+
+fn order(consumer: &str, items: Value) -> Value {
+    json!({"consumer": consumer, "order": items})
+}
+
+#[test]
+fn personal_orders_are_isolated_by_harness_profile_and_project() {
+    let value = json!({"personal_models": [
+        {"harness": "opencode2", "profile_id": "daily", "choices": [
+            {"consumer": "magic-context.summary", "order": [
+                {"model": "example/series/model", "effort": "low"},
+                {"chat_model": true},
+                {"model": "example/series/model", "effort": "high"}
+            ]},
+            {"consumer": "magic-context.dream", "order": [{"model": "example/general"}]},
+            {"consumer": "magic-context.dream.curate", "order": [{"model": "example/curate"}]},
+            {"consumer": "magic-context.dream.curate.deep", "order": [{"model": "example/deep"}]}
+        ], "projects": [
+            {"project_id": "folder-1", "choices": [
+                {"consumer": "magic-context.dream.curate", "order": [{"model": "example/project"}]}
+            ]}
+        ]},
+        {"harness": "pi", "profile_id": "daily", "choices": [
+            {"consumer": "magic-context.summary", "order": [{"model": "example/pi"}]}
+        ]}
+    ]});
+    crate::managed_settings::validate_user_file(crate::DEFAULT_MODULE_ID, Some(&value.to_string()))
+        .unwrap();
+    let config = compile_unpublished(&value).unwrap();
+    let opencode = PersonalModelHarness::Opencode2;
+    let orders = config.personal_model_orders(opencode, "daily", Some("folder-1"));
+    let (profile, project) = orders.as_policy();
+    let project = project.unwrap();
+    let [SummaryChoice::Model(first), SummaryChoice::ChatModel, SummaryChoice::Model(last)] =
+        profile.summary.unwrap()
+    else {
+        panic!("expected model, chat, model in the configured order");
+    };
+    assert_eq!(
+        *first,
+        ModelChoice {
+            provider: "example",
+            model: "series/model",
+            effort: Some("low")
+        }
+    );
+    assert_eq!(
+        *last,
+        ModelChoice {
+            effort: Some("high"),
+            ..*first
+        }
+    );
+    assert_eq!(profile.dream.unwrap()[0].model, "general");
+    assert_eq!(profile.nightly_tasks["curate"][0].model, "curate");
+    assert_eq!(profile.nightly_tasks["curate.deep"][0].model, "deep");
+    assert!(project.summary.is_none() && project.dream.is_none());
+    assert_eq!(project.nightly_tasks.len(), 1);
+    assert_eq!(project.nightly_tasks["curate"][0].model, "project");
+
+    let pi = config.personal_model_orders(PersonalModelHarness::Pi, "daily", Some("folder-1"));
+    let (profile, project) = pi.as_policy();
+    assert!(matches!(
+        profile.summary,
+        Some([SummaryChoice::Model(ModelChoice { model: "pi", .. })])
+    ));
+    assert!(project.is_none());
+    assert!(config
+        .personal_model_orders(opencode, "daily", Some("folder-2"))
+        .as_policy()
+        .1
+        .is_none());
+    let unknown = config.personal_model_orders(opencode, "other", Some("folder-1"));
+    let (profile, project) = unknown.as_policy();
+    assert!(
+        profile.summary.is_none() && profile.dream.is_none() && profile.nightly_tasks.is_empty()
+    );
+    assert!(project.is_none());
+}
+
+#[test]
+fn personal_models_refuse_non_user_layers() {
+    let schema = Schema::new(crate::managed_settings::emitted_schema().clone()).unwrap();
+    let context = ValidationContext::new(crate::DEFAULT_MODULE_ID, None);
+    let value = json!({"personal_models": [profile(json!([]))]});
+    schema
+        .validate_layer(Layer::User, &value, &context)
+        .unwrap();
+    for layer in [Layer::Fleet, Layer::Workspace, Layer::Project] {
+        let refusal = schema.validate_layer(layer, &value, &context).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::LayerForbidden, "{layer:?}");
+        assert_eq!(refusal.path, "/personal_models");
+    }
+}
+
+#[test]
+fn personal_orders_preserve_explicitly_empty_project_and_profile_task_orders() {
+    let value = json!({"personal_models": [{
+        "harness": "pi",
+        "profile_id": "daily",
+        "choices": [
+            {"consumer": "magic-context.dream", "order": [{"model": "example/general"}]},
+            {"consumer": "magic-context.dream.reflect-events", "order": []}
+        ],
+        "projects": [{"project_id": "folder-1", "choices": [
+            {"consumer": "magic-context.summary", "order": []},
+            {"consumer": "magic-context.dream", "order": []},
+            {"consumer": "magic-context.dream.curate", "order": []}
+        ]}]
+    }]});
+    crate::managed_settings::validate_user_file(crate::DEFAULT_MODULE_ID, Some(&value.to_string()))
+        .unwrap();
+    let config = compile_unpublished(&value).unwrap();
+    let orders = config.personal_model_orders(PersonalModelHarness::Pi, "daily", Some("folder-1"));
+    let (profile, project) = orders.as_policy();
+    assert!(profile.summary.is_none());
+    assert_eq!(profile.dream.unwrap()[0].model, "general");
+    assert_eq!(
+        profile.nightly_tasks.get("reflect-events").copied(),
+        Some([].as_slice())
+    );
+    let project = project.unwrap();
+    assert!(matches!(project.summary, Some([])));
+    assert_eq!(project.dream, Some([].as_slice()));
+    assert_eq!(
+        project.nightly_tasks.get("curate").copied(),
+        Some([].as_slice())
+    );
+}
+
+#[test]
+fn personal_models_reject_the_same_bad_shapes_in_routing_and_the_schema() {
+    let schema = Schema::new(crate::managed_settings::emitted_schema().clone()).unwrap();
+    let context = ValidationContext::new(crate::DEFAULT_MODULE_ID, None);
+    let model = json!([{"model": "example/model"}]);
+    let bad_orders = [
+        order("magic-context.summary", json!([])),
+        order("magic-context.dream", json!([])),
+        order("magic-context.summary", json!([{"chat_model": false}])),
+        order(
+            "magic-context.summary",
+            json!([{"chat_model": true, "model": "example/model"}]),
+        ),
+        order(
+            "magic-context.summary",
+            json!([{"chat_model": true, "effort": "high"}]),
+        ),
+        order(
+            "magic-context.summary",
+            json!([{"model": "example/model", "extra": true}]),
+        ),
+        order(
+            "magic-context.summary",
+            json!([{"model": "example/model", "effort": null}]),
+        ),
+        order(
+            "magic-context.summary",
+            json!([{"model": "example/model", "effort": ""}]),
+        ),
+        order("magic-context.summary", json!([{"model": "example/"}])),
+        order("magic-context.summary", json!([{"model": "/model"}])),
+        order("magic-context.summary", json!([{"model": "example"}])),
+        order("magic-context.dream", json!([{"chat_model": true}])),
+        order("magic-context.dream.curate", json!([{"chat_model": true}])),
+        order("magic-context.dream..curate", model.clone()),
+        order("magic-context.dream.", model.clone()),
+        order("magic-context.summary.extra", model.clone()),
+        order("elsewhere.dream", model),
+        json!({"consumer": "magic-context.summary", "order": [{"chat_model": true}], "extra": true}),
+    ];
+    let orders = bad_orders
+        .into_iter()
+        .map(|choice| profile(json!([choice])));
+    let profiles = [
+        json!({"harness": "opencode", "profile_id": "daily", "choices": []}),
+        json!({"harness": "pi", "profile_id": "", "choices": []}),
+        json!({"harness": "pi", "profile_id": "other profile", "choices": []}),
+        json!({"harness": "pi", "profile_id": "\u{7f}", "choices": []}),
+        json!({"harness": "pi", "profile_id": "daily", "choices": [], "extra": true}),
+        json!({"harness": "pi", "profile_id": "daily", "choices": [], "projects": [
+            {"project_id": " ", "choices": []}
+        ]}),
+        json!({"harness": "pi", "profile_id": "daily", "choices": [], "projects": [
+            {"project_id": "folder-1", "choices": [], "extra": true}
+        ]}),
+        json!({"harness": "pi", "profile_id": "daily", "choices": [], "projects": [
+            {"project_id": "folder-1", "choices": [{"consumer": "magic-context.dream.curate", "order": [{"chat_model": true}]}]}
+        ]}),
+    ];
+    for profile in orders.chain(profiles) {
+        let input = json!({"personal_models": [profile]});
+        assert!(validate_document(&input.to_string()).is_err(), "{input}");
+        let refusal = schema
+            .validate_layer(Layer::User, &input, &context)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::ValueInvalid, "{input}");
+        assert_eq!(refusal.path, "/personal_models", "{input}");
+    }
+}
+
+#[test]
+fn personal_models_reject_duplicate_keys_at_each_level() {
+    let summary = order("magic-context.summary", json!([{"chat_model": true}]));
+    let other_summary = order("magic-context.summary", json!([{"model": "example/model"}]));
+    let set = profile(json!([summary]));
+    let project = json!({"project_id": "folder-1", "choices": [summary]});
+    let mut with_projects = set.clone();
+    with_projects["projects"] =
+        json!([project, {"project_id": "folder-1", "choices": [other_summary]}]);
+    let mut with_project_choices = set.clone();
+    with_project_choices["projects"] = json!([
+        {"project_id": "folder-1", "choices": [summary, other_summary]}
+    ]);
+    for (profiles, path) in [
+        (
+            json!([set, profile(json!([other_summary]))]),
+            "/personal_models/1: duplicate harness and profile_id",
+        ),
+        (
+            json!([profile(json!([summary, other_summary]))]),
+            "/personal_models/0/choices/1/consumer: duplicate consumer",
+        ),
+        (
+            json!([with_projects]),
+            "/personal_models/0/projects/1/project_id: duplicate project ID",
+        ),
+        (
+            json!([with_project_choices]),
+            "/personal_models/0/projects/0/choices/1/consumer: duplicate consumer",
+        ),
+    ] {
+        let document = json!({"personal_models": profiles}).to_string();
+        assert_eq!(validate_document(&document).unwrap_err(), path);
+        assert_eq!(
+            crate::managed_settings::validate_user_file(crate::DEFAULT_MODULE_ID, Some(&document))
+                .unwrap_err(),
+            path
+        );
+    }
+}
