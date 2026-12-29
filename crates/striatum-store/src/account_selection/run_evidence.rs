@@ -21,15 +21,22 @@ pub struct BillingContinuationMarker {
 }
 
 impl BillingContinuationMarker {
-    pub(super) fn matches_question(&self, question: &Value, run: &str, admission: &str) -> bool {
-        !self.credential_id.is_empty()
-            && question["run_id"].as_str() == Some(run)
-            && question["admission_id"].as_str() == Some(admission)
-            && question["exhausted"]["limit_window"] == "billing_exhausted"
-            && question["exhausted"]["account"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-            && question["exhausted"]["credential_id"].as_str() == Some(&self.credential_id)
+    pub(super) fn question_account<'a>(
+        &self,
+        question: &'a Value,
+        run: &str,
+        admission: &str,
+    ) -> Option<&'a str> {
+        let exhausted = &question["exhausted"];
+        if self.credential_id.is_empty()
+            || question["run_id"].as_str() != Some(run)
+            || question["admission_id"].as_str() != Some(admission)
+            || exhausted["limit_window"] != "billing_exhausted"
+            || exhausted["credential_id"].as_str() != Some(&self.credential_id)
+        {
+            return None;
+        }
+        exhausted["account"].as_str().filter(|id| !id.is_empty())
     }
 }
 
@@ -42,6 +49,7 @@ pub struct BillingContinuationRow {
     pub selection_id: String,
     pub run_id: String,
     pub admission_id: String,
+    pub exhausted_account: String,
     pub marker: BillingContinuationMarker,
 }
 
@@ -141,17 +149,17 @@ fn load_billing_continuations(conn: &Connection) -> RouteStateResult<Vec<Billing
             .map_err(|_| damaged("unreadable question with a billing marker"))?;
         let marker = BillingContinuationMarker::deserialize(&question[BILLING_MARKER_MEMBER])
             .map_err(|_| damaged("malformed billing marker"))?;
-        if !marker.matches_question(&question, &run_id, &admission_id) {
-            return Err(damaged(
-                "billing marker does not match the stored question or row",
-            ));
-        }
+        let exhausted_account = marker
+            .question_account(&question, &run_id, &admission_id)
+            .ok_or_else(|| damaged("billing marker does not match the stored question or row"))?
+            .to_owned();
         marked.push(BillingContinuationRow {
             rowid,
             principal,
             selection_id,
             run_id,
             admission_id,
+            exhausted_account,
             marker,
         });
     }

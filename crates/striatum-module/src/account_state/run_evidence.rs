@@ -15,13 +15,21 @@ type MarkerKey = (String, String, String);
 struct MarkerCount {
     excludes: usize,
     blocks: usize,
+    accounts: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BillingMarkerEntry {
+    admission: String,
+    account: String,
+    marker: BillingContinuationMarker,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunEvidence {
     // Keep individual answers, including holds and refusals. Two selections can
     // establish the same exclusion, but only one may have written the block.
-    billing: ById<(String, BillingContinuationMarker)>,
+    billing: ById<BillingMarkerEntry>,
     marker_runs: ShardedMap<MarkerKey, Arc<BTreeMap<String, MarkerCount>>>,
     signed_out: ById<String>,
     refusals: ById<(String, String)>,
@@ -72,6 +80,7 @@ impl RunEvidence {
                 &row.run_id,
                 &row.admission_id,
                 &row.selection_id,
+                &row.exhausted_account,
                 &row.marker,
             );
         }
@@ -217,16 +226,21 @@ impl RunEvidence {
         run: &str,
         admission: &str,
         selection: &str,
+        account: &str,
         marker: &BillingContinuationMarker,
     ) {
         let previous = insert(
             &mut self.billing,
             key(principal, run),
             selection.into(),
-            (admission.into(), marker.clone()),
+            BillingMarkerEntry {
+                admission: admission.into(),
+                account: account.into(),
+                marker: marker.clone(),
+            },
         );
-        if let Some((admission, marker)) = previous {
-            self.remove_marker_run(principal, run, &admission, &marker);
+        if let Some(previous) = previous {
+            self.remove_marker_run(principal, run, &previous);
         }
         let lookup_key = marker_key(principal, admission, &marker.credential_id);
         if !self.marker_runs.contains_key(&lookup_key) {
@@ -238,6 +252,7 @@ impl RunEvidence {
                 .expect("inserted above"),
         );
         let count = runs.entry(run.into()).or_default();
+        *count.accounts.entry(account.into()).or_default() += 1;
         if marker.block_written {
             count.blocks += 1;
         } else {
@@ -274,21 +289,23 @@ impl RunEvidence {
         }
     }
 
-    fn remove_marker_run(
-        &mut self,
-        principal: &str,
-        run: &str,
-        admission: &str,
-        marker: &BillingContinuationMarker,
-    ) {
-        let lookup_key = marker_key(principal, admission, &marker.credential_id);
+    fn remove_marker_run(&mut self, principal: &str, run: &str, entry: &BillingMarkerEntry) {
+        let lookup_key = marker_key(principal, &entry.admission, &entry.marker.credential_id);
         let runs = Arc::make_mut(
             self.marker_runs
                 .get_mut(&lookup_key)
                 .expect("indexed marker"),
         );
         let count = runs.get_mut(run).expect("indexed marker run");
-        if marker.block_written {
+        let account_count = count
+            .accounts
+            .get_mut(&entry.account)
+            .expect("indexed account");
+        *account_count -= 1;
+        if *account_count == 0 {
+            count.accounts.remove(&entry.account);
+        }
+        if entry.marker.block_written {
             count.blocks -= 1;
         } else {
             count.excludes -= 1;
@@ -363,12 +380,12 @@ impl RunEvidence {
 
     pub(super) fn prune_continuations(&mut self, rows: &[PrunedContinuation]) {
         for row in rows {
-            if let Some((admission, marker)) = remove(
+            if let Some(entry) = remove(
                 &mut self.billing,
                 &key(&row.principal, &row.run_id),
                 &row.selection_id,
             ) {
-                self.remove_marker_run(&row.principal, &row.run_id, &admission, &marker);
+                self.remove_marker_run(&row.principal, &row.run_id, &entry);
             }
         }
     }
@@ -460,6 +477,19 @@ impl RunEvidence {
     ) -> bool {
         self.marker_count(principal, run, admission, credential)
             .is_some()
+    }
+
+    /// A committed billing question named a started account, not the account offered next.
+    pub(crate) fn billing_marker_matches_account(
+        &self,
+        principal: &str,
+        run: &str,
+        admission: &str,
+        credential: &str,
+        account: &str,
+    ) -> bool {
+        self.marker_count(principal, run, admission, credential)
+            .is_some_and(|count| count.accounts.contains_key(account))
     }
 
     /// Recover a run only if all markers for this exact admission and key agree.
@@ -556,10 +586,11 @@ impl RunEvidence {
         &self,
         principal: &str,
         run: &str,
-    ) -> impl Iterator<Item = &(String, BillingContinuationMarker)> {
+    ) -> impl Iterator<Item = (&String, &BillingContinuationMarker)> {
         self.billing
             .get(&key(principal, run))
             .into_iter()
             .flat_map(|rows| rows.values())
+            .map(|entry| (&entry.admission, &entry.marker))
     }
 }
