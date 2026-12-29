@@ -144,23 +144,21 @@ fn budget_spending_records_translate_a_legacy_session_continuation() {
     let store = open(&scratch);
     let budget = Budget::restore(&store).unwrap();
     let state = budget.0.lock().unwrap();
-    assert!(state.has_other_owner(
+    assert!(state.approvals.other_issuer(
         &(
             r#"session:["fixture","session-one"]"#.into(),
             "same-id".into()
         ),
-        0,
-        true,
-        |issuer| issuer != "replacement"
+        None,
+        "replacement"
     ));
-    assert!(!state.has_other_owner(
+    assert!(!state.approvals.other_issuer(
         &(
             r#"session:["fixture","session-two"]"#.into(),
             "same-id".into()
         ),
-        0,
-        true,
-        |issuer| issuer != "replacement"
+        None,
+        "replacement"
     ));
 }
 
