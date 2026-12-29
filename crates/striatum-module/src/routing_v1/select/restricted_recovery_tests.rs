@@ -351,19 +351,36 @@ async fn established_covered_chat_keeps_its_pin_during_account_wide_backoff() {
         let before = backoff_clock();
         assert_eq!(before.reset_check_at, None, "{before:?}");
         for (chat, grant) in grants {
-            let mut request = admission(PROVIDER, &format!("{chat}-next"), false);
+            let id = format!("{chat}-next");
+            let mut request = admission(PROVIDER, &id, false);
             request["conversation_key"] = json!(chat);
             request["expected_pin"] = json!({
                 "id":grant["pin"]["id"],"generation":grant["pin"]["generation"],
             });
             offer_only(&mut request, &[&plan, &spare]);
             let detail = deny(&runner, &request, "account_hold").await;
-            assert_eq!(detail["basis"], "transient_backoff", "{detail}");
-            assert_eq!(detail["transient_retry_at_ms"], PAUSE_END, "{detail}");
-            assert_eq!(detail["retry_after_s"], 30, "{detail}");
-            assert_eq!(detail["account"]["credential_id"], plan, "{detail}");
-            assert_eq!(detail["pin"]["id"], grant["pin"]["id"], "{detail}");
+            assert_eq!(detail["until_ms"], PAUSE_END, "{detail}");
+            assert_eq!(detail["causes"][0]["code"], "account_paused", "{detail}");
+            assert_eq!(detail["causes"][0]["values"]["delay"], 30_000, "{detail}");
             assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+            let row = harness
+                .store()
+                .account_decisions("serve", 8)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.admission_id.as_deref() == Some(id.as_str()))
+                .unwrap();
+            assert_eq!(row.outcome, "hold");
+            let record: Value = serde_json::from_str(&row.decision_json).unwrap();
+            let hold = &record["outcome"];
+            assert_eq!(hold["basis"], "transient_backoff", "{record}");
+            assert_eq!(hold["retry_after_s"], 30, "{record}");
+            assert_eq!(hold["credential_id"], plan, "{record}");
+            assert_eq!(hold["pin_id"], grant["pin"]["id"], "{record}");
+            assert_eq!(
+                hold["pin_generation"], grant["pin"]["generation"],
+                "{record}"
+            );
             assert_eq!(backoff_clock(), before);
         }
     })
