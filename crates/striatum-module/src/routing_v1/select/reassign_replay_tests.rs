@@ -80,23 +80,86 @@ async fn exact_reassign_replay_accepts_the_pre_move_pin() {
 
                 drop(runner);
                 let mut current = harness;
-                for restarted in [false, true] {
-                    if restarted {
-                        current = reopen(&current);
+                for closed in [false, true] {
+                    let mut expected = moved.clone();
+                    if closed {
+                        close(&current, vec!["reassign-move".into()]);
+                        if with_caller {
+                            expected["admission"]["state"] = json!("finished");
+                        }
                     }
-                    let runner = current.bind(reserved(RUNNER), None).await;
-                    let before = durable_grants(&current);
-                    let (frame, body) = runner.call("route.account_for", &request).await;
-                    if frame != FrameType::Response || body["result"] != moved {
-                        mismatches.push(format!(
-                            "caller={with_caller}, restricted={restricted}, restarted={restarted}: {frame:?} {body}"
-                        ));
+                    for restarted in [false, true] {
+                        if restarted {
+                            current = reopen(&current);
+                        }
+                        let runner = current.bind(reserved(RUNNER), None).await;
+                        let before = durable_grants(&current);
+                        crate::account_state::initialize(current.store()).unwrap();
+                        let reads = current
+                            .store()
+                            .trace_admission_group_reads_for_test()
+                            .unwrap();
+                        current.store().reload_account_state_for_test().unwrap();
+                        reads.take();
+                        let (frame, body) = runner.call("route.account_for", &request).await;
+                        if frame != FrameType::Response || body["result"] != expected {
+                            mismatches.push(format!(
+                                "caller={with_caller}, restricted={restricted}, closed={closed}, restarted={restarted}: {frame:?} {body}"
+                            ));
+                        }
+                        let (ordinary, keyed) = reads.take();
+                        let case = format!(
+                            "caller={with_caller}, restricted={restricted}, closed={closed}, restarted={restarted}"
+                        );
+                        assert!(ordinary.is_empty(), "{case}: {ordinary:?}");
+                        assert_eq!(keyed.len(), usize::from(closed), "{case}: {keyed:?}");
+                        assert_eq!(durable_grants(&current), before);
                     }
-                    assert_eq!(durable_grants(&current), before);
                 }
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ordinary_reassign_with_no_recorded_scope_does_not_prove_unnamed_replay() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        for with_caller in [false, true] {
+            let (harness, runner, _, request) = reassign_source(with_caller, false).await;
+            let moved = move_to_alternate(&runner, &request, false).await;
+            assert_eq!(ask(&runner, &request).await, moved);
+            drop(runner);
+
+            // Older grants have neither probe-scope column populated.
+            let changed = db(&harness)
+                .execute(
+                    "UPDATE account_admission SET input_size_class=NULL
+                     WHERE principal=?1 AND admission_id=?2
+                       AND input_size_class IS NOT NULL AND model_decision_id IS NULL",
+                    params![format!("reserved:{RUNNER}"), "reassign-move"],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            harness.store().reload_account_state_for_test().unwrap();
+
+            let mut current = harness;
+            for restarted in [false, true] {
+                if restarted {
+                    current = reopen(&current);
+                }
+                let runner = current.bind(reserved(RUNNER), None).await;
+                let before = durable_grants(&current);
+                if with_caller {
+                    deny(&runner, &request, "admission_conflict").await;
+                } else {
+                    assert_eq!(ask(&runner, &request).await, moved);
+                }
+                assert_eq!(durable_grants(&current), before);
+            }
+        }
     })
     .await;
 }

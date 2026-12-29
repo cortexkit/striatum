@@ -8,9 +8,9 @@ use std::{cell::RefCell, collections::BTreeSet};
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError, StoreErrorKind};
 use striatum_store::{
     AccountAdmissionRow, AccountAffinityRow, AccountDemandRow, AccountObservationRow,
-    AccountStateBridge, AccountTx, AccountWorkingState, AdmissionRunEvidenceRows,
-    AffinityRetentionBatch, ContinuationRecord, ObservationEvidence, ObservationWrite,
-    SqliteRouteStateStore, V1Recorded,
+    AccountStateBridge, AccountTx, AccountWorkingState, AdmissionReplayRow,
+    AdmissionRunEvidenceRows, AffinityRetentionBatch, ContinuationRecord, ObservationEvidence,
+    ObservationWrite, SqliteRouteStateStore, V1Recorded,
 };
 
 mod admissions;
@@ -297,7 +297,13 @@ pub(crate) fn open_preflight_admission(
     admission_id: &str,
     now_ms: i64,
 ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-    open_preflight_admission_with_proof(store, principal, admission_id, now_ms, false)
+    if store.is_private_account_copy() {
+        return store.account_read(|tx| tx.admission(principal, admission_id));
+    }
+    Ok(published_at(store, now_ms)?
+        .admissions
+        .open_admission(principal, admission_id)
+        .map(|open| compact_rows::expand_admission(&open.row)))
 }
 
 pub(crate) fn open_preflight_replay(
@@ -305,30 +311,22 @@ pub(crate) fn open_preflight_replay(
     principal: &str,
     admission_id: &str,
     now_ms: i64,
-) -> RouteStateResult<Option<AccountAdmissionRow>> {
-    open_preflight_admission_with_proof(store, principal, admission_id, now_ms, true)
-}
-
-fn open_preflight_admission_with_proof(
-    store: &SqliteRouteStateStore,
-    principal: &str,
-    admission_id: &str,
-    now_ms: i64,
-    replay: bool,
-) -> RouteStateResult<Option<AccountAdmissionRow>> {
+) -> RouteStateResult<Option<AdmissionReplayRow>> {
     if store.is_private_account_copy() {
-        return store.account_read(|tx| {
-            if replay {
-                tx.admission_for_replay(principal, admission_id)
-            } else {
-                tx.admission(principal, admission_id)
-            }
-        });
+        return store.account_read(|tx| tx.admission_for_replay(principal, admission_id));
     }
     Ok(published_at(store, now_ms)?
         .admissions
         .open_admission(principal, admission_id)
-        .map(|open| compact_rows::expand_admission(&open.row)))
+        .map(expand_open_replay))
+}
+
+fn expand_open_replay(open: &admissions::OpenAdmission) -> AdmissionReplayRow {
+    AdmissionReplayRow {
+        row: compact_rows::expand_admission(&open.row),
+        original_without_model_decision: open.input_size_class.is_some()
+            && open.model_decision_id.is_none(),
+    }
 }
 
 /// Keyed exception for a request refused before its writer command: a
@@ -339,7 +337,7 @@ pub(crate) fn closed_admission(
     store: &SqliteRouteStateStore,
     principal: &str,
     admission_id: &str,
-) -> RouteStateResult<Option<AccountAdmissionRow>> {
+) -> RouteStateResult<Option<AdmissionReplayRow>> {
     if store.is_private_account_copy() {
         return Ok(None);
     }
@@ -903,42 +901,37 @@ impl AccountCommand<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-        self.admission_with_proof(principal, admission_id, false)
-    }
-
-    pub(crate) fn admission_for_replay(
-        &self,
-        principal: &str,
-        admission_id: &str,
-    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-        self.admission_with_proof(principal, admission_id, true)
-    }
-
-    fn admission_with_proof(
-        &self,
-        principal: &str,
-        admission_id: &str,
-        replay: bool,
-    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
         let Some(state) = self.admission_state() else {
-            return if replay {
-                self.sql.admission_for_replay(principal, admission_id)
-            } else {
-                self.sql.admission(principal, admission_id)
-            };
+            return self.sql.admission(principal, admission_id);
         };
         if let Some(open) = state.open_admission(principal, admission_id) {
             self.visit_account(&open.row.provider, &open.row.account_id);
             return Ok(Some(compact_rows::expand_admission(&open.row)));
         }
         keyed_exception();
-        let row = if replay {
-            self.sql.admission_for_replay(principal, admission_id)?
-        } else {
-            self.sql.admission_by_key(principal, admission_id)?
-        };
+        let row = self.sql.admission_by_key(principal, admission_id)?;
         if let Some(row) = &row {
             self.visit_account(&row.provider, &row.account_id);
+        }
+        Ok(row)
+    }
+
+    pub(crate) fn admission_for_replay(
+        &self,
+        principal: &str,
+        admission_id: &str,
+    ) -> RouteStateResult<Option<AdmissionReplayRow>> {
+        let Some(state) = self.admission_state() else {
+            return self.sql.admission_for_replay(principal, admission_id);
+        };
+        if let Some(open) = state.open_admission(principal, admission_id) {
+            self.visit_account(&open.row.provider, &open.row.account_id);
+            return Ok(Some(expand_open_replay(open)));
+        }
+        keyed_exception();
+        let row = self.sql.admission_for_replay(principal, admission_id)?;
+        if let Some(row) = &row {
+            self.visit_account(&row.row.provider, &row.row.account_id);
         }
         Ok(row)
     }
@@ -1010,6 +1003,25 @@ impl AccountCommand<'_> {
                 .sql
                 .admission(principal, admission_id)?
                 .filter(|row| matches!(row.state.as_str(), "reserved" | "started" | "expired"))),
+        }
+    }
+
+    pub(crate) fn open_admission_for_replay(
+        &self,
+        principal: &str,
+        admission_id: &str,
+    ) -> RouteStateResult<Option<AdmissionReplayRow>> {
+        match self.admission_state() {
+            Some(state) => Ok(state.open_admission(principal, admission_id).map(|open| {
+                self.visit_account(&open.row.provider, &open.row.account_id);
+                expand_open_replay(open)
+            })),
+            None => Ok(self
+                .sql
+                .admission_for_replay(principal, admission_id)?
+                .filter(|row| {
+                    matches!(row.row.state.as_str(), "reserved" | "started" | "expired")
+                })),
         }
     }
 

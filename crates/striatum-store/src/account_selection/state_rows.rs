@@ -15,6 +15,13 @@ pub struct AdmissionStateRow {
     pub rowid: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AdmissionReplayRow {
+    pub row: AccountAdmissionRow,
+    /// The original decision was absent when the probe scope was recorded.
+    pub original_without_model_decision: bool,
+}
+
 /// The newest admission of one conversation, ordered exactly like
 /// `parent_used_account`: `committed_at DESC, rowid DESC`, finished and
 /// released rows included.
@@ -648,38 +655,39 @@ impl AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-        self.admission_by_key_with_proof(principal, admission_id, false)
+        self.read_admission_by_key(principal, admission_id, "", admission_from_row)
     }
 
     pub fn admission_for_replay(
         &self,
         principal: &str,
         admission_id: &str,
-    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
-        self.admission_by_key_with_proof(principal, admission_id, true)
+    ) -> RouteStateResult<Option<AdmissionReplayRow>> {
+        // The size class and model decision are written together. A NULL
+        // decision alone cannot prove absence on a row with no recorded scope.
+        let proof = format!(
+            ", {}, (input_size_class IS NOT NULL AND model_decision_id IS NULL)",
+            admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id")
+        );
+        self.read_admission_by_key(principal, admission_id, &proof, |row| {
+            Ok(AdmissionReplayRow {
+                row: admission_with_proof(row, ADMISSION_COLUMN_COUNT)?,
+                original_without_model_decision: row.get(ADMISSION_COLUMN_COUNT + 1)?,
+            })
+        })
     }
 
-    fn admission_by_key_with_proof(
+    fn read_admission_by_key<T>(
         &self,
         principal: &str,
         admission_id: &str,
-        replay: bool,
-    ) -> RouteStateResult<Option<AccountAdmissionRow>> {
+        proof: &str,
+        decode: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> RouteStateResult<Option<T>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::state_rows::admission_by_key",
         );
-        let proof = if replay {
-            format!(
-                ", {}",
-                admission_cost_proof_sql(
-                    "account_admission.pin_id",
-                    "account_admission.decision_id"
-                )
-            )
-        } else {
-            String::new()
-        };
         self.conn
             .query_row(
                 &format!(
@@ -687,13 +695,7 @@ impl AccountTx<'_> {
                      WHERE principal = ?1 AND admission_id = ?2"
                 ),
                 params![principal, admission_id],
-                |row| {
-                    if replay {
-                        admission_with_proof(row, ADMISSION_COLUMN_COUNT)
-                    } else {
-                        admission_from_row(row)
-                    }
-                },
+                decode,
             )
             .optional()
             .map_err(err)

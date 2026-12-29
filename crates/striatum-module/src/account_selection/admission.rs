@@ -4,7 +4,7 @@
 use super::*;
 use cortexkit_role_routing::{cost::Cost, service_tier::ServiceTier};
 use striatum_core::make_capacity_key;
-use striatum_store::COST_RESTRICTION_MEMBER;
+use striatum_store::{AdmissionReplayRow, COST_RESTRICTION_MEMBER};
 
 pub(crate) mod cost;
 use cost::CostFact;
@@ -1224,7 +1224,7 @@ pub(crate) fn account_for_parsed(
 fn replay_command(
     ctx: &Ctx<'_>,
     principal: &str,
-    row: AccountAdmissionRow,
+    recorded: AdmissionReplayRow,
     model: &str,
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
@@ -1233,16 +1233,21 @@ fn replay_command(
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
-    let same_request = is_same_request(&row, &request_fingerprint, model, ctx.classes.as_ref());
+    let same_request = is_same_request(
+        &recorded.row,
+        &request_fingerprint,
+        model,
+        ctx.classes.as_ref(),
+    );
     let classes = finish.as_ref().and_then(|_| ctx.classes.clone());
     crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Replay,
         move |tx| {
-            let row = if matches!(row.state.as_str(), "released" | "finished") {
-                row.clone()
+            let row = if matches!(recorded.row.state.as_str(), "released" | "finished") {
+                recorded.clone()
             } else {
-                tx.admission_for_replay(&principal, &row.admission_id)?
+                tx.admission_for_replay(&principal, &recorded.row.admission_id)?
                     .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?
             };
             let (reply, replayed_move) =
@@ -2654,13 +2659,13 @@ pub(super) fn serve_with_details(
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
     let existing = if params.admission_id_generated || route_refusal.is_some() {
-        tx.open_admission(principal, &params.admission_id)?
+        tx.open_admission_for_replay(principal, &params.admission_id)?
     } else {
         tx.admission_for_replay(principal, &params.admission_id)?
     };
     if let Some(existing) = existing {
         let same_request = is_same_request(
-            &existing,
+            &existing.row,
             request_fingerprint,
             &params.model,
             ctx.classes.as_ref(),
@@ -4131,7 +4136,7 @@ fn is_same_request(
 fn replay(
     tx: &mut crate::account_state::AccountCommand<'_>,
     principal: &str,
-    existing: AccountAdmissionRow,
+    existing: AdmissionReplayRow,
     same_request: bool,
     request: &replay_cost::ReplayRequest,
     now: i64,
@@ -4142,6 +4147,7 @@ fn replay(
     } else {
         Comparison::Conflict
     };
+    let existing = existing.row;
     if let Some(refusal) = comparison.refusal() {
         return Ok((refusal, false));
     }
