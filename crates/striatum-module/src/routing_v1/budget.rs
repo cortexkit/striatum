@@ -629,23 +629,25 @@ enum Outdated {
     Runner,
 }
 
-fn update_needed(outdated: Outdated) -> Refusal {
+fn update_needed(outdated: Outdated, retry_ms: Option<u64>) -> Refusal {
     let (module, cause) = match outdated {
         Outdated::SpendingTracker => ("Spending Tracker", causes::spending::TRACKER_UPDATE.code),
         Outdated::Runner => ("runner", causes::spending::RUNNER_UPDATE.code),
     };
-    Refusal::with(
-        RefusalCode::AccountSelectionUnavailable,
-        format!("The {module} needs an update before routing can check the spending limit of the key that this run would use. Update it on the Modules page; the run then goes on by itself."),
-        &json!({
-            "code": "account_selection_unavailable",
-            "cause": cause,
-            "retry_after_s": UPDATE_RETRY_S,
-            "retry_after_ms": UPDATE_RETRY_S * 1000,
-            "decision_id": null,
-            "exclusions": [],
-        }),
-    )
+    let mut detail = json!({
+        "code": "account_selection_unavailable",
+        "cause": cause,
+        "decision_id": null,
+        "exclusions": [],
+    });
+    let mut message = format!("The {module} needs an update before routing can check the spending limit of the key that this run would use. Update it on the Modules page");
+    if let Some(retry_ms) = retry_ms {
+        detail["retry_after_s"] = json!(retry_ms / 1000);
+        detail["retry_after_ms"] = json!(retry_ms);
+        message.push_str("; the run then goes on by itself");
+    }
+    message.push('.');
+    Refusal::with(RefusalCode::AccountSelectionUnavailable, message, &detail)
 }
 
 /// The Spending Tracker's earlier answer under this request id was for another
@@ -2064,7 +2066,7 @@ impl Budget {
                 }
             };
             if let Some(outdated) = wait {
-                return self.wait_for_update(outdated, continuation, proposal, allocate);
+                return self.wait_for_update(outdated, continuation, billing, proposal, allocate);
             }
         }
         // After a restart a pending card may exist only at the Tracker. Until
@@ -2269,6 +2271,7 @@ impl Budget {
                                 return self.wait_for_update(
                                     outdated,
                                     continuation,
+                                    billing,
                                     proposal,
                                     allocate,
                                 );
@@ -2325,6 +2328,7 @@ impl Budget {
             .as_ref()
             .and_then(|allowed| allowed.proposal.run_id())
             .map(|id| (original.0.clone(), id.to_owned()));
+        let checks_with_tracker = endpoint.is_ok();
         let (endpoint, mut reply, mut observation) = match (allowed, recovered) {
             (Some(mut allowed), _) => {
                 let refusal = (!self.superseded_allow(caller, allowed.generation))
@@ -2466,6 +2470,50 @@ impl Budget {
         if caller.spend_check_wait && (readable || reply.is_some()) {
             self.forget_kept(kept_scope);
         }
+        if billing && checks_with_tracker && reply.is_none() {
+            if request.strict_placement.is_some()
+                && observation.unavailable.as_deref() == Some(transport::CANNOT_READ_STRICT)
+            {
+                return self.wait_for_update(
+                    Outdated::SpendingTracker,
+                    continuation,
+                    billing,
+                    proposal,
+                    allocate,
+                );
+            }
+            // The live replacement needs its own verdict. Silence must not
+            // reuse an earlier denial or discard an approval that's still
+            // pending with its Tracker.
+            if let (true, false, Some(scope), Some(sent)) = (
+                caller.spend_check_wait,
+                readable,
+                kept_scope,
+                &observation.question,
+            ) {
+                self.keep_unanswered(
+                    scope,
+                    sent,
+                    QuestionTerms {
+                        proposal,
+                        request,
+                        unpriced,
+                        estimate: quoted_estimate,
+                        recovery: recovering,
+                    },
+                    kept_watch.as_ref(),
+                );
+            }
+            let refusal = if caller.spend_check_wait {
+                spend_check_unavailable()
+            } else {
+                Refusal::new(
+                    RefusalCode::AccountSelectionUnavailable,
+                    "Routing could not check the spending limit. Retry the same account request.",
+                )
+            };
+            return Attempt::Answered(R::refused(refusal));
+        }
         if caller.spend_check_wait && !continuation && request.request_id == original.1 {
             if let (
                 Some(endpoint),
@@ -2529,6 +2577,7 @@ impl Budget {
             return self.wait_for_update(
                 Outdated::SpendingTracker,
                 continuation,
+                billing,
                 proposal,
                 allocate,
             );
@@ -3150,10 +3199,13 @@ impl Budget {
         &self,
         outdated: Outdated,
         continuation: bool,
+        billing: bool,
         proposal: Proposal,
         allocate: impl Fn(Pass) -> R,
     ) -> Attempt<R> {
-        let refusal = update_needed(outdated);
+        let retry_ms = (!(billing && matches!(outdated, Outdated::SpendingTracker)))
+            .then_some(UPDATE_RETRY_S * 1000);
+        let refusal = update_needed(outdated, retry_ms);
         if !continuation {
             let cause = refusal
                 .detail
@@ -3165,7 +3217,7 @@ impl Budget {
         let mut detail = refusal.detail;
         detail.insert("message".into(), json!(refusal.message));
         let mut hold = ContinueHold::new(refusal.code.as_str(), json!(detail));
-        hold.until_ms = Some(crate::now_ms().saturating_add(UPDATE_RETRY_S * 1000));
+        hold.until_ms = retry_ms.map(|delay| crate::now_ms().saturating_add(delay));
         Attempt::Answered(allocate(Pass {
             decision_id: proposal.decision_id,
             phase: Phase::Continue(ContinueAnswer::Hold(hold), None),

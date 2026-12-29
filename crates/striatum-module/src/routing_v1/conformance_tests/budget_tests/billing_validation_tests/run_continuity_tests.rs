@@ -109,7 +109,7 @@ fn signed_out_rows(harness: &Harness) -> i64 {
         .unwrap()
 }
 
-async fn sweep(harness: &Arc<Harness>, at: u64) {
+pub(super) async fn sweep(harness: &Arc<Harness>, at: u64) {
     let harness = harness.clone();
     tokio::task::spawn_blocking(move || {
         let _clock = crate::InjectedClock::set(at);

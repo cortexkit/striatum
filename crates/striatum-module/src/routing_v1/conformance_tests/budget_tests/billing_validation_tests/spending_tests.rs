@@ -4,6 +4,8 @@ use crate::routing_v1::conformance_tests::budget_tests::{
     wait_answer_tests::{assert_wait, capable, opted_in},
 };
 
+mod unanswered_tests;
+
 const FIRST: &str = "fixture-spending-first";
 const B: &str = "fixture-spending-b";
 const C: &str = "fixture-spending-c";
