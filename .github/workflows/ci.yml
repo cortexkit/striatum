@@ -16,7 +16,6 @@ jobs:
   test:
     name: Test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    # GitHub's Intel Macs build this at about half the speed of its newer ones.
     timeout-minutes: ${{ matrix.minutes || 60 }}
     strategy:
       fail-fast: false
@@ -32,9 +31,16 @@ jobs:
           # differ in places from the newest one's.
           - platform: macOS 15
             runner: macos-15
-          - platform: macOS 15 Intel
+          # GitHub's Intel Macs are about four times slower than its newer ones,
+          # so two of them share the suite.
+          - platform: macOS 15 Intel, part 1 of 2
             runner: macos-15-intel
             minutes: 120
+            partition: --partition count:1/2 --no-fail-fast
+          - platform: macOS 15 Intel, part 2 of 2
+            runner: macos-15-intel
+            minutes: 120
+            partition: --partition count:2/2 --no-fail-fast
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -48,8 +54,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The generated comparisons only compute, for minutes on this machine when
+      # they aren't optimized. That passes the time limit meant for hung tests.
+      - name: Optimize the tests on a slow machine
+        if: matrix.partition
+        run: echo 'CARGO_PROFILE_TEST_OPT_LEVEL=1' >> "$GITHUB_ENV"
+
       - name: Run the routing test gate
-        run: bash scripts/rust-test-gate.sh
+        run: bash scripts/rust-test-gate.sh ${{ matrix.partition }}
 
   service-test:
     name: Test (with the CortexKit service)
