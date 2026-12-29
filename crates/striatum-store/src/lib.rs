@@ -1146,6 +1146,13 @@ impl SqliteRouteStateStore {
         Ok(store)
     }
 
+    /// Install a query prerequisite on a disposable compatibility fixture,
+    /// without recording or running the migration. Do not use on upgrade fixtures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_fixture_index_for_test(&self, migration: u32, index: &str) -> RouteStateResult<()> {
+        self.with_writer_for_test(|conn| later_columns::add_fixture_index(conn, migration, index))
+    }
+
     /// The single-writer fence epoch for this open (for diagnostics / future
     /// cloud-backend CAS).
     pub fn epoch(&self) -> u64 {

@@ -49,7 +49,23 @@ fn after_legacy_restart(
     let path = scratch.path().join("store.db");
     let descriptor = dev_descriptor(crate::DEFAULT_MODULE_ID, path.to_string_lossy());
     let open = || SqliteRouteStateStore::open_at_version_for_test(&descriptor, 116).unwrap();
-    seed(&open());
+    {
+        let store = open();
+        // Replay the old route rows with today's reader. Supply its SQL
+        // prerequisites without running the upgrade that changes those rows.
+        store
+            .add_fixture_index_for_test(119, "account_continue_billing_by_run")
+            .unwrap();
+        store
+            .with_writer_for_test(|conn| {
+                conn.execute_batch(include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../striatum-store/migrations/120_run_only_billing_refusal.sql"
+                )))
+            })
+            .unwrap();
+        seed(&store);
+    }
     check_restarted_store(&path, open(), check);
 }
 

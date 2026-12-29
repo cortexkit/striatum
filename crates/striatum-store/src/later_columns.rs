@@ -81,6 +81,28 @@ pub(super) fn drop_before_upgrade(
     Ok(())
 }
 
+pub(super) fn add_fixture_index(
+    conn: &Connection,
+    migration: u32,
+    index: &str,
+) -> rusqlite::Result<()> {
+    let ddl = crate::route_state_migrations()
+        .into_iter()
+        .find(|entry| entry.version == migration)
+        .and_then(|entry| {
+            entry.statements.split(';').find(|statement| {
+                statement.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("CREATE INDEX ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        == Some(index)
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("missing fixture index {index} in migration {migration}"));
+    conn.execute_batch(ddl)
+}
+
 impl Column {
     fn exists(&self, conn: &Connection) -> rusqlite::Result<bool> {
         conn.query_row(
