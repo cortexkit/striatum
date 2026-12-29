@@ -770,8 +770,9 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // run before delivering an older route wall adds one comparison in
         // each of the 12 outside-state worlds. The separate completion check
         // adds seven states per seed: initial, select, admit and two pairs of
-        // a delayed wall and a completion report.
-        assert_eq!((seeds, groups, states), (6, 264, 6_569));
+        // a delayed wall and a completion report. Each guarded replay witness
+        // compares the wait, competing admission and replay.
+        assert_eq!((seeds, groups, states), (6, 264, 6_587));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };
@@ -796,6 +797,20 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         world.shared_key_witnesses(seed).await;
         world.report_class_witnesses(seed).await;
         world.completion_replay_witness(seed).await;
+        // A sequential repeat finds the public answer before reaching the
+        // writer. Race it against an identical grant while the channel opens
+        // so the repeat discovers the grant inside the writer command.
+        let _trace = world.trace.install();
+        super::budget_tests::guarded_admission_replay(
+            &format!("generated-guarded-replay-{seed}"),
+            false,
+            false,
+            |store, step| {
+                crate::account_state::assert_fresh_load_for_test(store, START as i64, step);
+                COMPARED_STATES.set(COMPARED_STATES.get() + 1);
+            },
+        )
+        .await;
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);
         world.assert_semantic_coverage();

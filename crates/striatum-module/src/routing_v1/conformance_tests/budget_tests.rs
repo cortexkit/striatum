@@ -17,6 +17,7 @@ mod cause_tests;
 mod charge_basis_tests;
 mod choice_boundary_tests;
 mod choice_send_tests;
+pub(super) use choice_send_tests::guarded_admission_replay;
 mod credit_conversation_tests;
 mod first_wait_tests;
 mod kept_question_tests;

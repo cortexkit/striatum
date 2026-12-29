@@ -439,6 +439,9 @@ impl crate::AccountTx<'_> {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Option<V1Recorded>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::routing_v1::v1_admission");
         read_admission(self.conn, principal, admission_id).map_err(err)
     }
 
