@@ -154,6 +154,7 @@ struct WriterMetrics {
     /// Full loads of the account state the writer ran, the first included.
     /// Each reads every admission and affinity: seconds at live size.
     state_loads: Arc<AtomicU64>,
+    catalog_changes: Arc<AtomicU64>,
     block_writes_outside: AtomicU64,
     /// Block-table rows written by test seeding code, which bypass the
     /// account writer on purpose. They reload the state but are not counted
@@ -398,6 +399,10 @@ impl ConnectionStore {
         Arc::clone(&self.metrics.state_loads)
     }
 
+    pub(crate) fn catalog_change_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.metrics.catalog_changes)
+    }
+
     pub(crate) fn record_archive_attachment(&self) {
         self.metrics
             .archive_attachments
@@ -416,6 +421,14 @@ impl ConnectionStore {
                 conn.authorizer(Some(writer_authorization))?;
                 let changes = Arc::clone(&metrics);
                 conn.update_hook(Some(move |_, database: &str, table: &str, rowid: i64| {
+                    // Catalog triggers update this counter even for an
+                    // in-place change under the same catalog version. Do not
+                    // wait for commit: a following command of this batch can
+                    // already see that change. A rollback may conservatively
+                    // require another preparation, but never revives a proof.
+                    if database == "temp" && table == "catalog_facts_writes" {
+                        changes.catalog_changes.fetch_add(1, Ordering::Release);
+                    }
                     if database == "main" {
                         if let Some(index) = crate::block_state::table_index(table) {
                             if !crate::block_state::capture(index, rowid) {

@@ -114,6 +114,36 @@ impl Proposal {
         now_ms: u64,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Quote, &str> {
+        self.step_quote_for(
+            now_ms,
+            |fact| {
+                crate::task_profile_refresh::cache()
+                    .snapshot()
+                    .typical_output(fact)
+            },
+            warn_unpriced_rates,
+        )
+    }
+
+    pub(super) fn step_quote_with_profile(
+        &self,
+        now_ms: u64,
+        profile: &crate::task_profile_refresh::ProfileSnapshot,
+        warn_unpriced_rates: impl FnOnce(),
+    ) -> Result<Quote, &str> {
+        self.step_quote_for(
+            now_ms,
+            |fact| profile.typical_output(fact),
+            warn_unpriced_rates,
+        )
+    }
+
+    fn step_quote_for(
+        &self,
+        now_ms: u64,
+        typical_output: impl FnOnce(&ModelFact) -> Option<f64>,
+        warn_unpriced_rates: impl FnOnce(),
+    ) -> Result<Quote, &str> {
         let multiplier = self.price_multiplier(now_ms);
         let tier = self
             .chosen_tier
@@ -151,11 +181,7 @@ impl Proposal {
             }
             None => None,
         };
-        let (output, rule) = match fact.and_then(|fact| {
-            crate::task_profile_refresh::cache()
-                .snapshot()
-                .typical_output(fact)
-        }) {
+        let (output, rule) = match fact.and_then(typical_output) {
             Some(output) => (output, "catalog_rate_with_task_profile"),
             None => {
                 let maximum = fact.and_then(|fact| {

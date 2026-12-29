@@ -86,6 +86,7 @@ unsafe fn trigger_event(statement: *mut c_void, text: &str) -> bool {
 /// Statements seen since the last [`GroupReads::take`].
 #[derive(Default)]
 pub struct GroupReads {
+    statements: std::sync::atomic::AtomicUsize,
     reads: Mutex<Vec<String>>,
     keyed: Mutex<Vec<String>>,
     reader_decisions: Mutex<Vec<String>>,
@@ -93,6 +94,10 @@ pub struct GroupReads {
 }
 
 impl GroupReads {
+    pub fn statement_count(&self) -> usize {
+        self.statements.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Reads of a decision's tables: (on pooled readers, on the writer),
     /// clearing both.
     pub fn take_decision_reads(&self) -> (Vec<String>, Vec<String>) {
@@ -111,6 +116,8 @@ impl GroupReads {
     }
 
     fn record(&self, sql: &str, on_writer: bool) {
+        self.statements
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if reads_tables(sql, &DECISION_TABLES) {
             let list = if on_writer {
                 &self.writer_decisions

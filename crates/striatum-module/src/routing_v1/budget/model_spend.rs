@@ -247,6 +247,10 @@ impl Default for ModelSpend {
 }
 
 impl ModelSpend {
+    pub(super) fn try_generation(&self) -> Option<u64> {
+        self.facts.try_lock().ok().map(|facts| facts.generation)
+    }
+
     fn new(confirmed: ModelSpendState, write: Option<Arc<Write>>) -> Self {
         Self {
             facts: Arc::new(Mutex::new(Facts::new(confirmed))),

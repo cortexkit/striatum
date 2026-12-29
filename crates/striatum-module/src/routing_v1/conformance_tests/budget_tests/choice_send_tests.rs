@@ -203,8 +203,13 @@ async fn a_silent_echo_of_an_omitted_price_keeps_the_exact_form() {
 }
 
 #[tokio::test]
-async fn a_paid_allow_for_an_echo_does_not_publish_a_grant_and_excludes_its_unused_hold() {
-    let (subject, _) = setup(true, true).await;
+async fn a_price_change_before_commit_excludes_the_unused_hold_of_an_echo() {
+    let (subject, _) = setup_with_rates(
+        true,
+        [Some(2.0), Some(5.0)],
+        &[("rate.input", 2.0), ("rate.output", 5.0)],
+    )
+    .await;
     let runner = opted_in(&subject).await;
     let owner = Provider::script_tracking_bindings(
         &subject.harness(),
@@ -220,6 +225,9 @@ async fn a_paid_allow_for_an_echo_does_not_publish_a_grant_and_excludes_its_unus
     let mut params = request(id);
     let issued = choice(runner.call("route.account_for", &params).await, Some(1731));
     params["choice"] = issued.clone();
+    let subject = Arc::new(subject);
+    let repriced = subject.clone();
+    super::choice_commit_tests::after_preparation(id, move || price(&repriced, 9.0));
     assert_eq!(
         choice(runner.call("route.account_for", &params).await, Some(1000)),
         issued

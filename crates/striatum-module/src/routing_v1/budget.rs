@@ -7,6 +7,7 @@ mod approval_resolution_tests;
 mod approvals;
 mod bound_hold;
 mod choice_attempt;
+mod choice_commit;
 mod choice_digest;
 pub(crate) use approval_resolution::{
     load_card_replays, recorded_card_replay, ApprovalReplays, CardIdentity,
@@ -84,6 +85,7 @@ pub(crate) trait AllocationReply {
     fn refused(refusal: Refusal) -> Self;
     fn is_error(&self) -> bool;
     fn placed(&self, continuation: bool) -> bool;
+    fn names_hold(&self, hold: &BudgetHold) -> bool;
 }
 
 impl AllocationReply for Result<Value, Refusal> {
@@ -98,6 +100,10 @@ impl AllocationReply for Result<Value, Refusal> {
     fn placed(&self, continuation: bool) -> bool {
         self.as_ref()
             .is_ok_and(|value| !continuation || value["kind"] == "offer")
+    }
+
+    fn names_hold(&self, hold: &BudgetHold) -> bool {
+        self.as_ref().is_ok_and(|value| protects_hold(value, hold))
     }
 }
 
@@ -124,6 +130,18 @@ impl AllocationReply for OpReply {
     fn placed(&self, _: bool) -> bool {
         matches!(self, Self::Result(_))
     }
+
+    fn names_hold(&self, hold: &BudgetHold) -> bool {
+        matches!(self, Self::Result(value) if protects_hold(value, hold))
+    }
+}
+
+fn protects_hold(value: &Value, hold: &BudgetHold) -> bool {
+    hold_in(value).map_or(true, |recorded| {
+        recorded
+            .as_ref()
+            .is_some_and(|recorded| same_hold(recorded, hold))
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -308,6 +326,7 @@ enum Phase {
     },
     Commit {
         proposal: Proposal,
+        choice: Option<Arc<choice_commit::Check>>,
         hold: Option<BudgetHold>,
         /// The hold was placed under this admission's own id, not shared with
         /// the run that it is for.
@@ -406,6 +425,7 @@ pub(crate) struct Question<'a> {
     pub(crate) renewal: bool,
     pub(crate) connected: bool,
     pub(crate) store: &'a striatum_store::SqliteRouteStateStore,
+    pub(crate) credentials: &'a crate::SharedBrocaCredentials,
     pub(crate) surface: Surface,
     pub(crate) original: Key,
     /// The id of this move of the run, for [`Surface::Continuation`].
@@ -918,6 +938,11 @@ impl Pass {
     }
 
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
+        if let Some(choice) = self.choice_commit() {
+            choice
+                .paid_credits
+                .store(uses_paid_credits, Ordering::Relaxed);
+        }
         let paid_credits = match &self.phase {
             Phase::Propose { paid_credits, .. } => paid_credits,
             Phase::Commit {
@@ -1199,19 +1224,20 @@ impl Pass {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check<'a>(
         &self,
         result: &Value,
         fingerprint: &str,
         select_id: Option<&str>,
         select_task_usd: Option<f64>,
+        route_terms: (&str, &str, Option<&str>),
+        input_tokens: u64,
         subscription_covers: impl FnOnce(&str) -> bool,
         price_inputs: impl FnOnce() -> (
             Option<ModelFact>,
-            u64,
             RouteTimeWindows,
             Option<&'a PlaneCatalog>,
-            (&'a str, &'a str, Option<&'a str>),
         ),
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
@@ -1252,13 +1278,8 @@ impl Pass {
                 if !probe && !pays {
                     return Ok(());
                 }
-                let (
-                    mut fact,
-                    input_tokens,
-                    time_windows,
-                    catalog,
-                    (provider, model, requested_model),
-                ) = price_inputs();
+                let (mut fact, time_windows, catalog) = price_inputs();
+                let (provider, model, requested_model) = route_terms;
                 let explicitly_free = normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free);
                 if let Some(retry) = approval_retry
@@ -1302,6 +1323,7 @@ impl Pass {
             }
             Phase::Commit {
                 proposal,
+                choice,
                 run,
                 changed,
                 extension_check,
@@ -1325,6 +1347,17 @@ impl Pass {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
                     Some(run_moved())
+                } else if let Some(choice) = choice {
+                    let (provider, model, requested_model) = route_terms;
+                    let paid_credits = choice.paid_credits.load(Ordering::Relaxed);
+                    (choice_digest::RouteTerms::new(provider, model, requested_model, method)
+                        != proposal.route
+                        || input_tokens != proposal.input_tokens
+                        || paid_credits != proposal.uses_paid_credits
+                        || !pays_for_use(paid_credits)
+                        || (choice.checks_run_price()
+                            && select_task_usd != proposal.select_task_usd))
+                        .then(price_moved)
                 } else if let Some(check) = extension_check {
                     let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
                     if uses_paid_credits != proposal.uses_paid_credits
@@ -1332,13 +1365,8 @@ impl Pass {
                     {
                         Some(price_moved())
                     } else {
-                        let (
-                            mut fact,
-                            input_tokens,
-                            time_windows,
-                            catalog,
-                            (provider, model, requested_model),
-                        ) = price_inputs();
+                        let (mut fact, time_windows, catalog) = price_inputs();
+                        let (provider, model, requested_model) = route_terms;
                         if let (Some(tier), Some(fact), Some(catalog)) =
                             (chosen_tier, &mut fact, catalog)
                         {
@@ -1963,6 +1991,7 @@ impl Budget {
             renewal,
             connected,
             store,
+            credentials,
             surface,
             original,
             selection,
@@ -4059,39 +4088,6 @@ impl Budget {
             && run_key.is_none()
             && moving.is_none();
         let recovery_run = watched_run.filter(|_| recovery_flight.is_some());
-        if let Some(echo) = echo {
-            // A paid allow is not publishable until the writer can check the
-            // live terms on every execution of the grant command.
-            if let Some(resolution) = resolution.take() {
-                settle_resolution!(self.save_resolution(store, &turn, resolution));
-            }
-            if let (Some(run), Some(hold)) = (recovery_run, &hold) {
-                save_recovered!(self.save_run_hold(
-                    store,
-                    &turn,
-                    run,
-                    &original,
-                    hold,
-                    watch.as_ref()
-                ));
-            }
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
-                settle_unused!(self.exclude_unused(
-                    store,
-                    &turn,
-                    &original,
-                    &request.request_id,
-                    Some(endpoint),
-                    hold,
-                    Some(approved_terms),
-                ));
-            }
-            return Attempt::Answered(R::refused(if superseded {
-                echo.unavailable(self)
-            } else {
-                echo.retry()
-            }));
-        }
         if let Some(settings) = replaced_settings() {
             let allowed = endpoint.zip(hold).map(|(endpoint, hold)| {
                 Box::new(Allowed {
@@ -4129,6 +4125,13 @@ impl Budget {
         Box::pin(self.finish_grant(
             finish_grant::Grant {
                 store,
+                settings,
+                choice: echo.map(|echo| choice_commit::Request {
+                    echo,
+                    credentials,
+                    generation: accepted_generation,
+                    omitted: unpriced,
+                }),
                 turn: &turn,
                 original: original.clone(),
                 caller,
@@ -4162,7 +4165,7 @@ impl Budget {
                 approved_terms,
                 unavailable: observation.unavailable,
             },
-            allocate,
+            &allocate_current,
         ))
         .await
     }

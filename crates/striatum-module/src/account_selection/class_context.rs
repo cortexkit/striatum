@@ -268,6 +268,31 @@ struct RecheckIndex {
 }
 
 impl ClassContext {
+    pub(crate) fn choice_pricing(
+        &self,
+        provider: &str,
+        model: &str,
+        method: Option<&str>,
+        credential: &str,
+    ) -> (
+        Option<striatum_core::ModelFact>,
+        crate::fusiform_catalog::RouteTimeWindows,
+        bool,
+    ) {
+        let Some(fact) = self.fact_for(&normalize(provider), model) else {
+            return (None, Default::default(), false);
+        };
+        let included = self.subscription_covers(fact, credential)
+            && !self.spends_bought_credit(credential, fact);
+        let time_windows = self.credentials.time_windows_for(fact);
+        let mut fact = fact.clone();
+        if let Some(method) = method {
+            self.credentials
+                .price_for_method(&mut fact, method, self.config.pricing());
+        }
+        (Some(fact), time_windows, included)
+    }
+
     /// Build what [`Self::clone_with_indexes`] hands on.
     pub(crate) fn index_for_equal_contexts(&self) {
         self.block_index();

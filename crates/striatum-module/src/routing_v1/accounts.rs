@@ -599,6 +599,7 @@ async fn account_for_under(
                     renewal: params["mode"] == "renew",
                     connected: *connected,
                     store: deps.store,
+                    credentials: deps.broca_credentials,
                     surface,
                     original,
                     selection: selection_id,
@@ -860,6 +861,9 @@ fn account_for_inner(
             .v1_admission(&principal, &request.admission_id)
             .map_err(store_unavailable)?
         {
+            if let Some(pass) = budget.as_ref().filter(|pass| pass.is_choice_commit()) {
+                pass.mark_replay();
+            }
             return replay_admission(first, &body_json, &request, &authority, deps);
         }
     }
@@ -1097,7 +1101,12 @@ fn account_for_inner(
         .v1_admission(&principal, &request.admission_id)
         .map_err(store_unavailable)?
     {
-        Some(first) => replay_admission(first, &body_json, &request, &authority, deps),
+        Some(first) => {
+            if let Some(pass) = budget.as_ref().filter(|pass| pass.is_choice_commit()) {
+                pass.mark_replay();
+            }
+            replay_admission(first, &body_json, &request, &authority, deps)
+        }
         None => Err(refusal),
     }
 }

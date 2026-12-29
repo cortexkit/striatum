@@ -72,12 +72,17 @@ impl Pass {
     pub(crate) fn mark_replay(&self) {
         if let Some(inputs) = self.choice_inputs() {
             inputs.replay.store(true, Ordering::Relaxed);
+        } else if let Some(choice) = self.choice_commit() {
+            choice.mark_replay();
         }
     }
 
     pub(super) fn did_replay(&self) -> bool {
         self.choice_inputs()
             .is_some_and(|inputs| inputs.replay.load(Ordering::Relaxed))
+            || self
+                .choice_commit()
+                .is_some_and(|choice| choice.did_replay())
     }
 
     pub(crate) fn is_choice_probe(&self) -> bool {

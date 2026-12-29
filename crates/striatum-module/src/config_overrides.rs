@@ -461,6 +461,16 @@ fn live_configs() -> &'static Mutex<HashMap<PathBuf, LiveConfigCache>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A grant may check the active publication, but must not wait on a reload or
+/// cause one while it holds the account writer.
+pub(crate) fn config_is_published(path: &Path, config: &Arc<LiveConfig>) -> bool {
+    live_configs().try_lock().is_ok_and(|cache| {
+        cache
+            .get(path)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.active, config))
+    })
+}
+
 /// Reads the reasoning efforts the catalog currently publishes.
 pub type ReasoningCatalogSource = Arc<dyn Fn() -> Result<ReasoningCatalog, String> + Send + Sync>;
 

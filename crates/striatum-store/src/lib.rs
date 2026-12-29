@@ -188,7 +188,8 @@ use catalog::CachedCatalogFingerprint;
 #[cfg(any(test, feature = "test-support"))]
 pub use catalog::UnscoredRow;
 pub use catalog::{
-    CatalogFact, CatalogFactsSnapshot, CatalogFingerprintKey, FusiformCatalogCursor,
+    CatalogFact, CatalogFactsSnapshot, CatalogFingerprintKey, CatalogPublication,
+    FusiformCatalogCursor,
 };
 pub use connection_store::store_now_ms;
 use connection_store::{err, now_ms, refused};

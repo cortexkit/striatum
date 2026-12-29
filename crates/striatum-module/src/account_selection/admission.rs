@@ -1062,6 +1062,13 @@ pub(crate) fn account_for_parsed(
             ctx.now_ms,
         ) {
             Ok(Some(row)) => {
+                if let Some(pass) = parsed
+                    .budget
+                    .as_ref()
+                    .filter(|pass| pass.is_choice_commit())
+                {
+                    pass.mark_replay();
+                }
                 return replay_command(
                     ctx,
                     principal,
@@ -1547,6 +1554,9 @@ pub(super) fn prepare_and_admit(
     }
     // The roster is read before the transaction: no lock or fetch happens
     // while the selection transaction is open.
+    if let Some(pass) = &parsed.budget {
+        pass.prepare_choice_commit(ctx.classes.as_ref());
+    }
     let mut command_ctx = ctx.command_context();
     command_ctx.reply_limits =
         limits.and_then(|limits| limits.bind(parsed.decision.binding(), &provider, &parsed.model));
@@ -1563,7 +1573,9 @@ pub(super) fn prepare_and_admit(
             let mut details = ServeDetails::default();
             if let Some(pass) = &writer_params.budget {
                 pass.reset_exclusion_check();
-                pass.resolve_before_allocation(tx)?;
+                if !pass.is_choice_commit() {
+                    pass.resolve_before_allocation(tx)?;
+                }
                 if let Some(record) = finish.as_ref().filter(|_| pass.at_choice_dispatch()) {
                     record.choice_dispatch_replay(tx, pass)?;
                     details.public_replay_checked = true;
@@ -1574,7 +1586,7 @@ pub(super) fn prepare_and_admit(
             if !writer_params
                 .budget
                 .as_ref()
-                .is_some_and(|pass| pass.is_choice_probe())
+                .is_some_and(|pass| pass.is_choice_probe() || pass.is_choice_commit())
             {
                 tx.release_expired(command_ctx.now_ms)?;
                 tx.release_expired_continuations(command_ctx.now_ms)?;
@@ -1701,6 +1713,15 @@ pub(super) fn budget_checked(
             .decision
             .if_read()
             .and_then(|decision| decision.facts().estimated_task_usd),
+        (
+            &params.provider,
+            &params.model,
+            params.requested_model.as_deref(),
+        ),
+        crate::routing_v1::budget::proposal_input_tokens(
+            params.request_input_tokens,
+            params.initial_input_bytes,
+        ),
         |credential| {
             route.is_some_and(|(classes, fact)| {
                 // A plan pays for its key's usage, but not for bought credit.
@@ -1711,21 +1732,12 @@ pub(super) fn budget_checked(
         || {
             (
                 fact(),
-                crate::routing_v1::budget::proposal_input_tokens(
-                    params.request_input_tokens,
-                    params.initial_input_bytes,
-                ),
                 (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
                 ctx.classes
                     .as_ref()
                     .map(|classes| &classes.credentials.billing_catalog),
-                (
-                    &params.provider,
-                    &params.model,
-                    params.requested_model.as_deref(),
-                ),
             )
         },
     )?;
@@ -2248,11 +2260,21 @@ pub(super) fn serve(
 
 #[derive(Default)]
 pub(super) struct ServeDetails<'a> {
+    choice_checked: bool,
     pin_diagnostic: Option<Value>,
     pub(super) replayed_move: bool,
     pub(super) paid_candidates: Option<&'a continuation::paid_candidates::PaidCandidates>,
     pub(super) budget_select_id: Option<&'a str>,
     pub(super) public_replay_checked: bool,
+}
+
+impl ServeDetails<'_> {
+    pub(super) fn after_choice_check() -> Self {
+        Self {
+            choice_checked: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2302,6 +2324,13 @@ pub(super) fn serve_with_details(
         }
         details.replayed_move = replayed_move;
         return Ok(reply);
+    }
+    if let Some(pass) = params
+        .budget
+        .as_ref()
+        .filter(|pass| pass.is_choice_commit() && !details.choice_checked)
+    {
+        pass.check_choice_commit(tx)?;
     }
     if !params.extends_running_work() && tx.model_is_retired(provider, &params.model)? {
         // A report may have committed between request preparation and this admit.

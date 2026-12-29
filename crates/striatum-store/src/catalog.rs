@@ -283,6 +283,18 @@ pub struct CatalogFingerprintKey {
     data_version: i64,
 }
 
+#[derive(Debug)]
+pub struct CatalogPublication {
+    changes: Arc<AtomicU64>,
+    captured: u64,
+}
+
+impl CatalogPublication {
+    pub fn is_current(&self) -> bool {
+        self.changes.load(Ordering::Acquire) == self.captured
+    }
+}
+
 #[derive(Clone)]
 pub struct CatalogFactsSnapshot {
     pub generation: CatalogFingerprintKey,
@@ -437,6 +449,14 @@ fn confidence_str(c: Confidence) -> &'static str {
 }
 
 impl SqliteRouteStateStore {
+    /// Capture before loading the ordinary account allocation's catalog view.
+    /// The account writer can verify this without querying its connection.
+    pub fn catalog_publication(&self) -> CatalogPublication {
+        let changes = self.store.catalog_change_counter();
+        let captured = changes.load(Ordering::Acquire);
+        CatalogPublication { changes, captured }
+    }
+
     /// Stored providers only; request-time rows that borrow another provider's
     /// model scores are not catalog identities for resolving credential ownership.
     pub fn catalog_providers(&self) -> RouteStateResult<std::collections::BTreeSet<String>> {
@@ -517,10 +537,16 @@ impl SqliteRouteStateStore {
                 .collect(),
         });
         if key.is_some() {
-            *self
+            let mut selected = self
                 .selection_catalog
                 .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&snapshot));
+                .unwrap_or_else(|p| p.into_inner());
+            *selected = Some(Arc::clone(&snapshot));
+            // A reader can publish a replacement after a different store
+            // connection changes the catalog, without a local write hook.
+            self.store
+                .catalog_change_counter()
+                .fetch_add(1, Ordering::Release);
         }
         Ok(snapshot)
     }

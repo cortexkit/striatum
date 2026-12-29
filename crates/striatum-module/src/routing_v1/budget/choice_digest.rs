@@ -7,12 +7,12 @@ use super::estimate::{Quote, TokenRates};
 use super::moves::{frame, frame_optional, normalized_tier};
 use super::Proposal;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct RouteTerms {
-    provider: String,
-    model: String,
+    pub(super) provider: String,
+    pub(super) model: String,
     requested_model: String,
-    method: Option<String>,
+    pub(super) method: Option<String>,
 }
 
 impl RouteTerms {

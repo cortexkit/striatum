@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) struct Grant<'a> {
     pub(super) store: &'a striatum_store::SqliteRouteStateStore,
+    pub(super) settings: &'a RequestSettings,
+    pub(super) choice: Option<choice_commit::Request<'a>>,
     pub(super) turn: &'a Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) original: Key,
     pub(super) caller: &'a Caller,
@@ -36,10 +38,12 @@ impl Budget {
     pub(super) async fn finish_grant<R: AllocationReply + Send>(
         &self,
         grant: Grant<'_>,
-        allocate: impl FnOnce(Pass) -> R + Send,
+        allocate: impl Fn(&RequestSettings, Pass) -> R + Sync + Send,
     ) -> Attempt<R> {
         let Grant {
             store,
+            settings,
+            choice,
             turn,
             original,
             caller,
@@ -69,23 +73,25 @@ impl Budget {
             approved_terms,
             unavailable,
         } = grant;
+        let echo = choice.as_ref().map(|request| request.echo);
+        let unavailable_for = |otherwise: &dyn Fn() -> Refusal| {
+            R::refused(echo.map_or_else(otherwise, |echo| echo.unavailable(self)))
+        };
         macro_rules! settle_unused {
             ($save:expr) => {
                 if let Err(error) = $save.await {
-                    return Attempt::Answered(R::refused(self.release_refusal(
-                        &original,
-                        caller,
-                        Some(error),
-                    )));
+                    return Attempt::Answered(unavailable_for(&|| {
+                        self.release_refusal(&original, caller, Some(error.clone()))
+                    }));
                 }
             };
         }
         macro_rules! settle_resolution {
             ($save:expr) => {
                 if let Err(error) = $save.await {
-                    return Attempt::Answered(R::refused(
-                        self.approval_save_failed(&original, caller, error),
-                    ));
+                    return Attempt::Answered(unavailable_for(&|| {
+                        self.approval_save_failed(&original, caller, error.clone())
+                    }));
                 }
             };
         }
@@ -123,6 +129,7 @@ impl Budget {
             inherited_hold: Arc::default(),
             rejected: Arc::default(),
             paid_binding,
+            choice: echo.is_some(),
         };
         let approval_resolution =
             resolution.map(|resolution| approval_resolution::GrantResolution {
@@ -130,11 +137,13 @@ impl Budget {
                 veto: Arc::default(),
                 failed: Arc::default(),
                 attempted: Arc::default(),
+                nonblocking: echo.is_some(),
             });
-        let answer = allocate(Pass {
+        let mut pass = Pass {
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
                 proposal,
+                choice: None,
                 hold: hold.clone(),
                 // A continuation's hold belongs to its run, whose id is
                 // `original` here.
@@ -151,8 +160,41 @@ impl Budget {
                 run: live_run.clone(),
                 changed: changed.clone(),
             },
-        });
-        if answer.placed(continuation) {
+        };
+        let (answer, replayed) = if let Some(choice) = &choice {
+            let mut did_refresh = false;
+            loop {
+                let current = settings.replaced();
+                let current = current.as_ref().unwrap_or(settings);
+                let proof = Arc::new(choice_commit::Check::capture(
+                    choice,
+                    current,
+                    store,
+                    &self.1,
+                    endpoint.as_ref(),
+                    &request,
+                ));
+                if let Phase::Commit { choice, .. } = &mut pass.phase {
+                    *choice = Some(proof.clone());
+                }
+                let answer = allocate(current, pass.clone());
+                let replayed = proof.did_replay();
+                if replayed || did_refresh || !proof.should_refresh() || answer.placed(continuation)
+                {
+                    break (answer, replayed);
+                }
+                if approval_resolution
+                    .as_ref()
+                    .is_some_and(|resolution| resolution.failed.lock().unwrap().is_some())
+                {
+                    break (answer, false);
+                }
+                did_refresh = true;
+            }
+        } else {
+            (allocate(settings, pass), false)
+        };
+        if answer.placed(continuation) && !replayed {
             approval_check.committed();
         } else if let (Some(run), Some(hold)) = (recovery_run, &hold) {
             if !hold_check.as_ref().is_some_and(|check| check.rejected())
@@ -168,17 +210,46 @@ impl Budget {
                         | crate::account_state::RecoveryWrite::RunEnded,
                     ) => {}
                     Ok(crate::account_state::RecoveryWrite::Conflict) => {
-                        return Attempt::Answered(R::refused(
-                            self.approval_owner_changed(&original, caller),
-                        ));
+                        if !replayed {
+                            return Attempt::Answered(unavailable_for(&|| {
+                                self.approval_owner_changed(&original, caller)
+                            }));
+                        }
                     }
                     Err(error) => {
-                        return Attempt::Answered(R::refused(
-                            self.approval_save_failed(&original, caller, error),
-                        ))
+                        if !replayed {
+                            return Attempt::Answered(unavailable_for(&|| {
+                                self.approval_save_failed(&original, caller, error.clone())
+                            }));
+                        }
                     }
                 }
             }
+        }
+        if replayed {
+            if let Some(resolution) = approval_resolution.filter(|resolution| {
+                !resolution.attempted.load(Ordering::Relaxed) || resolution.nonblocking
+            }) {
+                let _ = self
+                    .try_save_resolution(store, turn, resolution.resolution)
+                    .await;
+            }
+            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+                if !answer.names_hold(&hold) {
+                    let _ = self
+                        .exclude_unused(
+                            store,
+                            turn,
+                            &original,
+                            &request.request_id,
+                            Some(endpoint),
+                            hold,
+                            Some(approved_terms),
+                        )
+                        .await;
+                }
+            }
+            return Attempt::Answered(answer);
         }
         if let Some(error) = approval_resolution
             .as_ref()
@@ -195,9 +266,9 @@ impl Budget {
                     Some(approved_terms)
                 ));
             }
-            return Attempt::Answered(R::refused(
-                self.approval_save_failed(&original, caller, error),
-            ));
+            return Attempt::Answered(unavailable_for(&|| {
+                self.approval_save_failed(&original, caller, error.clone())
+            }));
         }
         if approval_check.rejected.load(Ordering::Relaxed) {
             if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
@@ -211,15 +282,19 @@ impl Budget {
                     Some(approved_terms),
                 ));
             }
-            return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
+            return Attempt::Answered(unavailable_for(&|| {
+                self.release_refusal(&original, caller, None)
+            }));
         }
         if hold_check.is_some_and(|check| check.rejected()) {
             if let (Some(run), Some(flight)) = (recovery_run, &recovery_flight) {
                 self.0.lock().unwrap().forget_paid_recovery(run, flight);
             }
-            return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
+            return Attempt::Answered(unavailable_for(&|| {
+                self.release_refusal(&original, caller, None)
+            }));
         }
-        if has_answer {
+        if has_answer && (echo.is_none() || answer.placed(continuation)) {
             self.note_allowed(
                 &original.0,
                 &request,
@@ -231,18 +306,26 @@ impl Budget {
             state.pending_cards.remove(&original, &request.request_id);
         }
         if !answer.placed(continuation) {
-            if let Some(resolution) = approval_resolution
-                .filter(|resolution| !resolution.attempted.load(Ordering::Relaxed))
-            {
-                settle_resolution!(self.save_resolution(store, turn, resolution.resolution));
+            if let Some(resolution) = approval_resolution.filter(|resolution| {
+                !resolution.attempted.load(Ordering::Relaxed) || resolution.nonblocking
+            }) {
+                if resolution.nonblocking {
+                    settle_resolution!(self.try_save_resolution(
+                        store,
+                        turn,
+                        resolution.resolution
+                    ));
+                } else {
+                    settle_resolution!(self.save_resolution(store, turn, resolution.resolution));
+                }
             }
             let changed = changed.lock().unwrap().take();
             let live = live_run.lock().unwrap().take();
             let run_changed = changed.is_some()
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
             if run_changed || (moving && changed.is_some()) {
-                // A card for the other run's question, or for another login,
-                // answers no later one.
+                // A pending approval for another run or login doesn't
+                // answer any question about this allocation.
                 let mut state = self.0.lock().unwrap();
                 if continuation {
                     state.continuation_pending.remove(&original);
@@ -263,7 +346,10 @@ impl Budget {
             }
             // A changed placement needs its own verdict. The runner decides
             // whether to try again after this admission failed.
-            return Attempt::Answered(changed.map_or(answer, R::refused));
+            return Attempt::Answered(echo.map_or_else(
+                || changed.map_or(answer, R::refused),
+                |echo| R::refused(echo.retry()),
+            ));
         }
         if !has_answer {
             if let Some(reason) = unavailable {
