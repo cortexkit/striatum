@@ -160,6 +160,78 @@ async fn report(
 }
 
 #[tokio::test]
+async fn billing_keeps_the_paid_sibling_when_ordinary_admissions_prefer_a_plan() {
+    use cortexkit_claustrum_client::ChargeBasis;
+
+    const OAUTH: &str = "fixture-plan-oauth";
+    const PLAN_KEY: &str = "fixture-plan-apikey";
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let original = start(&subject, &runner, true).await;
+    let mut roster = catalog(&[A, B, OAUTH, PLAN_KEY]);
+    roster.accounts[2].method = "oauth".into();
+    subject.configure_catalog(&roster).await.unwrap();
+    let harness = subject.harness();
+    harness.edit_config(|config| {
+        // Let the listing distinguish a plan key from the two pay-per-use keys.
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]
+            .as_object_mut()
+            .unwrap()
+            .remove("subscription");
+    });
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let mut rows = credentials.listed_credentials().to_vec();
+        rows.iter_mut()
+            .find(|row| row.id == PLAN_KEY)
+            .unwrap()
+            .charge_basis = ChargeBasis::SubscriptionIncluded;
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                credentials: rows,
+                view: "fixture-mixed-payment-classes".into(),
+                ..Default::default()
+            },
+            NOW,
+        );
+    }
+
+    async fn ordinary_prefers_a_plan(runner: &Route, admission: &str) {
+        let admitted = answer(runner.call("route.account_for", &request(admission)).await);
+        assert!(
+            matches!(
+                admitted["account"]["credential_id"].as_str(),
+                Some(OAUTH | PLAN_KEY)
+            ),
+            "{admitted}"
+        );
+    }
+
+    ordinary_prefers_a_plan(&runner, "fixture-before-billing").await;
+    let replacement = answer(ask(&runner, &original).await);
+    assert_eq!(replacement["kind"], "offer", "{replacement}");
+    assert_eq!(replacement["credential_id"], B);
+    assert_eq!(replacement["account"], SHARED);
+    ordinary_prefers_a_plan(&runner, "fixture-after-billing").await;
+
+    report(
+        &runner,
+        "fixture-paid-sibling-started",
+        "admission_started",
+        &replacement["account"],
+        Some(&replacement["credential_id"]),
+    )
+    .await;
+    let exhausted = next(&original, &replacement, "fixture-paid-sibling-empty");
+    assert_eq!(
+        answer(ask(&runner, &exhausted).await),
+        json!({"kind":"hold","routing_code":"account_pool_exhausted","detail":"no compatible account is available"})
+    );
+}
+
+#[tokio::test]
 async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
     let _clock = crate::InjectedClock::set(NOW);
     let ids = [A, B, C, MISSING, BLOCKED, EMPTY];

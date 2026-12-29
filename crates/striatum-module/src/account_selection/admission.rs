@@ -1670,28 +1670,44 @@ pub(super) fn decision_class(
     }
 }
 
+type PreparedRoster = (
+    RosterBuild,
+    BTreeMap<String, i64>,
+    striatum_core::accounts::AllowedAccountClass,
+    Option<BoundTier>,
+);
+
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
     keep_route_fenced: bool,
-) -> Result<
-    (
-        RosterBuild,
-        BTreeMap<String, i64>,
-        striatum_core::accounts::AllowedAccountClass,
-        Option<BoundTier>,
-    ),
-    OpReply,
-> {
+) -> Result<PreparedRoster, OpReply> {
+    prepare_roster_for_payment(parsed, ctx, keep_route_fenced, RosterPayment::Ordinary)
+}
+
+pub(super) fn prepare_billing_roster(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+) -> Result<PreparedRoster, OpReply> {
+    prepare_roster_for_payment(parsed, ctx, true, RosterPayment::BillingContinuation)
+}
+
+fn prepare_roster_for_payment(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
+    payment: RosterPayment,
+) -> Result<PreparedRoster, OpReply> {
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
-            let (roster, fenced) = classes.roster_before_login_conditions(
+            let (roster, fenced) = classes.roster_before_login_conditions_for_payment(
                 &provider,
                 &parsed.model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                payment,
             );
             route_fenced = fenced;
             roster

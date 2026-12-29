@@ -15,6 +15,11 @@ pub(crate) use bought_credit::BoughtCredit;
 pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
 
+pub(super) enum RosterPayment {
+    Ordinary,
+    BillingContinuation,
+}
+
 /// The login that a conversation already uses, when logins are filtered for a
 /// service level.
 #[derive(Clone, Copy)]
@@ -2999,8 +3004,13 @@ impl ClassContext {
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.shared_roster(provider, model, priced_per_token, || {
-            let (mut roster, mut fenced) =
-                self.build_route_roster(provider, model, priced_per_token, false);
+            let (mut roster, mut fenced) = self.build_route_roster(
+                provider,
+                model,
+                priced_per_token,
+                false,
+                RosterPayment::Ordinary,
+            );
             roster.skip_route_fenced(&fenced);
             fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
             (roster, fenced)
@@ -3015,7 +3025,51 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        self.build_route_roster(provider, model, priced_per_token, true)
+        self.roster_before_login_conditions_for_payment(
+            provider,
+            model,
+            priced_per_token,
+            RosterPayment::Ordinary,
+        )
+    }
+
+    pub(super) fn roster_before_login_conditions_for_payment(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        payment: RosterPayment,
+    ) -> (RosterBuild, BTreeMap<String, i64>) {
+        self.build_route_roster(provider, model, priced_per_token, true, payment)
+    }
+
+    fn billing_continuation_rows(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> Vec<&cortexkit_claustrum_client::ListedCredential> {
+        // The run has already chosen its payment class. A plan with room must
+        // not displace its paid keys, and this result must not populate the
+        // cache that chooses between classes for ordinary admissions.
+        let rows = self.credentials.listed_credentials();
+        self.serving_index
+            .fact(
+                &self.config,
+                &self.credentials,
+                fact,
+                &self.catalog.auth,
+                &self.catalog.targets,
+            )
+            .selection
+            .iter()
+            .filter_map(|serving| {
+                let row = &rows[serving.index];
+                (!serving.covered
+                    && row.auth_method.as_deref() == Some("apikey")
+                    && (!priced_per_token || serving.metered))
+                    .then_some(row)
+            })
+            .collect()
     }
 
     fn build_route_roster(
@@ -3024,21 +3078,23 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         include_conditioned: bool,
+        payment: RosterPayment,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         let fact = self.fact_for(provider, model);
         let fenced = self.route_fenced_accounts(provider, model);
         let mut skipped = BTreeMap::new();
         let mut accounts: BTreeMap<String, AccountView> = BTreeMap::new();
         if let Some(fact) = fact {
-            for row in self
-                .class(fact, priced_per_token)
-                .rows
-                .into_iter()
-                .filter(|row| {
-                    (include_conditioned || row.condition.is_none())
-                        && self.eligible_without_login_condition(row, fact)
-                })
-            {
+            let rows = match payment {
+                RosterPayment::Ordinary => self.class(fact, priced_per_token).rows,
+                RosterPayment::BillingContinuation => {
+                    self.billing_continuation_rows(fact, priced_per_token)
+                }
+            };
+            for row in rows.into_iter().filter(|row| {
+                (include_conditioned || row.condition.is_none())
+                    && self.eligible_without_login_condition(row, fact)
+            }) {
                 let view = self.view(row, fact);
                 if let Some(until) = fenced.get(&view.account_id) {
                     skipped.insert(view.account_id.clone(), *until);
@@ -3508,7 +3564,9 @@ impl ClassContext {
                 .is_some_and(|roster| !roster.accounts.is_empty())
         {
             roster = if fenced {
-                let mut all = self.build_route_roster(provider, model, priced, false).0;
+                let mut all = self
+                    .build_route_roster(provider, model, priced, false, RosterPayment::Ordinary)
+                    .0;
                 self.skip_limited_logins(&mut all, provider, model);
                 all
             } else {

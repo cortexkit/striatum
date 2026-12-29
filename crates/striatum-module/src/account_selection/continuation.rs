@@ -573,7 +573,11 @@ pub(crate) fn continue_account_with_call(
     });
     let prepared = parsed.as_ref().map(|params| {
         let ctx = paid_preparation.as_ref().unwrap_or(ctx);
-        let (mut roster, mut fenced, class, _) = prepare_roster(params, ctx, billing)?;
+        let (mut roster, mut fenced, class, _) = if billing {
+            prepare_billing_roster(params, ctx)?
+        } else {
+            prepare_roster(params, ctx, false)?
+        };
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
                 account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
