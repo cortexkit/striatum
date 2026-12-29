@@ -1,13 +1,5 @@
 //! Project page rows from a base pin result and exact effort and tier trials.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the private search engine projects rows after paging"
-    )
-)]
-
 use cortexkit_role_routing::{
     errors::{Refusal, RefusalCode},
     service_tier::ServiceTier,

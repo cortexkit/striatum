@@ -72,6 +72,7 @@ mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
 mod pinnable_models;
+mod pinnable_models_wire;
 #[cfg(test)]
 mod readiness_tests;
 mod reads;
@@ -223,6 +224,7 @@ pub(crate) const V1_ONLY_OPS: &[&str] = &[
     ops::ROUTE_BUDGET_QUOTE,
     ops::ROUTE_CONSUMER_MODELS,
     ops::ROUTE_MEDIA_CHOICES,
+    ops::ROUTE_PINNABLE_MODELS,
 ];
 
 /// Whether the `routing/v1` surface answers this request body.
@@ -809,6 +811,7 @@ pub(crate) fn record_call(
                 | crate::ROUTE_SETTINGS_PAGE_OP
                 | crate::ROUTE_SETTINGS_SIMULATE_OP
                 | ops::ROUTE_POOL_BLOCK
+                | ops::ROUTE_PINNABLE_MODELS
         ) {
             return Ok(());
         }
@@ -907,6 +910,7 @@ async fn answer_inner(
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
+        ops::ROUTE_PINNABLE_MODELS => pinnable_models_wire::list(params, caller, deps).await,
         other => Err(Refusal::new(
             RefusalCode::parse("unknown_method"),
             format!("unknown method '{other}'"),

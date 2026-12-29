@@ -1,13 +1,5 @@
 //! The request-local source of exact model identities and pin trial results.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the private search engine will consume this source"
-    )
-)]
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cortexkit_role_routing::{errors::Refusal, service_tier::ServiceTier};

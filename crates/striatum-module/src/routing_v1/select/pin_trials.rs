@@ -1,10 +1,5 @@
 //! Request-local preparation and side-effect-free exact pin trials.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the search engine is not exposed yet")
-)]
-
 use super::*;
 use cortexkit_role_routing::service_tier::ServiceTier;
 use std::collections::BTreeMap;
@@ -75,6 +70,28 @@ pub(in crate::routing_v1) struct BlockedPin {
     pub billing: Option<RouteBilling>,
 }
 
+pub(in crate::routing_v1) fn admit_consumer(
+    consumers: &super::super::consumers::Registry,
+    consumer: &str,
+    caller: &Caller,
+) -> Result<(), Refusal> {
+    consumers
+        .admit(consumer, caller)
+        .map_err(crate::causes::selection::task_admission)?;
+    let defaults = consumers.defaults_for(consumer);
+    let kind = super::super::consumers::kind::resolve(
+        defaults.kind.as_ref().map(|kind| kind.as_str()),
+        None,
+    )?;
+    if kind != "llm" {
+        return Err(Refusal::invalid_request(
+            "consumer",
+            "Only LLM consumers can search for pinnable models.",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> PreparedPinTrials<'a> {
     /// The caller resolves project layers from the authenticated route's project,
     /// not from a project named in the search request.
@@ -109,20 +126,7 @@ impl<'a> PreparedPinTrials<'a> {
     ) -> Result<Self, Refusal> {
         let config = operator_config(deps);
         let consumers = super::super::consumers::effective(&config);
-        consumers
-            .admit(consumer, caller)
-            .map_err(crate::causes::selection::task_admission)?;
-        let defaults = consumers.defaults_for(consumer);
-        let kind = super::super::consumers::kind::resolve(
-            defaults.kind.as_ref().map(|kind| kind.as_str()),
-            None,
-        )?;
-        if kind != "llm" {
-            return Err(Refusal::invalid_request(
-                "consumer",
-                "Only LLM consumers can search for pinnable models.",
-            ));
-        }
+        admit_consumer(&consumers, consumer, caller)?;
         let params = json!({"consumer": consumer, "requirements": {"iq": 0}});
         {
             let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;

@@ -457,14 +457,13 @@ async fn search_matches_alias_by_its_catalog_name_and_returns_an_empty_page_for_
     };
     let route = harness.bind(reserved("example-consumer"), None).await;
     let caller = route.caller_for_test();
-    let layers = Layers::default();
     let request = |query| Request {
         consumer: "mason",
         query,
         limit: None,
         cursor: None,
     };
-    let page = search(request("GW-ACME ÉTOILE"), &caller, &deps, &layers)
+    let page = search(request("GW-ACME ÉTOILE"), &caller, &deps)
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 1);
@@ -486,7 +485,7 @@ async fn search_matches_alias_by_its_catalog_name_and_returns_an_empty_page_for_
         harness.store().catalog_fingerprint().unwrap()
     );
 
-    let empty = search(request("not_a_catalog_match"), &caller, &deps, &layers)
+    let empty = search(request("not_a_catalog_match"), &caller, &deps)
         .await
         .unwrap();
     assert!(empty.rows.is_empty());
@@ -540,7 +539,6 @@ async fn search_orders_by_the_best_graded_sibling_across_a_page_boundary() {
     };
     let route = harness.bind(reserved(OWNER), None).await;
     let caller = route.caller_for_test();
-    let layers = Layers::default();
     let first = search(
         Request {
             consumer: "mason",
@@ -550,7 +548,6 @@ async fn search_orders_by_the_best_graded_sibling_across_a_page_boundary() {
         },
         &caller,
         &deps,
-        &layers,
     )
     .await
     .unwrap();
@@ -570,7 +567,6 @@ async fn search_orders_by_the_best_graded_sibling_across_a_page_boundary() {
         },
         &caller,
         &deps,
-        &layers,
     )
     .await
     .unwrap();

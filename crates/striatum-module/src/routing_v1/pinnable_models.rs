@@ -1,13 +1,5 @@
 //! Read-only search over the exact pins a consumer can use now.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routing wire adapter does not expose search yet"
-    )
-)]
-
 use std::cmp::Ordering;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -19,11 +11,10 @@ use striatum_core::{CapacityId, RouteId};
 use super::{
     provider_refusal,
     row_details::{self, Row},
-    select::pin_trials::{BlockedPin, UsablePin},
-    source_inventory::{Candidate, SourceInventory},
+    select::pin_trials::{admit_consumer, BlockedPin, UsablePin},
+    source_inventory::{stamped_layers, Candidate, SourceInventory},
     Caller, Deps,
 };
-use crate::tier_settings::Layers;
 
 #[cfg(test)]
 #[path = "pinnable_models_tests.rs"]
@@ -43,19 +34,24 @@ pub(super) struct Page {
     pub next_cursor: Option<String>,
 }
 
-/// The caller resolves the project layers from the verified route stamp before
-/// invoking the engine. Search never looks up project settings itself.
 pub(super) async fn search(
     request: Request<'_>,
     caller: &Caller,
     deps: &Deps<'_>,
-    project_layers: &Layers,
 ) -> Result<Page, Refusal> {
     let query = Query::new(request.query)?;
     let limit = page_limit(request.limit)?;
+    // Neither a caller who cannot select for the consumer nor a malformed
+    // request should cause a project settings lookup.
+    admit_consumer(
+        &super::consumers::effective(&super::operator_config(deps)),
+        request.consumer,
+        caller,
+    )?;
     let cursor = request.cursor.map(Cursor::decode).transpose()?;
+    let project_layers = stamped_layers(caller, deps).await?;
     let mut source =
-        SourceInventory::prepare(request.consumer, caller, deps, project_layers).await?;
+        SourceInventory::prepare(request.consumer, caller, deps, &project_layers).await?;
     let binding = Binding::new(
         source.catalog_version(),
         request.consumer,

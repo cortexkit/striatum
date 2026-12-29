@@ -137,7 +137,7 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         | crate::ROUTE_SETTINGS_PAGE_OP
         | crate::ROUTE_SETTINGS_SIMULATE_OP
         | crate::ROUTE_ACCOUNT_CHOICES_OP => true,
-        ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES => true,
+        ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES | ops::ROUTE_PINNABLE_MODELS => true,
         ops::ROUTE_SELECT | ops::ROUTE_SELECT_PANEL => true,
         ops::ROUTE_EXPLAIN => !has(params, EXPLAIN_LEGACY) || has(params, &["decision_id"]),
         ops::ROUTE_ACCOUNT_FOR => !has(params, &["caller"]) || params["mode"] == "continue",

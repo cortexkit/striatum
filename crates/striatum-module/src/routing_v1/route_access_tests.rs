@@ -154,6 +154,11 @@ const REVIEWED: &[Reviewed] = &[
         [FOREIGN, FOREIGN, FLOW, FOREIGN],
     ),
     reviewed(
+        "route.pinnable_models",
+        consumer,
+        [FOREIGN, FOREIGN, FLOW, FOREIGN],
+    ),
+    reviewed(
         "route.report",
         foreign_report,
         [UNKNOWN, UNKNOWN, FLOW, UNKNOWN],

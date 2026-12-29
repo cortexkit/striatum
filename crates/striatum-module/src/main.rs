@@ -919,6 +919,11 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             description: Some("Available media engines and their catalog facts".to_string()),
         },
         ManagementOperation {
+            name: cortexkit_role_routing::ops::ROUTE_PINNABLE_MODELS.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Search exact model pins and their current eligibility".to_string()),
+        },
+        ManagementOperation {
             name: cortexkit_role_routing::ops::ROUTE_BUDGET_QUOTE.to_string(),
             kind: ManagementOperationKind::Query,
             description: Some("Quote the retained selection-time capacities".to_string()),
