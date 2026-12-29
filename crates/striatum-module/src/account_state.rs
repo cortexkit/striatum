@@ -19,6 +19,7 @@ mod compact_rows;
 mod conversation_hash;
 mod inflight;
 mod operations;
+mod pin_generations;
 mod pin_members;
 mod reconcile;
 mod run_evidence;

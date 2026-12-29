@@ -652,7 +652,9 @@ fn apply(
         19 => {
             let (before, limit) = (now - rng.below(60) as i64, 1 + rng.below(6) as usize);
             let expected = run_oracle(oracle, |tx| {
-                tx.sql_for_test().prune_account_pins(before, limit)
+                tx.sql_for_test()
+                    .prune_account_pins(before, limit)
+                    .map(|deleted| deleted.len())
             });
             crate::account_writer::prune_account_pins(store, before, limit)
                 .map(|pruned| assert_eq!(pruned, expected.unwrap()))
@@ -1328,7 +1330,7 @@ fn live_sized_admission_state_costs() {
         let started = std::time::Instant::now();
         let pruned = if reference {
             store.account_command(AccountCommandKind::HistoryMaintenance, move |tx| {
-                tx.prune_account_pins(now, 256)
+                tx.prune_account_pins(now, 256).map(|deleted| deleted.len())
             })
         } else {
             crate::account_writer::prune_account_pins(&store, now, 256)

@@ -144,6 +144,7 @@ pub struct AdmissionGroupRows {
     /// Every admission row, in no particular order.
     pub admissions: Vec<AdmissionScanRow>,
     pub affinities: Vec<AccountAffinityRow>,
+    pub pin_generations: Vec<PinGenerationRow>,
     /// Offers that are neither used nor released.
     pub offers: Vec<ContinuationStateRow>,
     /// Every offer row whose original admission is still open, in rowid order.
@@ -152,6 +153,33 @@ pub struct AdmissionGroupRows {
     /// Every bound `signed_out` observation that names an admission.
     pub signed_out: Vec<SignedOutObservationRow>,
 }
+
+/// A pin generation without the pin body, keyed by its conversation and provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinGenerationRow {
+    pub principal: String,
+    pub conversation_hash: String,
+    pub provider: String,
+    pub generation: u64,
+}
+
+pub(crate) fn pin_generation_from_row(row: &Row<'_>) -> rusqlite::Result<PinGenerationRow> {
+    Ok(PinGenerationRow {
+        principal: row.get(0)?,
+        conversation_hash: row.get(1)?,
+        provider: row.get(2)?,
+        generation: to_u64(row.get(3)?),
+    })
+}
+
+// The unique (principal, conversation_hash, provider, pin_generation) index
+// covers both the grouped load and the single-conversation retention recheck.
+const PIN_GENERATIONS_SQL: &str =
+    "SELECT principal, conversation_hash, provider, max(pin_generation) \
+     FROM account_pin GROUP BY principal, conversation_hash, provider";
+const HIGHEST_PIN_GENERATION_SQL: &str = "SELECT pin_generation FROM account_pin \
+     WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 \
+     ORDER BY pin_generation DESC LIMIT 1";
 
 const OPEN_STATES: &str = "('reserved', 'started', 'expired')";
 
@@ -336,6 +364,7 @@ impl AccountTx<'_> {
                 [],
                 affinity_from_row,
             )?;
+            let pin_generations = collect(conn, PIN_GENERATIONS_SQL, [], pin_generation_from_row)?;
             let (offers, chains, continuation_sources) = if continuations_exist(conn)? {
                 let offers = collect(
                     conn,
@@ -406,6 +435,7 @@ impl AccountTx<'_> {
                 open,
                 admissions,
                 affinities,
+                pin_generations,
                 offers,
                 chains,
                 continuation_sources,
@@ -413,6 +443,28 @@ impl AccountTx<'_> {
             })
         })()
         .map_err(err)
+    }
+
+    /// Find the new high-water mark after retention removed the highest pin.
+    /// A private database copy with no in-memory account state also uses this lookup.
+    pub fn highest_pin_generation(
+        &self,
+        principal: &str,
+        conversation_hash: &str,
+        provider: &str,
+    ) -> RouteStateResult<Option<u64>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::state_rows::highest_pin_generation",
+        );
+        self.conn
+            .query_row(
+                HIGHEST_PIN_GENERATION_SQL,
+                params![principal, conversation_hash, provider],
+                |row| Ok(to_u64(row.get(0)?)),
+            )
+            .optional()
+            .map_err(err)
     }
 
     /// Maintenance recheck after retention deleted a conversation's newest
@@ -515,6 +567,22 @@ mod lookup_plan_tests {
             !plan.iter().any(|line| line.contains("TEMP B-TREE")),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn pin_generation_load_and_recheck_use_the_covering_index() {
+        for (sql, access) in [
+            (PIN_GENERATIONS_SQL, "SCAN"),
+            (HIGHEST_PIN_GENERATION_SQL, "SEARCH"),
+        ] {
+            let plan = plan(sql);
+            let expected =
+                format!("{access} account_pin USING COVERING INDEX sqlite_autoindex_account_pin_2");
+            assert!(
+                matches!(plan.as_slice(), [line] if line.starts_with(&expected)),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]

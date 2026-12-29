@@ -3954,17 +3954,14 @@ fn commit_admission(
             }
             (pin_id.clone(), *pin_generation, expires_at, false)
         }
-        AffinityOutcome::New {
-            previous,
-            pin_generation,
-        } => {
+        AffinityOutcome::New { previous, .. } => {
             let pin_id = new_id("pin");
-            tx.insert_pin(&AccountPinRow {
+            let pin_generation = tx.insert_new_pin(AccountPinRow {
                 pin_id: pin_id.clone(),
                 principal: principal.to_string(),
                 conversation_hash: hash.to_string(),
                 provider: provider.to_string(),
-                pin_generation: *pin_generation,
+                pin_generation: 0,
                 affinity_model: params.affinity_model().to_owned(),
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
@@ -3988,7 +3985,7 @@ fn commit_admission(
                     provider: provider.to_string(),
                     affinity_model: params.affinity_model().to_owned(),
                     pin_id: pin_id.clone(),
-                    pin_generation: *pin_generation,
+                    pin_generation,
                     account_id: admission.account_id.clone(),
                     credential_id: admission.credential_id.clone(),
                     credential_binding_revision: binding_revision,
@@ -4006,7 +4003,7 @@ fn commit_admission(
                     "conversation pin changed inside the admission transaction",
                 ));
             }
-            (pin_id, *pin_generation, expires_at, true)
+            (pin_id, pin_generation, expires_at, true)
         }
     };
     // Admission charges its prompt once; a renewal charges nothing; a

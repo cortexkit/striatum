@@ -373,12 +373,14 @@ impl SqliteRouteStateStore {
     /// reservation), as do holds. Pin bodies are not cached in account state.
     #[cfg(any(test, feature = "test-support"))]
     pub fn prune_account_pins(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
+        self.refuse_state_blind_admission_write("prune_account_pins")?;
         let keys = self.plan_account_pins(before, limit)?;
         if keys.is_empty() {
             return Ok(0);
         }
         self.account_command(crate::AccountCommandKind::HistoryMaintenance, move |tx| {
             tx.delete_account_pins(before, &keys)
+                .map(|deleted| deleted.len())
         })
     }
 
@@ -1076,40 +1078,55 @@ mod admission_plan_tests {
 
 impl crate::AccountTx<'_> {
     /// Delete only planned identities that are still old and unreferenced.
-    pub fn delete_account_pins(&self, before: i64, keys: &[String]) -> RouteStateResult<usize> {
+    pub fn delete_account_pins(
+        &self,
+        before: i64,
+        keys: &[String],
+    ) -> RouteStateResult<Vec<crate::PinGenerationRow>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::delete_account_pins");
         let keys = serde_json::to_string(keys).map_err(err)?;
         self.command_sql(|tx| {
             let holds = crate::history::hold_source(tx)?;
-            tx.execute(
-                &format!(
+            let mut statement = tx.prepare(&format!(
                 "DELETE FROM account_pin AS p WHERE pin_id IN (SELECT value FROM json_each(?2)) \
-                 AND created_at<?1 AND {}", PIN_UNREFERENCED.replace("{holds}", &holds)
-            ),
+                 AND created_at<?1 AND {} \
+                 RETURNING principal, conversation_hash, provider, pin_generation",
+                PIN_UNREFERENCED.replace("{holds}", &holds)
+            ))?;
+            let rows = statement.query_map(
                 params![before, keys],
-            )
+                crate::account_selection::pin_generation_from_row,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(err)
     }
 
-    pub fn prune_account_pins(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
+    pub fn prune_account_pins(
+        &self,
+        before: i64,
+        limit: usize,
+    ) -> RouteStateResult<Vec<crate::PinGenerationRow>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::prune_account_pins");
         self.retention_write(|tx| {
             let holds = crate::history::hold_source(tx)?;
-            tx.execute(
-                &format!(
-                    "DELETE FROM account_pin WHERE rowid IN ( \
+            let mut statement = tx.prepare(&format!(
+                "DELETE FROM account_pin WHERE rowid IN ( \
                    SELECT p.rowid FROM account_pin p INDEXED BY account_pin_by_created \
                    WHERE p.created_at < ?1 AND {} \
-                   ORDER BY p.created_at LIMIT ?2)",
-                    PIN_UNREFERENCED.replace("{holds}", &holds)
-                ),
+                    ORDER BY p.created_at LIMIT ?2) \
+                 RETURNING principal, conversation_hash, provider, pin_generation",
+                PIN_UNREFERENCED.replace("{holds}", &holds)
+            ))?;
+            let rows = statement.query_map(
                 params![before, limit_param(limit)],
-            )
+                crate::account_selection::pin_generation_from_row,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 

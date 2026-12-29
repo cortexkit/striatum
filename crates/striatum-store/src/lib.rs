@@ -166,10 +166,10 @@ pub use account_selection::{
     AccountRouteFence, AccountSizeRefusal, AccountTx, AdmissionGroupRows, AdmissionRunEvidenceRows,
     AdmissionScanRow, AdmissionStateRow, BillingContinuationMarker, BillingContinuationRow,
     BillingRefusalObservationRow, ContinuationRecord, ContinuationStateRow, CredentialProbeClaim,
-    LatestAdmissionRow, ObservationEvidence, ObservationWrite, PreStartBillingRefusalRow,
-    PrunedAdmission, PrunedContinuation, ReservationRef, RunOnlyBillingRefusalObservationRow,
-    SignedOutObservationRow, TrustedSignedOutObservationRow, ACCOUNT_DEMAND_SQL,
-    DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
+    LatestAdmissionRow, ObservationEvidence, ObservationWrite, PinGenerationRow,
+    PreStartBillingRefusalRow, PrunedAdmission, PrunedContinuation, ReservationRef,
+    RunOnlyBillingRefusalObservationRow, SignedOutObservationRow, TrustedSignedOutObservationRow,
+    ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
 };
 
 mod catalog;

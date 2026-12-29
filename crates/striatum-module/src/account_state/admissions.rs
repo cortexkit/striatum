@@ -190,7 +190,7 @@ fn key(a: &str, b: &str) -> RowKey {
     (a.into(), b.to_owned())
 }
 
-fn conversation(
+pub(super) fn conversation(
     principal: &str,
     hash: impl Into<ConversationHash>,
     provider: &str,
@@ -405,6 +405,8 @@ pub(crate) struct AdmissionState {
     pub(crate) demand: ShardedMap<(SharedText, SharedText), Arc<AccountDemand>>,
     pub(crate) latest: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
     pub(crate) affinity: ShardedMap<ConversationKey, Arc<compact_rows::Affinity>>,
+    /// Highest stored pin generation, including pins that never became current.
+    pub(super) pin_generations: ShardedMap<ConversationKey, u64>,
     pub(crate) affinity_by_pin: ShardedMap<String, Arc<PinMembers>>,
     /// Started rows on each conversation's current pin and generation; absent
     /// means none.
@@ -491,12 +493,19 @@ impl AdmissionState {
             open,
             admissions,
             affinities,
+            pin_generations,
             offers,
             chains,
             continuation_sources: _,
             signed_out,
         } = rows;
         let mut state = Self::default();
+        for pin in pin_generations {
+            state.pin_generations.insert(
+                conversation(&pin.principal, pin.conversation_hash, &pin.provider),
+                pin.generation,
+            );
+        }
         for row in open {
             let open = OpenAdmission {
                 input_size_class: row.input_size_class,
@@ -1768,6 +1777,8 @@ impl AdmissionState {
 
     pub(crate) fn prune_affinities(&mut self, deleted: &[ConversationKey]) {
         for conversation in deleted {
+            // Affinity retention deletes every pin in the conversation as well.
+            self.pin_generations.remove(conversation);
             if let Some(row) = self.affinity.remove(conversation) {
                 self.unindex_pin(&row.pin_id, conversation);
             }

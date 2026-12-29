@@ -40,7 +40,7 @@ fn open_admission(
         credential,
         NOW,
     );
-    tx.sql_for_test().insert_pin(&pin)?;
+    tx.insert_pin(&pin)?;
     tx.insert_admission(&row)?;
     if let Some(run) = run {
         assert!(tx.mark_admission_started(principal, id, Some(run), NOW, false)?);

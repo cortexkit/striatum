@@ -720,7 +720,10 @@ fn planned_pin_delete_rechecks_a_new_reference() {
     let deleted = store
         .account_command(
             striatum_store::AccountCommandKind::HistoryMaintenance,
-            move |tx| tx.delete_account_pins(NOW, &keys),
+            move |tx| {
+                tx.delete_account_pins(NOW, &keys)
+                    .map(|deleted| deleted.len())
+            },
         )
         .unwrap();
     assert_eq!(deleted, 0);
@@ -803,7 +806,10 @@ fn reader_planned_retention_matches_the_original_sql_deletes() {
         let expected = oracle
             .account_command(
                 striatum_store::AccountCommandKind::HistoryMaintenance,
-                move |tx| tx.prune_account_pins(BEFORE, limit),
+                move |tx| {
+                    tx.prune_account_pins(BEFORE, limit)
+                        .map(|deleted| deleted.len())
+                },
             )
             .unwrap();
         assert_eq!(actual.prune_account_pins(BEFORE, limit).unwrap(), expected);
@@ -1190,7 +1196,9 @@ fn moved_hold_protects_pin_and_affinity_at_writer_recheck() {
         store
             .account_command(
                 striatum_store::AccountCommandKind::HistoryMaintenance,
-                move |tx| tx.delete_account_pins(NOW, &pin_keys)
+                move |tx| tx
+                    .delete_account_pins(NOW, &pin_keys)
+                    .map(|deleted| deleted.len())
             )
             .unwrap(),
         0

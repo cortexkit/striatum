@@ -714,6 +714,7 @@ fn public_headers(source: &str) -> std::collections::BTreeMap<String, String> {
 fn declared_mutable_commands() -> BTreeSet<String> {
     [
         include_str!("../../../account_state.rs"),
+        include_str!("../../../account_state/pin_generations.rs"),
         include_str!("../../../account_state/reconcile.rs"),
     ]
     .into_iter()

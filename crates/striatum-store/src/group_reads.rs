@@ -1,5 +1,5 @@
 //! Test support: record every SQL statement that reads the admission group's
-//! tables (`account_admission`, `account_affinity`, `account_continue`), or
+//! tables (`account_admission`, `account_affinity`, `account_pin`, `account_continue`), or
 //! the block tables and the `fence_origin` view.
 //!
 //! Both groups are served from the module's in-memory account state,
@@ -26,7 +26,12 @@ use striatum_core::route_state_store::RouteStateResult;
 
 use crate::{err, SqliteRouteStateStore, KEYED_EXCEPTION};
 
-const GROUP_TABLES: [&str; 3] = ["account_admission", "account_affinity", "account_continue"];
+const GROUP_TABLES: [&str; 4] = [
+    "account_admission",
+    "account_affinity",
+    "account_pin",
+    "account_continue",
+];
 
 const DECISION_TABLES: [&str; 2] = ["routing_v1_decision", "model_route_decisions"];
 
