@@ -276,21 +276,24 @@ async fn admission_shape_refuses_cost_by_name_on_both_surfaces() {
     let runner = harness.bind(reserved(RUNNER), None).await;
     for with_caller in [false, true] {
         let baseline = admission("anthropic-platform", "bad-cost", with_caller);
-        for cost in [Value::Null, json!("nothing_extra")] {
-            let mut params = baseline.clone();
-            params["cost"] = cost;
-            assert_eq!(
-                deny(&runner, &params, "invalid_request").await["field"],
-                "cost"
-            );
-        }
         let mut continuation = baseline.clone();
         continuation["mode"] = json!("continue");
         continuation["cost"] = Value::Null;
-        assert_eq!(
-            deny(&runner, &continuation, "invalid_request").await["field"],
-            "cost"
-        );
+        describe::without_capability(COST_NOTHING_EXTRA, async {
+            for cost in [Value::Null, json!("nothing_extra")] {
+                let mut params = baseline.clone();
+                params["cost"] = cost;
+                assert_eq!(
+                    deny(&runner, &params, "invalid_request").await["field"],
+                    "cost"
+                );
+            }
+            assert_eq!(
+                deny(&runner, &continuation, "invalid_request").await["field"],
+                "cost"
+            );
+        })
+        .await;
         describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
             for cost in [
                 json!(false),

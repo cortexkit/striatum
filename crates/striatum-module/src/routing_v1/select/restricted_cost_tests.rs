@@ -352,14 +352,17 @@ async fn select_cost_is_closed_except_on_enabled_language_model_requests() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, ordinary) = key_fixture("apikey");
     let caller = harness.bind(reserved("example-consumer"), None).await;
-    for cost in [Value::Null, json!("nothing_extra")] {
-        let mut request = ordinary.clone();
-        request["cost"] = cost;
-        assert_eq!(
-            refused(&caller, &request, "invalid_request").await["field"],
-            "cost"
-        );
-    }
+    describe::without_capability(COST_NOTHING_EXTRA, async {
+        for cost in [Value::Null, json!("nothing_extra")] {
+            let mut request = ordinary.clone();
+            request["cost"] = cost;
+            assert_eq!(
+                refused(&caller, &request, "invalid_request").await["field"],
+                "cost"
+            );
+        }
+    })
+    .await;
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
         let mut request = ordinary.clone();
         for cost in [json!("extra"), json!(false), json!([])] {
