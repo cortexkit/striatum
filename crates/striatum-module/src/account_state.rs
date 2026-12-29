@@ -47,6 +47,7 @@ pub(crate) struct AccountState {
     /// read by request paths instead of those tables.
     pub(crate) admissions: AdmissionState,
     pub(crate) run_evidence: run_evidence::RunEvidence,
+    dormant_run_evidence: run_evidence::Dormant,
     pub(crate) inflight: InflightLedger,
     /// The block tables as SQL holds them. The writer copies every row a
     /// command changes into this state, so it always equals a fresh load.
@@ -207,11 +208,15 @@ impl AccountState {
     }
 
     fn close_admission_evidence(&mut self, principal: &str, admission: &str, run: Option<&str>) {
-        match run {
-            Some(run) if !self.admissions.run_has_started(principal, run) => {
-                self.run_evidence.close_run(principal, run);
-            }
-            run => self.run_evidence.close_admission(principal, admission, run),
+        self.run_evidence.close_admission(
+            &mut self.dormant_run_evidence,
+            principal,
+            admission,
+            run,
+        );
+        if let Some(run) = run.filter(|run| !self.admissions.run_has_started(principal, run)) {
+            self.run_evidence
+                .close_run(&mut self.dormant_run_evidence, principal, run);
         }
     }
 
@@ -224,16 +229,19 @@ impl AccountState {
     // state. Quota readings and the vault roster are deliberately absent.
     fn load_at(tx: &AccountTx<'_>, now: i64) -> RouteStateResult<Self> {
         let mut rows = tx.load_admission_group()?;
-        let run_evidence =
-            run_evidence::RunEvidence::from_rows(AdmissionRunEvidenceRows::load(tx)?);
         let sources = std::mem::take(&mut rows.continuation_sources);
         let admissions = AdmissionState::from_rows(rows);
+        let (run_evidence, dormant_run_evidence) = run_evidence::RunEvidence::from_rows(
+            AdmissionRunEvidenceRows::load_for_mirror(tx)?,
+            &admissions,
+        );
         let inflight = InflightLedger::from_admissions(&admissions, sources, now);
         Ok(Self {
             generation: 0,
             selection_salt: tx.existing_salt()?.map(Arc::new),
             admissions,
             run_evidence,
+            dormant_run_evidence,
             inflight,
             blocks: tx.load_block_state()?,
             waiters: Waiters::default(),
@@ -1209,9 +1217,11 @@ impl AccountCommand<'_> {
             return Ok(());
         };
         if evidence == ObservationEvidence::RunOnlyBillingRefusal {
-            state
-                .run_evidence
-                .record_run_only_observation(&state.admissions, row);
+            state.run_evidence.record_run_only_observation(
+                &mut state.dormant_run_evidence,
+                &state.admissions,
+                row,
+            );
         }
         if row.admission_id.is_none()
             || !matches!(row.kind.as_str(), "signed_out" | "credential_refused")
@@ -1263,6 +1273,7 @@ impl AccountCommand<'_> {
                 .record_signed_out(&row.principal, admission, &row.observation_json);
         }
         state.run_evidence.record_bound_observation(
+            &mut state.dormant_run_evidence,
             &state.admissions,
             row,
             admission,
@@ -1342,7 +1353,15 @@ impl AccountCommand<'_> {
                             row.admission_id
                         )));
                     }
-                    if from == "started" && matches!(row.state.as_str(), "released" | "finished") {
+                    if from != "started" && row.state == "started" {
+                        state.run_evidence.start_admission(
+                            &mut state.dormant_run_evidence,
+                            &row.principal,
+                            &row.admission_id,
+                            row.run_id.as_deref(),
+                            &row.credential_id,
+                        );
+                    } else if matches!(row.state.as_str(), "released" | "finished") {
                         state.close_admission_evidence(
                             &row.principal,
                             &row.admission_id,
@@ -1409,6 +1428,15 @@ impl AccountCommand<'_> {
         self.mirror(|state| state.insert_admission(row, rowid));
         if let Some(state) = self.state.as_deref_mut() {
             state.inflight.update(row, self.now_ms);
+            if row.state == "started" {
+                state.run_evidence.start_admission(
+                    &mut state.dormant_run_evidence,
+                    &row.principal,
+                    &row.admission_id,
+                    row.run_id.as_deref(),
+                    &row.credential_id,
+                );
+            }
         }
         Ok(())
     }
@@ -1475,6 +1503,17 @@ impl AccountCommand<'_> {
         self.mirror_checked(changed, "mark_admission_started", |state| {
             state.start(principal, admission_id, run_id, at, late)
         })?;
+        if let Some(state) = self.state.as_deref_mut().filter(|_| changed) {
+            if let Some(open) = state.admissions.open_admission(principal, admission_id) {
+                state.run_evidence.start_admission(
+                    &mut state.dormant_run_evidence,
+                    principal,
+                    admission_id,
+                    run_id,
+                    &open.row.credential_id,
+                );
+            }
+        }
         if let Some(row) = terminal_start {
             self.mirror(|state| state.record_terminal_start(&row));
         }
@@ -1511,6 +1550,9 @@ impl AccountCommand<'_> {
         self.mirror_checked(changed, "mark_admission_released", |state| {
             state.release(principal, admission_id, at)
         })?;
+        if let Some(state) = self.state.as_deref_mut().filter(|_| changed) {
+            state.close_admission_evidence(principal, admission_id, None);
+        }
         Ok(changed)
     }
 
@@ -1774,6 +1816,9 @@ impl AccountCommand<'_> {
             state
                 .run_evidence
                 .record_billing(principal, run, admission, selection, marker);
+            state
+                .dormant_run_evidence
+                .supersede(principal, run, admission, marker);
         }
         if let (Some(state), Some(source)) = (self.state.as_deref_mut(), source) {
             state.inflight.cache_source(source);
@@ -1988,6 +2033,7 @@ impl AccountCommand<'_> {
         &mut self,
         deleted: Vec<striatum_store::PrunedAdmission>,
     ) -> RouteStateResult<usize> {
+        let mut pruned_runs = BTreeSet::new();
         if let Some(state) = self.state.as_deref_mut() {
             for row in &deleted {
                 state.inflight.remove(
@@ -1996,7 +2042,18 @@ impl AccountCommand<'_> {
                     &(row.principal.as_str().into(), row.admission_id.clone()),
                     self.now_ms,
                 );
+                if let Some(run) = state
+                    .admissions
+                    .open_admission(&row.principal, &row.admission_id)
+                    .filter(|open| open.row.state == "started")
+                    .and_then(|open| open.row.run_id.as_ref())
+                {
+                    pruned_runs.insert((row.principal.as_str(), run.clone()));
+                }
             }
+            state
+                .run_evidence
+                .prune_admissions(&mut state.dormant_run_evidence, &deleted);
         }
         let sql = self.sql;
         if let Some(state) = self.admissions() {
@@ -2010,6 +2067,15 @@ impl AccountCommand<'_> {
                 state.set_latest(conversation, latest);
             }
             state.pending.clear();
+        }
+        if let Some(state) = self.state.as_deref_mut() {
+            for (principal, run) in pruned_runs {
+                if !state.admissions.run_has_started(principal, &run) {
+                    state
+                        .run_evidence
+                        .close_run(&mut state.dormant_run_evidence, principal, &run);
+                }
+            }
         }
         Ok(deleted.len())
     }
@@ -2067,6 +2133,7 @@ impl AccountCommand<'_> {
         if let Some(state) = self.state.as_deref_mut() {
             for id in &deleted {
                 state.run_evidence.remove_observation(id);
+                state.dormant_run_evidence.remove_observation(id);
             }
         }
         Ok(deleted.len())
@@ -2093,7 +2160,9 @@ impl AccountCommand<'_> {
         let sql = self.sql;
         if let Some(state) = self.state.as_deref_mut() {
             state.inflight.prune_continuations(&deleted);
-            state.run_evidence.prune_continuations(&deleted);
+            state
+                .run_evidence
+                .prune_continuations_with_dormant(&mut state.dormant_run_evidence, &deleted);
         }
         if let Some(state) = self.admissions() {
             for original in state.prune_continuations(&deleted) {

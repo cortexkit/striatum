@@ -4,12 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use striatum_store::{
     AccountAdmissionRow, AccountObservationRow, AdmissionRunEvidenceRows,
-    BillingContinuationMarker, BillingRefusalObservationRow, PrunedContinuation,
-    RunOnlyBillingRefusalObservationRow, TrustedSignedOutObservationRow,
+    BillingContinuationMarker, PreStartBillingRefusalRow, PrunedAdmission, PrunedContinuation,
 };
 
-type ById<T> = ShardedMap<RowKey, Arc<BTreeMap<String, T>>>;
+mod observed;
+use observed::Observed;
+
+type Bucket<T> = Arc<BTreeMap<String, T>>;
+type ById<T> = ShardedMap<RowKey, Bucket<T>>;
 type MarkerKey = (String, String, String);
+type PreStart = (Option<String>, Option<String>);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MarkerCount {
@@ -23,18 +27,15 @@ pub(crate) struct RunEvidence {
     // establish the same exclusion, but only one may have written the block.
     billing: ById<(String, BillingContinuationMarker)>,
     marker_runs: ShardedMap<MarkerKey, Arc<BTreeMap<String, MarkerCount>>>,
-    signed_out: ById<String>,
-    refusals: ById<(String, String)>,
-    refusals_by_run: ById<()>,
-    run_only_refusals: ById<String>,
-    observations: ShardedMap<String, ObservationKey>,
+    observed: Observed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ObservationKey {
-    SignedOut(RowKey),
-    Refusal { admission: RowKey, run: RowKey },
-    RunOnlyRefusal(RowKey),
+/// Retained reports that cannot affect routing until an admission starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Dormant {
+    observed: Observed,
+    pre_start: ById<PreStart>,
+    pre_start_ids: ShardedMap<String, RowKey>,
 }
 
 fn key(principal: &str, id: &str) -> RowKey {
@@ -64,8 +65,12 @@ fn remove<T: Clone>(index: &mut ById<T>, key: &RowKey, id: &str) -> Option<T> {
 }
 
 impl RunEvidence {
-    pub(super) fn from_rows(rows: AdmissionRunEvidenceRows) -> Self {
+    pub(super) fn from_rows(
+        rows: AdmissionRunEvidenceRows,
+        admissions: &AdmissionState,
+    ) -> (Self, Dormant) {
         let mut evidence = Self::default();
+        let mut dormant = Dormant::default();
         for row in rows.billing_continuations {
             evidence.record_billing(
                 &row.principal,
@@ -76,19 +81,60 @@ impl RunEvidence {
             );
         }
         for row in rows.trusted_signed_out {
-            evidence.record_signed_out(row);
+            evidence
+                .select_observed(&mut dormant, admissions, &row.principal, &row.run_id)
+                .record_signed_out(
+                    key(&row.principal, &row.run_id),
+                    row.observation_id,
+                    row.credential_id,
+                );
         }
         for row in rows.billing_refusals {
-            evidence.record_refusal(row);
+            let closed = admissions
+                .open_admission(&row.principal, &row.admission_id)
+                .is_none();
+            evidence
+                .select_observed(&mut dormant, admissions, &row.principal, &row.run_id)
+                .record_bound(
+                    key(&row.principal, &row.admission_id),
+                    row.run_id,
+                    row.observation_id,
+                    row.credential_id,
+                    closed,
+                );
         }
         for row in rows.run_only_billing_refusals {
-            evidence.record_run_only_refusal(row);
+            evidence
+                .select_observed(&mut dormant, admissions, &row.principal, &row.run_id)
+                .record_run_only(
+                    key(&row.principal, &row.run_id),
+                    row.observation_id,
+                    row.credential_id,
+                );
         }
-        evidence
+        for row in rows.pre_start_billing_refusals {
+            dormant.record_pre_start_refusal(row);
+        }
+        (evidence, dormant)
+    }
+
+    fn select_observed<'a>(
+        &'a mut self,
+        dormant: &'a mut Dormant,
+        admissions: &AdmissionState,
+        principal: &str,
+        run: &str,
+    ) -> &'a mut Observed {
+        if admissions.run_has_started(principal, run) {
+            &mut self.observed
+        } else {
+            &mut dormant.observed
+        }
     }
 
     pub(super) fn record_bound_observation(
         &mut self,
+        dormant: &mut Dormant,
         admissions: &AdmissionState,
         row: &AccountObservationRow,
         admission: &str,
@@ -110,36 +156,49 @@ impl RunEvidence {
                 // observation body can name the same run without creating one.
                 let trusted = serde_json::from_str::<Vec<Value>>(effects)
                     .is_ok_and(|effects| effects.iter().any(|e| e["effect"] == "signed_out_fence"));
-                if trusted && admissions.run_has_started(&row.principal, run) {
-                    self.record_signed_out(TrustedSignedOutObservationRow {
-                        observation_id: row.observation_id.clone(),
-                        principal: row.principal.clone(),
-                        admission_id: admission.into(),
-                        run_id: run.into(),
-                        credential_id: credential.into(),
-                    });
+                if trusted {
+                    self.select_observed(dormant, admissions, &row.principal, run)
+                        .record_signed_out(
+                            key(&row.principal, run),
+                            row.observation_id.clone(),
+                            credential.into(),
+                        );
                 }
             }
             "credential_refused" if body["provider_code"] == "billing_exhausted" => {
-                let (run, default_credential, closed) = if let Some(open) = admissions
-                    .open_admission(&row.principal, admission)
-                    .filter(|open| open.row.state == "started")
-                {
-                    (open.row.run_id.as_deref(), &*open.row.credential_id, false)
-                } else if let Some(original) = original.filter(|original| {
-                    original.principal == row.principal
-                        && original.admission_id == admission
-                        && original.started_at.is_some()
-                        && matches!(original.state.as_str(), "finished" | "released")
-                }) {
-                    (
-                        original.run_id.as_deref(),
-                        original.credential_id.as_str(),
-                        true,
-                    )
-                } else {
-                    return;
-                };
+                let (run, default_credential, closed) =
+                    if let Some(open) = admissions.open_admission(&row.principal, admission) {
+                        if matches!(open.row.state.as_str(), "reserved" | "expired") {
+                            let run = &body["run_id"];
+                            let credential = &body["credential_id"];
+                            if (run.is_null() || run.is_string())
+                                && (credential.is_null() || credential.is_string())
+                            {
+                                dormant.record_pre_start_refusal(PreStartBillingRefusalRow {
+                                    observation_id: row.observation_id.clone(),
+                                    principal: row.principal.clone(),
+                                    admission_id: admission.into(),
+                                    reported_run: run.as_str().map(str::to_owned),
+                                    credential_id: credential.as_str().map(str::to_owned),
+                                });
+                            }
+                            return;
+                        }
+                        (open.row.run_id.as_deref(), &*open.row.credential_id, false)
+                    } else if let Some(original) = original.filter(|original| {
+                        original.principal == row.principal
+                            && original.admission_id == admission
+                            && original.started_at.is_some()
+                            && matches!(original.state.as_str(), "finished" | "released")
+                    }) {
+                        (
+                            original.run_id.as_deref(),
+                            original.credential_id.as_str(),
+                            true,
+                        )
+                    } else {
+                        return;
+                    };
                 let Some(run) = run else {
                     return;
                 };
@@ -152,23 +211,20 @@ impl RunEvidence {
                     _ => return,
                 };
                 if closed
-                    && !(admissions.run_has_started(&row.principal, run)
-                        && self.has_exclusion_only_marker(
-                            &row.principal,
-                            run,
-                            admission,
-                            credential,
-                        ))
+                    && !self.has_exclusion_only_marker(&row.principal, run, admission, credential)
                 {
                     return;
                 }
-                self.record_refusal(BillingRefusalObservationRow {
-                    observation_id: row.observation_id.clone(),
-                    principal: row.principal.clone(),
-                    admission_id: admission.into(),
-                    run_id: run.into(),
-                    credential_id: credential.into(),
-                });
+                if !self.billing_block_written(&row.principal, run, Some(admission), credential) {
+                    self.select_observed(dormant, admissions, &row.principal, run)
+                        .record_bound(
+                            key(&row.principal, admission),
+                            run.into(),
+                            row.observation_id.clone(),
+                            credential.into(),
+                            closed,
+                        );
+                }
             }
             _ => (),
         }
@@ -176,6 +232,7 @@ impl RunEvidence {
 
     pub(super) fn record_run_only_observation(
         &mut self,
+        dormant: &mut Dormant,
         admissions: &AdmissionState,
         row: &AccountObservationRow,
     ) {
@@ -194,20 +251,20 @@ impl RunEvidence {
             return;
         };
         let principal = &row.principal;
-        // The report counts only while a matching admission is started
-        // and a marker excluded the key for the run without writing a global block.
+        // The insertion flag proves the writer recognized this report against
+        // a running admission. Keep it only while a continuation excludes its
+        // key without having written a global block for that key.
         if !run.is_empty()
             && !credential.is_empty()
-            && admissions.run_has_started(principal, run)
             && self.has_run_billing_marker(principal, run, credential)
             && !self.billing_block_written(principal, run, None, credential)
         {
-            self.record_run_only_refusal(RunOnlyBillingRefusalObservationRow {
-                observation_id: row.observation_id.clone(),
-                principal: principal.clone(),
-                run_id: run.into(),
-                credential_id: credential.into(),
-            });
+            self.select_observed(dormant, admissions, principal, run)
+                .record_run_only(
+                    key(principal, run),
+                    row.observation_id.clone(),
+                    credential.into(),
+                );
         }
     }
 
@@ -243,35 +300,7 @@ impl RunEvidence {
         } else {
             count.excludes += 1;
         }
-        // A marker that did not write the block must not hide an independent
-        // report. Only a block-writing marker replaces it as evidence.
-        if marker.block_written {
-            let ids: Vec<_> = self
-                .refusals
-                .get(&key(principal, admission))
-                .into_iter()
-                .flat_map(|rows| rows.iter())
-                .filter(|(_, (observed_run, credential))| {
-                    observed_run == run && credential == &marker.credential_id
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                self.remove_observation(&id);
-            }
-            // An admission-less report is superseded by a block on any step of the run.
-            let ids: Vec<_> = self
-                .run_only_refusals
-                .get(&key(principal, run))
-                .into_iter()
-                .flat_map(|rows| rows.iter())
-                .filter(|(_, credential)| *credential == &marker.credential_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                self.remove_observation(&id);
-            }
-        }
+        supersede(&mut self.observed, principal, run, admission, marker);
     }
 
     fn remove_marker_run(
@@ -301,67 +330,49 @@ impl RunEvidence {
         }
     }
 
-    pub(super) fn record_signed_out(&mut self, row: TrustedSignedOutObservationRow) {
-        let key = key(&row.principal, &row.run_id);
-        self.observations.insert(
-            row.observation_id.clone(),
-            ObservationKey::SignedOut(key.clone()),
-        );
-        insert(
-            &mut self.signed_out,
-            key,
-            row.observation_id,
-            row.credential_id,
-        );
-    }
-
-    pub(super) fn record_refusal(&mut self, row: BillingRefusalObservationRow) {
-        if self.billing_block_written(
-            &row.principal,
-            &row.run_id,
-            Some(&row.admission_id),
-            &row.credential_id,
-        ) {
-            return;
+    pub(super) fn start_admission(
+        &mut self,
+        dormant: &mut Dormant,
+        principal: &str,
+        admission: &str,
+        run: Option<&str>,
+        credential: &str,
+    ) {
+        if let Some(run) = run {
+            dormant
+                .observed
+                .move_run(&mut self.observed, principal, run);
         }
-        let admission = key(&row.principal, &row.admission_id);
-        let run = key(&row.principal, &row.run_id);
-        self.observations.insert(
-            row.observation_id.clone(),
-            ObservationKey::Refusal {
-                admission: admission.clone(),
-                run: run.clone(),
-            },
-        );
-        insert(
-            &mut self.refusals_by_run,
-            run,
-            row.observation_id.clone(),
-            (),
-        );
-        insert(
-            &mut self.refusals,
-            admission,
-            row.observation_id,
-            (row.run_id, row.credential_id),
-        );
+        let source = key(principal, admission);
+        let Some(reports) = dormant.take_pre_start(&source) else {
+            return;
+        };
+        for (id, (reported_run, reported_credential)) in reports.iter() {
+            if let Some(run) = run.filter(|run| reported_run.as_deref().is_none_or(|r| r == *run)) {
+                let credential = reported_credential.as_deref().unwrap_or(credential);
+                if !self.billing_block_written(principal, run, Some(admission), credential) {
+                    self.observed.record_bound(
+                        source.clone(),
+                        run.into(),
+                        id.clone(),
+                        credential.into(),
+                        false,
+                    );
+                }
+            }
+        }
     }
 
-    fn record_run_only_refusal(&mut self, row: RunOnlyBillingRefusalObservationRow) {
-        let key = key(&row.principal, &row.run_id);
-        self.observations.insert(
-            row.observation_id.clone(),
-            ObservationKey::RunOnlyRefusal(key.clone()),
-        );
-        insert(
-            &mut self.run_only_refusals,
-            key,
-            row.observation_id,
-            row.credential_id,
-        );
-    }
-
+    #[cfg(test)]
     pub(super) fn prune_continuations(&mut self, rows: &[PrunedContinuation]) {
+        self.prune_continuations_with_dormant(&mut Dormant::default(), rows);
+    }
+
+    pub(super) fn prune_continuations_with_dormant(
+        &mut self,
+        dormant: &mut Dormant,
+        rows: &[PrunedContinuation],
+    ) {
         for row in rows {
             if let Some((admission, marker)) = remove(
                 &mut self.billing,
@@ -369,68 +380,75 @@ impl RunEvidence {
                 &row.selection_id,
             ) {
                 self.remove_marker_run(&row.principal, &row.run_id, &admission, &marker);
+                let source = key(&row.principal, &admission);
+                if !self.has_exclusion_only_marker(
+                    &row.principal,
+                    &row.run_id,
+                    &admission,
+                    &marker.credential_id,
+                ) {
+                    for observed in [&mut self.observed, &mut dormant.observed] {
+                        if observed.source_is_closed(&source)
+                            && observed.source_run(&source) == Some(row.run_id.as_str())
+                        {
+                            observed.remove_credential(&source, &marker.credential_id, true);
+                        }
+                    }
+                }
+                if !self.has_run_billing_marker(&row.principal, &row.run_id, &marker.credential_id)
+                {
+                    let run = key(&row.principal, &row.run_id);
+                    for observed in [&mut self.observed, &mut dormant.observed] {
+                        observed.remove_credential(&run, &marker.credential_id, false);
+                    }
+                }
             }
+        }
+    }
+
+    pub(super) fn prune_admissions(&mut self, dormant: &mut Dormant, rows: &[PrunedAdmission]) {
+        for row in rows {
+            let admission = key(&row.principal, &row.admission_id);
+            self.observed.remove_source(&admission);
+            dormant.observed.remove_source(&admission);
+            dormant.take_pre_start(&admission);
         }
     }
 
     pub(super) fn remove_observation(&mut self, id: &String) {
-        match self.observations.remove(id) {
-            Some(ObservationKey::SignedOut(key)) => {
-                remove(&mut self.signed_out, &key, id);
-            }
-            Some(ObservationKey::Refusal { admission, run }) => {
-                remove(&mut self.refusals, &admission, id);
-                remove(&mut self.refusals_by_run, &run, id);
-            }
-            Some(ObservationKey::RunOnlyRefusal(key)) => {
-                remove(&mut self.run_only_refusals, &key, id);
-            }
-            None => (),
-        }
+        self.observed.remove(id);
     }
 
     pub(super) fn close_admission(
         &mut self,
+        dormant: &mut Dormant,
         principal: &str,
         admission: &str,
-        live_run: Option<&str>,
+        run_id: Option<&str>,
     ) {
-        // Keep a closed admission's report only if its run is still open and
-        // the admission has an exclusion-only marker for the reported credential.
+        let source = key(principal, admission);
+        dormant.take_pre_start(&source);
+        // A closed admission's report can still prevent a duplicate global
+        // block if its continuation excluded the key without writing a block.
         let ids: Vec<_> = self
-            .refusals
-            .get(&key(principal, admission))
-            .into_iter()
-            .flat_map(|rows| rows.iter())
-            .filter(|(_, (run, credential))| {
-                live_run != Some(run.as_str())
-                    || !self.has_exclusion_only_marker(principal, run, admission, credential)
+            .observed
+            .bound(&source)
+            .filter(|(_, credential)| {
+                !run_id.is_some_and(|run| {
+                    self.has_exclusion_only_marker(principal, run, admission, credential)
+                })
             })
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
             self.remove_observation(&id);
         }
+        self.observed.close_source(&source);
     }
 
-    pub(super) fn close_run(&mut self, principal: &str, run: &str) {
-        let run = key(principal, run);
-        for rows in [
-            self.signed_out.remove(&run),
-            self.run_only_refusals.remove(&run),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for id in rows.keys() {
-                self.observations.remove(id);
-            }
-        }
-        if let Some(rows) = self.refusals_by_run.remove(&run) {
-            for id in rows.keys() {
-                self.remove_observation(id);
-            }
-        }
+    pub(super) fn close_run(&mut self, dormant: &mut Dormant, principal: &str, run: &str) {
+        self.observed
+            .move_run(&mut dormant.observed, principal, run);
     }
 
     pub(crate) fn billing_exclusions(&self, principal: &str, run: &str) -> BTreeSet<String> {
@@ -444,10 +462,9 @@ impl RunEvidence {
         principal: &str,
         run: &str,
     ) -> BTreeSet<String> {
-        self.signed_out
-            .get(&key(principal, run))
-            .into_iter()
-            .flat_map(|rows| rows.values().cloned())
+        self.observed
+            .signed_out(&key(principal, run))
+            .cloned()
             .collect()
     }
 
@@ -535,9 +552,9 @@ impl RunEvidence {
         admission: &str,
         credential: &str,
     ) -> bool {
-        self.refusals
-            .get(&key(principal, admission))
-            .is_some_and(|rows| rows.values().any(|(r, c)| r == run && c == credential))
+        let source = key(principal, admission);
+        self.observed.source_run(&source) == Some(run)
+            && self.observed.bound(&source).any(|(_, id)| id == credential)
     }
 
     /// Whether a report without an admission already established the refusal for the run and key.
@@ -547,9 +564,9 @@ impl RunEvidence {
         run: &str,
         credential: &str,
     ) -> bool {
-        self.run_only_refusals
-            .get(&key(principal, run))
-            .is_some_and(|rows| rows.values().any(|c| c == credential))
+        self.observed
+            .run_only(&key(principal, run))
+            .any(|(_, id)| id == credential)
     }
 
     fn markers(
@@ -561,5 +578,61 @@ impl RunEvidence {
             .get(&key(principal, run))
             .into_iter()
             .flat_map(|rows| rows.values())
+    }
+}
+
+impl Dormant {
+    fn record_pre_start_refusal(&mut self, row: PreStartBillingRefusalRow) {
+        let source = key(&row.principal, &row.admission_id);
+        self.pre_start_ids
+            .insert(row.observation_id.clone(), source.clone());
+        insert(
+            &mut self.pre_start,
+            source,
+            row.observation_id,
+            (row.reported_run, row.credential_id),
+        );
+    }
+
+    fn take_pre_start(&mut self, source: &RowKey) -> Option<Bucket<PreStart>> {
+        let reports = self.pre_start.remove(source)?;
+        for id in reports.keys() {
+            self.pre_start_ids.remove(id);
+        }
+        Some(reports)
+    }
+
+    pub(super) fn remove_observation(&mut self, id: &String) {
+        if let Some(source) = self.pre_start_ids.remove(id) {
+            remove(&mut self.pre_start, &source, id);
+        }
+        self.observed.remove(id);
+    }
+
+    pub(super) fn supersede(
+        &mut self,
+        principal: &str,
+        run: &str,
+        admission: &str,
+        marker: &BillingContinuationMarker,
+    ) {
+        supersede(&mut self.observed, principal, run, admission, marker);
+    }
+}
+
+fn supersede(
+    observed: &mut Observed,
+    principal: &str,
+    run: &str,
+    admission: &str,
+    marker: &BillingContinuationMarker,
+) {
+    // Only a marker that wrote a global block can replace an independent refusal report.
+    if marker.block_written {
+        let source = key(principal, admission);
+        if observed.source_run(&source) == Some(run) {
+            observed.remove_credential(&source, &marker.credential_id, true);
+        }
+        observed.remove_credential(&key(principal, run), &marker.credential_id, false);
     }
 }

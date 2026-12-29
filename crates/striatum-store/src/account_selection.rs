@@ -1753,7 +1753,7 @@ mod state_rows;
 pub use continuation::ContinuationRecord;
 pub use run_evidence::{
     AdmissionRunEvidenceRows, BillingContinuationMarker, BillingContinuationRow,
-    BillingRefusalObservationRow, RunOnlyBillingRefusalObservationRow,
+    BillingRefusalObservationRow, PreStartBillingRefusalRow, RunOnlyBillingRefusalObservationRow,
     TrustedSignedOutObservationRow,
 };
 pub use state_rows::*;
