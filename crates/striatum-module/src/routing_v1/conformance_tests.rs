@@ -64,6 +64,7 @@ mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
 mod new_customer_tests;
+mod nothing_extra_frames_tests;
 mod nothing_extra_kit_tests;
 mod pinned_platform_key_tests;
 mod plans_before_keys_tests;
