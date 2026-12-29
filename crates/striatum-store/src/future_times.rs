@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use striatum_core::fence_lifetimes::{NON_QUOTA_FENCE_MAX_MS, QUOTA_FENCE_RECHECK_MS};
 use striatum_core::RouteStateResult;
 
-use crate::block_storage::StoredBlock;
+use crate::block_storage::{Deadline, Meta, StoredBlock};
 use crate::{err, AccountTx, BlockState};
 
 /// How far ahead a stored time may lie without being wrong: reports and
@@ -28,21 +28,20 @@ pub struct FutureTimes {
     pub ahead_ms: i64,
 }
 
-/// The time columns that order evidence, by table. `block` has more to it, see
-/// [`BLOCK_AHEAD`].
+const POOL_ORDERING_TIMES: &[&str] = &[
+    "updated_at",
+    "last_used_at",
+    "wall_observed_at",
+    "cooldown_observed_at",
+];
+
+/// The time columns that order evidence, by table. Blocks have a separate
+/// recheck deadline; see [`block_ahead`].
 const ORDERING_TIMES: [(&str, &[&str]); 9] = [
     ("probe_authorization", &["evidence_at", "claimed_at"]),
     ("success_proof", &["evidence_at", "healed_at"]),
     ("retirement_tombstone", &["evidence_at", "retired_at"]),
-    (
-        "pool_key_state",
-        &[
-            "updated_at",
-            "last_used_at",
-            "wall_observed_at",
-            "cooldown_observed_at",
-        ],
-    ),
+    ("pool_key_state", POOL_ORDERING_TIMES),
     (
         "provider_cooldown_state",
         &["updated_at", "last_error_at", "wall_observed_at"],
@@ -63,6 +62,15 @@ const ORDERING_TIMES: [(&str, &[&str]); 9] = [
     ("quota_reading_moved", &["moved_through_observed_at"]),
 ];
 
+pub(crate) fn pool_ordering_latest_sql() -> String {
+    let columns = POOL_ORDERING_TIMES
+        .iter()
+        .map(|column| format!("COALESCE({column}, {})", i64::MIN))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("MAX({columns})")
+}
+
 const BLOCK_TIMES: [&str; 6] = [
     "evidence_at",
     "observed_at",
@@ -81,7 +89,7 @@ fn longest_wait_ms(quota: bool) -> i64 {
     }
 }
 
-fn block_ahead(row: &StoredBlock, now: i64) -> bool {
+pub(crate) fn block_ahead(row: &StoredBlock, now: i64) -> bool {
     let latest = now.saturating_add(CLOCK_SKEW_MS);
     let quota = row.block.lifetime == striatum_core::blocks::LifetimeClass::Quota;
     row.block.evidence_at > latest
@@ -96,6 +104,63 @@ fn block_ahead(row: &StoredBlock, now: i64) -> bool {
         .flatten()
         .any(|at| at > latest)
         || row.block.next_recheck_at > latest.saturating_add(longest_wait_ms(quota))
+}
+
+pub(crate) fn pull_back_block(row: &mut StoredBlock, now: i64) -> RouteStateResult<()> {
+    row.block.evidence_at = row.block.evidence_at.min(now);
+    for time in [
+        &mut row.observed_at,
+        &mut row.created_at,
+        &mut row.recorded_at,
+        &mut row.last_reported_at,
+        &mut row.block.last_claimed_at,
+    ] {
+        *time = time.map(|at| at.min(now));
+    }
+    row.block.next_recheck_at = row.block.next_recheck_at.min(now);
+    if row.block.lifetime != striatum_core::blocks::LifetimeClass::Quota {
+        let latest = now.saturating_add(CLOCK_SKEW_MS);
+        let limit = latest.saturating_add(NON_QUOTA_FENCE_MAX_MS);
+        if row.deadline.is_some_and(|at| match at {
+            Deadline::Integer(at) => at > limit,
+            Deadline::Real(at) => at.as_f64() > limit as f64,
+        }) {
+            row.deadline = Some(Deadline::Integer(now));
+        }
+        for time in [&mut row.cooldown_until, &mut row.quota_exhausted_until] {
+            if time.is_some_and(|at| at.as_f64() > limit as f64) {
+                *time = Some((now as f64).into());
+            }
+        }
+    }
+    if let Meta::Account(meta) = &mut row.meta {
+        pull_back_fence_time(&mut meta.fence_json, now)?;
+    }
+    Ok(())
+}
+
+fn pull_back_fence_time(fence: &mut String, now: i64) -> RouteStateResult<()> {
+    use serde_json::value::RawValue;
+
+    #[derive(serde::Deserialize)]
+    struct FenceTime<'a> {
+        #[serde(borrow)]
+        observed_at_ms: Option<&'a RawValue>,
+    }
+    if !fence.trim_start().starts_with('{') {
+        serde_json::from_str::<&RawValue>(fence).map_err(err)?;
+        return Ok(());
+    }
+    let time: FenceTime<'_> = serde_json::from_str(fence).map_err(err)?;
+    if let Some(raw) = time.observed_at_ms.map(RawValue::get) {
+        if raw.parse::<i64>().is_ok_and(|at| at > now) {
+            // The borrowed value points inside the stored JSON. Change the
+            // ordering time while leaving the rest of the JSON unchanged.
+            let start = raw.as_ptr() as usize - fence.as_ptr() as usize;
+            fence.replace_range(start..start + raw.len(), &now.to_string());
+        }
+    }
+    Ok(())
 }
 
 impl BlockState {

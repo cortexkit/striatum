@@ -131,6 +131,7 @@ mod lease_id_tests {
 /// One key's row: credential, last use, wall and cooldown deadlines.
 type KeyRow = (String, Option<i64>, Option<i64>, Option<i64>);
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn read_key_states(
     conn: &Connection,
     provider: &str,
@@ -138,17 +139,28 @@ pub(crate) fn read_key_states(
     excluded_lease: Option<&str>,
 ) -> rusqlite::Result<BTreeMap<String, PoolKeyState>> {
     let state = crate::BlockState::read(conn)?;
-    let rows = state.pool_key_rows(provider)?;
-    let rechecks = state.clock_rechecks();
-    let clock_schema = state.enabled();
+    Ok(read_key_view(conn, &state, provider, now_ms, excluded_lease)?.states)
+}
+
+/// Key picker inputs before route-specific filtering. For a fresh session all
+/// live leases count toward load and there is no bound workspace.
+pub struct PoolKeyView {
+    pub states: BTreeMap<String, PoolKeyState>,
+    pub rechecks: Vec<crate::FenceRecheck>,
+}
+
+fn read_key_view(
+    conn: &Connection,
+    blocks: &crate::BlockState,
+    provider: &str,
+    now_ms: i64,
+    excluded_lease: Option<&str>,
+) -> rusqlite::Result<PoolKeyView> {
+    let rows = blocks.pool_key_rows(provider)?;
+    let rechecks = blocks.clock_rechecks();
     let leases = lease_counts(conn, provider, now_ms, excluded_lease)?;
-    Ok(key_states_from(
-        provider,
-        rows,
-        &rechecks,
-        clock_schema,
-        leases,
-    ))
+    let states = key_states_from(provider, rows, &rechecks, blocks.enabled(), leases);
+    Ok(PoolKeyView { states, rechecks })
 }
 
 /// Key states from the key rows, the stored clocks and the live lease
@@ -455,6 +467,27 @@ impl SqliteRouteStateStore {
         })
     }
 
+    /// Capture one pool for a new session. Project the clock reconciliation on
+    /// the request's captured blocks; do not reconcile the live store or claim
+    /// any recheck. Keep only the clocks for the pool and its catalog provider.
+    pub fn read_pool_key_view(
+        &self,
+        provider: &str,
+        catalog_provider: &str,
+        now_ms: i64,
+        captured: &crate::BlockState,
+    ) -> RouteStateResult<PoolKeyView> {
+        let mut blocks = captured.clone();
+        blocks.sync_private_clocks(now_ms).map_err(err)?;
+        let mut view = self
+            .store
+            .with_read(|conn| read_key_view(conn, &blocks, provider, now_ms, None))
+            .map_err(err)?;
+        view.rechecks
+            .retain(|clock| clock.provider == provider || clock.provider == catalog_provider);
+        Ok(view)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn read_first_key_states(
         &self,
@@ -494,29 +527,22 @@ impl SqliteRouteStateStore {
 }
 
 impl crate::AccountTx<'_> {
-    /// Key states inside a command: the clocks synchronized first, then the
-    /// key rows and clocks read from the working state (SQL without one),
-    /// and the live leases from the lease table.
-    fn key_states_on(
+    /// Reconcile the command's clocks before reading the picker inputs.
+    fn key_view_on(
         &self,
         provider: &str,
         now_ms: i64,
         excluded_lease: Option<&str>,
-    ) -> rusqlite::Result<BTreeMap<String, PoolKeyState>> {
+    ) -> rusqlite::Result<PoolKeyView> {
         crate::fence_rechecks::sync_on(self, now_ms)?;
         let state = self
             .working_blocks()
             .map_err(crate::storage_fault::carried)?;
-        match state {
-            Some(state) => Ok(key_states_from(
-                provider,
-                state.pool_key_rows(provider)?,
-                &state.clock_rechecks(),
-                true,
-                lease_counts(self.conn, provider, now_ms, excluded_lease)?,
-            )),
-            None => read_key_states(self.conn, provider, now_ms, excluded_lease),
-        }
+        let blocks = match state {
+            Some(state) => state,
+            None => std::borrow::Cow::Owned(crate::BlockState::read(self.conn)?),
+        };
+        read_key_view(self.conn, &blocks, provider, now_ms, excluded_lease)
     }
 
     /// The held keys inside a command: the clocks synchronized first, then read
@@ -853,7 +879,7 @@ impl crate::AccountTx<'_> {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let mut states = self.key_states_on(
+            let PoolKeyView { mut states, rechecks: origins } = self.key_view_on(
                 request.provider,
                 now,
                 existing.as_ref().map(|(lease, _, _)| lease.as_str()),
@@ -867,7 +893,6 @@ impl crate::AccountTx<'_> {
                 && origin.applies(&origin.provider,account,named,model) && origin.principal.is_none() && origin.size_class.is_none()
                 && !recovered.iter().any(|(kind,key,evidence)|*kind==origin.kind && *key==origin.origin_key && *evidence==origin.evidence)
             };
-            let origins=self.clock_rechecks_on()?;
             // The pool's own provider (its key rows and pool clocks) and
             // every provider whose clocks apply to the route.
             let mut lease_providers: Vec<&str> = providers.to_vec();

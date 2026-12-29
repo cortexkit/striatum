@@ -139,7 +139,8 @@ pub use diagnostics::{
 };
 pub use engine_measurements::{EngineEvaluation, EngineSpeedSample, ENGINE_SPEED_SAMPLE_LIMIT};
 pub use key_pool::{
-    PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolLease, PoolWallKind, RecoveredOrigin,
+    PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolKeyView, PoolLease, PoolWallKind,
+    RecoveredOrigin,
 };
 pub use reasoning_catalog::{
     read_counts_offline, read_reasoning_catalog_offline, PublishedEfforts, ReasoningCatalog,

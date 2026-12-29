@@ -4,9 +4,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use striatum_core::key_pool::PoolKey;
+use striatum_core::key_pool::{pick_pool_key, PoolKey};
 use striatum_store::{
-    dev_descriptor, PoolAcquire, PoolAcquireOutcome, PoolLease, PoolWallKind, SqliteRouteStateStore,
+    dev_descriptor, BlockState, PoolAcquire, PoolAcquireOutcome, PoolLease, PoolWallKind,
+    SqliteRouteStateStore,
 };
 
 static NEXT_RIG: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +66,114 @@ fn leased(outcome: PoolAcquireOutcome) -> PoolLease {
         PoolAcquireOutcome::Leased(lease) => lease,
         PoolAcquireOutcome::Exhausted(blocked) => panic!("no key: {blocked:?}"),
     }
+}
+
+#[test]
+fn read_pool_key_view_matches_new_lease_without_touching_the_store() {
+    let rig = Rig::new("read-pool");
+    let store = rig.open();
+    let keys = [
+        PoolKey::new("apikey:test:busy", Some("ws-old"), "active"),
+        PoolKey::new("apikey:test:retry", Some("ws-new"), "active"),
+        PoolKey::new("apikey:test:billing", Some("ws-third"), "active"),
+    ];
+    let now = 31_000;
+    leased(acquire(&store, &keys[..1], "already-bound", 1_000));
+    for (key, kind, until, reason) in [
+        (&keys[1], PoolWallKind::RateLimited, now, "rate_limited"),
+        (&keys[2], PoolWallKind::Billing, 50_000, "billing_exhausted"),
+    ] {
+        store
+            .pool_wall(PROVIDER, &key.credential_id, kind, until, reason, 1_000)
+            .unwrap();
+    }
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE block SET managed=0,next_recheck_at=0 WHERE kind='pool_billing'",
+                [],
+            )
+        })
+        .unwrap();
+
+    let row_counts = || {
+        store
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM pool_key_lease),
+                    (SELECT count(*) FROM pool_session_affinity),
+                    (SELECT count(*) FROM retirement_tombstone)",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+    let blocks = store.with_reader_for_test(BlockState::load).unwrap();
+    let rows = row_counts();
+    let acquisitions = store.writer_acquisition_count_for_test();
+    let commits = store.writer_commit_count_for_test();
+    let view = store
+        .read_pool_key_view(PROVIDER, "test", now, &blocks)
+        .unwrap();
+    assert_eq!(store.writer_acquisition_count_for_test(), acquisitions);
+    assert_eq!(store.writer_commit_count_for_test(), commits);
+    assert_eq!(row_counts(), rows);
+    assert_eq!(
+        store.with_reader_for_test(BlockState::load).unwrap(),
+        blocks
+    );
+
+    assert_eq!(view.states[&keys[0].credential_id].in_flight, 1);
+    assert_eq!(view.states[&keys[1].credential_id].cooldown_until_ms, None);
+    assert_eq!(
+        view.states[&keys[2].credential_id].walled_until_ms,
+        Some(50_000)
+    );
+    assert_eq!(view.rechecks.len(), 1);
+    assert_eq!(
+        view.rechecks[0].credential_id.as_deref(),
+        Some(keys[2].credential_id.as_str())
+    );
+    let pick = pick_pool_key(&keys, &view.states, None, now).unwrap();
+    assert_eq!(
+        (&pick.credential_id, pick.workspace.as_str()),
+        (&keys[1].credential_id, "ws-new")
+    );
+    assert_eq!(pick.moved_from, None);
+    let lease = leased(acquire(&store, &keys, "new-session", now));
+    assert_eq!(
+        (pick.credential_id, pick.workspace),
+        (lease.credential_id, lease.workspace)
+    );
+    assert_eq!(row_counts(), (rows.0 + 1, rows.1 + 1, rows.2 + 1));
+}
+
+#[test]
+fn read_pool_key_view_propagates_a_lease_read_failure() {
+    let rig = Rig::new("read-pool-error");
+    let store = rig.open();
+    let blocks = store.with_reader_for_test(BlockState::load).unwrap();
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "INSERT INTO pool_key_lease
+                 (lease_id,provider,session_id,credential_id,workspace,acquired_at,valid_until)
+                 VALUES ('invalid-lease',?1,'session',x'ffff','workspace',0,2000)",
+                [PROVIDER],
+            )
+        })
+        .unwrap();
+    let Err(error) = store.read_pool_key_view(PROVIDER, "test", 1_000, &blocks) else {
+        panic!("a failed lease read must not look like an empty pool");
+    };
+    assert!(error.to_string().contains("credential_id"), "{error}");
 }
 
 #[test]
