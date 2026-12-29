@@ -124,6 +124,7 @@ impl AccountTx<'_> {
             params![principal,admission,run,decision],|row|row.get(0)).map_err(err)
     }
 
+    /// Returns the validated exhausted account for a recorded billing marker.
     #[allow(clippy::too_many_arguments)]
     pub fn record_continuation<'a>(
         &self,
@@ -134,7 +135,7 @@ impl AccountTx<'_> {
         admission: &str,
         previous: &str,
         offer: Option<(&str, &str, i64)>,
-    ) -> RouteStateResult<()> {
+    ) -> RouteStateResult<Option<String>> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::continuation::record_continuation",
@@ -153,25 +154,26 @@ impl AccountTx<'_> {
             ));
         }
         let marked;
-        let request_json = if let Some(marker) = marker {
+        let (request_json, exhausted_account) = if let Some(marker) = marker {
             let mut question = question.map_err(err)?;
-            if !marker.matches_question(&question, run, admission) {
-                return Err(err(
-                    "billing evidence does not match the stored continuation question",
-                ));
-            }
+            let account = marker
+                .question_account(&question, run, admission)
+                .ok_or_else(|| {
+                    err("billing evidence does not match the stored continuation question")
+                })?
+                .to_owned();
             // Add evidence to the composed question so existing replay metadata stays intact.
             question[BILLING_MARKER_MEMBER] = serde_json::to_value(marker).map_err(err)?;
             marked = serde_json::to_string(&question).map_err(err)?;
-            &marked
+            (&marked, Some(account))
         } else {
-            &record.body_json
+            (&record.body_json, None)
         };
         self.conn.execute(
             "INSERT INTO account_continue (principal,selection_id,request_json,answer_json,run_id,admission_id,previous_decision_id,decision_id,reservation_id,valid_until_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![principal,selection,request_json,record.answer_json,run,admission,previous,
                 offer.map(|o|o.0),offer.map(|o|o.1),offer.map(|o|o.2)],
-        ).map(|_|()).map_err(err)
+        ).map(|_|exhausted_account).map_err(err)
     }
 
     /// Unused offers stop consuming admission demand at the deadline, even if never retried.

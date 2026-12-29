@@ -535,6 +535,7 @@ fn run_only_marker(
         "prior-decision",
         None,
     )
+    .map(|_| ())
 }
 
 #[test]

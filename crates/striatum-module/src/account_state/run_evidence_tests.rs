@@ -483,11 +483,32 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
         credential_id: "key-b".into(),
         ..marker.clone()
     };
-    index.record_billing(PRINCIPAL, RUN, "a1", "first", &marker);
-    index.record_billing(PRINCIPAL, RUN, "a1", "second", &block);
-    index.record_billing(PRINCIPAL, "other-run", "a1", "other-key", &other_key);
-    index.record_billing(PRINCIPAL, "other-run", "a2", "other-id", &marker);
-    index.record_billing("runner-b", "other-run", "a1", "other-owner", &marker);
+    index.record_billing(PRINCIPAL, RUN, "a1", "first", "account-a", &marker);
+    index.record_billing(PRINCIPAL, RUN, "a1", "second", "account-a", &block);
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a1",
+        "other-key",
+        "account-a",
+        &other_key,
+    );
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a2",
+        "other-id",
+        "account-a",
+        &marker,
+    );
+    index.record_billing(
+        "runner-b",
+        "other-run",
+        "a1",
+        "other-owner",
+        "account-a",
+        &marker,
+    );
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
     assert_eq!(
         index.billing_marker_run(PRINCIPAL, "a1", "key-b"),
@@ -496,8 +517,21 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
     assert_eq!(index.billing_marker_run(PRINCIPAL, "none", KEY), None);
     assert_eq!(index.billing_marker_run("runner-c", "a1", KEY), None);
 
-    index.record_billing(PRINCIPAL, "other-run", "a1", "ambiguous", &marker);
+    index.record_billing(
+        PRINCIPAL,
+        "other-run",
+        "a1",
+        "ambiguous",
+        "account-b",
+        &marker,
+    );
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
+    assert!(index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-b"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", "key-b", "account-a"));
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a2", KEY, "account-a"));
+    assert!(!index.billing_marker_matches_account("runner-b", RUN, "a1", KEY, "account-a"));
+    assert!(index.billing_marker_matches_account(PRINCIPAL, "other-run", "a1", KEY, "account-b"));
 
     let deleted = |selection: &str, run: &str| striatum_store::PrunedContinuation {
         rowid: 0,
@@ -510,10 +544,12 @@ fn billing_marker_run_is_unambiguous_and_counts_each_selection() {
         used: false,
     };
     index.prune_continuations(&[deleted("first", RUN)]);
+    assert!(index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
     index.prune_continuations(&[deleted("ambiguous", "other-run")]);
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), Some(RUN));
     index.prune_continuations(&[deleted("second", RUN)]);
+    assert!(!index.billing_marker_matches_account(PRINCIPAL, RUN, "a1", KEY, "account-a"));
     assert_eq!(index.billing_marker_run(PRINCIPAL, "a1", KEY), None);
     assert_eq!(
         index.billing_marker_run(PRINCIPAL, "a1", "key-b"),

@@ -1734,7 +1734,7 @@ impl AccountCommand<'_> {
             ContinuationRecord::Plain(_) => None,
             ContinuationRecord::Billing { marker, .. } => Some(*marker),
         };
-        self.sql.record_continuation(
+        let exhausted_account = self.sql.record_continuation(
             principal, selection, record, run, admission, previous, offer,
         )?;
         let rowid = self.sql.last_insert_rowid();
@@ -1770,10 +1770,14 @@ impl AccountCommand<'_> {
         self.mirror(|state| {
             state.record_continuation(principal, selection, run, admission, previous, offer, rowid)
         });
-        if let (Some(state), Some(marker)) = (self.state.as_deref_mut(), marker) {
+        if let (Some(state), Some(marker), Some(account)) = (
+            self.state.as_deref_mut(),
+            marker,
+            exhausted_account.as_deref(),
+        ) {
             state
                 .run_evidence
-                .record_billing(principal, run, admission, selection, marker);
+                .record_billing(principal, run, admission, selection, account, marker);
         }
         if let (Some(state), Some(source)) = (self.state.as_deref_mut(), source) {
             state.inflight.cache_source(source);
