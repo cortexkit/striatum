@@ -71,6 +71,7 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+mod personal_model;
 #[cfg(test)]
 mod readiness_tests;
 mod reads;
