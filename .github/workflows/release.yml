@@ -360,6 +360,12 @@ jobs:
           codesign --verify --strict --deep --verbose=2 "$app"
           codesign --verify --check-notarization --test-requirement='=notarized' --verbose=2 "$app"
           xcrun stapler validate "$app"
+          # These computers have Homebrew, so a start alone doesn't show that the
+          # program needs one of its libraries.
+          if otool -L "$program" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "::error::the program needs a library that a Mac doesn't bring"
+            exit 1
+          fi
           "$program" --version | grep -F "$RELEASE_REVISION"
           "$program" --manifest | python3 -m json.tool > /dev/null
           export XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CONFIG_HOME="$RUNNER_TEMP/config"
