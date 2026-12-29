@@ -22,7 +22,7 @@ use cortexkit_role_routing::observe::{
 };
 use cortexkit_role_routing::service_tier::{check_chosen, ServiceTier};
 use serde_json::{json, Value};
-use striatum_store::{V1Decision, V1Recorded};
+use striatum_store::{V1AdmissionWrite, V1Decision, V1Recorded};
 
 use super::{
     account_ctx,
@@ -37,6 +37,8 @@ use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
 const MEDIA_OTHER_KEY: &str = "media_other_key";
+const NO_OTHER_KEY: &str = "no_other_key";
+const STORED_NO_OTHER_KEY: &str = "_no_other_key";
 
 /// A store or serialization failure inside `route.account_for`. The contract
 /// has no `store_error` or `internal_error` for this op; a router that cannot
@@ -345,7 +347,7 @@ pub(super) fn slow_call_provider(
             &authority.recorded_principal(),
             &authority.admission_key(id),
         ) {
-            if let Ok(body) = serde_json::from_str::<Value>(&admission.body_json) {
+            if let Some(body) = granted_admission_body(&admission) {
                 if let Some(provider) = body["provider"].as_str() {
                     return provider.to_owned();
                 }
@@ -1035,6 +1037,7 @@ fn account_for_inner(
             #[cfg(test)]
             answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
             principal,
+            media_caller,
             request,
             body_json,
             bound_tier,
@@ -1136,11 +1139,12 @@ fn login_not_required() -> Refusal {
     )
 }
 
-/// Public replay data captured before enqueue; persisted atomically with the
-/// allocator's grant so a lost reply cannot leave only half an admission.
+/// Public replay data captured before enqueue, so the writer can record a
+/// media refusal or commit a grant and its reply atomically.
 #[derive(Clone)]
 pub(crate) struct AdmissionRecord {
     principal: String,
+    media_caller: bool,
     request: AccountForRequest,
     body_json: String,
     bound_tier: Option<String>,
@@ -1169,6 +1173,7 @@ pub(crate) fn inject_finish_answer(admission_id: &str, mutation: fn(&mut Value))
 pub(crate) enum AdmissionError {
     Store(striatum_core::RouteStateStoreError),
     Refusal(Refusal),
+    Replay(Value),
     Budget,
 }
 
@@ -1182,7 +1187,7 @@ impl striatum_store::AccountCommandError for AdmissionError {
     fn store_error(&self) -> Option<&striatum_core::RouteStateStoreError> {
         match self {
             Self::Store(error) => Some(error),
-            Self::Refusal(_) | Self::Budget => None,
+            Self::Refusal(_) | Self::Replay(_) | Self::Budget => None,
         }
     }
 }
@@ -1195,22 +1200,33 @@ impl AdmissionRecord {
         now: i64,
         classes: Option<&account_selection::ClassContext>,
     ) -> Result<OpReply, AdmissionError> {
-        let result = match reply {
-            OpReply::Result(result) => result,
+        let answer = match reply {
+            OpReply::Result(result) => {
+                #[cfg(test)]
+                let result = {
+                    let mut result = result;
+                    if let Some(mutation) = self.answer_mutation {
+                        mutation(&mut result);
+                    }
+                    result
+                };
+                self.answer(&result, classes)
+                    .map_err(AdmissionError::Refusal)?
+            }
+            OpReply::Error {
+                code,
+                message,
+                detail,
+            } if self.media_caller && self.request.other_key.is_some() && code == NO_OTHER_KEY => {
+                let mut stored = json!({"message": message});
+                if detail.as_ref().is_some_and(keys_exhausted) {
+                    stored["keys_exhausted"] = json!(true);
+                }
+                json!({(STORED_NO_OTHER_KEY): stored})
+            }
             error => return Ok(error),
         };
-        #[cfg(test)]
-        let result = {
-            let mut result = result;
-            if let Some(mutation) = self.answer_mutation {
-                mutation(&mut result);
-            }
-            result
-        };
-        let answer = self
-            .answer(&result, classes)
-            .map_err(AdmissionError::Refusal)?;
-        let standing = tx.v1_record_admission(
+        let write = tx.v1_record_admission(
             &self.principal,
             &self.request.admission_id,
             &V1Recorded {
@@ -1219,6 +1235,18 @@ impl AdmissionRecord {
             },
             now,
         )?;
+        let standing = match write {
+            V1AdmissionWrite::Standing(first) if self.media_caller => {
+                // A refusal has no allocator row to prevent a racing request
+                // from reserving an account or moving a pin. Roll back the loser
+                // even if its caller will receive a successful replay.
+                return Err(match standing_answer(first, &self.body_json) {
+                    Ok(answer) => AdmissionError::Replay(answer),
+                    Err(refusal) => AdmissionError::Refusal(refusal),
+                });
+            }
+            V1AdmissionWrite::Inserted(row) | V1AdmissionWrite::Standing(row) => row,
+        };
         match standing_answer(standing, &self.body_json) {
             Ok(answer) => Ok(OpReply::Result(answer)),
             Err(refusal) => Ok(OpReply::typed(
@@ -1354,6 +1382,28 @@ fn continue_account(
     Ok(answer)
 }
 
+fn keys_exhausted(detail: &Value) -> bool {
+    detail.get("keys_exhausted").and_then(Value::as_bool) == Some(true)
+}
+
+fn no_other_key(message: String, exhausted: bool) -> Refusal {
+    let mut refusal = Refusal::new(RefusalCode::parse(NO_OTHER_KEY), message);
+    if exhausted {
+        refusal.detail.insert("keys_exhausted".into(), json!(true));
+    }
+    refusal
+}
+
+/// A durable refusal reserves the request ID, but grants no admission authority.
+pub(crate) fn granted_admission_body(first: &V1Recorded) -> Option<Value> {
+    if serde_json::from_str::<Value>(&first.answer_json)
+        .is_ok_and(|answer| answer.get(STORED_NO_OTHER_KEY).is_some())
+    {
+        return None;
+    }
+    Some(serde_json::from_str(&first.body_json).unwrap_or(Value::Null))
+}
+
 /// The first admission's answer when `body_json` is the same body, and
 /// `admission_conflict` when it is not.
 fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal> {
@@ -1368,9 +1418,15 @@ fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal>
             local_cause(&accounts::ADMISSION_CONFLICT, []),
         ));
     }
-    let answer = serde_json::from_str(&first.answer_json).map_err(|error| {
+    let answer: Value = serde_json::from_str(&first.answer_json).map_err(|error| {
         store_unavailable(StoreFailure::from(error).within("stored admission answer undecodable"))
     })?;
+    if let Some(stored) = answer.get(STORED_NO_OTHER_KEY) {
+        let message = stored["message"]
+            .as_str()
+            .ok_or_else(|| store_unavailable("stored no_other_key has no message"))?;
+        return Err(no_other_key(message.into(), keys_exhausted(stored)));
+    }
     super::budget::hold_in(&answer).map_err(store_unavailable)?;
     Ok(answer)
 }
@@ -1613,6 +1669,9 @@ fn account_for_answer(
 /// `reset_at_ms`: a wait for a free slot, never an unavailable allocator.
 /// This arm is the backstop.
 fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refusal {
+    if code == NO_OTHER_KEY {
+        return no_other_key(message, detail.is_some_and(keys_exhausted));
+    }
     if let Some(detail) = detail {
         crate::account_refusal_log::allocator_refusal(detail);
     }
@@ -1956,9 +2015,7 @@ fn account_observe_inner(
                 .store
                 .v1_admission(&admission_principal, admission_id)
                 .map_err(store_unavailable)?;
-            let admission_body = admission
-                .as_ref()
-                .and_then(|standing| serde_json::from_str::<Value>(&standing.body_json).ok());
+            let admission_body = admission.as_ref().and_then(granted_admission_body);
             checking("observation_admission_authorization");
             cortexkit_role_routing::observe::check_observe_authorization(
                 cortexkit_role_routing::observe::ObserveArm::decision_owner(
@@ -2159,6 +2216,9 @@ mod account_cause_tests;
 
 #[cfg(test)]
 mod ordinary_pool_reset_tests;
+
+#[cfg(test)]
+mod replay_tests;
 
 #[cfg(test)]
 mod tests {

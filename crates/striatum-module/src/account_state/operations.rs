@@ -19,7 +19,7 @@ use striatum_store::{
     AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
     AccountRouteFence, ContradictedLimit, DecisionFacts, FenceRecheck, ModelRetirement,
     ModelRetirementReceipt, PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolWallKind,
-    QuotaSuccessScope, RecoveredOrigin, V1Recorded,
+    QuotaSuccessScope, RecoveredOrigin, V1AdmissionWrite, V1Recorded,
 };
 
 use super::AccountCommand;
@@ -79,7 +79,7 @@ through_sql! {
         admission_id: &str,
         recorded: &V1Recorded,
         now_ms: i64,
-    ) -> RouteStateResult<V1Recorded>;
+    ) -> RouteStateResult<V1AdmissionWrite>;
     fn observation_by_event(
         principal: &str,
         runner: &str,

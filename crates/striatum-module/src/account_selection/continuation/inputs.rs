@@ -238,6 +238,7 @@ pub(super) fn original(
         .store
         .v1_admission(principal, &request.admission_id)
         .map_err(unavailable)?
-        .map(|record| serde_json::from_str::<Value>(&record.body_json).unwrap_or(Value::Null));
+        .as_ref()
+        .and_then(crate::routing_v1::accounts::granted_admission_body);
     Ok((body, None))
 }

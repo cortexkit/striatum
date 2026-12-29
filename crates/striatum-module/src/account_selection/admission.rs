@@ -1170,6 +1170,7 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => {
             <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal)
         }
+        crate::routing_v1::accounts::AdmissionError::Replay(answer) => OpReply::Result(answer),
         crate::routing_v1::accounts::AdmissionError::Budget => OpReply::typed(
             "account_selection_unavailable",
             "The paid login must be checked before it can be admitted.",

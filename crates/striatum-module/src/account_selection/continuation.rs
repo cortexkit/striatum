@@ -1397,6 +1397,7 @@ pub(crate) fn continue_account_with_call(
     }).map_err(|error| match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,
+        crate::routing_v1::accounts::AdmissionError::Replay(_) => unavailable("An admission replay cannot answer a continuation."),
         crate::routing_v1::accounts::AdmissionError::Budget => unavailable("The paid login must be checked before it can be offered."),
     })?
 }

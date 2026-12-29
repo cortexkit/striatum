@@ -150,7 +150,9 @@ pub use retention::{
     AffinityRetentionBatch, AffinityRetentionKey, AffinityRetentionPlan, AffinityRetentionPosition,
     V1DecisionRetentionBatch,
 };
-pub use routing_v1::{SelectionWrite, V1Decision, V1Recorded, V1SelectionAdmission};
+pub use routing_v1::{
+    SelectionWrite, V1AdmissionWrite, V1Decision, V1Recorded, V1SelectionAdmission,
+};
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals, TaskUsageChanges};
 
 pub use account_reconcile::{AccountRekey, AccountRekeyKeys, AccountRekeyRows};
