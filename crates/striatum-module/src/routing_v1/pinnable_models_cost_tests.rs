@@ -18,6 +18,7 @@ use crate::routing_v1::row_details::Disposition;
 use crate::tier_settings::Layers;
 
 const CONSUMER: &str = "pinnable-census";
+const DELEGATED: &str = "prefrontal.mason";
 const OWNER: &str = "census-owner";
 const RUNNER: &str = "census-runner";
 const POOL: &str = "cpu-pool-0";
@@ -27,6 +28,17 @@ enum Case {
     Usable,
     AccountBlocked,
     Mixed,
+    Delegated,
+}
+
+impl Case {
+    fn consumer(self) -> &'static str {
+        if self == Self::Delegated {
+            DELEGATED
+        } else {
+            CONSUMER
+        }
+    }
 }
 
 fn validate_sql_trace(store: &crate::SharedStore, trace: &GroupReads) {
@@ -125,11 +137,11 @@ fn fixture(small: bool, case: Case) -> RequestFixture {
         assert_eq!(facts.len(), 19);
     }
     fixture.edit_config(|config| {
-        config["consumers"] = json!({ (CONSUMER): {"owner":OWNER, "pay_per_token":true} });
+        config["consumers"] = json!({ (case.consumer()): {"owner":OWNER, "pay_per_token":true} });
         config["runners"] = json!([{"module":RUNNER}]);
         config["providers"] = json!({});
         config["models"] = json!({});
-        config["purchased_credit_for"] = json!({"cpu-provider-1":[CONSUMER]});
+        config["purchased_credit_for"] = json!({"cpu-provider-1":[case.consumer()]});
         if case == Case::Mixed {
             config["models"]["cpu-provider-1/model-1"]["not_for"] = json!([CONSUMER]);
         }
@@ -258,7 +270,7 @@ async fn sample(
     let start = Instant::now();
     let page = search(
         Request {
-            consumer: CONSUMER,
+            consumer: case.consumer(),
             query: "",
             limit: Some(limit),
             cursor: None,
@@ -331,13 +343,31 @@ async fn mixed_inventory_work_is_bounded_by_shared_inputs() {
     check_cost(Case::Mixed).await;
 }
 
+#[tokio::test]
+async fn delegated_inventory_work_is_bounded_by_shared_payment_attempts() {
+    check_cost(Case::Delegated).await;
+}
+
 async fn check_cost(case: Case) {
     let _clock = crate::InjectedClock::set(FIXTURE_NOW);
     let mut results = Vec::new();
     let mut wide_results = Vec::new();
     for (small, expected_pairs) in [(true, 20), (false, 916)] {
         let fixture = fixture(small, case);
-        let caller = fixture.harness.bind(reserved(OWNER), None).await;
+        let project = (case == Case::Delegated).then_some("fixture-cost-project");
+        let daemon = if let Some(project) = project {
+            let daemon = fixture.harness.project_daemon().await;
+            // Both the pool and two directly serving providers need trials;
+            // the other providers must not disappear from the candidate index.
+            daemon.set(
+                project,
+                json!({"delegated_providers":[POOL,"cpu-provider-0","cpu-provider-1"]}),
+            );
+            Some(daemon)
+        } else {
+            None
+        };
+        let caller = fixture.harness.bind(reserved(OWNER), project).await;
         let sql = fixture.store().trace_sql_statements_for_test().unwrap();
         validate_sql_trace(fixture.store(), sql);
         let (page, counts, statements) = sample(&fixture, &caller, case, 1, sql).await;
@@ -349,7 +379,13 @@ async fn check_cost(case: Case) {
         assert_eq!(count(Event::CandidateIndex), 1);
         assert_eq!(count(Event::Sort), 1);
         assert_eq!(count(Event::MultiCandidateScore), 0);
-        assert!(count(Event::Preparation) <= 2 * (1 + ServiceTier::ALL.len()));
+        if let (Some(daemon), Some(project)) = (&daemon, project) {
+            assert_eq!(daemon.gets(project), 1);
+            assert!(count(Event::Preparation) <= 1 + 6 * (1 + ServiceTier::ALL.len()));
+            assert!((1..expected_pairs).contains(&count(Event::BaseUsable)));
+        } else {
+            assert!(count(Event::Preparation) <= 2 * (1 + ServiceTier::ALL.len()));
+        }
         assert_eq!(count(Event::PinPricing), count(Event::AccountCheck));
         if case == Case::AccountBlocked {
             assert!(page.rows.is_empty());

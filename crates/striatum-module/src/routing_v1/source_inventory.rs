@@ -11,11 +11,13 @@ use striatum_core::{
 };
 use striatum_store::PublishedEfforts;
 
+#[cfg(test)]
+use super::operator_config;
 use super::select::{
     pin_trials::{BlockedPin, PreparedPinTrials, UsablePin},
     project, speed_twin_pin,
 };
-use super::{operator_config, provider_refusal, scoped_settings, Caller, Deps};
+use super::{provider_refusal, scoped_settings, Caller, Deps};
 use crate::managed_settings::projects::DelegatedProject;
 use crate::{fusiform_catalog::CatalogSnapshot, tier_settings::Layers};
 

@@ -1020,7 +1020,6 @@ fn prepare_admitted_selection(
     evaluation: Option<&Evaluation<'_>>,
     panel_pin: Option<RouteId<&str>>,
     consumers: &super::consumers::Registry,
-    demand: AdmittedDemand,
     prepared: selection_setup::PreparedDemand,
     pin_trial: Option<(&account_selection::Sweep, Option<&str>)>,
     ignore_named_credit: bool,

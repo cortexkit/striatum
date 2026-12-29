@@ -36,7 +36,7 @@ pub(super) fn prepare_demand(
     // Keep the declared ladder separate from settings policy looked up by
     // consumer name: a settings child belonging to another owner must not
     // inherit it.
-    let mut consumer_policy = operator_config.consumer_policy(
+    let consumer_policy = operator_config.consumer_policy(
         &consumer,
         &crate::config_policy::ConsumerPolicy {
             iq: Some(f64::from(request.requirements.iq)),

@@ -13,6 +13,9 @@ use crate::routing_v1::conformance_tests::{publish_runner_serves, reserved, Harn
 use crate::routing_v1::row_details::Disposition;
 use crate::tier_settings::Layers;
 
+#[path = "pinnable_models_project_tests.rs"]
+mod project_tests;
+
 const NOW: u64 = 1_800_000_000_000;
 const CONSUMER: &str = "mason";
 const OWNER: &str = "pin-owner";
