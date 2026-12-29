@@ -79,6 +79,12 @@ async fn admission_snapshot_reuses_selection_without_extra_writer_acquisitions()
             );
             assert!(on_writer.is_empty(), "{on_writer:#?}");
             assert!(keyed.len() <= 1, "{keyed:#?}");
+            assert!(
+                keyed
+                    .iter()
+                    .all(|sql| !sql.contains("routing_v1_admission")),
+                "a fresh admission read stored replay proof: {keyed:#?}"
+            );
             assert_eq!(commits, 1);
         }
     }
