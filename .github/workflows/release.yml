@@ -101,8 +101,10 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+          # The notices step has no tool for an Intel Mac. The finished app still
+          # has to start on one below.
           - target: darwin-x64
-            runner: macos-15-intel
+            runner: macos-latest
             rust_target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
@@ -177,8 +179,9 @@ jobs:
 
       - name: Build and stamp ck-striatum
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
+          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH:$RUNNER_OS" in
+            arm64:ARM64:*|x64:X64:*) ;;
+            x64:ARM64:macOS) rustup target add "$RUST_TARGET" ;;
             *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
           esac
           bash scripts/release-build.sh "$RUST_TARGET"
