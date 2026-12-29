@@ -156,6 +156,7 @@ pub use routing_v1::{
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals, TaskUsageChanges};
 
 pub use account_reconcile::{AccountRekey, AccountRekeyKeys, AccountRekeyRows};
+pub use account_selection::attached_renewal_owner;
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;

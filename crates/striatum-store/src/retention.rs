@@ -898,6 +898,7 @@ fn has_succeeded_started_admission(keyed: bool) -> String {
 fn admission_due_by_values(a: &str) -> String {
     let open_evidence = run_evidence::admission_keeps_open_evidence(a);
     let provisional = crate::account_selection::provisional_pin_sql(a);
+    let attached = crate::account_selection::attached_renewal_sql(a);
     format!(
         "{a}.committed_at < ?1
          AND {a}.admission_valid_until < ?1
@@ -912,6 +913,7 @@ fn admission_due_by_values(a: &str) -> String {
              ({a}.started_at IS NULL AND {a}.last_observed_at IS NULL)
              OR MAX(COALESCE({a}.last_observed_at,{a}.started_at),
                      COALESCE({a}.started_at,{a}.last_observed_at)) <= ?4)))
+         AND NOT ({a}.state='reserved' AND {attached})
          AND NOT {open_evidence}"
     )
 }

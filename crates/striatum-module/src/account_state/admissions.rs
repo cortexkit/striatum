@@ -408,6 +408,9 @@ pub(crate) struct AdmissionState {
     latest_on_current_pin: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
     /// Each grant issues a unique pin. Keep only the open grant's admission key.
     open_grant_by_pin: ShardedMap<String, RowKey>,
+    media_jobs_by_pin: ShardedMap<String, Arc<BTreeSet<RowKey>>>,
+    renewals_by_owner: ShardedMap<RowKey, Arc<BTreeSet<String>>>,
+    renewal_expiries: Arc<BTreeSet<(i64, RowKey)>>,
     pub(crate) affinity: ShardedMap<ConversationKey, Arc<compact_rows::Affinity>>,
     /// Highest stored pin generation, including pins that never became current.
     pub(super) pin_generations: ShardedMap<ConversationKey, u64>,
@@ -520,12 +523,16 @@ impl AdmissionState {
             if open.row.state == "started" {
                 state.index_started(&open.row, open.rowid);
             }
-            state.add_open_pin(&open.row.pin_id, open.row.pin_generation, 1);
-            state.index_open_grant(&open.row);
+            state.index_open_media_and_pin(&open.row);
             state.open.insert(
                 key(&open.row.principal, &open.row.admission_id),
                 Arc::new(open),
             );
+        }
+        for (owner, _) in state.renewals_by_owner.iter() {
+            if let Some(deadline) = state.renewal_expiry(owner) {
+                Arc::make_mut(&mut state.renewal_expiries).insert((deadline, owner.clone()));
+            }
         }
         // Build affinity first so the same narrow history scan can identify
         // the newest row on the current pin without decoding closed replies.
@@ -610,6 +617,9 @@ impl AdmissionState {
         > = FastMap::default();
         let mut demand: HashMap<SharedText, HashMap<SharedText, AccountDemand>> = HashMap::new();
         for scanned in admissions {
+            if scanned.attached_renewal {
+                continue;
+            }
             let row = compact_rows::latest(scanned.latest);
             let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
             let on_current = affinity.get(&conversation).is_some_and(|pin| {
@@ -911,18 +921,114 @@ impl AdmissionState {
         }
     }
 
+    fn index_open_media_and_pin(&mut self, row: &compact_rows::Admission) {
+        if let Some(owner) = striatum_store::attached_renewal_owner(&row.reply_json) {
+            let owner = key(&row.principal, &owner);
+            insert_member(
+                &mut self.renewals_by_owner,
+                owner.clone(),
+                row.admission_id.clone(),
+            );
+            if let Some(deadline) = self.renewal_expiry(&owner) {
+                Arc::make_mut(&mut self.renewal_expiries).insert((deadline, owner));
+            }
+        } else {
+            self.add_open_pin(&row.pin_id, row.pin_generation, 1);
+            self.index_open_grant(row);
+            if row.request_mode == "admit"
+                && crate::account_selection::media_admission::has_metadata(&row.reply_json)
+            {
+                insert_member(
+                    &mut self.media_jobs_by_pin,
+                    row.pin_id.clone(),
+                    key(&row.principal, &row.admission_id),
+                );
+            }
+        }
+    }
+
+    fn unindex_open_media_and_pin(&mut self, row: &compact_rows::Admission, id: &RowKey) {
+        if let Some(owner) = striatum_store::attached_renewal_owner(&row.reply_json) {
+            let owner = key(&row.principal, &owner);
+            let deadline = self.renewal_expiry(&owner);
+            remove_member(&mut self.renewals_by_owner, &owner, &row.admission_id);
+            if !self.renewals_by_owner.contains_key(&owner) {
+                if let Some(deadline) = deadline {
+                    Arc::make_mut(&mut self.renewal_expiries).remove(&(deadline, owner));
+                }
+            }
+        } else {
+            self.add_open_pin(&row.pin_id, row.pin_generation, -1);
+            self.unindex_open_grant(row, id);
+            remove_member(&mut self.media_jobs_by_pin, &row.pin_id, id);
+        }
+    }
+
+    fn renewal_expiry(&self, owner: &RowKey) -> Option<i64> {
+        let row = &self.open.get(owner)?.row;
+        (row.state == "reserved" && self.renewals_by_owner.contains_key(owner))
+            .then_some(row.admission_valid_until)
+    }
+
+    pub(crate) fn attached_renewals(&self, principal: &str, owner: &str) -> Vec<String> {
+        self.renewals_by_owner
+            .get(&key(principal, owner))
+            .map_or_else(Vec::new, |ids| ids.iter().cloned().collect())
+    }
+
+    pub(crate) fn lapsed_renewal_owners(&self, now: i64) -> Vec<RowKey> {
+        self.renewal_expiries
+            .iter()
+            .take_while(|(at, _)| *at <= now)
+            .map(|(_, owner)| owner.clone())
+            .collect()
+    }
+
+    pub(crate) fn media_jobs_on_pin(&self, pin: &str) -> impl Iterator<Item = &OpenAdmission> {
+        self.media_jobs_by_pin
+            .get(&pin.to_owned())
+            .into_iter()
+            .flat_map(|ids| ids.iter())
+            .filter_map(|id| self.open.get(id).map(Arc::as_ref))
+    }
+
+    pub(crate) fn extend_deadlines(
+        &mut self,
+        principal: &str,
+        id: &str,
+        start: Option<i64>,
+        lease: i64,
+    ) -> Option<compact_rows::Admission> {
+        let key = key(principal, id);
+        let old_expiry = self.renewal_expiry(&key);
+        let row = &mut Arc::make_mut(self.open.get_mut(&key)?).row;
+        row.admission_valid_until = row.admission_valid_until.max(start.unwrap_or(i64::MIN));
+        row.lease_valid_until = row.lease_valid_until.max(lease);
+        let row = row.clone();
+        if let Some(old) = old_expiry.filter(|&old| old != row.admission_valid_until) {
+            let expiries = Arc::make_mut(&mut self.renewal_expiries);
+            expiries.remove(&(old, key.clone()));
+            expiries.insert((row.admission_valid_until, key));
+        }
+        self.restate(&row);
+        Some(row)
+    }
+
     pub(crate) fn insert_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
+        let attached = striatum_store::attached_renewal_owner(&row.reply_json).is_some();
         let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
         let newer = |old: &Arc<compact_rows::Latest>| {
             (row.committed_at, rowid) > (old.committed_at, old.rowid)
         };
-        let update_global = self.latest.get(&conversation).is_none_or(newer);
-        let update_current = self.affinity.get(&conversation).is_some_and(|pin| {
-            pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
-        }) && self
-            .latest_on_current_pin
-            .get(&conversation)
-            .is_none_or(newer);
+        let update_global = !attached && self.latest.get(&conversation).is_none_or(newer);
+        let update_current = !attached
+            && self.affinity.get(&conversation).is_some_and(|pin| {
+                pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
+            })
+            && self
+                .latest_on_current_pin
+                .get(&conversation)
+                .is_none_or(newer);
         if update_global || update_current {
             let candidate = Self::latest_projection(row, rowid);
             if update_global {
@@ -965,8 +1071,7 @@ impl AdmissionState {
                 model_decision_id: None,
                 rowid,
             };
-            self.add_open_pin(&row.pin_id, row.pin_generation, 1);
-            self.index_open_grant(&open.row);
+            self.index_open_media_and_pin(&open.row);
             if row.state == "started" {
                 self.index_started(&open.row, rowid);
             }
@@ -1050,7 +1155,11 @@ impl AdmissionState {
         let was_charged = row.charged;
         let was_started = row.started_at.is_some();
         let was_state_started = row.state == "started";
+        let renewal_expiry = self.renewal_expiry(&id);
         change(&mut row);
+        if let Some(at) = renewal_expiry.filter(|_| row.state != "reserved") {
+            Arc::make_mut(&mut self.renewal_expiries).remove(&(at, id.clone()));
+        }
         match (was_state_started, row.state == "started") {
             (false, true) => self.index_started(&row, rowid),
             (true, false) => self.unindex_started(&row, rowid),
@@ -1088,8 +1197,7 @@ impl AdmissionState {
         });
         if matches!(row.state.as_str(), "released" | "finished") {
             self.open.remove(&id);
-            self.unindex_open_grant(&row, &id);
-            self.add_open_pin(&row.pin_id, row.pin_generation, -1);
+            self.unindex_open_media_and_pin(&row, &id);
             self.closing.push(id);
         } else if let Some(open) = self.open.get_mut(&id) {
             Arc::make_mut(open).row = row;
@@ -1762,9 +1870,12 @@ impl AdmissionState {
         let mut recheck = FastMap::default();
         for row in deleted {
             let id = key(&row.principal, &row.admission_id);
+            let expiry = self.renewal_expiry(&id);
             if let Some(open) = self.open.remove(&id) {
-                self.unindex_open_grant(&open.row, &id);
-                self.add_open_pin(&open.row.pin_id, open.row.pin_generation, -1);
+                if let Some(at) = expiry {
+                    Arc::make_mut(&mut self.renewal_expiries).remove(&(at, id.clone()));
+                }
+                self.unindex_open_media_and_pin(&open.row, &id);
                 if open.row.state == "started" {
                     self.unindex_started(&open.row, open.rowid);
                 }
@@ -2160,23 +2271,26 @@ impl AdmissionState {
             (state == "reserved" && admission_until > now)
                 || (state == "started" && lease_until > now)
         };
-        let grant_holds = self
-            .open_grant_by_pin
-            .get(&affinity.pin_id)
-            .and_then(|id| self.open.get(id))
-            .is_some_and(|grant| {
-                let row = &grant.row;
-                row.principal == principal
-                    && row.conversation_hash == affinity.conversation_hash
-                    && row.provider == provider
-                    && row.pin_generation == affinity.pin_generation
-                    && holds(&row.state, row.admission_valid_until, row.lease_valid_until)
-            });
+        let owner_holds = self.media_jobs_on_pin(&affinity.pin_id).any(|job| {
+            let row = &job.row;
+            row.principal == principal
+                && row.conversation_hash == affinity.conversation_hash
+                && row.provider == provider
+                && row.pin_generation == affinity.pin_generation
+                && holds(&row.state, row.admission_valid_until, row.lease_valid_until)
+                && (self
+                    .open_grant_by_pin
+                    .get(&row.pin_id)
+                    .is_some_and(|id| id.1 == row.admission_id)
+                    || self
+                        .renewals_by_owner
+                        .contains_key(&key(principal, &row.admission_id)))
+        });
         let latest_holds = self
             .latest_on_current_pin
             .get(&conversation)
             .is_some_and(|row| holds(&row.state, row.admission_valid_until, row.lease_valid_until));
-        (grant_holds || latest_holds).then(|| affinity.account_id.to_string())
+        (owner_holds || latest_holds).then(|| affinity.account_id.to_string())
     }
 
     /// `has_expired_continuations`: an unused, unreleased offer past its deadline.
@@ -2260,6 +2374,30 @@ impl AdmissionState {
         expired.sort_unstable_by(|left, right| left.2.cmp(&right.2));
         expired.dedup();
         expired
+    }
+}
+
+fn insert_member<K: Clone + Eq + Hash, V: Clone + Ord>(
+    index: &mut ShardedMap<K, Arc<BTreeSet<V>>>,
+    key: K,
+    member: V,
+) {
+    if let Some(members) = index.get_mut(&key) {
+        Arc::make_mut(members).insert(member);
+    } else {
+        index.insert(key, Arc::new(BTreeSet::from([member])));
+    }
+}
+
+fn remove_member<K: Clone + Eq + Hash, V: Clone + Ord>(
+    index: &mut ShardedMap<K, Arc<BTreeSet<V>>>,
+    key: &K,
+    member: &V,
+) {
+    if let Some(members) = index.get_mut(key) {
+        if Arc::make_mut(members).remove(member) && members.is_empty() {
+            index.remove(key);
+        }
     }
 }
 

@@ -11,7 +11,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use striatum_store::{AccountAffinityRow, AdmissionStateRow};
 
+#[path = "media_renewal.rs"]
+pub(super) mod renewal;
+
 const MEMBER: &str = "_media_admission";
+pub(crate) const FROZEN_RENEWAL_TIER: &str = "_frozen_renewal_tier";
 
 #[cfg(test)]
 #[path = "media_admission_tests.rs"]
@@ -33,6 +37,8 @@ pub(crate) struct Request {
     effective_tier: ServiceTier,
     #[serde(skip)]
     restriction: Option<Restriction>,
+    #[serde(skip)]
+    pub(crate) decision_expires_at: Option<i64>,
 }
 
 impl Request {
@@ -52,6 +58,7 @@ impl Request {
                 .or_else(|| decision_tier.and_then(ServiceTier::parse))
                 .unwrap_or(ServiceTier::Standard),
             restriction: None,
+            decision_expires_at: None,
         }
     }
 }
@@ -125,6 +132,8 @@ struct Metadata {
     contacted_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provisional_pin: Option<ProvisionalPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal_owner: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,6 +170,11 @@ pub(crate) fn has_provisional_pin(reply: &str) -> bool {
     reply.contains(MEMBER)
         && serde_json::from_str::<Value>(reply)
             .is_ok_and(|reply| reply[MEMBER]["provisional_pin"].is_object())
+}
+
+pub(crate) fn has_metadata(reply: &str) -> bool {
+    reply.contains(MEMBER)
+        && serde_json::from_str::<Value>(reply).is_ok_and(|reply| reply[MEMBER].is_object())
 }
 
 /// A grant may start from its reservation or report a start that preceded a
@@ -279,6 +293,7 @@ pub(super) fn stored_reply(
     provider: &str,
     admission: &striatum_core::accounts::Admission,
     provisional_pin: Option<ProvisionalPin>,
+    renewal_owner: Option<&str>,
 ) -> String {
     let Some(mut request) = params.media.clone() else {
         return reply.to_string();
@@ -307,6 +322,7 @@ pub(super) fn stored_reply(
         restriction,
         contacted_provider: false,
         provisional_pin,
+        renewal_owner: renewal_owner.map(str::to_owned),
     });
     reply.to_string()
 }

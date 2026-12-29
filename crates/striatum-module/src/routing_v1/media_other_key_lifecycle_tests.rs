@@ -16,6 +16,373 @@ fn backup_request(original: &Value, id: &str) -> Value {
     request
 }
 
+fn renew_request(owner: &Value, pin: &AccountAdmissionRow, id: &str) -> Value {
+    let mut request = owner.clone();
+    request.as_object_mut().unwrap().remove("other_key");
+    request["mode"] = json!("renew");
+    request["admission_id"] = json!(id);
+    request["expected_pin"] = json!({"id":pin.pin_id, "generation":pin.pin_generation});
+    request
+}
+
+fn charged_demand(h: &Harness, owner: &AccountAdmissionRow) -> u64 {
+    h.store()
+        .account_read(|tx| {
+            Ok(tx
+                .demand(&owner.provider, &owner.account_id, None)?
+                .iter()
+                .map(|row| row.request_bytes)
+                .sum())
+        })
+        .unwrap()
+}
+
+fn assert_history_demand_and_attachment(h: &Harness, request: &Value, owner: Option<&str>) {
+    let row = stored(h, request);
+    let from_reply = striatum_store::attached_renewal_owner(&row.reply_json);
+    assert_eq!(from_reply.as_deref(), owner);
+    let group = h
+        .store()
+        .account_read(|tx| tx.load_admission_group())
+        .unwrap();
+    let historical = group
+        .admissions
+        .into_iter()
+        .find(|scan| {
+            scan.latest.principal == row.principal && scan.latest.admission_id == row.admission_id
+        })
+        .unwrap();
+    assert_eq!(historical.attached_renewal, from_reply.is_some());
+    assert_eq!(historical.request_bytes, row.request_bytes);
+    assert_eq!(historical.charged, row.charged);
+}
+
+#[tokio::test]
+async fn media_renewal_extends_the_one_original_past_its_first_deadline() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    let first = stored(&h, &a);
+    let before_demand = charged_demand(&h, &first);
+    let ra = renew_request(&a, &first, "renewed-original");
+    let answer = {
+        let _clock = crate::InjectedClock::set(START + 10_000);
+        crate::account_selection::admission::after_roster_prepared("renewed-original", || {
+            crate::routing_clock::INJECTED_NOW_MS.with(|clock| clock.set(Some(START + 50_000)));
+        });
+        ok(&route, "route.account_for", &ra).await
+    };
+    let extended = stored(&h, &a);
+    assert_eq!(charged_demand(&h, &first), before_demand);
+    assert_history_demand_and_attachment(&h, &a, None);
+    assert_history_demand_and_attachment(&h, &ra, Some("original"));
+    assert_eq!(extended.admission_valid_until, (START + 110_000) as i64);
+    assert_eq!(extended.lease_valid_until, (START + 170_000) as i64);
+    assert_eq!(
+        answer["pin"]["admission_valid_until_ms"],
+        extended.admission_valid_until
+    );
+    assert_eq!(stored(&h, &ra).request_bytes, 0);
+
+    let _clock = crate::InjectedClock::set(START + 65_000);
+    let h = reopen(&h);
+    listing(&h);
+    let route = h.bind(reserved("colliculus"), None).await;
+    assert_eq!(charged_demand(&h, &first), before_demand);
+    assert_eq!(ok(&route, "route.account_for", &ra).await, answer);
+    assert_eq!(stored(&h, &a), extended);
+    with_candidate_capabilities(&["media_other_key"], async {
+        grant(
+            &h,
+            &route,
+            &backup_request(&a, "grant-after-original-deadline"),
+            SECOND,
+        )
+        .await;
+    })
+    .await;
+    let ra_start = observe(
+        &route,
+        &report(&ra, "admission_started", "renewal-start-ignored"),
+    )
+    .await;
+    assert_eq!(ra_start["effects"][0]["effect"], "none");
+    release(&route, "renewed-original", false, false).await;
+    let ra_finish = observe(
+        &route,
+        &report(&ra, "run_finished", "renewal-finish-ignored"),
+    )
+    .await;
+    assert_eq!(ra_finish["effects"][0]["effect"], "none");
+    assert_eq!(stored(&h, &a), extended);
+    observe(
+        &route,
+        &report(&a, "admission_started", "start-extended-original"),
+    )
+    .await;
+    {
+        let _clock = crate::InjectedClock::set(START + 130_000);
+        parent(&h, &extended, Some(&extended.account_id), true);
+    }
+    observe(
+        &route,
+        &report(&a, "run_finished", "finish-extended-original"),
+    )
+    .await;
+    assert_eq!(stored(&h, &ra).state, "finished");
+    assert_history_demand_and_attachment(&h, &ra, Some("original"));
+    parent(&h, &extended, None, true);
+}
+
+#[tokio::test]
+async fn media_renewal_refuses_a_missing_or_signed_out_grant_key() {
+    use super::other_key_original::refused;
+
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "grant-with-changing-listing");
+        grant(&h, &route, &b, SECOND).await;
+        let _clock = crate::InjectedClock::set(START + 20_000);
+        for started in [false, true] {
+            if started {
+                listing(&h);
+                observe(
+                    &route,
+                    &report(&b, "admission_started", "start-after-sign-in"),
+                )
+                .await;
+            }
+            let row = stored(&h, &b);
+            let baseline = active_affinity(&h, &row);
+            let binding = serving(&h, &a);
+            for signed_out in [false, true] {
+                let mut keys = vec![key(FIRST)];
+                if signed_out {
+                    let mut login = key(SECOND);
+                    login.state = "needs_reauth".into();
+                    keys.push(login);
+                }
+                h.set_credentials(media_credentials(keys));
+                let mut r = renew_request(&b, &row, "check-grant-key");
+                if !signed_out {
+                    r.as_object_mut().unwrap().remove("decision_id");
+                }
+                refused(&route, &r, "auth_required").await;
+                assert_eq!(stored(&h, &b), row);
+                assert_eq!(active_affinity(&h, &row), baseline);
+                assert_eq!(serving(&h, &a), binding);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_renewal_does_not_choose_between_originals_on_one_pin() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    let mut second = a.clone();
+    second["admission_id"] = json!("second-original");
+    ok(&route, "route.account_for", &second).await;
+    let before = stored(&h, &a);
+    let other = stored(&h, &second);
+    assert_eq!(before.pin_id, other.pin_id);
+    let _clock = crate::InjectedClock::set(START + 50_000);
+    let ra = renew_request(&a, &before, "ambiguous-original-renewal");
+    ok(&route, "route.account_for", &ra).await;
+    assert_eq!(stored(&h, &a), before);
+    assert_eq!(stored(&h, &second), other);
+    assert!(striatum_store::attached_renewal_owner(&stored(&h, &ra).reply_json).is_none());
+}
+
+#[tokio::test]
+async fn media_renewal_contact_belongs_to_the_owner_and_the_renewal_expires_with_it() {
+    use super::other_key_original::refused;
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "contact-owner-grant");
+        grant(&h, &route, &b, SECOND).await;
+        let r = renew_request(&b, &stored(&h, &b), "contact-attached-renewal");
+        let saved = {
+            let _clock = crate::InjectedClock::set(START + 50_000);
+            ok(&route, "route.account_for", &r).await
+        };
+        let _clock = crate::InjectedClock::set(START + 70_000);
+        let before = stored(&h, &b);
+        observe(&route, &report(&r, "attempt", "contact-under-renewal")).await;
+        let mut after = stored(&h, &b);
+        assert_ne!(after.reply_json, before.reply_json);
+        after.reply_json.clone_from(&before.reply_json);
+        assert_eq!(after, before);
+        let mut again = alternate(&b, "grant-after-renewal-contact");
+        again["other_key"]["limited_keys"] = json!([SECOND]);
+        assert_eq!(
+            refused(&route, &again, "invalid_request").await["field"],
+            "other_key.admission_id"
+        );
+        let _clock = crate::InjectedClock::set(START + 110_000);
+        crate::account_writer::tick(h.store(), (START + 110_000) as i64).unwrap();
+        assert_eq!(stored(&h, &b).state, "expired");
+        assert_eq!(stored(&h, &r).state, "finished");
+        assert_no_slot(&h, &before, (START + 110_000) as i64);
+        assert_eq!(ok(&route, "route.account_for", &r).await, saved);
+        crate::account_state::assert_published_equals_fresh_load(
+            h.store(),
+            "expired attached renewal",
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_renewal_extends_an_off_pin_grant_without_moving_or_rebinding() {
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "renewable-grant");
+        grant(&h, &route, &b, SECOND).await;
+        let first = stored(&h, &b);
+        release(&route, "original", true, true).await;
+        let base = active_affinity(&h, &first);
+        let r = renew_request(&b, &first, "renewed-grant");
+        let saved = {
+            let _clock = crate::InjectedClock::set(START + 50_000);
+            ok(&route, "route.account_for", &r).await
+        };
+        assert_eq!(saved["account"]["credential_id"], SECOND);
+        assert_eq!(saved["pin"]["id"], first.pin_id);
+        assert_eq!(
+            saved["pin"]["affinity_expires_at_ms"],
+            (START + 170_000) as i64
+        );
+        assert_eq!(active_affinity(&h, &first), base);
+        assert_eq!(serving(&h, &a)["credentialId"], FIRST);
+
+        let _clock = crate::InjectedClock::set(START + 100_000);
+        let h = reopen(&h);
+        listing(&h);
+        let route = h.bind(reserved("colliculus"), None).await;
+        assert_eq!(ok(&route, "route.account_for", &r).await, saved);
+        let mut again = renew_request(&b, &first, "renewed-again");
+        again.as_object_mut().unwrap().remove("decision_id");
+        let answer = ok(&route, "route.account_for", &again).await;
+        assert_eq!(
+            answer["pin"]["admission_valid_until_ms"],
+            (START + 160_000) as i64
+        );
+        let _clock = crate::InjectedClock::set(START + 130_000);
+        observe(
+            &route,
+            &report(&b, "admission_started", "start-extended-grant"),
+        )
+        .await;
+        let started = stored(&h, &b);
+        assert_eq!(started.state, "started");
+        assert_eq!(serving(&h, &a)["credentialId"], SECOND);
+        let current = renew_request(&b, &started, "renewed-current-grant");
+        ok(&route, "route.account_for", &current).await;
+        assert_eq!(stored(&h, &b).lease_valid_until, (START + 250_000) as i64);
+        assert_eq!(
+            stored(&h, &b).admission_valid_until,
+            started.admission_valid_until
+        );
+        let next_decision = selected(&route, &request()).await;
+        let mut next = a.clone();
+        next["admission_id"] = json!("current-pin-next-job");
+        next["decision_id"] = next_decision["decision_id"].clone();
+        ok(&route, "route.account_for", &next).await;
+        let next_row = stored(&h, &next);
+        assert_eq!(next_row.pin_id, started.pin_id);
+        let _clock = crate::InjectedClock::set(START + 150_000);
+        let next_renewal = renew_request(&next, &next_row, "next-job-renewal");
+        ok(&route, "route.account_for", &next_renewal).await;
+        assert_eq!(
+            stored(&h, &next).admission_valid_until,
+            (START + 210_000) as i64
+        );
+        assert_eq!(stored(&h, &b).lease_valid_until, (START + 270_000) as i64);
+        observe(&route, &report(&b, "run_finished", "finish-extended-grant")).await;
+        assert_eq!(stored(&h, &r).state, "finished");
+        assert_eq!(stored(&h, &again).state, "finished");
+        assert_eq!(stored(&h, &current).state, "reserved");
+        assert_eq!(stored(&h, &next_renewal).state, "reserved");
+        assert_history_demand_and_attachment(&h, &next_renewal, Some("current-pin-next-job"));
+        assert_history_demand_and_attachment(&h, &b, None);
+        assert_history_demand_and_attachment(&h, &current, None);
+        assert_history_demand_and_attachment(&h, &r, Some("renewable-grant"));
+        assert_eq!(ok(&route, "route.account_for", &r).await, saved);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_renewal_checks_the_decision_against_the_exact_live_pin() {
+    use super::other_key_original::refused;
+
+    let _clock = crate::InjectedClock::set(START);
+    let h = setup(vec![engine("remote", false)]);
+    let route = h.bind(reserved("colliculus"), None).await;
+    let a = original(&h, &route).await;
+    listing(&h);
+    let different = selected(&route, &request()).await;
+    assert_ne!(different["decision_id"], a["decision_id"]);
+    with_candidate_capabilities(&["media_other_key"], async {
+        let b = backup_request(&a, "decision-grant");
+        grant(&h, &route, &b, SECOND).await;
+        let before = stored(&h, &b);
+        let mut r = renew_request(&b, &before, "decision-renewal");
+        r["decision_id"] = different["decision_id"].clone();
+        refused(&route, &r, "unknown_decision").await;
+        r.as_object_mut().unwrap().remove("decision_id");
+        r["expected_pin"]["generation"] = json!(before.pin_generation + 1);
+        refused(&route, &r, "pin_generation_conflict").await;
+        r["expected_pin"]["generation"] = json!(before.pin_generation);
+        r["conversation_key"] = json!("somewhere-else");
+        refused(&route, &r, "pin_generation_conflict").await;
+        assert_eq!(stored(&h, &b), before);
+
+        let mut credentials = media_credentials(vec![key(FIRST), key(SECOND), key(THIRD)]);
+        credentials.engine_clock_offset_ms = 600001;
+        h.set_credentials(credentials);
+        let mut ordinary = renew_request(&a, &stored(&h, &a), "expired-original-decision");
+        refused(&route, &ordinary, "unknown_decision").await;
+        ordinary.as_object_mut().unwrap().remove("decision_id");
+        ok(&route, "route.account_for", &ordinary).await;
+        let r = renew_request(&b, &before, "expired-grant-decision");
+        ok(&route, "route.account_for", &r).await;
+        observe(
+            &route,
+            &report(&b, "admission_started", "start-expired-decision-grant"),
+        )
+        .await;
+        let r = renew_request(&b, &before, "expired-current-grant-decision");
+        ok(&route, "route.account_for", &r).await;
+        observe(
+            &route,
+            &report(&b, "run_finished", "finish-expired-decision-grant"),
+        )
+        .await;
+        let r = renew_request(&b, &before, "expired-finished-grant-decision");
+        refused(&route, &r, "unknown_decision").await;
+    })
+    .await;
+}
+
 fn report(row: &Value, kind: &str, event: &str) -> Value {
     json!({"kind":kind,"event_id":event,"admission_id":row["admission_id"]})
 }
@@ -539,7 +906,10 @@ pub(in crate::routing_v1) async fn writer_witness() {
     with_candidate_capabilities(&["media_other_key"], async {
         let b = backup_request(&a, "finished-writer-grant");
         grant(&h, &route, &b, SECOND).await;
+        let renewal = renew_request(&b, &stored(&h, &b), "off-pin-writer-renewal");
+        ok(&route, "route.account_for", &renewal).await;
         observe(&route, &report(&b, "run_finished", "writer-finished-grant")).await;
+        assert_eq!(stored(&h, &renewal).state, "finished");
         observe(
             &route,
             &report(&b, "admission_started", "writer-late-grant-report"),

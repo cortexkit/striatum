@@ -258,6 +258,9 @@ impl InflightLedger {
         row: &AccountAdmissionRow<T, H>,
         now: i64,
     ) -> Option<Arc<InflightEntry>> {
+        if striatum_store::attached_renewal_owner(row.reply_json.as_ref()).is_some() {
+            return None;
+        }
         let until_ms = match row.state.as_ref() {
             "reserved" => Some(row.admission_valid_until),
             "started" => row

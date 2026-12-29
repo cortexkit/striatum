@@ -40,6 +40,7 @@ pub struct LatestAdmissionRow<Text = String, Hash = String> {
 /// conversation's current pin from this single scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionScanRow {
+    pub attached_renewal: bool,
     pub latest: LatestAdmissionRow,
     pub charged: bool,
     pub request_bytes: u64,
@@ -352,9 +353,10 @@ impl AccountTx<'_> {
             })?;
             let admissions = collect(conn, &admission_history_sql(), [], |row| {
                 Ok(AdmissionScanRow {
+                    attached_renewal: super::is_attached_renewal_bytes(row.get(13)?),
                     latest: latest_from_row(row)?,
                     charged: row.get::<_, i64>(12)? == 1,
-                    request_bytes: to_u64(row.get(13)?),
+                    request_bytes: super::admission_request_bytes(row.get(13)?),
                     started: row.get(14)?,
                 })
             })?;
@@ -481,9 +483,10 @@ impl AccountTx<'_> {
             "account_tx::account_selection::state_rows::latest_admission_for_conversation",
         );
         if let Some((id, generation)) = pin {
+            let attached = super::attached_renewal_sql("account_admission");
             return self.conn.query_row(
                 &format!("SELECT {LATEST_COLUMNS} FROM account_admission INDEXED BY account_admission_by_pin
-                 WHERE pin_id = ?1 AND pin_generation = ?2 AND principal = ?3 AND conversation_hash = ?4 AND provider = ?5
+                 WHERE pin_id = ?1 AND pin_generation = ?2 AND principal = ?3 AND conversation_hash = ?4 AND provider = ?5 AND NOT ({attached})
                  ORDER BY committed_at DESC, rowid DESC LIMIT 1"),
                 params![id, generation as i64, principal, conversation_hash, provider],
                 latest_from_row,
@@ -525,9 +528,10 @@ impl AccountTx<'_> {
 // Both run under the account writer for every conversation retention prunes,
 // so each must be an indexed lookup (migration 91), never a principal scan.
 fn latest_admission_for_conversation_sql() -> String {
+    let attached = super::attached_renewal_sql("account_admission");
     format!(
         "SELECT {LATEST_COLUMNS} FROM account_admission \
-         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 \
+         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 AND NOT ({attached}) \
          ORDER BY committed_at DESC, rowid DESC LIMIT 1"
     )
 }

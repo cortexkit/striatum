@@ -64,12 +64,13 @@ pub(crate) fn observe(
             observation_id: new_id("aco"),
             bound,
         };
-        if let Some(id) = request.admission_id.as_deref().filter(|_| bound) {
-            tx.record_media_contact(&principal, id)?;
-        }
+        let attached = match request.admission_id.as_deref().filter(|_| bound) {
+            Some(id) => tx.record_media_contact(&principal, id)?,
+            None => false,
+        };
         // The block carries only structured evidence; the receipt also covers
         // no-effect reports so their replay can never fence a new admission.
-        let created = tx.record_model_retirement(&principal, &request.event_id, &receipt, (matches && !catalog_ended).then_some(&report))?;
+        let created = tx.record_model_retirement(&principal, &request.event_id, &receipt, (matches && !attached && !catalog_ended).then_some(&report))?;
         let effects = if created {
             json!([{"effect":"deprecated_upstream", "provider":report.provider, "model":report.model}])
         } else {

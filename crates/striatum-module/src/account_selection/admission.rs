@@ -450,9 +450,9 @@ pub(super) struct CallerParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct PinRef {
+pub(super) struct PinRef {
     pub(super) id: String,
-    generation: u64,
+    pub(super) generation: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -1064,6 +1064,8 @@ pub(crate) fn account_for_parsed(
         Err(error) => return store_error(error),
     }
     let mut finish = finish;
+    let media_renewal =
+        (parsed.media.is_some() && parsed.pin_to_renew().is_some()).then(|| parsed.clone());
     let mut prepared_reset = None;
     let obsolete_release = parsed
         .budget
@@ -1099,6 +1101,16 @@ pub(crate) fn account_for_parsed(
                     decision_id,
                 ),
                 Ok(None) => {
+                    // Preparation can refuse without reaching allocation. A
+                    // media pin still has to pass the writer's authorization
+                    // before a credential or tier refusal can describe it.
+                    if let Some(params) = media_renewal {
+                        if let Some(reply) =
+                            media_admission::renewal::check_before_refusing(ctx, principal, params)
+                        {
+                            return reply;
+                        }
+                    }
                     // Both open and closed admissions have replayed. Only an
                     // id with no recorded grant can give back the old hold.
                     if let Some(unstarted) = obsolete_release {
@@ -2472,6 +2484,32 @@ fn evaluate_admission(
             (Some(salt), hash, affinity)
         }
     };
+    let media_renewal = match media_admission::renewal::plan(
+        tx,
+        params,
+        principal,
+        &hash,
+        provider,
+        affinity_row.as_ref(),
+    )? {
+        Ok(plan) => plan,
+        Err(reply) => return Ok(Evaluation::Reply(reply)),
+    };
+    let mut pinned_params;
+    let params = if media_renewal.off_pin.is_some() {
+        pinned_params = params.clone();
+        pinned_params.renewed_run = renewal::RenewedRun::Unknown;
+        media_renewal.constrain(&mut pinned_params);
+        if let Err(reply) =
+            media_renewal.check_frozen_tier(&pinned_params, ctx, provider, tx.now_ms())
+        {
+            return Ok(Evaluation::Reply(reply));
+        }
+        &pinned_params
+    } else {
+        params
+    };
+    let affinity_row = media_renewal.off_pin.clone().or(affinity_row);
     let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
     if params.fork_of.is_some() && fork_parent.is_none() {
         return Ok(Evaluation::Reply(fork_invalid()));
@@ -2929,9 +2967,11 @@ fn evaluate_admission(
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
             // runs needs a place again, and it never tries another account.
-            gate.check(
-                tx, ctx, params, principal, &hash, provider, &decision, &mut state,
-            );
+            if !media_renewal.attached {
+                gate.check(
+                    tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+                );
+            }
             break decision;
         }
         let Outcome::Admit(admission) = &decision.outcome else {
@@ -3566,7 +3606,7 @@ fn evaluate_admission(
             }
             // Check before inserting the reservation, which would make the
             // conversation look like it already held a slot.
-            let taken = gate.slot_taken(
+            let taken = if media_renewal.attached { None } else { gate.slot_taken(
                 tx,
                 ctx,
                 params,
@@ -3574,7 +3614,7 @@ fn evaluate_admission(
                 &hash,
                 provider,
                 &admission.account_id,
-            );
+            ) };
             let baseline = if provisional {
                 tx.affinity(principal, &hash, provider)?
             } else {
@@ -3594,6 +3634,7 @@ fn evaluate_admission(
                 request_fingerprint,
                 roster,
                 provisional,
+                &media_renewal,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -3844,7 +3885,10 @@ pub(super) fn replay(
         ));
     }
     let mut state = existing.state.clone();
-    if state == "reserved" && now >= existing.admission_valid_until {
+    if state == "reserved"
+        && now >= existing.admission_valid_until
+        && striatum_store::attached_renewal_owner(&existing.reply_json).is_none()
+    {
         tx.mark_admission_expired(principal, &existing.admission_id)?;
         state = "expired".into();
     }
@@ -3868,7 +3912,7 @@ pub(super) fn replay(
     Ok((OpReply::Result(reply), replayed_move))
 }
 
-fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpReply {
+pub(super) fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpReply {
     checking("pin_mismatch");
     OpReply::typed(
         "pin_generation_conflict",
@@ -3906,8 +3950,14 @@ fn commit_admission(
     request_fingerprint: &str,
     roster: &RosterBuild,
     provisional: bool,
+    media_renewal: &media_admission::renewal::Renewal,
 ) -> RouteStateResult<OpReply> {
-    let now = if provisional { tx.now_ms() } else { ctx.now_ms };
+    let writer_deadlines = provisional || media_renewal.attached;
+    let now = if writer_deadlines {
+        tx.now_ms()
+    } else {
+        ctx.now_ms
+    };
     let pin_mode = match params.caller_kind() {
         CallerKind::Broca => "run_frozen",
         CallerKind::Plugin => "conversation_lease",
@@ -3935,22 +3985,42 @@ fn commit_admission(
             } else {
                 (row.last_used_at, row.expires_at)
             };
-            if !tx.touch_affinity(
-                principal,
-                hash,
-                provider,
-                (pin_id, *pin_generation),
-                last_used,
-                expires_at,
-                Some(lease_valid_until),
-            )? {
+            let lease = if media_renewal.owner.is_some()
+                || media_renewal.current_grant_lease_owner.is_some()
+            {
+                row.lease_valid_until
+                    .map_or(lease_valid_until, |old| old.max(lease_valid_until))
+            } else {
+                lease_valid_until
+            };
+            if media_renewal.off_pin.is_none()
+                && !tx.touch_affinity(
+                    principal,
+                    hash,
+                    provider,
+                    (pin_id, *pin_generation),
+                    last_used,
+                    expires_at,
+                    Some(lease),
+                )?
+            {
                 return Err(RouteStateStoreError::other(
                     "conversation pin changed inside the admission transaction",
                 ));
             }
+            let expires_at = if media_renewal.off_pin.is_some() {
+                lease_valid_until
+            } else {
+                expires_at
+            };
             (pin_id.clone(), *pin_generation, expires_at, false)
         }
         AffinityOutcome::New { previous, .. } => {
+            if media_renewal.off_pin.is_some() {
+                return Err(RouteStateStoreError::other(
+                    "an off-pin renewal cannot allocate a pin",
+                ));
+            }
             let pin_id = new_id("pin");
             let pin_generation = tx.insert_new_pin(AccountPinRow {
                 pin_id: pin_id.clone(),
@@ -4018,7 +4088,11 @@ fn commit_admission(
         RequestMode::Reassign => moved,
     };
     let refresh_adapter = refresh_adapter_for(roster, &admission.account_id);
-    let pin_time = if provisional { rfc3339_millis } else { rfc3339 };
+    let pin_time = if writer_deadlines {
+        rfc3339_millis
+    } else {
+        rfc3339
+    };
     let mut reply = json!({
         "admission": { "id": params.admission_id, "state": "reserved" },
         "account": {
@@ -4068,7 +4142,11 @@ fn commit_admission(
     if let Some(note) = &decision.explanation.credential_fence_probe {
         reply["reason"]["fence_probe"] = json!(note);
     }
-    if let Some(model_decision) = params.model_decision_id.as_ref().filter(|_| !provisional) {
+    if let Some(model_decision) = params
+        .model_decision_id
+        .as_ref()
+        .filter(|_| !provisional && !media_renewal.keep_decision_binding)
+    {
         tx.bind_model_account(
             model_decision,
             provider,
@@ -4109,6 +4187,10 @@ fn commit_admission(
                     decision.explanation.policy_version,
                 )
             }),
+            media_renewal
+                .owner
+                .as_deref()
+                .filter(|_| media_renewal.attached),
         ),
         run_id: None,
         started_at: None,
@@ -4117,6 +4199,17 @@ fn commit_admission(
         finished_at: None,
         last_observed_at: None,
     })?;
+    if let Some(owner) = &media_renewal.owner {
+        tx.extend_admission_deadlines(
+            principal,
+            owner,
+            media_renewal.extend_start.then_some(admission_valid_until),
+            tx.now_ms() + LEASE_MS,
+        )?;
+    }
+    if let Some(grant) = &media_renewal.current_grant_lease_owner {
+        tx.extend_admission_deadlines(principal, grant, None, tx.now_ms() + LEASE_MS)?;
+    }
     tx.record_admission_probe_scope(
         principal,
         &params.admission_id,
@@ -4127,6 +4220,9 @@ fn commit_admission(
         ),
         params.model_decision_id.as_deref(),
     )?;
+    if media_renewal.off_pin.is_some() {
+        reply[media_admission::FROZEN_RENEWAL_TIER] = json!(params.service_tier_chosen);
+    }
     Ok(OpReply::Result(reply))
 }
 

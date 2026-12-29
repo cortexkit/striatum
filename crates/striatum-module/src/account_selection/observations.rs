@@ -367,7 +367,9 @@ pub(super) fn record_observation(
             }
         }
         Some(row) => {
-            if matches!(parsed.kind.as_str(), "admission_started" | "attempt")
+            let attached = striatum_store::attached_renewal_owner(&row.reply_json).is_some();
+            if !attached
+                && matches!(parsed.kind.as_str(), "admission_started" | "attempt")
                 && (parsed.kind == "attempt" || parsed.credential_id.is_some())
             {
                 if let (Some(run), Some(account)) = (&parsed.run_id, &parsed.served_account_id) {
@@ -385,7 +387,7 @@ pub(super) fn record_observation(
             }
             // Refresh through the original admission so its started reservations
             // are refreshed too, including one this observation just started.
-            if parsed.kind == "attempt" {
+            if !attached && parsed.kind == "attempt" {
                 tx.observe_admission(row, now)?;
             }
             let account_mismatch = parsed
@@ -396,7 +398,8 @@ pub(super) fn record_observation(
             // closes the original admission and the whole chain of reservations.
             let latest = match (&parsed.served_account_id, &parsed.credential_id) {
                 (Some(_), Some(credential))
-                    if parsed.kind != "run_finished"
+                    if !attached
+                        && parsed.kind != "run_finished"
                         && (account_mismatch || *credential != row.credential_id) =>
                 {
                     tx.latest_used_continuation(&row.principal, &row.admission_id)?
@@ -463,7 +466,15 @@ pub(super) fn record_observation(
             tx.record_media_contact(&row.principal, &row.admission_id)?;
         }
     }
-    if parsed.kind == "credential_refused" {
+    let attached = serving_admission
+        .filter(|row| striatum_store::attached_renewal_owner(&row.reply_json).is_some());
+    if let Some(row) = attached {
+        // A renewal reports contact on behalf of its owner, but is not a job
+        // that can finish, clear a recovery test, or write new block evidence.
+        if matches!(parsed.kind.as_str(), "admission_started" | "run_finished") {
+            effects.push(json!({ "effect": "none", "state": row.state }));
+        }
+    } else if parsed.kind == "credential_refused" {
         if refusal.is_some() {
             apply_credential_refused(&*tx, ctx, parsed, serving_admission, &mut effects)?;
         }
@@ -1639,7 +1650,9 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
             use super::media_admission::{has_provisional_pin, provisional_lease_end};
             let provisional = has_provisional_pin(&row.reply_json);
             let now = if provisional { tx.now_ms() } else { now };
-            let released = tx.mark_admission_released(&principal, &row.admission_id, now)?;
+            let attached = striatum_store::attached_renewal_owner(&row.reply_json).is_some();
+            let released =
+                !attached && tx.mark_admission_released(&principal, &row.admission_id, now)?;
             // Only a successful cancellation ends a lease. A run that already
             // started owns its lease and any pending continuation card until
             // run_finished. A repeated cancellation may find a newer lease.
@@ -1658,9 +1671,12 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
             } else {
                 tx.end_lease(&row.pin_id, now)?
             };
-            let state = tx
-                .admission(&principal, &row.admission_id)?
-                .map_or(row.state.clone(), |current| current.state);
+            let state = if attached {
+                row.state.clone()
+            } else {
+                tx.admission(&principal, &row.admission_id)?
+                    .map_or(row.state.clone(), |current| current.state)
+            };
             let mut result = json!({
                 "release": {
                     "admission_id": row.admission_id,

@@ -855,6 +855,15 @@ impl AccountCommand<'_> {
         Some(self.state.as_deref()?.selection_salt.as_deref()?.as_str())
     }
 
+    pub(crate) fn media_jobs_on_pin<'a>(
+        &'a self,
+        pin: &'a str,
+    ) -> impl Iterator<Item = &'a admissions::OpenAdmission> + 'a {
+        self.admission_state()
+            .into_iter()
+            .flat_map(move |state| state.media_jobs_on_pin(pin))
+    }
+
     pub(crate) fn open_admission_route(&self, principal: &str, id: &str) -> Option<(&str, &str)> {
         let open = self.admission_state()?.open_admission(principal, id)?;
         Some((open.row.provider.as_str(), open.row.model.as_str()))
@@ -1499,7 +1508,65 @@ impl AccountCommand<'_> {
         self.mirror_checked(changed, "mark_admission_expired", |state| {
             state.expire(principal, admission_id)
         })?;
+        if changed {
+            self.close_attached_renewals(principal, admission_id, self.now_ms)?;
+        }
         Ok(changed)
+    }
+
+    pub(crate) fn extend_admission_deadlines(
+        &mut self,
+        principal: &str,
+        id: &str,
+        start: Option<i64>,
+        lease: i64,
+    ) -> RouteStateResult<()> {
+        #[cfg(test)]
+        let _writer_entry = striatum_store::writer_entry_trace::enter(
+            "account_command::extend_admission_deadlines",
+        );
+        if !self
+            .sql
+            .extend_admission_deadlines(principal, id, start, lease)?
+        {
+            return Err(diverged(format!("renewal owner {id} is not live in SQL")));
+        }
+        if let Some(state) = self.state.as_deref_mut() {
+            let row = state
+                .admissions
+                .extend_deadlines(principal, id, start, lease)
+                .ok_or_else(|| diverged(format!("renewal owner {id} is not open in memory")))?;
+            state.inflight.update(&row, self.now_ms);
+        }
+        Ok(())
+    }
+
+    fn close_attached_renewals(
+        &mut self,
+        principal: &str,
+        owner: &str,
+        at: i64,
+    ) -> RouteStateResult<()> {
+        let ids = self
+            .admission_state()
+            .map_or_else(Vec::new, |state| state.attached_renewals(principal, owner));
+        for id in ids {
+            let changed = self.sql.mark_admission_finished(principal, &id, at)?;
+            self.mirror_checked(changed, "close_attached_renewal", |state| {
+                state.finish(principal, &id, at)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn expire_renewal_owners(&mut self, now: i64) -> RouteStateResult<()> {
+        let lapsed = self
+            .admission_state()
+            .map_or_else(Vec::new, |state| state.lapsed_renewal_owners(now));
+        for (principal, owner) in lapsed {
+            self.mark_admission_expired(&principal, &owner)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_admission_started(
@@ -1584,17 +1651,23 @@ impl AccountCommand<'_> {
         &mut self,
         principal: &str,
         id: &str,
-    ) -> RouteStateResult<()> {
-        let Some(open) = self
-            .admission_state()
-            .and_then(|state| state.open_admission(principal, id))
-        else {
-            return Ok(());
+    ) -> RouteStateResult<bool> {
+        let Some(state) = self.admission_state() else {
+            return Ok(false);
+        };
+        let Some(open) = state.open_admission(principal, id) else {
+            return Ok(false);
+        };
+        let owner = striatum_store::attached_renewal_owner(&open.row.reply_json);
+        let attached = owner.is_some();
+        let id = owner.as_deref().unwrap_or(id);
+        let Some(open) = state.open_admission(principal, id) else {
+            return Ok(attached);
         };
         let previous = open.row.reply_json.as_str();
         let Some(reply) = crate::account_selection::media_admission::contact_reply(previous)?
         else {
-            return Ok(());
+            return Ok(attached);
         };
         #[cfg(test)]
         let _writer_entry =
@@ -1606,7 +1679,7 @@ impl AccountCommand<'_> {
             return Err(diverged(format!("admission {id} reply differs from state")));
         }
         self.mirror(|state| state.set_admission_reply(principal, id, reply));
-        Ok(())
+        Ok(attached)
     }
 
     pub(crate) fn mark_admission_released(
@@ -1626,6 +1699,9 @@ impl AccountCommand<'_> {
         })?;
         if let Some(state) = self.state.as_deref_mut().filter(|_| changed) {
             state.close_admission_evidence(principal, admission_id, None);
+        }
+        if changed {
+            self.close_attached_renewals(principal, admission_id, at)?;
         }
         Ok(changed)
     }
@@ -1648,6 +1724,9 @@ impl AccountCommand<'_> {
         })?;
         if let Some(state) = self.state.as_deref_mut().filter(|_| changed) {
             state.close_admission_evidence(principal, admission_id, run.as_deref());
+        }
+        if changed {
+            self.close_attached_renewals(principal, admission_id, at)?;
         }
         Ok(changed)
     }
@@ -2052,6 +2131,9 @@ impl AccountCommand<'_> {
             self.mirror_checked(sql_expired, "release_expired_admission_probes", |state| {
                 state.expire(principal, admission)
             })?;
+            if sql_expired {
+                self.close_attached_renewals(principal, admission, now)?;
+            }
         }
         Ok(())
     }
@@ -2075,6 +2157,7 @@ impl AccountCommand<'_> {
         if probes {
             self.release_expired_admission_probes(now)?;
         }
+        self.expire_renewal_owners(self.now_ms)?;
         if offers {
             self.release_expired_continuations(now)?;
         }
@@ -2101,6 +2184,7 @@ impl AccountCommand<'_> {
         // reloads the state and runs the tick again.
         self.sql.reconcile_block_state()?;
         self.release_expired_admission_probes(now_ms)?;
+        self.expire_renewal_owners(now_ms)?;
         self.release_expired_continuations(now_ms)?;
         if let Some(state) = self.state.as_deref_mut() {
             state.inflight.expire_lapsed(now_ms);
@@ -2139,6 +2223,9 @@ impl AccountCommand<'_> {
         &mut self,
         deleted: Vec<striatum_store::PrunedAdmission>,
     ) -> RouteStateResult<usize> {
+        for row in &deleted {
+            self.close_attached_renewals(&row.principal, &row.admission_id, self.now_ms)?;
+        }
         let mut pruned_runs = BTreeSet::new();
         if let Some(state) = self.state.as_deref_mut() {
             for row in &deleted {

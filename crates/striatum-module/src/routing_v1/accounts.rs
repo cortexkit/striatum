@@ -815,6 +815,8 @@ fn account_for_inner(
     let mut request = parse_admission_request(params, &capabilities)?;
     let authority = authority.map_or_else(|| account_caller(caller, deps), Ok)?;
     let media_caller = super::consumers::is_media_provider(authority.module);
+    let media_renewal =
+        media_caller && authority.session.is_none() && request.mode == Some(AccountMode::Renew);
     if other_key && (!media_caller || authority.session.is_some()) {
         return Err(Refusal::invalid_request(
             "other_key",
@@ -873,6 +875,7 @@ fn account_for_inner(
         let mut bound_model = None;
         let mut engine_decision = false;
         let mut kind = media_admission::DecisionKind::Unbound;
+        let mut decision_expires_at = None;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
@@ -894,6 +897,7 @@ fn account_for_inner(
                 caller.attested_module() == Some(decision.runner_module.as_str())
                     && pair_matches
                     && (other_key
+                        || media_renewal
                         || !engine_decision
                         || super::engines::now(deps) < decision.expires_at_ms as u64)
             }) else {
@@ -907,6 +911,10 @@ fn account_for_inner(
             } else {
                 media_admission::DecisionKind::Other
             };
+            if media_renewal && engine_decision {
+                let offset = super::engines::now(deps).saturating_sub(super::now_ms());
+                decision_expires_at = Some(decision.expires_at_ms.saturating_sub(offset as i64));
+            }
             if other_key && kind != media_admission::DecisionKind::Media {
                 return Err(Refusal::invalid_request(
                     "other_key",
@@ -980,8 +988,11 @@ fn account_for_inner(
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
         parsed.decision = named.clone();
-        parsed.media = media_caller
-            .then(|| media_admission::Request::new(&request, kind, bound_tier.as_deref()));
+        parsed.media = media_caller.then(|| {
+            let mut media = media_admission::Request::new(&request, kind, bound_tier.as_deref());
+            media.decision_expires_at = decision_expires_at;
+            media
+        });
         let record =
             |request: AccountForRequest, consumer, first_catalog_pending| AdmissionRecord {
                 #[cfg(test)]
@@ -1479,6 +1490,16 @@ impl AdmissionRecord {
         );
         let answer = admission_answer(result, request, Some(limits))?;
         let chosen = answer["service_tier_chosen"].as_str();
+        // A grant's renewal keeps its chosen tier while its pin isn't current,
+        // even when neither the request nor its decision names that tier.
+        if self.media_caller
+            && request.mode() == AccountMode::Renew
+            && result[media_admission::FROZEN_RENEWAL_TIER]
+                .as_str()
+                .is_some_and(|tier| chosen == Some(tier))
+        {
+            return Ok(answer);
+        }
         let effective_tier = bound_tier
             .as_deref()
             .filter(|tier| *tier != "standard")
