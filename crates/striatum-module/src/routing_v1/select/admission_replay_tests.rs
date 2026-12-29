@@ -1,6 +1,9 @@
 use super::{rule_sources::reopen, *};
 use rusqlite::{params, Connection};
 
+#[path = "reassign_replay_tests.rs"]
+mod reassign;
+
 const PROVIDER: &str = "anthropic-platform";
 
 fn db(harness: &Harness) -> Connection {
