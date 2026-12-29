@@ -193,6 +193,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             extension_check: None,
             hold_check: None,
             approval_check: None,
+            approval_resolution: None,
             run: Arc::default(),
             changed: Arc::default(),
         },

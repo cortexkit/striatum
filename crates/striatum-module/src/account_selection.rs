@@ -461,6 +461,7 @@ pub(crate) use continuation::continue_account;
 pub(crate) use continuation::continue_account_with_call;
 #[cfg(test)]
 pub(crate) use continuation::inject_continuation_preparation_failure;
+pub(crate) use continuation::spending_error as continuation_spending_error;
 pub(crate) mod call_log;
 mod concurrency_gate;
 mod fork;

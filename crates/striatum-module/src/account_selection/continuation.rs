@@ -676,10 +676,7 @@ pub(crate) fn continue_account_with_call(
     let project = project.map(str::to_owned);
     let limits = limits.cloned();
     let pending = budget.as_ref().and_then(|pass| pass.pending_save());
-    crate::routing_v1::budget::execute_continuation(store, pending.clone(), move |tx| {
-        if let Some(pass) = &budget {
-            pass.reset_exclusion_check();
-        }
+    crate::routing_v1::budget::execute_continuation(store, pending.clone(), budget.clone(), move |tx| {
         let ctx = &ctx;
         let request = &request;
         let principal = principal.as_str();
@@ -981,12 +978,16 @@ pub(crate) fn continue_account_with_call(
             let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
+                let mut details = ServeDetails::default();
+                details.budget_select_id = select_id.as_deref();
                 let result = serve_with_details(
                     tx, &scoped, principal, params, provider, &roster, None, None,
-                    continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
-                )?;
+                    continuation_pin_view.clone(), &fingerprint(params), &mut details,
+                );
                 params.model_decision_id = select_id;
-                admission::budget_checked(tx, result, params, &scoped, &fingerprint(params))
+                let result = result?;
+                admission::check_plan_reply(&result, params)?;
+                Ok::<_, crate::routing_v1::accounts::AdmissionError>(result)
             };
             let mut result = serve(tx, params, Default::default())?;
             // A roster that this run's own refusal emptied has another code.
@@ -1108,16 +1109,19 @@ pub(crate) fn continue_account_with_call(
         });
         tx.record_continuation(principal,&request.selection_id,record,
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
-        if let Some(pending) = &pending {
-            pending.recorded(&answer);
-        }
         Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::to_value(answer).map_err(unavailable).map(|mut reply| {
             project_account_cause(&mut reply, quota_replay, ctx.now_ms.max(0) as u64);
             reply
         }))
-    }).map_err(|error| match error {
+    }).map_err(spending_error)?
+}
+
+pub(crate) fn spending_error(error: crate::routing_v1::accounts::AdmissionError) -> Refusal {
+    match error {
         crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,
-        crate::routing_v1::accounts::AdmissionError::Budget => unavailable("The paid login must be checked before it can be offered."),
-    })?
+        crate::routing_v1::accounts::AdmissionError::Budget => {
+            unavailable("The paid login must be checked before it can be offered.")
+        }
+    }
 }

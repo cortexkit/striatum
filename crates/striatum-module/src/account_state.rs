@@ -49,6 +49,10 @@ pub(crate) struct AccountState {
     /// read by request paths instead of those tables.
     pub(crate) admissions: AdmissionState,
     spending_records: striatum_store::SpendingRecords,
+    approval_replays: Arc<crate::routing_v1::budget::ApprovalReplays>,
+    /// Remember resolutions that deleted their last row so a reply still in
+    /// flight cannot revive the card.
+    resolved_cards: Arc<std::collections::BTreeSet<crate::routing_v1::budget::CardIdentity>>,
     unreadable_holds: spending_records::UnreadableHolds,
     pub(crate) run_evidence: run_evidence::RunEvidence,
     pub(crate) inflight: InflightLedger,
@@ -238,6 +242,8 @@ impl AccountState {
             selection_salt: tx.existing_salt()?.map(Arc::new),
             admissions,
             spending_records: tx.load_spending_records()?,
+            approval_replays: Arc::new(crate::routing_v1::budget::load_card_replays(tx)?),
+            resolved_cards: Arc::default(),
             unreadable_holds: Default::default(),
             run_evidence,
             inflight,
@@ -395,6 +401,7 @@ impl AccountStateBridge for StateOwner {
         if let Some(published) = self.published.read().unwrap().as_ref() {
             state.recent_rekeys = Arc::clone(&published.recent_rekeys);
             state.unreadable_holds = published.unreadable_holds.clone();
+            state.resolved_cards = Arc::clone(&published.resolved_cards);
         }
         Ok(Box::new(state))
     }
@@ -574,8 +581,20 @@ pub(crate) fn published_spending_records(
     Some(snapshot.spending_records.clone())
 }
 
+pub(crate) fn published_card_resolution(
+    store: &SqliteRouteStateStore,
+    card: &crate::routing_v1::budget::CardIdentity,
+) -> bool {
+    store
+        .account_state_bridge()
+        .and_then(|bridge| bridge.snapshot().ok())
+        .and_then(|snapshot| snapshot.downcast::<AccountState>().ok())
+        .is_some_and(|snapshot| snapshot.resolved_cards.contains(card))
+}
+
 /// Compare published `AccountState` with a fresh SQL load. Publication
-/// generation and the guard for already prepared admissions are process-local.
+/// generation, the guard for already prepared admissions and the tombstones
+/// for in-flight card replies are process-local.
 /// Neither includes recheck clocks for non-observation blocks whose source is
 /// absent or no longer an origin; `assert_canonical_block_clocks_for_test`
 /// checks that those rows have no leftover claim state.
@@ -585,6 +604,7 @@ pub(crate) fn assert_fresh_load_for_test(store: &SqliteRouteStateStore, now: i64
     let mut memory = (*snapshot(store).unwrap()).clone();
     memory.generation = 0;
     memory.recent_rekeys = Default::default();
+    memory.resolved_cards = Default::default();
     let loaded = store
         .account_transaction(|tx| AccountState::load_at(tx, now))
         .unwrap();
@@ -1750,13 +1770,24 @@ impl AccountCommand<'_> {
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::record_continuation");
         let record = record.into();
-        let marker = match &record {
-            ContinuationRecord::Plain(_) => None,
-            ContinuationRecord::Billing { marker, .. } => Some(*marker),
+        let (saved, marker) = match &record {
+            ContinuationRecord::Plain(saved) => (*saved, None),
+            ContinuationRecord::Billing { record, marker } => (*record, Some(*marker)),
+        };
+        let card = if saved.answer_json.contains("\"card_id\"") {
+            crate::routing_v1::budget::recorded_card_replay(
+                (principal.to_owned(), admission.to_owned()),
+                saved,
+            )?
+        } else {
+            None
         };
         self.sql.record_continuation(
             principal, selection, record, run, admission, previous, offer,
         )?;
+        if let Some(key) = card {
+            self.note_card_replay(principal, selection, key);
+        }
         let rowid = self.sql.last_insert_rowid();
         let source = if offer.is_some() && self.state.is_some() {
             let state = self.admission_state().expect("checked above");
@@ -2114,6 +2145,7 @@ impl AccountCommand<'_> {
         if let Some(state) = self.state.as_deref_mut() {
             state.inflight.prune_continuations(&deleted);
             state.run_evidence.prune_continuations(&deleted);
+            Arc::make_mut(&mut state.approval_replays).prune(&deleted);
         }
         if let Some(state) = self.admissions() {
             for original in state.prune_continuations(&deleted) {

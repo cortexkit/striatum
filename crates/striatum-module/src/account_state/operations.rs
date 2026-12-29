@@ -19,7 +19,7 @@ use striatum_store::{
     AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
     AccountRouteFence, ContradictedLimit, DecisionFacts, FenceRecheck, ModelRetirement,
     ModelRetirementReceipt, PoolAcquire, PoolAcquireOutcome, PoolBillingWall, PoolWallKind,
-    QuotaSuccessScope, RecoveredOrigin, V1Recorded,
+    PreparedProbeClaim, QuotaSuccessScope, RecoveredOrigin, V1Recorded,
 };
 
 use super::AccountCommand;
@@ -193,12 +193,17 @@ through_sql! {
         credential: &str,
         now: i64,
     ) -> RouteStateResult<bool>;
-    fn claim_fence_rechecks_for_authorized_admission(
+    fn prepare_admission_probe_claim(
         origins: &[FenceRecheck],
         now: i64,
         owner: Option<&str>,
+    ) -> RouteStateResult<Option<PreparedProbeClaim>>;
+    fn apply_admission_probe_claim(
+        claim: PreparedProbeClaim,
+        now: i64,
+        owner: Option<&str>,
         admission: &str,
-    ) -> RouteStateResult<bool>;
+    ) -> RouteStateResult<()>;
     #[cfg(test)]
     fn grant_fence_rechecks(
         origins: &[FenceRecheck],

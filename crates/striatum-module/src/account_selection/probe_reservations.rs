@@ -129,16 +129,14 @@ pub(super) enum ProbeClaim {
     Store(striatum_store::CredentialProbeClaim),
 }
 
-pub(super) fn claim(
+pub(super) fn claim<E>(
     scope: &Weak<Mutex<BrocaCredentials>>,
     provider: &str,
     credential: &str,
     owner: Option<&str>,
     now: i64,
-    claim: impl FnOnce() -> striatum_core::route_state_store::RouteStateResult<
-        striatum_store::CredentialProbeClaim,
-    >,
-) -> striatum_core::route_state_store::RouteStateResult<ProbeClaim> {
+    claim: impl FnOnce() -> Result<striatum_store::CredentialProbeClaim, E>,
+) -> Result<ProbeClaim, E> {
     let mut reservations = live(now);
     if let Some(holder) = reservations.iter().find(|entry| {
         entry.scope.ptr_eq(scope)

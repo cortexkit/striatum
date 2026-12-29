@@ -119,15 +119,25 @@ impl CommitHoldCheck {
         &self,
         tx: &crate::account_state::AccountCommand<'_>,
     ) -> Result<(), super::AdmissionError> {
-        for id in self.returned.iter().chain(&self.extended) {
-            if tx.release_is_excluded(&self.issuer, id)? {
-                self.rejected.store(true, Ordering::Relaxed);
-                return Err(super::AdmissionError::Refusal(
-                    super::spending_owner_changed(self.spend_check_wait),
-                ));
-            }
+        if self.excluded(tx)? {
+            self.rejected.store(true, Ordering::Relaxed);
+            return Err(super::AdmissionError::Refusal(
+                super::spending_owner_changed(self.spend_check_wait),
+            ));
         }
         Ok(())
+    }
+
+    pub(super) fn excluded(
+        &self,
+        tx: &crate::account_state::AccountCommand<'_>,
+    ) -> striatum_core::route_state_store::RouteStateResult<bool> {
+        for id in self.returned.iter().chain(&self.extended) {
+            if tx.release_is_excluded(&self.issuer, id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -183,13 +193,10 @@ impl Budget {
         caller: &Caller,
         error: Option<RouteStateStoreError>,
     ) -> Refusal {
-        if let Some(limit) = self.last_refusal(original, crate::now_ms(), caller.spend_check_wait) {
-            return super::refusal(&limit, caller);
+        match error {
+            Some(error) => self.approval_save_failed(original, caller, error),
+            None => self.approval_owner_changed(original, caller),
         }
-        if let Some(error) = error.filter(|_| !caller.spend_check_wait) {
-            return super::super::accounts::store_unavailable(error);
-        }
-        super::spending_owner_changed(caller.spend_check_wait)
     }
 
     pub(super) async fn refuse_released_allow(

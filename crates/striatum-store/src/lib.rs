@@ -64,7 +64,9 @@ pub mod job_timing;
 mod memory_trim;
 pub use memory_trim::{trim_memory, TRIMS_MEMORY};
 mod model_spend_state;
-pub use model_spend_state::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
+pub use model_spend_state::{
+    ContinuationCardRecord, ModelSpendCatalog, ModelSpendLimits, ModelSpendState,
+};
 mod spending_records;
 pub use spending_records::{
     ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion, SpendingRecords,
@@ -89,6 +91,7 @@ pub use doctor_probe::{
 pub use storage_fault::StorageFault;
 mod engine_measurements;
 mod fence_rechecks;
+pub use fence_rechecks::PreparedProbeClaim;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "frozen_block_data/tests.rs"]
 mod frozen_block_data;

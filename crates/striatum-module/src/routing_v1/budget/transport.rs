@@ -136,13 +136,21 @@ pub(super) struct Observation {
     pub(super) superseded_before_send: bool,
     pub(super) unavailable: Option<Cow<'static, str>>,
     pub(super) approval: Option<super::approvals::PendingSave>,
+    pub(super) approval_stamp: Option<super::approval_resolution::Stamp>,
+    pub(super) explicit_card: Option<String>,
     expected_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
     pub(super) can_send: &'a (dyn Fn(&str) -> bool + Sync),
-    pub(super) read_reply: &'a (dyn Fn(&str, &VerdictRequest, &VerdictReply) -> Option<super::approvals::PendingSave>
+    pub(super) stamp_approval:
+        &'a (dyn Fn(&str, &str) -> Option<super::approval_resolution::Stamp> + Sync),
+    pub(super) read_reply: &'a (dyn Fn(
+        &str,
+        &VerdictRequest,
+        &VerdictReply,
+    ) -> Result<Option<super::approvals::PendingSave>, ()>
              + Sync),
 }
 
@@ -345,6 +353,7 @@ impl Endpoint {
         // A fallback for a rejected estimate is a new send. An unsent fallback
         // must not inherit evidence from the form the owner already rejected.
         observation.question = None;
+        observation.approval_stamp = None;
         let (body, ask) = if unpriced {
             let params = without_estimate(request);
             (
@@ -368,6 +377,7 @@ impl Endpoint {
         if !(hooks.can_send)(self.module()) {
             return Err(Refused::new("approval_issuer_changed"));
         }
+        observation.approval_stamp = (hooks.stamp_approval)(self.module(), &request.request_id);
         observation.question = Some(SentQuestion { stamp, ask });
         let reply = self.send(body, left, stamp.declares_limits).await;
         if reply.as_ref().is_err_and(never_forwarded) {
@@ -383,7 +393,24 @@ impl Endpoint {
             }
             _ => Refused::new("unreadable_answer"),
         })?;
-        observation.approval = (hooks.read_reply)(self.module(), request, &decoded);
+        observation.approval = (hooks.read_reply)(self.module(), request, &decoded)
+            .map_err(|()| Refused::new("resolved_approval"))?;
+        // The verdict decoder has accepted the answer. Card metadata on a
+        // definitive reply, when supplied, names its card rather than guessing
+        // from the request ID. Invalid metadata can't resolve any card.
+        if matches!(
+            decoded.verdict,
+            Verdict::Allow { .. } | Verdict::Refuse { .. }
+        ) {
+            let body = serde_json::from_slice::<Value>(&reply).ok();
+            if let Some(card) = body.as_ref().and_then(|body| body["result"].get("card_id")) {
+                observation.explicit_card =
+                    card.as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                if observation.explicit_card.is_none() {
+                    observation.approval_stamp = None;
+                }
+            }
+        }
         let stamp = observation
             .question
             .as_ref()
@@ -640,7 +667,8 @@ impl Transport {
             expected_generation,
             VerdictHooks {
                 can_send: &|_| true,
-                read_reply: &|_, _, _| None,
+                stamp_approval: &|_, _| None,
+                read_reply: &|_, _, _| Ok(None),
             },
         )
         .await
@@ -738,6 +766,11 @@ impl Transport {
         if !std::mem::replace(&mut self.0.lock().unwrap().outage, true) {
             crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; routing proceeded without a spending verdict (reason={reason:?})"));
         }
+    }
+
+    pub(super) fn resolution_current(&self, endpoint: &Endpoint, generation: Option<u64>) -> bool {
+        let state = self.0.lock().unwrap();
+        state.still_routes_to(endpoint) && generation == Some(state.model_spend.generation())
     }
 
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {

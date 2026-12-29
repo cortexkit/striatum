@@ -8,6 +8,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod approval_bound_tests;
+mod approval_resolution_tests;
 mod generation_tests;
 mod issuer_tests;
 mod scoped_move_tests;

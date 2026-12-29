@@ -154,7 +154,8 @@ pub(super) fn prepare_and_admit(
     let finish = finish.take();
     #[cfg(test)]
     super::admission::run_after_roster_hook(&parsed.admission_id);
-    Ok(crate::account_writer::execute_with_error(
+    let budget = parsed.budget.clone();
+    let outcome = crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
@@ -162,12 +163,13 @@ pub(super) fn prepare_and_admit(
             tx.release_expired_continuations(command_ctx.now_ms)?;
             if let Some(pass) = &parsed.budget {
                 pass.reset_exclusion_check();
+                pass.resolve_before_allocation(tx)?;
             }
             if renewal::run_has_ended(tx, &parsed, &principal, &provider, command_ctx.now_ms) {
                 return Ok(None);
             }
             let mut details = ServeDetails::default();
-            let reply = serve_with_details(
+            let result = serve_with_details(
                 tx,
                 &command_ctx,
                 &principal,
@@ -179,14 +181,19 @@ pub(super) fn prepare_and_admit(
                 None,
                 &request_fingerprint,
                 &mut details,
-            )?;
-            let reply = super::admission::budget_checked(
-                tx,
-                reply,
-                &parsed,
-                &command_ctx,
-                &request_fingerprint,
-            )?;
+            );
+            let reply = match result {
+                Err(error)
+                    if parsed
+                        .budget
+                        .as_ref()
+                        .is_some_and(|pass| pass.resolved_despite_veto()) =>
+                {
+                    return Ok(Some(admission_error(error)));
+                }
+                result => result?,
+            };
+            super::admission::check_plan_reply(&reply, &parsed)?;
             let reply = finish_reply(
                 tx,
                 reply,
@@ -200,8 +207,11 @@ pub(super) fn prepare_and_admit(
                 details.replayed_move,
             )))
         },
-    )
-    .unwrap_or_else(|error| Some(admission_error(error))))
+    );
+    if let Some(pass) = &budget {
+        pass.settle_resolution(&outcome);
+    }
+    Ok(outcome.unwrap_or_else(|error| Some(admission_error(error))))
 }
 
 pub(super) fn resolve(

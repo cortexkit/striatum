@@ -1,4 +1,4 @@
-use crate::{err, RouteStateResult, SqliteRouteStateStore};
+use crate::{err, AccountTx, RouteStateResult, SqliteRouteStateStore};
 use rusqlite::{params, OptionalExtension};
 
 /// A definite catalog answer. An incomplete list or disconnection is not a new answer.
@@ -31,6 +31,49 @@ pub struct ModelSpendState {
     pub owner_module_id: Option<String>,
     pub limits: ModelSpendLimits,
     pub multiple_owners: bool,
+}
+
+pub struct ContinuationCardRecord {
+    pub run: (String, String),
+    pub selection: String,
+    pub recorded: crate::V1Recorded,
+    pub started: bool,
+}
+
+impl AccountTx<'_> {
+    /// Include earlier answers even when a run has since received an offer.
+    /// Only started runs restore an unresolved card's issuer as a spending
+    /// restriction. Closed runs' saved replies still need resolution markers
+    /// if another admission resolves the same card.
+    pub fn continuation_card_history(&self) -> RouteStateResult<Vec<ContinuationCardRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.principal, c.admission_id, c.selection_id, c.request_json, c.answer_json,
+                            COALESCE(a.state = 'started' AND a.run_id = c.run_id, 0)
+                     FROM account_continue c
+                     LEFT JOIN account_admission a ON a.principal = c.principal
+                         AND a.admission_id = c.admission_id
+                     WHERE CASE WHEN json_valid(c.answer_json)
+                           THEN json_type(c.answer_json, '$.detail.card_id') = 'text'
+                           ELSE a.state = 'started' AND a.run_id = c.run_id END",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ContinuationCardRecord {
+                    run: (row.get(0)?, row.get(1)?),
+                    selection: row.get(2)?,
+                    recorded: crate::V1Recorded {
+                        body_json: row.get(3)?,
+                        answer_json: row.get(4)?,
+                    },
+                    started: row.get(5)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(err)
+    }
 }
 
 impl SqliteRouteStateStore {

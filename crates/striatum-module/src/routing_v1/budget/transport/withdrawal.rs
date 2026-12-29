@@ -42,7 +42,7 @@ impl Transport {
         issuer: &str,
         request_id: &str,
         expires_at_ms: Option<u64>,
-    ) -> Option<(WithdrawReply, Option<String>)> {
+    ) -> Option<(WithdrawReply, super::super::approval_resolution::Stamp)> {
         let (consumer, owner) = {
             let state = self.0.lock().unwrap();
             (
@@ -83,7 +83,7 @@ impl Transport {
                     }
                 }
                 let reply = {
-                    let budget = budget.0.lock().unwrap();
+                    let mut budget = budget.0.lock().unwrap();
                     let state = self.0.lock().unwrap();
                     if expired()
                         || Instant::now() >= deadline
@@ -100,8 +100,10 @@ impl Transport {
                     }
                     // The reservation is already open and has writer capacity. Stamp the
                     // card and check its route against the catalog at the queue handoff.
-                    let card = budget.approvals.unique_card(principal, issuer, request_id);
-                    if stamped.as_ref().is_some_and(|prior| prior != &card) {
+                    let card = budget.approvals.stamp(principal, issuer, request_id);
+                    if stamped.as_ref().is_some_and(
+                        |prior: &super::super::approval_resolution::Stamp| !prior.same_card(&card),
+                    ) {
                         return Ok(None);
                     }
                     stamped = Some(card);
@@ -111,9 +113,7 @@ impl Transport {
             })
             .await;
             match reply {
-                Ok(Ok(reply)) => {
-                    return Some((decode_withdraw_reply(&reply?).ok()?, stamped.flatten()))
-                }
+                Ok(Ok(reply)) => return Some((decode_withdraw_reply(&reply?).ok()?, stamped?)),
                 Err(_) => {}
                 Ok(Err(error))
                     if matches!(

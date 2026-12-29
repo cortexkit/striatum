@@ -290,6 +290,14 @@ async fn check_saved_card(issuer: &str, legacy: bool) {
     if legacy {
         let db = rusqlite::Connection::open(copy.join("store.db")).unwrap();
         assert_eq!(db.execute("UPDATE account_continue SET request_json=json_remove(request_json, '$.routing_card_owner') WHERE json_extract(request_json, '$.routing_card_owner') = ?1", [issuer]).unwrap(), 1);
+        assert_eq!(
+            db.execute(
+                "DELETE FROM spending_approval_issuer WHERE issuer = ?1",
+                [issuer]
+            )
+            .unwrap(),
+            1
+        );
     }
     let reopened = Harness::from_template("ownerless-pending-card", &copy.join("store.db"));
     let (subject, _) = setup_with_harness(reopened, true, false).await;

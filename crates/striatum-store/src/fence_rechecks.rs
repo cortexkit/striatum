@@ -1081,6 +1081,24 @@ fn claim_decided(
     grant_owner: Option<&str>,
     authorization: Option<&str>,
 ) -> rusqlite::Result<bool> {
+    let Some(claim) = prepare_claim(conn, blocks, origins, now, consume_owner)? else {
+        return Ok(false);
+    };
+    apply_claim(conn, claim, now, consume_owner, grant_owner, authorization)?;
+    Ok(true)
+}
+
+/// A claim checked against the writer's current block clocks, but not yet
+/// applied. Admission validates spending before it consumes those clocks.
+pub struct PreparedProbeClaim(Vec<(FenceRecheck, bool, bool, ClaimState)>);
+
+fn prepare_claim(
+    conn: &Connection,
+    blocks: Option<&crate::BlockState>,
+    origins: &[FenceRecheck],
+    now: i64,
+    consume_owner: Option<&str>,
+) -> rusqlite::Result<Option<PreparedProbeClaim>> {
     // A clock is claimed once per call, even if a caller lists its origin
     // twice: a second update would not find the state the first one left.
     let mut seen = std::collections::HashSet::new();
@@ -1100,7 +1118,7 @@ fn claim_decided(
         .zip(claim_states(conn, blocks, &origins)?)
     {
         let Some(state) = state else {
-            return Ok(false);
+            return Ok(None);
         };
         let ClaimState {
             quota,
@@ -1110,11 +1128,11 @@ fn claim_decided(
             ..
         } = state;
         if quota != origin.quota {
-            return Ok(false);
+            return Ok(None);
         }
         let owned = consume_owner.is_some() && owner.as_deref() == consume_owner;
         if !owned && owner.is_some() && next > now {
-            return Ok(false);
+            return Ok(None);
         }
         // Admission reuses its decision's generation even if a provider reset
         // arrived while the decision held the slot.
@@ -1132,14 +1150,14 @@ fn claim_decided(
             && state.next == origin.next_recheck_at
             && state.reset == origin.reset_check_at;
         if !quota && !due && !owned && !expedited {
-            return Ok(false);
+            return Ok(None);
         }
         if quota && !owned {
             quota_next = quota_next.max(next);
             quota_evidence = quota_evidence.max(origin.evidence_at);
             quota_resets.extend(reset);
         }
-        states.push((origin, owned, due, state));
+        states.push((origin.clone(), owned, due, state));
     }
     // Quota representations of the same selected account share one periodic
     // check. A reset after its latest refusal adds a check for the whole
@@ -1150,13 +1168,24 @@ fn claim_decided(
             .into_iter()
             .any(|reset| reset > quota_evidence && reset <= now)
     {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(PreparedProbeClaim(states)))
+}
+
+fn apply_claim(
+    conn: &Connection,
+    claim: PreparedProbeClaim,
+    now: i64,
+    consume_owner: Option<&str>,
+    grant_owner: Option<&str>,
+    authorization: Option<&str>,
+) -> rusqlite::Result<()> {
     // The clock state each update was decided on, after the keyed columns.
     const DECIDED: &str = "is_origin=1 AND managed=1 AND evidence=:evidence AND evidence_at=:evidence_at AND cleared_at IS NULL
         AND quota=:quota AND next_recheck_at=:next AND reset_check_at IS :reset
         AND claim_owner IS :owner AND claim_generation=:generation";
-    for (origin, owned, due, state) in states {
+    for (origin, owned, due, state) in claim.0 {
         // Admission changes the launch time but preserves the claim generation.
         // A cancellation can release only that claim, not a later request's.
         let generation = if owned && !due {
@@ -1214,7 +1243,7 @@ fn claim_decided(
             format_args!("claim of {} {}", origin.kind, origin.origin_key),
         )?;
     }
-    Ok(true)
+    Ok(())
 }
 
 impl SqliteRouteStateStore {
@@ -2234,6 +2263,31 @@ impl AccountTx<'_> {
             "account_tx::fence_rechecks::claim_fence_rechecks_for_authorized_admission",
         );
         self.claim_owned(origins, now, owner, None, Some(admission))
+    }
+
+    pub fn prepare_admission_probe_claim(
+        &self,
+        origins: &[FenceRecheck],
+        now: i64,
+        owner: Option<&str>,
+    ) -> RouteStateResult<Option<PreparedProbeClaim>> {
+        sync_on(self, now).map_err(err)?;
+        let blocks = self.working_blocks()?;
+        prepare_claim(self.conn, blocks.as_deref(), origins, now, owner).map_err(err)
+    }
+
+    pub fn apply_admission_probe_claim(
+        &self,
+        claim: PreparedProbeClaim,
+        now: i64,
+        owner: Option<&str>,
+        admission: &str,
+    ) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::fence_rechecks::claim_fence_rechecks_for_authorized_admission",
+        );
+        apply_claim(self.conn, claim, now, owner, None, Some(admission)).map_err(err)
     }
     pub fn grant_fence_rechecks(
         &self,

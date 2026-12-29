@@ -53,6 +53,45 @@ pub(crate) enum ReleaseWrite {
 }
 
 impl AccountCommand<'_> {
+    pub(crate) fn card_resolved(
+        &self,
+        card: &crate::routing_v1::budget::CardIdentity,
+    ) -> RouteStateResult<bool> {
+        Ok(self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.resolved_cards.contains(card))
+            || self
+                .spending_records()?
+                .approvals()
+                .values()
+                .any(|row| row.resolved && card == &(&row.key).into()))
+    }
+
+    pub(crate) fn note_resolved_card(&mut self, card: crate::routing_v1::budget::CardIdentity) {
+        if let Some(state) = self.state.as_mut() {
+            Arc::make_mut(&mut state.resolved_cards).insert(card);
+        }
+    }
+
+    pub(crate) fn note_card_replay(
+        &mut self,
+        principal: &str,
+        selection: &str,
+        key: ApprovalIssuerKey,
+    ) {
+        if let Some(state) = self.state.as_mut() {
+            Arc::make_mut(&mut state.approval_replays).insert(principal, selection, key);
+        }
+    }
+
+    pub(crate) fn replays_card(&self, key: &ApprovalIssuerKey) -> RouteStateResult<bool> {
+        match self.state.as_ref() {
+            Some(state) => Ok(state.approval_replays.contains(key)),
+            None => Ok(crate::routing_v1::budget::load_card_replays(self.sql)?.contains(key)),
+        }
+    }
+
     pub(crate) fn release_is_excluded(
         &self,
         issuer: &str,

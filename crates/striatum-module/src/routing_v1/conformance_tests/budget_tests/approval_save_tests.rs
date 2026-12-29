@@ -101,23 +101,43 @@ async fn an_unexpected_ask_binds_until_its_issuer_confirms_withdrawal() {
 #[tokio::test]
 async fn a_renewal_inherits_the_unresolved_card_of_its_run() {
     let (subject, runner) = setup(true, false).await;
+    let (release, outstanding) = tokio::sync::oneshot::channel();
     let owner = Provider::script(
         &subject.harness(),
         searching_owner(),
-        vec![
-            Reply::Now(allow()),
-            Reply::Now(card("renewal-card")),
-            Reply::Now(allow()),
-        ],
+        vec![Reply::Now(allow()), Reply::Wait(outstanding)],
     )
     .await;
     let first = started(&runner).await;
     let pending = under_pin("card-opening-renewal", "renew", &first);
     let allowed = under_pin("card-inheriting-renewal", "renew", &first);
-    let (ty, answer) = runner.call("route.account_for", &pending).await;
-    assert_eq!(ty, FrameType::Error, "{answer}");
-    assert_eq!(answer["detail"]["card_id"], "renewal-card", "{answer}");
-    let (ty, answer) = runner.call("route.account_for", &allowed).await;
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &allowed), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = owner.received.notified();
+                if owner.calls.lock().unwrap().len() == 2 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+        // The script handles one request at a time per connection. Restart
+        // the connection to the same module while its old reply is in flight.
+        let opened = Provider::script(
+            &subject.harness(),
+            searching_owner(),
+            vec![Reply::Now(card("renewal-card"))],
+        )
+        .await;
+        let (ty, answer) = runner.call("route.account_for", &pending).await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["detail"]["card_id"], "renewal-card", "{answer}");
+        assert_eq!(opened.calls.lock().unwrap().len(), 1);
+        tracked(&subject).replace_catalog(&searching_owner(), &owner.consumer);
+        release.send(allow()).unwrap();
+    });
     assert_eq!(ty, FrameType::Response, "{answer}");
     let rows = records(&subject);
     let calls = owner.calls.lock().unwrap();

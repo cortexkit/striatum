@@ -21,6 +21,23 @@ pub(super) struct PendingCards {
 }
 
 impl PendingCards {
+    pub(super) fn remove_resolved(&mut self, resolved: &super::CardIdentity) {
+        let matches = self
+            .by_admission
+            .iter()
+            .filter(|(admission, _)| admission.0 == resolved.principal)
+            .flat_map(|(admission, cards)| {
+                cards.iter().filter_map(|(request, card)| {
+                    (card.owner == resolved.issuer && card.card_id == resolved.card)
+                        .then(|| (admission.clone(), request.clone()))
+                })
+            })
+            .collect::<Vec<_>>();
+        for (admission, request) in matches {
+            self.remove(&admission, &request);
+        }
+    }
+
     pub(super) fn deadline(
         &self,
         admission: &Key,
