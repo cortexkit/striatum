@@ -11,7 +11,7 @@ use super::{record_writer, Budget};
 use crate::SharedStore;
 use std::sync::Arc;
 
-fn fixture() -> (ScratchDir, SharedStore) {
+pub(super) fn fixture() -> (ScratchDir, SharedStore) {
     let scratch = ScratchDir::new("budget-durable-records");
     let store = open(&scratch);
     (scratch, store)

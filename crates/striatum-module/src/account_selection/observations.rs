@@ -498,7 +498,7 @@ pub(super) fn record_observation(
         Some(row) => finished.then(|| {
             // An attempt is work even when the start report got lost.
             if row.started_at.is_none() && row.run_id.is_none() && row.last_observed_at.is_none() {
-                unused_end(tx, row)
+                unused_end(row)
             } else {
                 used_end(row)
             }
@@ -526,12 +526,12 @@ pub(super) fn record_observation(
     Ok(OpReply::Result(result))
 }
 
-/// The end of an admission that no run used, with the hold that it placed unless
-/// something else still needs that one.
-fn unused_end(tx: &crate::account_state::AccountCommand<'_>, row: &AccountAdmissionRow) -> End {
+/// The end of an admission that no run used. Cleanup checks the writer's
+/// latest state before giving back a hold, because another grant may follow.
+fn unused_end(row: &AccountAdmissionRow) -> End {
     let placed = crate::routing_v1::budget::placed_hold(&row.request_mode, &row.reply_json);
     End::Unused {
-        placed: placed.filter(|hold| !tx.another_admission_needs_hold(row, hold)),
+        placed,
         named: crate::routing_v1::budget::stored_hold(&row.reply_json)
             .ok()
             .flatten(),
@@ -1547,7 +1547,7 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
             });
             if released {
                 let end = if row.last_observed_at.is_none() {
-                    unused_end(tx, &row)
+                    unused_end(&row)
                 } else {
                     used_end(&row)
                 };

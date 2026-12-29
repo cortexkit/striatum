@@ -28,6 +28,7 @@ fn hold(id: &str) -> RunHold {
         hold: BudgetHold::new(id, NOW + 1_000).with_owner(OWNER),
         placed_by: Some(OWNER.into()),
         unannounced: true,
+        run_owned: true,
     }
 }
 

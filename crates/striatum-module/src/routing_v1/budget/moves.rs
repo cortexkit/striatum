@@ -107,10 +107,9 @@ pub(super) fn only_looks_for_hold(request: &VerdictRequest) -> bool {
 pub(super) type EndWatch = Arc<OnceLock<Option<BudgetHold>>>;
 pub(super) type EndWatches = std::collections::HashMap<Key, Weak<OnceLock<Option<BudgetHold>>>>;
 
-/// The run ended before its hold could be kept for it.
-pub(super) struct RunEnded {
-    /// Nobody else knows this hold, so routing has to give it back.
-    pub(super) left_behind: bool,
+pub(super) enum HoldRejected {
+    RunEnded,
+    Excluded,
 }
 
 impl State {
@@ -178,6 +177,7 @@ impl State {
             .find(|other| same_hold(&other.hold, &ended.hold));
         if let Some(heir) = heir {
             heir.placed_by = heir.placed_by.take().or(ended.placed_by);
+            heir.run_owned = true;
             return None;
         }
         Some(ended)
@@ -189,20 +189,20 @@ impl Budget {
     /// The move that asked may still be refused, but the hold stays the run's.
     pub(super) fn keep_for_run(
         &self,
+        store: &striatum_store::SqliteRouteStateStore,
         run: &Key,
         hold: &BudgetHold,
         recovered_from: Option<super::transport::Endpoint>,
         watch: Option<&EndWatch>,
-    ) -> Result<RunHold, RunEnded> {
+    ) -> Result<RunHold, HoldRejected> {
         let mut state = self.0.lock().unwrap();
-        if let Some(named) = watch.and_then(|watch| watch.get()) {
-            let known = named
-                .iter()
-                .chain(state.holds.values().map(|other| &other.hold))
-                .any(|other| same_hold(other, hold));
-            return Err(RunEnded {
-                left_behind: !known,
-            });
+        if watch.is_some_and(|watch| watch.get().is_some())
+            || !crate::account_state::spending_run_is_open(store, &run.0, &run.1)
+        {
+            return Err(HoldRejected::RunEnded);
+        }
+        if state.release_excluded(hold.owner(), &hold.hold_id) {
+            return Err(HoldRejected::Excluded);
         }
         let kept = state
             .holds
@@ -210,6 +210,7 @@ impl Budget {
             .and_modify(|kept| {
                 if same_hold(&kept.hold, hold) {
                     kept.hold = hold.clone();
+                    kept.run_owned = true;
                 }
             })
             .or_insert_with(|| RunHold {
@@ -217,6 +218,7 @@ impl Budget {
                 recovered_from,
                 placed_by: Some(hold.owner().to_owned()),
                 unannounced: true,
+                run_owned: true,
             });
         Ok(kept.clone())
     }

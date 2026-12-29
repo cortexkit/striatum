@@ -1060,25 +1060,15 @@ pub(crate) fn account_for_parsed(
         Err(error) => return store_error(error),
     }
     let mut finish = finish;
-    let obsolete_release = parsed
-        .budget
-        .as_ref()
-        .and_then(|pass| pass.obsolete_release_preflight())
-        .cloned();
-    let attempt = if obsolete_release.is_some() {
-        use crate::routing_v1::budget::{spend_check_unavailable, AllocationReply};
-        Err(OpReply::refused(spend_check_unavailable()))
-    } else {
-        prepare_and_admit(
-            parsed,
-            principal,
-            ctx,
-            provider,
-            request_fingerprint.clone(),
-            &mut finish,
-            limits,
-        )
-    };
+    let attempt = prepare_and_admit(
+        parsed,
+        principal,
+        ctx,
+        provider,
+        request_fingerprint.clone(),
+        &mut finish,
+        limits,
+    );
     match attempt {
         Ok(reply) => reply,
         Err(refusal) => {
@@ -1092,14 +1082,7 @@ pub(crate) fn account_for_parsed(
                     finish,
                     decision_id,
                 ),
-                Ok(None) => {
-                    // Both open and closed admissions have replayed. Only an
-                    // id with no recorded grant can give back the old hold.
-                    if let Some(unstarted) = obsolete_release {
-                        unstarted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    refusal
-                }
+                Ok(None) => refusal,
                 Err(error) => store_error(error),
             }
         }
@@ -1461,6 +1444,9 @@ pub(super) fn prepare_and_admit(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
+            if let Some(pass) = &writer_params.budget {
+                pass.reset_exclusion_check();
+            }
             // Expired probes and offers the selection read as released are
             // released before the admission decides.
             tx.release_expired(command_ctx.now_ms)?;
@@ -1481,7 +1467,13 @@ pub(super) fn prepare_and_admit(
             )?;
             // The spending check matches its proposed account allocation by
             // allocation decision ID. Echo the model selection ID only in the reply.
-            let reply = budget_checked(reply, &writer_params, &command_ctx, &request_fingerprint)?;
+            let reply = budget_checked(
+                tx,
+                reply,
+                &writer_params,
+                &command_ctx,
+                &request_fingerprint,
+            )?;
             let reply = finish_reply(
                 tx,
                 reply,
@@ -1522,6 +1514,7 @@ pub(super) fn prepare_and_admit(
 }
 
 pub(super) fn budget_checked(
+    tx: &crate::account_state::AccountCommand<'_>,
     reply: OpReply,
     params: &AccountForParams,
     ctx: &CommandContext,
@@ -1535,6 +1528,9 @@ pub(super) fn budget_checked(
         }
         return Ok(reply);
     };
+    if result["reason"]["decision_id"] == pass.decision_id() {
+        pass.check_exclusion(tx)?;
+    }
     let route = std::cell::LazyCell::new(|| {
         let classes = ctx.classes.as_ref()?;
         let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;

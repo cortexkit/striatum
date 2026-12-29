@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+use striatum_core::route_state_store::RouteStateResult;
+use striatum_store::SqliteRouteStateStore;
 
 use super::{
-    same_hold, transport, Budget, BudgetHold, Caller, End, EndWatch, Key, VerdictRequest,
-    MAX_REFUSED,
+    same_hold, transport, ApprovedTerms, Budget, BudgetHold, Caller, End, EndWatch, Key,
+    VerdictRequest, MAX_REFUSED,
 };
 
 pub(super) struct Hold {
@@ -25,6 +29,10 @@ impl std::fmt::Debug for Holds {
 }
 
 impl Holds {
+    pub(super) fn contains(&self, hold: &BudgetHold) -> bool {
+        self.0.iter().any(|old| same_hold(&old.hold, hold))
+    }
+
     fn remember(&mut self, run: &Key, endpoint: &transport::Endpoint, hold: BudgetHold) {
         let now = crate::now_ms();
         self.0.retain(|old| {
@@ -82,59 +90,60 @@ impl Budget {
         caller.spend_check_wait && generation != Some(self.1.model_spend().generation())
     }
 
-    pub(super) fn discard_superseded_hold(
+    pub(super) async fn discard_superseded_hold(
         &self,
+        store: &SqliteRouteStateStore,
         endpoint: &transport::Endpoint,
         hold: BudgetHold,
         original: &Key,
         request: &VerdictRequest,
         run: Option<&Key>,
         watch: Option<&EndWatch>,
-        turn: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) {
+        turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        terms: ApprovedTerms,
+    ) -> RouteStateResult<()> {
         // An extension can name or change an existing hold. A stale answer
         // doesn't give routing permission to release it or change its owner.
         if request.hold_id.is_some() {
-            return;
+            return Ok(());
         }
         {
             let mut state = self.0.lock().unwrap();
-            if state
-                .holds
-                .values()
-                .any(|known| same_hold(&known.hold, &hold))
-                || state.disputes.covers_hold(hold.owner(), &hold.hold_id)
+            if state.disputes.covers_hold(hold.owner(), &hold.hold_id)
+                || state.release_excluded(hold.owner(), &hold.hold_id)
             {
-                return;
+                return Ok(());
             }
             if let Some(run) = run {
-                if request.request_id != run.1 {
-                    return;
-                }
-                match watch.and_then(|watch| watch.get()) {
-                    None => {
+                if request.request_id == run.1
+                    && watch.is_none_or(|watch| watch.get().is_none())
+                    && crate::account_state::spending_run_is_open(store, &run.0, &run.1)
+                {
+                    if let Some(known) = state
+                        .holds
+                        .get_mut(run)
+                        .filter(|known| same_hold(&known.hold, &hold))
+                    {
+                        known.run_owned = true;
+                    } else {
                         state.superseded_holds.remember(run, endpoint, hold);
-                        return;
                     }
-                    Some(Some(named)) if same_hold(named, &hold) => return,
-                    Some(_) => {}
                 }
+                return Ok(());
             } else if request.request_id != original.1 {
-                return;
+                return Ok(());
             }
         }
-
-        // Answer the runner without waiting for the release. Keep this
-        // admission's turn until it settles so a retry can't get the same hold
-        // back while the earlier attempt is still giving it away.
-        let turn = turn
-            .take()
-            .expect("only one superseded hold can be released per attempt");
-        let budget = self.clone();
-        let endpoint = endpoint.clone();
-        tokio::spawn(async move {
-            let _turn = turn;
-            budget.give_back(Some(endpoint), &hold).await;
-        });
+        self.exclude_unused(
+            store,
+            turn,
+            original,
+            &request.request_id,
+            Some(endpoint.clone()),
+            hold,
+            Some(terms),
+        )
+        .await?;
+        Ok(())
     }
 }

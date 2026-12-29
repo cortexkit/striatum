@@ -231,6 +231,11 @@ fn expect_changed(result: rusqlite::Result<usize>) -> RouteStateResult<()> {
 }
 
 impl SpendingRecords {
+    pub fn release_is_excluded(&self, issuer: &str, hold_id: &str) -> bool {
+        self.exclusions
+            .contains_key(&(issuer.to_owned(), hold_id.to_owned()))
+    }
+
     pub fn exclusions(&self) -> &BTreeMap<(String, String), ReleaseExclusion> {
         &self.exclusions
     }

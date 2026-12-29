@@ -160,6 +160,9 @@ pub(super) fn prepare_and_admit(
         move |tx| {
             tx.release_expired(command_ctx.now_ms)?;
             tx.release_expired_continuations(command_ctx.now_ms)?;
+            if let Some(pass) = &parsed.budget {
+                pass.reset_exclusion_check();
+            }
             if renewal::run_has_ended(tx, &parsed, &principal, &provider, command_ctx.now_ms) {
                 return Ok(None);
             }
@@ -180,6 +183,7 @@ pub(super) fn prepare_and_admit(
             let reply = finish_reply(
                 tx,
                 super::admission::budget_checked(
+                    tx,
                     reply,
                     &parsed,
                     &command_ctx,

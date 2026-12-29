@@ -64,15 +64,19 @@ async fn superseded_lookup_keeps_the_hold_for_the_original_runs_end() {
             assert_eq!(calls(&old).len(), 2, "don't release a live run's hold");
             finish(&runner, RUN, "fixture-ends-after-stale-lookup").await;
         }
-        // A release triggered by the late lookup doesn't hold up the reply.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while calls(&old).len() < 3 {
-                old.received.notified().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(releases(&old), 1);
+        assert_eq!(releases(&old), usize::from(!ended_before_reply));
+        if !ended_before_reply {
+            assert_eq!(
+                calls(&old)[2],
+                json!({"method":"budget.release", "params":{"hold_id":HOLD}})
+            );
+        }
+        let records = subject
+            .harness()
+            .store()
+            .account_read(|tx| tx.load_spending_records())
+            .unwrap();
+        assert!(records.exclusions().is_empty());
         assert!(calls(&new).is_empty());
     }
 }

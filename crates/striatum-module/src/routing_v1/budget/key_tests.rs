@@ -109,7 +109,6 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             plans_only: false,
             probe: false,
             needs_live_terms: false,
-            obsolete_release_preflight: None,
         },
     };
     let result = json!({
@@ -160,7 +159,6 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             plans_only: false,
             probe: false,
             needs_live_terms: false,
-            obsolete_release_preflight: None,
         },
     };
     let mut result = json!({
@@ -191,6 +189,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
                 nanos: Some(1),
             },
             extension_check: None,
+            hold_check: None,
             run: Arc::default(),
             changed: Arc::default(),
         },

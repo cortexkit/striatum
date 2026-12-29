@@ -44,7 +44,7 @@ fn account_unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(RefusalCode::AccountSelectionUnavailable, message.into())
 }
 
-fn store_unavailable(error: impl Into<StoreFailure>) -> Refusal {
+pub(super) fn store_unavailable(error: impl Into<StoreFailure>) -> Refusal {
     let failure: StoreFailure = error.into();
     failure.account_refusal(|failure| format!("route-state store: {failure}"))
 }
@@ -145,12 +145,36 @@ fn session_recorded_principal(owner: &str, reference: &str) -> String {
 
 /// A saved continuation uses the allocator's key. Budget uses the recorded
 /// principal and the public ID, keeping two sessions of one owner distinct.
-pub(super) fn recorded_admission_key(key: (String, String)) -> Option<(String, String)> {
+pub(crate) fn recorded_admission_key(key: (String, String)) -> Option<(String, String)> {
     let Some(owner) = key.0.strip_prefix("session-owner:") else {
         return Some(key);
     };
     let (reference, id) = serde_json::from_str::<(String, String)>(&key.1).ok()?;
     Some((session_recorded_principal(owner, &reference), id))
+}
+
+pub(crate) fn allocator_principal(recorded: &str) -> std::borrow::Cow<'_, str> {
+    recorded
+        .strip_prefix("session:")
+        .and_then(|pair| serde_json::from_str::<(String, String)>(pair).ok())
+        .map_or_else(
+            || recorded.into(),
+            |(owner, _)| format!("session-owner:{owner}").into(),
+        )
+}
+
+pub(crate) fn allocator_admission_identity<'a>(
+    principal: &'a str,
+    id: &'a str,
+) -> Option<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> {
+    let Some(scope) = principal.strip_prefix("session:") else {
+        return Some((principal.into(), id.into()));
+    };
+    let (owner, reference) = serde_json::from_str::<(String, String)>(scope).ok()?;
+    Some((
+        format!("session-owner:{owner}").into(),
+        scoped_admission_key(&reference, id).into(),
+    ))
 }
 
 fn scoped_admission_key(reference: &str, id: &str) -> String {
@@ -174,13 +198,7 @@ pub(crate) fn sent_admission_id(principal: &str, key: String) -> String {
 pub(super) fn allocator_admission_key(
     row: &striatum_store::V1SelectionAdmission,
 ) -> Option<std::borrow::Cow<'_, str>> {
-    match row.principal.strip_prefix("session:") {
-        Some(scope) => {
-            let (_, reference) = serde_json::from_str::<(String, String)>(scope).ok()?;
-            Some(scoped_admission_key(&reference, &row.admission_id).into())
-        }
-        None => Some(row.admission_id.as_str().into()),
-    }
+    allocator_admission_identity(&row.principal, &row.admission_id).map(|(_, key)| key)
 }
 
 /// The module behind `caller` when routing may give it runs: a runner in the
@@ -545,6 +563,7 @@ async fn account_for_under(
             return budget
                 .admit(
                     Question {
+                        store: deps.store,
                         surface,
                         original,
                         selection: selection_id,
@@ -575,7 +594,9 @@ async fn account_for_under(
     if let (Some(budget), Some(reached)) = (&budget, reached) {
         // The new settings refuse this caller before any spending question, so
         // nothing uses the answer that it already has.
-        budget.abandon(reached).await;
+        if let Err(refusal) = budget.abandon(deps.store, reached, caller).await {
+            return Attempt::Answered(Err(refusal));
+        }
     }
     Attempt::Answered(account_for_pass(
         params, caller, deps, None, &limits, selection, decision,
@@ -1803,7 +1824,7 @@ pub(super) async fn account_observe(
     );
     if let (Ok(_), Some((key, end))) = (&answer, finished) {
         if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-            budget.end_run(key, end).await;
+            budget.end_run(deps.store, key, end).await;
         }
     }
     answer
@@ -2015,7 +2036,9 @@ pub(crate) async fn cleanup_legacy_budget(
         _ => return,
     };
     if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        let took_back = budget.end_run((principal, id.to_owned()), end).await;
+        let took_back = budget
+            .end_run(deps.store, (principal, id.to_owned()), end)
+            .await;
         // A pending spending card can be withdrawn even before the allocator
         // has granted an admission. That withdrawal counts as a release.
         if took_back && method == ACCOUNT_RELEASE_OP {

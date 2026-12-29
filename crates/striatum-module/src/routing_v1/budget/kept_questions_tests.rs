@@ -5,6 +5,7 @@ use serde_json::json;
 fn terms(id: &str) -> QuestionTerms {
     QuestionTerms {
         proposal: Proposal {
+            requires_verdict: true,
             decision_id: "fixture-decision".into(),
             credential_id: "fixture-login".into(),
             account_id: "fixture-account".into(),

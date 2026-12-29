@@ -114,6 +114,7 @@ async fn synthetic_admit(
     let attempt = budget
         .admit(
             Question {
+                store: harness.store(),
                 surface: Surface::RoutingV1,
                 selection: None,
                 on_pin: false,

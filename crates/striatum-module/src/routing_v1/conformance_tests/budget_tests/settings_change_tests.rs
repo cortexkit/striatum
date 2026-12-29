@@ -20,6 +20,7 @@ async fn admit_across_a_change(
     then: Vec<Value>,
 ) -> ((FrameType, Value), Vec<Value>) {
     let harness = subject.harness();
+    let expects_release = then.iter().any(|answer| answer.get("released").is_some());
     let (answer, waiting) = tokio::sync::oneshot::channel();
     let mut replies = vec![Reply::Wait(waiting)];
     replies.extend(then.into_iter().map(Reply::Now));
@@ -29,6 +30,20 @@ async fn admit_across_a_change(
         harness.replace_settings(change);
         answer.send(verdict).unwrap();
     });
+    if expects_release {
+        let records = harness
+            .store()
+            .account_read(|tx| tx.load_spending_records())
+            .unwrap();
+        assert!(records.release_is_excluded(BUDGET_MODULE, HOLD));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while owner.calls.lock().unwrap().len() < 2 {
+                owner.received.notified().await;
+            }
+        })
+        .await
+        .expect("committed cleanup did not send its release");
+    }
     let calls = owner.calls.lock().unwrap().clone();
     (reply, calls)
 }

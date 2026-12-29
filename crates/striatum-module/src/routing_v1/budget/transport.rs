@@ -213,6 +213,20 @@ impl Endpoint {
         timeout: Duration,
         declares_limits: bool,
     ) -> Result<Vec<u8>, CallError> {
+        let options = Self::call_options(timeout, declares_limits);
+        self.consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: self.owner.module.clone(),
+                },
+                BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
+                body,
+                options,
+            )
+            .await
+    }
+
+    fn call_options(timeout: Duration, declares_limits: bool) -> CallOptions {
         let mut options = CallOptions {
             timeout,
             ..Default::default()
@@ -224,16 +238,7 @@ impl Endpoint {
                 .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
                 .expect("the spending contract declares a valid capability");
         }
-        self.consumer
-            .call(
-                RouteTarget::ManagementSurface {
-                    module_id: self.owner.module.clone(),
-                },
-                BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
-                body,
-                options,
-            )
-            .await
+        options
     }
 
     /// Whether this Spending Tracker accepts `request` without its estimate.
@@ -653,20 +658,33 @@ impl Transport {
     }
 
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
-        let Ok(Ok(reply)) = timeout(
-            DEADLINE,
-            endpoint.call(
-                self,
-                "budget.release",
-                ReleaseRequest::new(hold_id),
-                DEADLINE,
-            ),
-        )
+        // A release may have happened even if its response was lost. Don't
+        // use the managed call, which can reopen and retry based on reply code.
+        let options = Endpoint::call_options(DEADLINE, self.limits_known(&endpoint));
+        timeout(DEADLINE, async {
+            let target = RouteTarget::ManagementSurface {
+                module_id: endpoint.owner.module.clone(),
+            };
+            let route = endpoint
+                .consumer
+                .open_route(
+                    target,
+                    BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
+                    options.clone(),
+                )
+                .await?;
+            let body = call_body("budget.release", ReleaseRequest::new(hold_id));
+            let (_cancel, reply) = endpoint
+                .consumer
+                .request_cancellable_with_reply(&route, body, false, options);
+            let reply = reply.await?.into_body();
+            Ok::<_, CallError>(
+                cortexkit_role_budget::decode_release_reply(&reply)
+                    .is_ok_and(|reply| reply.released),
+            )
+        })
         .await
-        else {
-            return false;
-        };
-        cortexkit_role_budget::decode_release_reply(&reply).is_ok_and(|reply| reply.released)
+        .is_ok_and(|result| matches!(result, Ok(true)))
     }
 
     /// Cleanup can only use the module that issued the hold or card.

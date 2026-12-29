@@ -25,6 +25,7 @@ mod run_evidence;
 mod shared_text;
 pub(crate) use shared_text::SharedText;
 mod spending_records;
+pub(crate) use spending_records::ReleaseWrite;
 mod waiters;
 
 pub(crate) use admissions::AdmissionState;
@@ -48,6 +49,7 @@ pub(crate) struct AccountState {
     /// read by request paths instead of those tables.
     pub(crate) admissions: AdmissionState,
     spending_records: striatum_store::SpendingRecords,
+    unreadable_holds: spending_records::UnreadableHolds,
     pub(crate) run_evidence: run_evidence::RunEvidence,
     pub(crate) inflight: InflightLedger,
     /// The block tables as SQL holds them. The writer copies every row a
@@ -236,6 +238,7 @@ impl AccountState {
             selection_salt: tx.existing_salt()?.map(Arc::new),
             admissions,
             spending_records: tx.load_spending_records()?,
+            unreadable_holds: Default::default(),
             run_evidence,
             inflight,
             blocks: tx.load_block_state()?,
@@ -391,6 +394,7 @@ impl AccountStateBridge for StateOwner {
         let mut state = AccountState::load_at(tx, now)?;
         if let Some(published) = self.published.read().unwrap().as_ref() {
             state.recent_rekeys = Arc::clone(&published.recent_rekeys);
+            state.unreadable_holds = published.unreadable_holds.clone();
         }
         Ok(Box::new(state))
     }
@@ -530,6 +534,32 @@ pub(crate) fn snapshot(store: &SqliteRouteStateStore) -> RouteStateResult<Arc<Ac
         .snapshot()?
         .downcast::<AccountState>()
         .map_err(|_| RouteStateStoreError::other("account state publisher has the wrong type"))
+}
+
+/// A verdict can arrive after the writer closed the run but before the end
+/// handler gives Budget that notification. Only a run in the current snapshot
+/// can take ownership of an arriving hold. The writer is already initialized;
+/// this check never starts it or requests a reload.
+pub(crate) fn spending_run_is_open(
+    store: &SqliteRouteStateStore,
+    principal: &str,
+    id: &str,
+) -> bool {
+    let Some((principal, key)) =
+        crate::routing_v1::accounts::allocator_admission_identity(principal, id)
+    else {
+        return false;
+    };
+    store
+        .account_state_bridge()
+        .and_then(|bridge| bridge.snapshot().ok())
+        .and_then(|snapshot| snapshot.downcast::<AccountState>().ok())
+        .is_some_and(|snapshot| {
+            snapshot
+                .admissions
+                .open_admission(&principal, &key)
+                .is_some()
+        })
 }
 
 /// Compare published `AccountState` with a fresh SQL load. Publication
@@ -723,31 +753,6 @@ impl AccountCommand<'_> {
                 .unwrap_or(admission)
                 .to_owned(),
         )
-    }
-
-    /// Whether another open admission of the same conversation was granted on
-    /// this spending hold. Only asked when an admission with a hold ends unused,
-    /// because it looks through the open admissions.
-    pub(crate) fn another_admission_needs_hold(
-        &self,
-        ended: &AccountAdmissionRow,
-        ended_hold: &cortexkit_role_routing::account::BudgetHold,
-    ) -> bool {
-        let Some(state) = self.state.as_deref() else {
-            return true;
-        };
-        let conversation =
-            conversation_hash::ConversationHash::from(ended.conversation_hash.as_str());
-        state.admissions.open.iter().any(|(_, open)| {
-            let row = &open.row;
-            row.conversation_hash == conversation
-                && row.principal.as_str() == ended.principal
-                && row.admission_id != ended.admission_id
-                && crate::routing_v1::budget::stored_hold(&row.reply_json).map_or(true, |saved| {
-                    saved
-                        .is_some_and(|hold| crate::routing_v1::budget::same_hold(&hold, ended_hold))
-                })
-        })
     }
 
     /// The ledger and the waiters of the working state, for the concurrency

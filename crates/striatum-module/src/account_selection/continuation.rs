@@ -676,6 +676,9 @@ pub(crate) fn continue_account_with_call(
     let project = project.map(str::to_owned);
     let limits = limits.cloned();
     crate::account_writer::execute_with_error(store, striatum_store::AccountCommandKind::Repair, move |tx| {
+        if let Some(pass) = &budget {
+            pass.reset_exclusion_check();
+        }
         let ctx = &ctx;
         let request = &request;
         let principal = principal.as_str();
@@ -976,7 +979,7 @@ pub(crate) fn continue_account_with_call(
                     continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
                 )?;
                 params.model_decision_id = select_id;
-                admission::budget_checked(result, params, &scoped, &fingerprint(params))
+                admission::budget_checked(tx, result, params, &scoped, &fingerprint(params))
             };
             let mut result = serve(tx, params, Default::default())?;
             // A roster that this run's own refusal emptied has another code.

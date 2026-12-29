@@ -103,6 +103,15 @@ async fn published_owner_release_reply_completes_a_rolled_back_account_for() {
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
     no_admission(&subject, id);
+    tokio::time::timeout(Duration::from_secs(2), owner.received.notified())
+        .await
+        .unwrap();
+    let records = subject
+        .harness()
+        .store()
+        .account_read(|tx| tx.load_spending_records())
+        .unwrap();
+    assert!(records.release_is_excluded(BUDGET_MODULE, "example-hold"));
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(

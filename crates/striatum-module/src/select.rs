@@ -768,6 +768,7 @@ async fn answer_account_request(
         let attempt = match &budget {
             Some((budget, id)) => {
                 let question = Question {
+                    store: deps.store,
                     surface: Surface::CallerBearing,
                     original: (principal.to_owned(), (*id).to_owned()),
                     selection: None,

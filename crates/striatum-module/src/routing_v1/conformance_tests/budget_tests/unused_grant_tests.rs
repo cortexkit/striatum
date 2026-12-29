@@ -44,6 +44,22 @@ fn releases(owner: &Provider) -> Vec<Value> {
         .collect()
 }
 
+fn excluded_holds(subject: &KitSubject) -> Vec<String> {
+    let records = subject
+        .harness()
+        .store()
+        .account_read(|tx| tx.load_spending_records())
+        .unwrap();
+    records
+        .exclusions()
+        .values()
+        .map(|row| {
+            assert_eq!(row.issuer, BUDGET_MODULE);
+            row.hold_id.clone()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn an_admission_that_ends_unstarted_gives_its_hold_back_once() {
     for caller_bearing in [false, true] {
@@ -98,6 +114,80 @@ async fn the_hold_of_a_started_run_is_left_to_its_runner() {
         observe(&runner, caller_bearing, "run_finished", id, "end").await;
         let calls = owner.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "caller={caller_bearing}: {calls:?}");
+    }
+}
+
+#[tokio::test]
+async fn release_exclusion_order_does_not_retry_reserved_reply_codes() {
+    use subc_protocol::error_codes::{
+        MODULE_RELOADING, ROUTE_BUSY, STALE_ROUTE_EPOCH, UNKNOWN_CHANNEL,
+    };
+    for code in [
+        UNKNOWN_CHANNEL,
+        STALE_ROUTE_EPOCH,
+        MODULE_RELOADING,
+        ROUTE_BUSY,
+    ] {
+        let (subject, runner) = setup(true, true).await;
+        let owner = Provider::script(
+            &subject.harness(),
+            running_owner(),
+            vec![
+                Reply::Now(allow()),
+                Reply::Refuse(code),
+                Reply::Now(allow()),
+            ],
+        )
+        .await;
+        let id = "fixture-release-refused";
+        granted(&runner, &request(id)).await;
+        observe(&runner, false, "run_finished", id, "finish").await;
+        assert_eq!(excluded_holds(&subject), [HOLD], "{code}");
+        assert_eq!(releases(&owner), [released(HOLD)], "{code}");
+        let another = "fixture-repeated-id-from-the-owner";
+        let (ty, answer) = runner.call("route.account_for", &request(another)).await;
+        assert_eq!(ty, FrameType::Error, "{code}: {answer}");
+        assert_eq!(answer["code"], "account_selection_unavailable", "{code}");
+        no_admission(&subject, another);
+        assert_eq!(releases(&owner), [released(HOLD)], "{code}");
+    }
+}
+
+#[tokio::test]
+async fn release_exclusion_order_preserves_an_end_if_the_exclusion_cannot_commit() {
+    for report in [true, false] {
+        let (subject, runner) = setup(true, true).await;
+        let owner =
+            Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+        let id = "fixture-failed-exclusion";
+        granted(&runner, &request(id)).await;
+        let harness = subject.harness();
+        harness
+            .store()
+            .with_writer_for_test(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_exclusion BEFORE INSERT ON spending_release_exclusion
+             BEGIN SELECT RAISE(FAIL, 'fixture exclusion failure'); END;",
+                )
+            })
+            .unwrap();
+        if report {
+            let result = observe(&runner, false, "run_finished", id, "finish").await;
+            assert_eq!(result["bound"], true);
+        } else {
+            let (ty, result) = runner
+                .call("route.account_release", &json!({"admission_id":id}))
+                .await;
+            assert_eq!(ty, FrameType::Response, "{result}");
+            assert_eq!(result["result"]["release"]["state"], "released");
+        }
+        harness
+            .store()
+            .with_writer_for_test(|conn| conn.execute_batch("DROP TRIGGER reject_exclusion"))
+            .unwrap();
+        observe(&runner, false, "run_finished", id, "finish-again").await;
+        assert!(excluded_holds(&subject).is_empty());
+        assert!(releases(&owner).is_empty());
     }
 }
 
@@ -233,10 +323,10 @@ fn restart(subject: &KitSubject) {
     credentials.spending_tracker.forget_holds_for_test();
 }
 
-/// The runner gives up while routing still waits for the verdict. Nobody ends
-/// the grant that comes afterwards again.
+/// The runner gives up while routing still waits for the verdict. That end
+/// can't give back a hold of an admission that hasn't been granted yet.
 #[tokio::test]
-async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
+async fn a_concurrent_grant_survives_cancellation_until_its_own_end() {
     for (caller_bearing, release) in [(false, false), (true, false), (false, true)] {
         let (subject, runner) = setup(true, true).await;
         let (verdict, waiting) = tokio::sync::oneshot::channel();
@@ -278,6 +368,7 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
                 assert_eq!(ty, FrameType::Response, "{answer}");
                 let members: Vec<_> = answer["result"].as_object().unwrap().keys().collect();
                 assert_eq!(members, ["release"]);
+                assert_eq!(answer["result"]["release"]["released"], false);
             } else {
                 let answer = observe(&runner, caller_bearing, "run_finished", id, "end").await;
                 assert_eq!(answer["bound"], false);
@@ -295,11 +386,20 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
         });
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+        assert!(releases(&owner).is_empty());
+        assert!(excluded_holds(&subject).is_empty());
+        assert_eq!(
+            runner.call("route.account_for", &params).await,
+            (ty, answer)
+        );
+        assert!(releases(&owner).is_empty());
+        observe(&runner, caller_bearing, "run_finished", id, "actual-end").await;
         assert_eq!(
             releases(&owner),
             [released(HOLD)],
             "caller={caller_bearing} release={release}"
         );
+        assert_eq!(excluded_holds(&subject), [HOLD]);
     }
 }
 
@@ -587,11 +687,10 @@ async fn a_renewal_isnt_granted_on_the_hold_of_a_run_that_ended_meanwhile() {
     }
 }
 
-/// The end of an unused run gives its hold back at once. The Spending Tracker
-/// can then answer the renewal's question with a new hold under the ended run's
-/// id, which no other end would release.
+/// A late allow under the predecessor's ID doesn't tell us whether the owner
+/// matched usage to its hold. Even an unused end can't give that hold back.
 #[tokio::test]
-async fn a_hold_placed_for_a_run_that_ended_meanwhile_is_given_back() {
+async fn a_hold_named_after_the_run_ended_is_left_to_its_issuer() {
     const NEW_HOLD: &str = "fixture-hold-after-the-end";
     let allowed =
         |hold: &str| json!({"decision":"allow","hold_id":hold,"hold_expires_at_ms":EXPIRES});
@@ -611,10 +710,7 @@ async fn a_hold_placed_for_a_run_that_ended_meanwhile_is_given_back() {
         let (verdict, waiting) = tokio::sync::oneshot::channel();
         let mut answers = vec![Reply::Now(allow()), Reply::Wait(waiting)];
         if !used {
-            answers.extend([
-                Reply::Now(json!({"released":true})),
-                Reply::Now(json!({"released":true})),
-            ]);
+            answers.push(Reply::Now(json!({"released":true})));
         }
         answers.push(Reply::Now(allowed(LATER_HOLD)));
         let owner = Provider::script(&subject.harness(), running_owner(), answers).await;
@@ -658,8 +754,9 @@ async fn a_hold_placed_for_a_run_that_ended_meanwhile_is_given_back() {
             holds.sort();
             holds
         };
-        let expected: &[&str] = if used { &[] } else { &[HOLD, NEW_HOLD] };
+        let expected: &[&str] = if used { &[] } else { &[HOLD] };
         assert_eq!(given_back(), expected, "{case}");
+        assert_eq!(excluded_holds(&subject), expected, "{case}");
 
         let renewed = granted(&runner, &renewal).await;
         assert_eq!(renewed["budget_hold"]["hold_id"], LATER_HOLD);

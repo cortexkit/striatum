@@ -210,6 +210,7 @@ async fn a_lost_placement_releases_the_old_hold_before_asking_with_a_new_login_o
             "{moved}"
         );
         no_admission(&subject, id);
+        wait_for_owner_calls(&owner, 3).await;
         let (ty, answer) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(
@@ -252,6 +253,21 @@ enum FirstRelease {
     Timeout,
 }
 
+async fn wait_for_owner_calls(owner: &Provider, count: usize) {
+    while owner.calls.lock().unwrap().len() < count {
+        owner.received.notified().await;
+    }
+}
+
+fn assert_excluded(harness: &Harness) {
+    let records = harness
+        .store()
+        .account_read(|tx| tx.load_spending_records())
+        .unwrap();
+    assert_eq!(records.exclusions().len(), 1);
+    assert!(records.release_is_excluded(BUDGET_MODULE, HOLD));
+}
+
 async fn obsolete_hold_does_not_authorize_changed_terms(
     changed_login: bool,
     first_release: FirstRelease,
@@ -261,19 +277,12 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
     price(&subject, 2.0);
     let mut fresh_hold = allow();
     fresh_hold["hold_id"] = json!("fixture-fresh-after-release");
-    let confirmed = matches!(first_release, FirstRelease::Confirmed);
     let mut replies = vec![Reply::Never, Reply::Now(allow())];
     replies.push(match first_release {
         FirstRelease::Confirmed => Reply::Now(json!({"released":true})),
         FirstRelease::Unconfirmed => Reply::Now(json!({"released":false})),
         FirstRelease::Timeout => Reply::Never,
     });
-    if !confirmed {
-        replies.extend([
-            Reply::Now(json!({"released":false})),
-            Reply::Now(json!({"released":true})),
-        ]);
-    }
     replies.extend([Reply::Now(allow()), Reply::Now(fresh_hold.clone())]);
     let owner = older_tracker(&subject, replies).await;
     let id = "fixture-obsolete-placement";
@@ -294,45 +303,62 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
         price(&subject, 3.0);
     }
     let release = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
-    let moved = if matches!(first_release, FirstRelease::Timeout) {
-        let (moved, ()) = tokio::join!(
-            runner.call("route.account_for", &params),
-            owner.expire_call(3)
-        );
-        moved
+    let (ty, moved) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{moved}");
+    assert_eq!(moved["code"], "account_selection_unavailable", "{moved}");
+    assert!(
+        moved["message"]
+            .as_str()
+            .unwrap()
+            .contains(if changed_login {
+                "login changed"
+            } else {
+                "price changed"
+            }),
+        "{moved}"
+    );
+    if matches!(first_release, FirstRelease::Timeout) {
+        owner.expire_call(3).await;
     } else {
-        runner.call("route.account_for", &params).await
-    };
-    if confirmed {
-        assert_eq!(moved.0, FrameType::Error, "{}", moved.1);
-        assert_eq!(
-            moved.1["code"], "account_selection_unavailable",
-            "{}",
-            moved.1
-        );
-    } else {
-        assert_wait(moved);
+        wait_for_owner_calls(&owner, 3).await;
     }
+    assert_excluded(&subject.harness());
     assert_eq!(
         *owner.calls.lock().unwrap(),
         [original.clone(), original.clone(), release.clone()]
     );
     no_admission(&subject, id);
-    if !confirmed {
-        assert_wait(runner.call("route.account_for", &params).await);
-        let calls = owner.calls.lock().unwrap();
-        assert_eq!(
-            calls.len(),
-            4,
-            "no verdict while release is unconfirmed: {calls:?}"
-        );
-        assert_eq!(calls[3], release);
+    let harness = subject.harness();
+    let connection = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .connection_file_path
+        .clone();
+    let reopened = spend_kit_tests::reopen_checkpoint(&harness, "release-exclusion-reopen");
+    let (subject, _) = setup_with_harness(reopened.clone(), true, false).await;
+    let budget = crate::routing_v1::budget::Budget::restore(reopened.store()).unwrap();
+    {
+        let shared = reopened.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.spending_tracker = budget.clone();
+        credentials.connection_file_path = connection;
     }
-    let confirmed_again = if confirmed { 3 } else { 5 };
+    budget.observe_catalog(&capable(), Some(true), &owner.consumer);
+    assert_excluded(&reopened);
+    let runner = opted_in(&subject, true).await;
+    if changed_login {
+        withdraw_credential(
+            &subject,
+            original["params"]["credential_id"].as_str().unwrap(),
+        );
+    }
+    price(&subject, if changed_login { 2.0 } else { 3.0 });
 
     let changed_terms = |question: &Value| {
         assert_eq!(question["method"], "budget.verdict");
         assert_eq!(question["params"]["request_id"], id);
+        assert!(question["params"].get("hold_id").is_none());
         if changed_login {
             assert_ne!(
                 question["params"]["credential_id"],
@@ -350,11 +376,8 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
     no_admission(&subject, id);
     {
         let calls = owner.calls.lock().unwrap();
-        assert_eq!(calls.len(), confirmed_again + 1, "{calls:?}");
-        if !confirmed {
-            assert_eq!(calls[4], release);
-        }
-        changed_terms(&calls[confirmed_again]);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        changed_terms(&calls[3]);
     }
 
     let (ty, answer) = runner.call("route.account_for", &params).await;
@@ -364,7 +387,7 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
         fresh_hold["hold_id"]
     );
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), confirmed_again + 2, "{calls:?}");
+    assert_eq!(calls.len(), 5, "{calls:?}");
     let last = calls.last().unwrap();
     changed_terms(last);
     if changed_login {
@@ -386,8 +409,79 @@ async fn unconfirmed_release_does_not_let_a_higher_price_take_the_obsolete_hold(
 }
 
 #[tokio::test]
-async fn timed_out_release_is_retried_without_asking_a_new_verdict() {
+async fn timed_out_release_is_never_retried() {
     obsolete_hold_does_not_authorize_changed_terms(false, FirstRelease::Timeout).await;
+}
+
+#[tokio::test]
+async fn release_exclusion_order_failed_save_keeps_the_approved_terms_without_strict_placement() {
+    for wait_capable in [true, false] {
+        let (subject, legacy) = setup(true, true).await;
+        let waiter = opted_in(&subject, true).await;
+        price(&subject, 2.0);
+        let owner = older_tracker(
+            &subject,
+            vec![
+                UNANSWERED,
+                Reply::Now(allow()),
+                Reply::Now(allow()),
+                Reply::Now(allow()),
+            ],
+        )
+        .await;
+        let id = "fixture-obsolete-unsaved";
+        let params = request(id);
+        assert_wait(waiter.call("route.account_for", &params).await);
+        let harness = subject.harness();
+        harness
+            .store()
+            .with_writer_for_test(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_exclusion BEFORE INSERT ON spending_release_exclusion
+             BEGIN SELECT RAISE(FAIL, 'fixture exclusion failure'); END;",
+                )
+            })
+            .unwrap();
+        price(&subject, 3.0);
+        assert_wait(waiter.call("route.account_for", &params).await);
+        no_admission(&subject, id);
+        assert_eq!(owner.calls.lock().unwrap().len(), 2);
+
+        let runner = if wait_capable { &waiter } else { &legacy };
+        let (ty, refused) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{refused}");
+        assert_eq!(
+            refused["code"],
+            if wait_capable {
+                "spend_check_unavailable"
+            } else {
+                "account_selection_unavailable"
+            }
+        );
+        no_admission(&subject, id);
+        assert_eq!(owner.calls.lock().unwrap().len(), 3);
+
+        price(&subject, 2.0);
+        let (ty, grant) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{grant}");
+        assert_eq!(grant["result"]["budget_hold"]["hold_id"], HOLD);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls.iter().all(|call| call["method"] == "budget.verdict"));
+        assert_eq!(
+            calls[0]["params"]["est_cost_nanos"],
+            calls[3]["params"]["est_cost_nanos"]
+        );
+        assert_ne!(
+            calls[0]["params"]["est_cost_nanos"],
+            calls[2]["params"]["est_cost_nanos"]
+        );
+        let records = harness
+            .store()
+            .account_read(|tx| tx.load_spending_records())
+            .unwrap();
+        assert!(records.exclusions().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -401,11 +495,13 @@ async fn release_claiming_success_does_not_let_a_higher_price_take_the_obsolete_
 }
 
 #[tokio::test]
-async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
+async fn a_legacy_grant_replays_without_releasing_an_excluded_hold_again() {
     for caller_bearing in [false, true] {
         let (subject, legacy) = setup(true, true).await;
         let opted = opted_in(&subject, true).await;
         price(&subject, 2.0);
+        let mut fresh = allow();
+        fresh["hold_id"] = json!("fixture-fresh-legacy-hold");
         let owner = older_tracker(
             &subject,
             vec![
@@ -413,6 +509,7 @@ async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
                 Reply::Now(allow()),
                 Reply::Now(json!({"released":false})),
                 Reply::Now(allow()),
+                Reply::Now(fresh.clone()),
             ],
         )
         .await;
@@ -422,11 +519,26 @@ async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
         }
         assert_wait(opted.call("route.account_for", &params).await);
         price(&subject, 3.0);
-        assert_wait(opted.call("route.account_for", &params).await);
+        let (ty, moved) = opted.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{moved}");
+        assert!(
+            moved["message"].as_str().unwrap().contains("price changed"),
+            "{moved}"
+        );
+        wait_for_owner_calls(&owner, 3).await;
+        assert_excluded(&subject.harness());
+
+        let (ty, excluded) = legacy.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{excluded}");
+        assert_eq!(excluded["code"], "account_selection_unavailable");
+        no_admission(&subject, "fixture-prior-legacy-grant");
 
         let (ty, committed) = legacy.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Response, "{committed}");
-        assert_eq!(committed["result"]["budget_hold"]["hold_id"], HOLD);
+        assert_eq!(
+            committed["result"]["budget_hold"]["hold_id"],
+            fresh["hold_id"]
+        );
         let (ty, replay) = opted.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Response, "{replay}");
         assert_eq!(
@@ -444,7 +556,7 @@ async fn a_legacy_grant_replays_before_retrying_release_of_its_hold() {
         assert_eq!(changed["code"], "admission_conflict", "{changed}");
         assert_eq!(
             owner.calls.lock().unwrap().len(),
-            4,
+            5,
             "committed replay must not contact the owner"
         );
     }
@@ -461,16 +573,20 @@ async fn a_replacement_owner_is_not_given_an_unresolved_hold_with_the_same_id() 
             UNANSWERED,
             Reply::Now(allow()),
             Reply::Now(json!({"released":false})),
-            Reply::Now(json!({"released":false})),
-            Reply::Now(json!({"released":true})),
         ],
     )
     .await;
     let params = request("fixture-obsolete-other-issuer");
     assert_wait(runner.call("route.account_for", &params).await);
     price(&subject, 3.0);
-    assert_wait(runner.call("route.account_for", &params).await);
-
+    let (ty, moved) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{moved}");
+    assert!(
+        moved["message"].as_str().unwrap().contains("price changed"),
+        "{moved}"
+    );
+    wait_for_owner_calls(&issuer, 3).await;
+    assert_excluded(&subject.harness());
     let mut modules = capable();
     modules[0]["module_id"] = json!("fixture-other-spending-owner");
     let replacement = Provider::script_tracking_bindings(
@@ -480,15 +596,12 @@ async fn a_replacement_owner_is_not_given_an_unresolved_hold_with_the_same_id() 
     )
     .await;
     tracked(&subject).observe_catalog(&modules, Some(true), &replacement.consumer);
-    assert_wait(runner.call("route.account_for", &params).await);
-    assert!(replacement.calls.lock().unwrap().is_empty());
-
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
     let calls = issuer.calls.lock().unwrap();
     let release = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
-    assert_eq!(&calls[2..], [release.clone(), release.clone(), release]);
+    assert_eq!(&calls[2..], [release]);
     let calls = replacement.calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["method"], "budget.verdict");
@@ -519,7 +632,16 @@ async fn expiry_lets_routing_ask_again_but_does_not_make_an_obsolete_id_usable()
     let params = request(id);
     assert_wait(runner.call("route.account_for", &params).await);
     price(&subject, 3.0);
-    assert_wait(runner.call("route.account_for", &params).await);
+    let (ty, moved) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{moved}");
+    assert_eq!(moved["code"], "account_selection_unavailable");
+    assert!(
+        moved["message"].as_str().unwrap().contains("price changed"),
+        "{moved}"
+    );
+    wait_for_owner_calls(&owner, 3).await;
+    assert_excluded(&subject.harness());
+    no_admission(&subject, id);
     let _later = crate::InjectedClock::set(EXPIRES + 1);
     assert_wait(runner.call("route.account_for", &params).await);
     no_admission(&subject, id);
@@ -527,6 +649,7 @@ async fn expiry_lets_routing_ask_again_but_does_not_make_an_obsolete_id_usable()
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["budget_hold"]["hold_id"], fresh["hold_id"]);
     assert_eq!(owner.calls.lock().unwrap()[3]["method"], "budget.verdict");
+    assert_eq!(owner.calls.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
