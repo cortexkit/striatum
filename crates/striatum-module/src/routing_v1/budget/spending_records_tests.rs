@@ -67,30 +67,41 @@ fn budget_spending_records_restore_and_reload_the_writer() {
 fn budget_spending_records_restore_rejects_malformed_rows() {
     let (scratch, store) = fixture();
     let db = Connection::open(scratch.path().join("store.db")).unwrap();
-    for (table, sql) in [
+    let recovered = "(principal, admission_id, issuer, hold_id, inherited, return_until_ms)";
+    for (table, columns, sql) in [
         (
             "spending_release_exclusion",
+            "",
             "VALUES ('','hold','runner:fixture','request','admission',1,1800001)",
         ),
         (
             "spending_approval_issuer",
+            "",
             "VALUES ('','runner:fixture','selection','card',NULL,NULL,0)",
         ),
         (
             "spending_recovered_run_hold",
-            "VALUES ('runner:fixture','admission','','hold',0)",
+            recovered,
+            "VALUES ('runner:fixture','admission','','hold',0,NULL)",
         ),
         (
             "spending_recovered_run_hold",
-            "VALUES ('runner:fixture','admission','fixture-owner','',0)",
+            recovered,
+            "VALUES ('runner:fixture','admission','fixture-owner','',0,NULL)",
         ),
         (
             "spending_recovered_run_hold",
-            "VALUES ('runner:fixture','admission','fixture-owner',NULL,2)",
+            recovered,
+            "VALUES ('runner:fixture','admission','fixture-owner',NULL,2,NULL)",
+        ),
+        (
+            "spending_recovered_run_hold",
+            recovered,
+            "VALUES ('runner:fixture','admission','fixture-owner',NULL,0,1800001)",
         ),
     ] {
         db.execute_batch(&format!(
-            "PRAGMA ignore_check_constraints=ON; INSERT INTO {table} {sql};"
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO {table} {columns} {sql};"
         ))
         .unwrap();
         assert!(Budget::restore(&store).is_err(), "restored {table} {sql}");
