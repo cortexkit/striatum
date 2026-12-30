@@ -1620,6 +1620,7 @@ impl Budget {
         // An unknown admission may be granted while cancellation waits here.
         // In that case the grant owns the hold until its own end.
         let turn = Arc::new(self.flight(&original).lock_owned().await);
+        let owed = recovered_holds::return_due(store, &original, &end);
         let (cards, hold, recovered_from, superseded) = {
             let mut state = self.0.lock().unwrap();
             let superseded = if matches!(end, End::Unknown) {
@@ -1635,12 +1636,20 @@ impl Budget {
                 {
                     state.holds.remove(&original);
                 }
-                state.superseded_holds.take(&original, &end)
+                state.superseded_holds.take(&original, &end, owed.as_ref())
             };
             let recovered_from = state
                 .holds
                 .get(&original)
                 .and_then(|run| Some((run.recovered_from.clone()?, run.hold.clone())));
+            if owed.as_ref().is_some_and(|owed| {
+                state
+                    .holds
+                    .get(&original)
+                    .is_some_and(|known| same_hold(&known.hold, owed))
+            }) {
+                state.holds.remove(&original);
+            }
             // A pending extension identifies the owner of the run's hold even
             // after its card is no longer useful for withdrawal.
             let pending_extension = state
@@ -1770,11 +1779,22 @@ impl Budget {
             )
         };
         let mut returned = false;
+        if let Some(owed) =
+            owed.filter(|owed| !superseded.iter().any(|old| same_hold(owed, &old.hold)))
+        {
+            let endpoint = recovered_from
+                .as_ref()
+                .filter(|(_, known)| same_hold(known, &owed))
+                .map(|(endpoint, _)| endpoint.clone());
+            returned = self
+                .release_run_hold(store, &turn, &original.0, endpoint, &owed)
+                .await;
+        }
         if let Some((hold, run_owned)) = hold {
             let endpoint = recovered_from
                 .filter(|(_, recovered)| same_hold(recovered, &hold))
                 .map(|(endpoint, _)| endpoint);
-            returned = if run_owned {
+            returned |= if run_owned {
                 self.release_run_hold(store, &turn, &original.0, endpoint, &hold)
                     .await
             } else {

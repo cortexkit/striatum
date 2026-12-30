@@ -463,9 +463,17 @@ impl Retry {
             inherited_hold: self.inherited_hold.clone(),
             rejected: self.rejected.clone(),
             paid_binding: None,
+            hold_reply: HoldReply::Unchanged,
             choice: false,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum HoldReply {
+    Unchanged,
+    Offer { first_placement: bool },
+    Names(super::BudgetHold),
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +488,7 @@ pub(super) struct GrantCheck {
     pub(super) inherited_hold: Arc<Mutex<Option<super::RunHold>>>,
     pub(super) rejected: Arc<AtomicBool>,
     pub(super) paid_binding: Option<super::bound_hold::Paid>,
+    pub(super) hold_reply: HoldReply,
     pub(super) choice: bool,
 }
 
@@ -542,6 +551,26 @@ impl GrantCheck {
                 binding_change = paid
                     .check_on_writer(run, recorded.as_ref(), effective.as_ref())
                     .map_err(|()| refusal())?;
+                if let (HoldReply::Offer { first_placement }, Some(hold)) =
+                    (&self.hold_reply, &paid.hold)
+                {
+                    let owed_until = recorded
+                        .as_ref()
+                        .filter(|binding| binding.matches(hold))
+                        .and_then(|binding| binding.row.return_until_ms);
+                    let expires = i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX);
+                    if *first_placement || owed_until.is_some_and(|old| old < expires) {
+                        // The offer reserves a key but does not tell the runner
+                        // which spending hold to give back if it stays unused.
+                        binding_change = Some(striatum_store::RecoveredRunHold {
+                            run: run.clone(),
+                            issuer: hold.owner().to_owned(),
+                            hold_id: Some(hold.hold_id.clone()),
+                            inherited: false,
+                            return_until_ms: Some(expires),
+                        });
+                    }
+                }
                 if binding_change
                     .as_ref()
                     .is_some_and(|row| current.is_none_or(|owner| owner != row.issuer))
@@ -570,6 +599,7 @@ impl GrantCheck {
                     let mut row = binding.row;
                     row.run = self.work.clone();
                     row.inherited = row.hold_id.is_some();
+                    row.return_until_ms = None;
                     row
                 });
             }
@@ -626,6 +656,9 @@ impl GrantCheck {
         drop(records);
         if let Some(row) = binding_change {
             tx.set_run_binding(&row)?;
+        }
+        if let (Some(run), HoldReply::Names(hold)) = (&self.run, &self.hold_reply) {
+            tx.clear_run_return_duty(run, hold)?;
         }
         if let Some(row) = inherited_hold {
             tx.insert_recovered_run_hold(&row)?;

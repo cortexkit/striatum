@@ -41,7 +41,7 @@ fn budget_spending_records_restore_and_reload_the_writer() {
     Connection::open(scratch.path().join("store.db")).unwrap().execute_batch(
         "INSERT INTO spending_release_exclusion VALUES ('fixture-owner','hold','runner:fixture','request');
          INSERT INTO spending_approval_issuer VALUES ('fixture-owner','runner:fixture','selection','card','request','run-admission',0);
-         INSERT INTO spending_recovered_run_hold VALUES ('runner:fixture','run-admission','fixture-owner',NULL,0);",
+         INSERT INTO spending_recovered_run_hold VALUES ('runner:fixture','run-admission','fixture-owner',NULL,0,NULL);",
     ).unwrap();
     store.reload_account_state_for_test().unwrap();
     assert!(loads.load(std::sync::atomic::Ordering::Relaxed) > before);

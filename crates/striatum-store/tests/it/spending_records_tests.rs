@@ -59,6 +59,7 @@ fn spending_records_upgrade_real_120_and_survive_reopen() {
         issuer: older.key.issuer.clone(),
         hold_id: Some("fixture-hold".into()),
         inherited: false,
+        return_until_ms: None,
     };
     let mut exclusion = ReleaseExclusion {
         issuer: older.key.issuer.clone(),
@@ -122,13 +123,14 @@ fn spending_records_upgrade_real_120_and_survive_reopen() {
                 ..writer_hold.clone()
             };
             assert!(!records.insert_recovered_run_hold(tx, &conflict)?);
-            assert!(!records.replace_recovered_run_hold(tx, &conflict, None, false)?);
-            assert!(records.replace_recovered_run_hold(tx, &writer_hold, None, false)?);
+            assert!(!records.replace_recovered_run_hold(tx, &conflict, None, false, None)?);
+            assert!(records.replace_recovered_run_hold(tx, &writer_hold, None, false, None)?);
             assert!(!records.replace_recovered_run_hold(
                 tx,
                 &writer_hold,
                 Some("stale-hold".into()),
-                false
+                false,
+                None,
             )?);
             Ok(())
         })

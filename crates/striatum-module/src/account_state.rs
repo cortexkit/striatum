@@ -2234,7 +2234,16 @@ impl AccountCommand<'_> {
         if self.state.is_none() {
             return self.sql.use_continuation(decision, now);
         }
-        self.decide(|state| state.use_continuation(decision, now))
+        self.use_continuation_reservation(decision, now)
+    }
+
+    fn use_continuation_reservation(&mut self, decision: &str, now: i64) -> RouteStateResult<()> {
+        let spending = self.continuation_spending_hold(decision, now);
+        self.decide(|state| state.use_continuation(decision, now))?;
+        if let Some((run, hold)) = spending {
+            self.clear_run_return_duty(&run, &hold)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn use_observed_continuation(
@@ -2259,7 +2268,7 @@ impl AccountCommand<'_> {
         else {
             return Ok(false);
         };
-        self.decide(|state| state.use_continuation(&decision, now))?;
+        self.use_continuation_reservation(&decision, now)?;
         Ok(true)
     }
 
