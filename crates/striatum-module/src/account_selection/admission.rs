@@ -1213,6 +1213,7 @@ pub(crate) fn account_for_parsed(
             &mut finish,
             limits,
             &mut prepared_reset,
+            true,
         ),
     };
     if local_probe.as_ref().is_some_and(|pass| pass.has_proposal()) {
@@ -1462,6 +1463,7 @@ fn prepare_and_admit(
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
     prepared_reset: &mut Option<PreparationReset>,
+    retry_ended_run: bool,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
     // A media renewal can name a live grant that is not the current pin.
@@ -1529,7 +1531,7 @@ fn prepare_and_admit(
         return Err(retired_model_refusal(&provider, &parsed.model));
     }
     if parsed.keeps_login() {
-        let (again, record) = (parsed.clone(), finish.clone());
+        let (mut again, record) = (parsed.clone(), finish.clone());
         let reply = fork::prepare_and_admit(
             parsed,
             principal,
@@ -1542,9 +1544,18 @@ fn prepare_and_admit(
         if let Some(reply) = reply {
             return Ok(reply);
         }
-        // The renewed run ended meanwhile. The account state says so by now, so
-        // the request is judged and prepared again as one without a run.
         *finish = record;
+        // The writer saw the run end. Reread the pin and run rather than
+        // reusing the old assessment. If work changed again, let the runner
+        // retry instead of preparing the same request indefinitely.
+        if !retry_ended_run {
+            return Err(OpReply::typed(
+                "account_selection_unavailable",
+                "The run ended while routing prepared its renewal. Retry in 1 second.",
+                json!({"code":"account_selection_unavailable", "retry_after_s":1}),
+            ));
+        }
+        again.renewed_run = renewal::RenewedRun::Unknown;
         return prepare_and_admit(
             again,
             principal,
@@ -1554,6 +1565,7 @@ fn prepare_and_admit(
             finish,
             limits,
             prepared_reset,
+            false,
         );
     }
     checking("roster_prepare");
