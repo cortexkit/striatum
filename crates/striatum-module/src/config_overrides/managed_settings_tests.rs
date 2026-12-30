@@ -323,7 +323,20 @@ fn schema_pins_field_metadata_and_omission() {
                 "{owner}{path}"
             );
             if node["type"] == "object" {
-                assert_eq!(node["unevaluatedProperties"], false, "{owner}{path}");
+                if path.is_empty()
+                    && matches!(
+                        owner,
+                        "PersonalChatModel"
+                            | "PersonalNamedModel"
+                            | "PersonalModelProfile"
+                            | "PersonalModelProject"
+                    )
+                {
+                    assert_eq!(node["additionalProperties"], false, "{owner}{path}");
+                    assert!(node.get("unevaluatedProperties").is_none(), "{owner}{path}");
+                } else {
+                    assert_eq!(node["unevaluatedProperties"], false, "{owner}{path}");
+                }
             }
             assert!(!node["additionalProperties"].is_object(), "{owner}{path}");
             let project_layers = matches!(
@@ -409,6 +422,10 @@ fn schema_pins_field_metadata_and_omission() {
         ("OverqualificationSection", "/base /doubling /threshold"),
         ("PanelPolicies", "/audit /design_review /diagnose /evaluate /explain /lab /spec"),
         ("PanelPolicy", "/extra_by /floor"),
+        ("Root", "/personal_models /personal_models/*"),
+        ("PersonalModelProfile", "/choices/* /projects /projects/*"),
+        ("PersonalModelProject", "/choices/*"),
+        ("PersonalNamedModel", "/effort"),
         ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /strategy /unknown_reset_retry /weekly_reserve_percent"),
         ("ProviderPolicy", "/automatic_for /automatic_for/* /models /models/* /not_for /not_for/* /only_for /only_for/* /pin_only /pin_only_for /pin_only_for/* /service_tier /subscription /subscription_multiplier"),
         ("RunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),

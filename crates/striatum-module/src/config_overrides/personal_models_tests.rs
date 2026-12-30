@@ -103,6 +103,36 @@ fn personal_models_refuse_non_user_layers() {
 }
 
 #[test]
+fn personal_models_schema_keeps_json_records_closed() {
+    let schema = Schema::new(crate::managed_settings::emitted_schema().clone()).unwrap();
+    let context = ValidationContext::new(crate::DEFAULT_MODULE_ID, None);
+    let mut profile = profile(json!([order(
+        "magic-context.summary",
+        json!([{"model": "example/model"}, {"chat_model": true}]),
+    )]));
+    profile["projects"] = json!([{"project_id": "folder-1", "choices": []}]);
+    let valid = json!({"personal_models": [profile]});
+    schema
+        .validate_layer(Layer::User, &valid, &context)
+        .unwrap();
+
+    for path in [
+        "/personal_models/0",
+        "/personal_models/0/projects/0",
+        "/personal_models/0/choices/0/order/0",
+        "/personal_models/0/choices/0/order/1",
+    ] {
+        let mut unknown_key = valid.clone();
+        unknown_key.pointer_mut(path).unwrap()["unknown"] = json!(true);
+        let refusal = schema
+            .validate_layer(Layer::User, &unknown_key, &context)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::ValueInvalid, "{path}");
+        assert_eq!(refusal.path, "/personal_models", "{path}");
+    }
+}
+
+#[test]
 fn personal_orders_preserve_explicitly_empty_project_and_profile_task_orders() {
     let value = json!({"personal_models": [{
         "harness": "pi",

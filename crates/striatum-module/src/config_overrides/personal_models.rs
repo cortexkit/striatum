@@ -24,20 +24,29 @@ pub(crate) enum PersonalModelHarness {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonalModelProfile {
+    /// The app these model orders are for.
+    #[schemars(title = "App")]
     harness: PersonalModelHarness,
-    #[schemars(pattern(ID_PATTERN))]
+    /// The app profile these orders apply to.
+    #[schemars(title = "App profile", pattern(ID_PATTERN))]
     profile_id: String,
+    /// The order of models to try for each background task.
+    #[schemars(title = "Model orders")]
     choices: Vec<PersonalModelChoice<false>>,
-    /// Orders approved here for particular projects, not loaded from a repository.
+    /// Orders you approved for individual projects on this computer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(title = "Project model orders")]
     projects: Vec<PersonalModelProject>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PersonalModelProject {
-    #[schemars(pattern(ID_PATTERN))]
+    /// The project these model orders apply to.
+    #[schemars(title = "Project", pattern(ID_PATTERN))]
     project_id: String,
+    /// The order of models to try for each background task in this project.
+    #[schemars(title = "Model orders")]
     choices: Vec<PersonalModelChoice<true>>,
 }
 
@@ -59,11 +68,11 @@ enum PersonalOrderItem {
 #[serde(deny_unknown_fields)]
 struct PersonalNamedModel {
     /// The app's provider/model name. The model ID may contain further slashes.
-    #[schemars(pattern(MODEL_PATTERN))]
+    #[schemars(title = "Model", pattern(MODEL_PATTERN))]
     model: String,
     /// The app's own effort name, if specified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", pattern(ID_PATTERN))]
+    #[schemars(title = "Effort", with = "String", pattern(ID_PATTERN))]
     effort: Option<String>,
 }
 
@@ -71,7 +80,7 @@ struct PersonalNamedModel {
 #[serde(deny_unknown_fields)]
 struct PersonalChatModel {
     /// Use the chat's own model at this place in a summary order.
-    #[schemars(schema_with = "true_schema")]
+    #[schemars(title = "Chat model", schema_with = "true_schema")]
     chat_model: bool,
 }
 
@@ -116,29 +125,17 @@ impl<const PROJECT: bool> JsonSchema for PersonalModelChoice<PROJECT> {
     }
 }
 
-pub(super) fn declare_schema(schema: &mut Value) {
+pub(super) fn schema() -> Value {
     let mut field = schemars::schema_for!(Vec<PersonalModelProfile>).to_value();
-    let object = field.as_object_mut().unwrap();
-    object.remove("$schema");
-    let defs = object.remove("$defs").unwrap();
-    let existing = schema["$defs"].as_object_mut().unwrap();
-    for (name, def) in defs.as_object().unwrap() {
-        assert!(
-            existing.insert(name.clone(), def.clone()).is_none(),
-            "duplicate settings definition {name}"
-        );
-    }
+    field.as_object_mut().unwrap().remove("$schema");
     // Managed settings require alternative object shapes to share a field
     // identifying the variant. Validate these records as JSON instead, so the
     // person's model orders need no extra field.
     field["x-ck-kind"] = json!("json");
-    field["x-ck-layers"] = json!(["user"]);
-    field["x-ck-apply"] = json!("live");
-    field["x-ck-required"] = json!(false);
     field["x-ck-level"] = json!("advanced");
     field["title"] = json!("Personal model orders");
     field["description"] = json!("Models to use for Magic Context summaries and nightly work, by app profile on this computer.");
-    schema["properties"]["personal_models"] = field;
+    field
 }
 
 fn is_id(value: &str) -> bool {
