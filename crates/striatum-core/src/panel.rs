@@ -770,8 +770,8 @@ fn select_panel_admitted(
     let mut package_limits = Vec::new();
     for (route, runtime, is_subscription) in admitted {
         if let Some(tokens) = package_tokens {
-            let ceiling = seat_package_ceiling(
-                &route.id().legacy_route_key(),
+            let mut ceiling = seat_package_ceiling(
+                "",
                 context_window_tokens(&route.fact),
                 route.fact.max_output_tokens,
             );
@@ -781,6 +781,7 @@ fn select_panel_admitted(
                     .max(ceiling.tokens),
             );
             if tokens > ceiling.tokens {
+                ceiling.route_key = route.id().legacy_route_key();
                 // A larger context window cannot make a below-floor route a
                 // usable seat, so do not suggest it as a package-size remedy.
                 if iq_bar.is_none_or(|bar| route.fact.scores.elo >= bar) {

@@ -45,6 +45,7 @@ mod consumer_descriptions_tests;
 #[cfg(test)]
 mod consumer_titles_tests;
 pub(crate) mod consumers;
+mod context_fit;
 pub(crate) mod describe;
 pub(crate) mod efforts;
 #[cfg(test)]

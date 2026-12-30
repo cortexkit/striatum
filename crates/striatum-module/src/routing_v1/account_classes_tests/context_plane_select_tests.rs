@@ -6,13 +6,21 @@ use std::collections::BTreeMap;
 const SOL: &str = "gpt-6.2-sol";
 const LUNA: &str = "gpt-5.6-luna";
 
-fn synthetic_sol_plane(method: &str, kind: &str, context: Option<u64>) -> Vec<u8> {
+fn synthetic_sol_plane(
+    method: &str,
+    kind: &str,
+    context: Option<u64>,
+    output: Option<u64>,
+) -> Vec<u8> {
     let mut row = json!({
         "existence":"present", "wire.family":"openai.responses",
         "rate.output":{"state":"priced","currency":"USD","exponent":9,"units":1000000000}
     });
     if let Some(context) = context {
         row["limit.context"] = json!(context);
+    }
+    if let Some(output) = output {
+        row["limit.output"] = json!(output);
     }
     serde_json::to_vec(&json!({
         "plane":{"provider_id":"openai","auth_method":method,"kind":kind},
@@ -143,8 +151,137 @@ fn synthetic_sol_planes() -> PlaneCatalog {
             "chatgpt",
             "quota_proxy",
             Some(500_000),
+            None,
         ))
-        .with_test_plane(&synthetic_sol_plane("apikey", "upstream", None))
+        .with_test_plane(&synthetic_sol_plane("apikey", "upstream", None, None))
+}
+
+#[tokio::test]
+async fn panel_package_fits_the_paying_planes_window() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = with_planes(SOL, synthetic_sol_planes());
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+    });
+    let caller = harness.bind(reserved(OWNER), None).await;
+    for estimate in [false, true] {
+        let reply = caller
+            .call(
+                "route.select_panel",
+                &json!({"consumer":"mason", "class":"audit", "seed":"fixed", "estimate":estimate,
+                    "available_routes":[format!("openai/{SOL}")], "package_tokens":230_000}),
+            )
+            .await;
+        assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+        let panel = &reply.1["result"];
+        assert_eq!(panel["seats"], json!([]), "{panel}");
+        assert_eq!(panel["shortfall"]["code"], "package_unmeetable", "{panel}");
+        let causes = panel["shortfall"]["detail"]["causes"].as_array().unwrap();
+        let small = causes
+            .iter()
+            .find(|cause| cause["reason"] == "package_too_large")
+            .unwrap();
+        assert_eq!(small["detail"]["context_window"], 500_000, "{panel}");
+        assert_eq!(small["detail"]["budget_tokens"], 226_000, "{panel}");
+    }
+}
+
+#[tokio::test]
+async fn panel_package_bounds_match_the_budget_quote_for_effective_seat_limits() {
+    use cortexkit_role_routing::{budget, select::SelectAnswer};
+
+    let _clock = crate::InjectedClock::set(NOW);
+    for (consumer, plane_window, plane_output, rule, expected) in [
+        ("mason", 500_000, 64_000, None, (500_000, 64_000)),
+        ("codemode", 500_000, 64_000, None, (1_050_000, 32_000)),
+        ("mason", 500_000, 500_000, None, (500_000, 32_000)),
+        (
+            "mason",
+            500_000,
+            120_000,
+            Some((100_000, 200_000)),
+            (100_000, 120_000),
+        ),
+        (
+            "mason",
+            500_000,
+            64_000,
+            Some((250_000, 12_000)),
+            (250_000, 12_000),
+        ),
+        (
+            "mason",
+            500_000,
+            64_000,
+            Some((700_000, 100_000)),
+            (500_000, 64_000),
+        ),
+    ] {
+        let planes = PlaneCatalog::ordinary_test_catalog(&[])
+            .with_test_plane(&synthetic_sol_plane(
+                "chatgpt",
+                "quota_proxy",
+                Some(plane_window),
+                Some(plane_output),
+            ))
+            .with_test_plane(&synthetic_sol_plane("apikey", "upstream", None, None));
+        let harness = with_planes(SOL, planes);
+        harness.edit_config(|config| {
+            config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+            if let Some((context, output)) = rule {
+                config["model_limits"][format!("openai/{SOL}")] =
+                    json!({"context_tokens":context,"output_tokens":output});
+            }
+        });
+        let caller = harness.bind(reserved(OWNER), None).await;
+        let mut request = json!({"consumer":consumer,"class":"audit","seed":"fixed",
+            "available_routes":[format!("openai/{SOL}")], "package_tokens":1});
+        let reply = caller.call("route.select_panel", &request).await;
+        assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+        let answer: SelectAnswer =
+            serde_json::from_value(reply.1["result"]["seats"][0]["answer"].clone()).unwrap();
+        assert_eq!((answer.context_window, answer.max_output_tokens), expected);
+        let quoted = budget::quote(&[budget::BudgetSeat::from_select_answer(&answer)], None)
+            .unwrap()
+            .package
+            .tokens;
+
+        request["estimate"] = json!(true);
+        request["package_tokens"] = json!(quoted);
+        request["requirements"] = json!({"context_window":expected.0});
+        let fits = caller.call("route.select_panel", &request).await;
+        assert_eq!(fits.0, FrameType::Response, "{fits:?}");
+        let seat = &fits.1["result"]["seats"][0]["answer"];
+        assert_eq!(seat["context_window"], expected.0, "{fits:?}");
+        assert_eq!(seat["max_output_tokens"], expected.1, "{fits:?}");
+
+        request["package_tokens"] = json!(quoted + 1);
+        let over = caller.call("route.select_panel", &request).await;
+        assert_eq!(over.0, FrameType::Response, "{over:?}");
+        assert_eq!(over.1["result"]["seats"], json!([]), "{over:?}");
+        let causes = over.1["result"]["shortfall"]["detail"]["causes"]
+            .as_array()
+            .unwrap();
+        let small = causes
+            .iter()
+            .find(|cause| cause["reason"] == "package_too_large")
+            .unwrap();
+        assert_eq!(small["detail"]["budget_tokens"], quoted, "{over:?}");
+
+        request["package_tokens"] = json!(quoted);
+        request["requirements"]["context_window"] = json!(expected.0 + 1);
+        let over = caller.call("route.select_panel", &request).await;
+        assert_eq!(over.0, FrameType::Response, "{over:?}");
+        assert_eq!(over.1["result"]["seats"], json!([]), "{over:?}");
+        assert!(
+            over.1["result"]["shortfall"]["detail"]["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cause| cause["reason"] == "capability"),
+            "{over:?}"
+        );
+    }
 }
 
 #[tokio::test]
