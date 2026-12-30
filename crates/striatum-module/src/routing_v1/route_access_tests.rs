@@ -131,6 +131,11 @@ fn cooldown() -> Value {
 }
 
 const REVIEWED: &[Reviewed] = &[
+    reviewed(
+        "route.personal_model",
+        nothing,
+        [CLOSED, CLOSED, CLOSED, CLOSED],
+    ),
     reviewed("role.describe", nothing, [None, None, FLOW, None]),
     reviewed("route.select", llm_job, [FOREIGN, FOREIGN, FLOW, FOREIGN]),
     reviewed(

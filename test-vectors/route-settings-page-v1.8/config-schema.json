@@ -1,0 +1,335 @@
+{
+  "/$defs/PersonalChatModel": {
+    "additionalProperties": false,
+    "properties": {
+      "chat_model": {
+        "const": true,
+        "description": "Use the chat's own model at this place in a summary order.",
+        "title": "Chat model",
+        "type": "boolean",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      }
+    },
+    "required": [
+      "chat_model"
+    ],
+    "type": "object"
+  },
+  "/$defs/PersonalModelChoice": {
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "const": "magic-context.summary",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/PersonalNamedModel"
+                },
+                {
+                  "$ref": "#/$defs/PersonalChatModel"
+                }
+              ]
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "const": "magic-context.dream",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "$ref": "#/$defs/PersonalNamedModel"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "pattern": "^magic-context\\.dream(?:\\.[^.\\s\\x00-\\x1f\\x7f-\\x9f]+)+$",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "$ref": "#/$defs/PersonalNamedModel"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      }
+    ]
+  },
+  "/$defs/PersonalModelHarness": {
+    "enum": [
+      "opencode2",
+      "pi"
+    ],
+    "type": "string"
+  },
+  "/$defs/PersonalModelProfile": {
+    "additionalProperties": false,
+    "properties": {
+      "choices": {
+        "description": "The order of models to try for each background task.",
+        "items": {
+          "$ref": "#/$defs/PersonalModelChoice",
+          "description": "The models to try for one background task, in order.",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "title": "Model orders",
+        "type": "array",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      },
+      "harness": {
+        "$ref": "#/$defs/PersonalModelHarness",
+        "description": "The app these model orders are for.",
+        "title": "App",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      },
+      "profile_id": {
+        "description": "The app profile these orders apply to.",
+        "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+        "title": "App profile",
+        "type": "string",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      },
+      "projects": {
+        "description": "Orders you approved for individual projects on this computer.",
+        "items": {
+          "$ref": "#/$defs/PersonalModelProject",
+          "description": "Model orders for one project.",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "title": "Project model orders",
+        "type": "array",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": false
+      }
+    },
+    "required": [
+      "harness",
+      "profile_id",
+      "choices"
+    ],
+    "type": "object"
+  },
+  "/$defs/PersonalModelProject": {
+    "additionalProperties": false,
+    "properties": {
+      "choices": {
+        "description": "The order of models to try for each background task in this project.",
+        "items": {
+          "$ref": "#/$defs/PersonalProjectModelChoice",
+          "description": "The models to try for one background task, in order.",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "title": "Model orders",
+        "type": "array",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      },
+      "project_id": {
+        "description": "The project these model orders apply to.",
+        "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+        "title": "Project",
+        "type": "string",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      }
+    },
+    "required": [
+      "project_id",
+      "choices"
+    ],
+    "type": "object"
+  },
+  "/$defs/PersonalNamedModel": {
+    "additionalProperties": false,
+    "properties": {
+      "effort": {
+        "description": "The app's own effort name, if specified.",
+        "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+        "title": "Effort",
+        "type": "string",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": false
+      },
+      "model": {
+        "description": "The app's provider/model name. The model ID may contain further slashes.",
+        "pattern": "^[^/\\s\\x00-\\x1f\\x7f-\\x9f]+/[^\\s\\x00-\\x1f\\x7f-\\x9f]+$",
+        "title": "Model",
+        "type": "string",
+        "x-ck-apply": "live",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-required": true
+      }
+    },
+    "required": [
+      "model"
+    ],
+    "type": "object"
+  },
+  "/$defs/PersonalProjectModelChoice": {
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "const": "magic-context.summary",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/PersonalNamedModel"
+                },
+                {
+                  "$ref": "#/$defs/PersonalChatModel"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "const": "magic-context.dream",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "$ref": "#/$defs/PersonalNamedModel"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "consumer": {
+            "pattern": "^magic-context\\.dream(?:\\.[^.\\s\\x00-\\x1f\\x7f-\\x9f]+)+$",
+            "type": "string"
+          },
+          "order": {
+            "items": {
+              "$ref": "#/$defs/PersonalNamedModel"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "order"
+        ],
+        "type": "object"
+      }
+    ]
+  },
+  "/properties/personal_models": {
+    "description": "Models to use for Magic Context summaries and nightly work, by app profile on this computer.",
+    "items": {
+      "$ref": "#/$defs/PersonalModelProfile",
+      "description": "Model orders for one app profile.",
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-required": false
+    },
+    "title": "Personal model orders",
+    "type": "array",
+    "x-ck-apply": "live",
+    "x-ck-kind": "json",
+    "x-ck-layers": [
+      "user"
+    ],
+    "x-ck-level": "advanced",
+    "x-ck-required": false
+  }
+}

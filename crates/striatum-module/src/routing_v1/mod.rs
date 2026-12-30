@@ -74,6 +74,9 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+pub(crate) mod personal_model;
+#[cfg(test)]
+mod personal_route_tests;
 #[cfg(test)]
 pub(crate) mod pin_search_trace;
 mod pinnable_models;
@@ -709,7 +712,7 @@ pub(crate) fn refusal_body(refusal: Refusal) -> ErrorBody {
     }
 }
 
-fn reply_frame(
+pub(crate) fn reply_frame(
     ver: u8,
     ty: FrameType,
     channel: u16,

@@ -37,7 +37,33 @@ pub(super) fn render() -> String {
     apply_fleet_settings(&mut schema);
     schema["$defs"] = json!(defs);
     strip_unenforced_keywords(&mut schema);
+    declare_personal_models(&mut schema);
     serde_json::to_string_pretty(&schema).unwrap() + "\n"
+}
+
+fn declare_personal_models(schema: &mut Value) {
+    // The orders are validated as JSON, but the settings page still needs the
+    // same metadata on their fields as it does on other settings.
+    let mut field = super::personal_models::schema();
+    let mut defs = field.as_object_mut().unwrap().remove("$defs").unwrap();
+    let scalars = Map::new();
+    reshape(&mut field, &scalars, "", "personal_models");
+    annotate(&mut field, None, false);
+    let existing = schema["$defs"].as_object_mut().unwrap();
+    for (name, def) in defs.as_object_mut().unwrap() {
+        reshape(def, &scalars, name, "");
+        if def["type"] == "object" {
+            // The settings validator's JSON grammar refuses this keyword.
+            // These records already reject unknown keys with additionalProperties.
+            assert_eq!(def["additionalProperties"], false, "{name}");
+            def.as_object_mut().unwrap().remove("unevaluatedProperties");
+        }
+        assert!(
+            existing.insert(name.clone(), def.take()).is_none(),
+            "duplicate settings definition {name}"
+        );
+    }
+    schema["properties"]["personal_models"] = field;
 }
 
 fn strip_unenforced_keywords(schema: &mut Value) {
@@ -593,6 +619,11 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
 
 fn item_description(owner: &str, field: &str) -> &'static str {
     match (owner, field) {
+        ("", "personal_models") => "Model orders for one app profile.",
+        ("PersonalModelProfile", "projects") => "Model orders for one project.",
+        ("PersonalModelProfile" | "PersonalModelProject", "choices") => {
+            "The models to try for one background task, in order."
+        }
         ("", "delegated_providers") => "Exact serving provider ID, with no slash or whitespace.",
         ("", "pin_origin_callers") => "Full identity of one trusted caller.",
         ("", "head_agents") => "Name of one agent allowed to use reserved quota.",

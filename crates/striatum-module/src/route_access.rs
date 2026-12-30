@@ -7,6 +7,7 @@
 //!
 //! A flow's route is turned away earlier, by
 //! [`crate::diagnostics_findings::flow_route_refusal`].
+//! Personal routes take a separate path before any managed request work.
 
 use cortexkit_role_routing::{errors::Refusal, ops};
 use serde_json::Value;
@@ -14,13 +15,14 @@ use subc_protocol::ErrorBody;
 
 use crate::storage_answers::StoreFailure;
 use crate::{account_selection, diagnostics_findings, routing_v1};
-use routing_v1::{Caller, Deps};
+use routing_v1::{personal_model, Caller, Deps};
 
 /// Agent Coordination: it selects for its agents' work and still reports some
 /// outcomes, cooldowns and usage through the older operations.
 const COORDINATION: &str = "prefrontal";
 /// The model pickers' module.
 const PICKERS: &str = "occipital";
+const PERSONAL_OWNER: &str = "thalamus-harness";
 
 /// Who may use an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub(crate) enum Callers {
     SelectingModule(&'static str),
     /// The module that selected the decision the request names, or the person.
     SelectorOrPerson,
+    /// The harness itself, opening a personal scope it owns.
+    PersonalOwner,
 }
 
 pub(crate) struct Rule {
@@ -85,6 +89,7 @@ const ACCOUNT_USER: Callers = Callers::Handler(
 );
 
 pub(crate) const RULES: &[Rule] = &[
+    rule(personal_model::OP, Callers::PersonalOwner),
     rule(ops::ROLE_DESCRIBE, Callers::Anyone),
     rule(ops::ROUTE_SELECT, CONSUMER_OWNER),
     rule(ops::ROUTE_SELECT_PANEL, CONSUMER_OWNER),
@@ -153,6 +158,37 @@ pub(crate) const RULES: &[Rule] = &[
     ),
 ];
 
+/// Authorize the private lane without opening any managed dependencies.
+pub(crate) fn personal_project<'a>(
+    operation: Option<&str>,
+    caller: &'a Caller,
+) -> Result<Option<&'a str>, ErrorBody> {
+    match operation {
+        Some(personal_model::OP) => {
+            if let Some(scope) = &caller.scope_authority {
+                if scope.personal
+                    && caller.own
+                    && caller.attested_module() == Some(PERSONAL_OWNER)
+                    && scope.owner == caller.principal
+                    && caller.binding_is_current()
+                {
+                    return Ok(scope.project_id.as_deref());
+                }
+            }
+            Err(ErrorBody::new(
+                "not_permitted",
+                "only the verified harness may use its own personal model route",
+            ))
+        }
+        Some(operation) if crate::handles(operation) => Err(ErrorBody::new(
+            "not_permitted",
+            "managed operations are not served on personal routes",
+        )),
+        Some(_) => Err(ErrorBody::new("unknown_method", "unknown routing method")),
+        None => Err(ErrorBody::new("invalid_request", "invalid routing request")),
+    }
+}
+
 /// Why this caller may not send this request, or `None` to serve it. An
 /// operation that routing doesn't serve has no rule; its handler answers
 /// `unknown_method`.
@@ -173,6 +209,7 @@ pub(crate) fn refusal(
         .unwrap_or(rule.callers);
     match callers {
         Callers::Anyone | Callers::Handler(_) => None,
+        Callers::PersonalOwner => personal_project(Some(operation), caller).err(),
         Callers::Person => (!caller.is_person()).then(|| {
             not_permitted(
                 operation,
