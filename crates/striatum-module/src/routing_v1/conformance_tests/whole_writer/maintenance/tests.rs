@@ -52,6 +52,27 @@ impl World {
         // how many it makes.
         self.adapter("retention/continuations", |store| {
             writer::prune_pool_key_history(store, before, 10)?;
+            writer::execute(store, striatum_store::AccountCommandKind::Repair, |tx| {
+                tx.insert_recovered_run_hold(&striatum_store::RecoveredRunHold {
+                    run: (
+                        "fixture-principal".into(),
+                        "fixture-removed-admission".into(),
+                    ),
+                    issuer: "fixture-tracker".into(),
+                    hold_id: None,
+                    inherited: false,
+                })?;
+                Ok(())
+            })?;
+            assert_eq!(
+                writer::prune_spending_holds(
+                    store,
+                    striatum_store::SpendingRetention::RecoveredHolds,
+                    now,
+                    10,
+                )?,
+                1
+            );
             writer::prune_account_continuations(store, before, 10)
         });
         self.adapter("retention/retired evidence", |store| {

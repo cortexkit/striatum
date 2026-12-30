@@ -117,7 +117,14 @@ impl Budget {
                     now,
                     caller.spend_check_wait,
                     differs,
-                );
+                )
+                || endpoint.as_ref().is_some_and(|owner| {
+                    crate::account_state::published_run_has_other_hold_issuer(
+                        store,
+                        original,
+                        owner.module(),
+                    )
+                });
             changed.then(|| self.approval_owner_changed(original, caller))
         } else {
             None

@@ -40,11 +40,6 @@ impl State {
             .get(run)
             .is_some_and(|hold| differs(hold.owner()))
             || self
-                .spending_records
-                .recovered()
-                .get(run)
-                .is_some_and(|row| differs(&row.issuer))
-            || self
                 .paid_recoveries
                 .get(run)
                 .is_some_and(|paid| differs(paid.hold.owner()))
@@ -141,7 +136,7 @@ impl Budget {
             {
                 return Ok(RecoveryWrite::RunEnded);
             }
-            if state.release_excluded(hold.owner(), &hold.hold_id)
+            if state.release_excluded(store, hold.owner(), &hold.hold_id)
                 || state.recovered_owner_differs(run, |issuer| issuer != hold.owner())
                 || state
                     .holds

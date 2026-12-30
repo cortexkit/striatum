@@ -218,6 +218,9 @@ async fn paid_fork_allow_excluded_in_writer_does_not_resolve_or_allocate() {
                         hold_id: HOLD.into(),
                         principal: work.clone(),
                         request_id: id.into(),
+                        admission_id: id.into(),
+                        written_at_ms: 1,
+                        retain_until_ms: 1_800_001,
                     })?;
                     Ok(())
                 },
@@ -480,8 +483,7 @@ async fn late_pending_does_not_reopen_the_resolved_continuation_card() {
     assert!(rows[0].resolved);
 }
 
-#[tokio::test]
-async fn upgrade_120_recovers_a_card_hidden_by_a_later_continuation_offer() {
+async fn upgrade_with_historical_card() -> (KitSubject, Route, Value, (FrameType, Value)) {
     let (subject, _) = setup(true, false).await;
     let runner = opted_in(&subject, true).await;
     let _issuer = Provider::script_tracking_bindings(
@@ -540,6 +542,12 @@ async fn upgrade_120_recovers_a_card_hidden_by_a_later_continuation_offer() {
     h.credentials().lock().unwrap().spending_tracker =
         crate::routing_v1::budget::Budget::restore(h.store()).unwrap();
     let runner = opted_in(&fresh, true).await;
+    (fresh, runner, original, saved)
+}
+
+#[tokio::test]
+async fn upgrade_120_recovers_a_card_hidden_by_a_later_continuation_offer() {
+    let (fresh, runner, original, saved) = upgrade_with_historical_card().await;
     let other = replacement(&fresh).await;
     assert_eq!(runner.call("route.account_for", &original).await, saved);
     assert_wait(
@@ -574,4 +582,83 @@ async fn upgrade_120_recovers_a_card_hidden_by_a_later_continuation_offer() {
     assert!(approvals(&fresh)[0].resolved);
     assert_eq!(runner.call("route.account_for", &original).await, saved);
     assert_eq!(calls(&owner).len(), 4);
+}
+
+#[tokio::test]
+async fn upgrade_120_echo_asks_the_issuer_despite_a_historical_card() {
+    let mut verdict = allow();
+    verdict["card_id"] = json!("fixture-card");
+    let (fresh, runner, next, reply, _) = echo_with_historical_card(verdict).await;
+    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+    assert_eq!(reply.1["result"]["kind"], "offer", "{}", reply.1);
+    assert_eq!(runner.call("route.account_for", &next).await, reply);
+    let (fresh, _) = reopen(&fresh, false).await;
+    let restarted = upgrade_choice_reader(&fresh).await;
+    assert_eq!(restarted.call("route.account_for", &next).await, reply);
+}
+
+async fn upgrade_choice_reader(subject: &KitSubject) -> Route {
+    let mut capabilities = super::super::first_wait_tests::DECLARATIONS.to_vec();
+    capabilities.push("causes/v1");
+    bind_reader(&subject.harness(), fixture::RUNNER_ONE, &capabilities).await
+}
+
+#[tokio::test]
+async fn upgrade_120_echo_accepts_a_refusal_naming_a_historical_card() {
+    let mut verdict = refuse();
+    verdict["card_id"] = json!("fixture-card");
+    let (_, runner, next, reply, _) = echo_with_historical_card(verdict).await;
+    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+    assert_eq!(reply.1["result"]["kind"], "hold", "{}", reply.1);
+    assert_eq!(reply.1["result"]["routing_code"], "spend_limit_reached");
+    assert_eq!(runner.call("route.account_for", &next).await, reply);
+}
+
+#[tokio::test]
+async fn upgrade_120_echo_does_not_authorize_an_open_historical_card() {
+    use super::super::first_wait_tests::choice;
+
+    let (_, _, next, reply, asked) = echo_with_historical_card(card()).await;
+    assert_eq!(choice(reply, Some(1000)), next["choice"]);
+    assert_eq!(asked, 2, "the open card is not permission to extend a hold");
+}
+
+async fn echo_with_historical_card(
+    verdict: Value,
+) -> (KitSubject, Route, Value, (FrameType, Value), usize) {
+    use super::super::first_wait_tests::{choice, wait};
+
+    let (fresh, _, original, saved) = upgrade_with_historical_card().await;
+    set_input_rate(&fresh, 2.0);
+    let runner = upgrade_choice_reader(&fresh).await;
+    let rows = approvals(&fresh);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].resolved && rows[0].spending_request_id.is_none());
+    let owner = Provider::script_tracking_bindings(
+        &fresh.harness(),
+        capable(),
+        vec![
+            Reply::Now(wait(json!(1731))),
+            Reply::Now(verdict),
+            Reply::Now(allow()),
+        ],
+    )
+    .await;
+    let mut next = again(Continue, &original, 2);
+    let issued = choice(runner.call("route.account_for", &next).await, Some(1731));
+    next["choice"] = issued;
+    let reply = runner.call("route.account_for", &next).await;
+    let asked = calls(&owner);
+    assert!(asked.len() > 1, "echo never reached its issuer: {reply:?}");
+    let question = |mut call: Value| {
+        // The allocation probe creates a new diagnostic ID for the same spending question.
+        call["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_id");
+        call
+    };
+    assert_eq!(question(asked[0].clone()), question(asked[1].clone()));
+    assert_eq!(runner.call("route.account_for", &original).await, saved);
+    (fresh, runner, next, reply, asked.len())
 }

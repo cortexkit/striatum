@@ -70,8 +70,8 @@ pub use model_spend_state::{
 };
 mod spending_records;
 pub use spending_records::{
-    ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion, SpendingRecords,
-    SpendingRunKey,
+    ApprovalIndex, ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion,
+    SpendingRecords, SpendingRetention, SpendingRunKey,
 };
 mod operator_quality;
 mod prune_facts;

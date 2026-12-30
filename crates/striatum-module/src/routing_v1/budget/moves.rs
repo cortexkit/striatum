@@ -126,7 +126,7 @@ impl State {
         {
             return Err(HoldRejected::RunEnded);
         }
-        if self.release_excluded(hold.owner(), &hold.hold_id) {
+        if self.release_excluded(store, hold.owner(), &hold.hold_id) {
             return Err(HoldRejected::Excluded);
         }
         if self.recovered_owner_differs(run, |issuer| issuer != hold.owner())

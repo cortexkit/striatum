@@ -216,6 +216,12 @@ pub(super) enum ChoiceBlocked {
     TrackerUpdate,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardReply {
+    Pending,
+    Definitive,
+}
+
 impl Budget {
     pub(super) async fn prepare_choice(
         &self,
@@ -316,7 +322,7 @@ impl Budget {
         work: &Key,
         run: Option<&Key>,
         own: Option<&(String, String)>,
-        mut test: impl FnMut(&str, &str, Option<&str>) -> bool,
+        mut test: impl FnMut(&striatum_store::ApprovalIssuer, Option<&str>) -> bool,
     ) -> bool {
         let is_older = |row: &striatum_store::ApprovalIssuer| {
             !row.resolved
@@ -325,7 +331,7 @@ impl Budget {
                 })
         };
         let mut test_row = |row: &striatum_store::ApprovalIssuer, request: Option<&str>| {
-            is_older(row) && test(&row.key.issuer, &row.key.card_id, request)
+            is_older(row) && test(row, request)
         };
         let state = self.0.lock().unwrap();
         if state
@@ -335,14 +341,9 @@ impl Budget {
             return true;
         }
         crate::account_state::published_spending_records(store).is_some_and(|records| {
-            records.approvals().values().any(|row| {
-                let covers = |key: &Key| {
-                    row.key.admission_id == key.1 || row.run_admission_id.as_deref() == Some(&key.1)
-                };
-                row.key.principal == work.0
-                    && (covers(work) || run.is_some_and(covers))
-                    && test_row(row, row.spending_request_id.as_deref())
-            })
+            records
+                .approvals_for_work(work, run)
+                .any(|row| test_row(row, row.spending_request_id.as_deref()))
         })
     }
 
@@ -401,14 +402,20 @@ impl Budget {
                     proposal.uses_paid_credits,
                 ))
             });
-        !self.older_choice_cards(store, echo.original, run, own, |owner, _, request| {
-            owner != issuer
-                || request.is_none_or(|request| {
-                    extension
-                        .as_deref()
-                        .is_none_or(|extension| request == extension)
-                        || run.is_some_and(|run| request == run.1)
-                })
+        !self.older_choice_cards(store, echo.original, run, own, |row, request| {
+            if row.key.issuer != issuer {
+                return true;
+            }
+            let Some(request) = request else {
+                // Old continuation replies identify the issuer, but not the
+                // question. Ask it about the live terms. A card already seen
+                // for too many request IDs still cannot be proved separate.
+                return row.spending_request_id.is_some();
+            };
+            extension
+                .as_deref()
+                .is_none_or(|extension| request == extension)
+                || run.is_some_and(|run| request == run.1)
         })
     }
 
@@ -420,9 +427,15 @@ impl Budget {
         own: Option<&(String, String)>,
         issuer: &str,
         card: &str,
+        reply: CardReply,
     ) -> bool {
-        self.older_choice_cards(store, echo.original, run, own, |owner, old, _| {
-            owner == issuer && old == card
+        self.older_choice_cards(store, echo.original, run, own, |row, question| {
+            // A definitive answer to the live question is usable without
+            // recovering the terms of a historical card it happens to name.
+            // An open card is not an answer to the live question.
+            (reply == CardReply::Pending || row.spending_request_id.is_some() || question.is_some())
+                && row.key.issuer == issuer
+                && row.key.card_id == card
         })
     }
 }

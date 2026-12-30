@@ -2602,13 +2602,16 @@ impl AccountCommand<'_> {
         deleted: Vec<striatum_store::PrunedContinuation>,
     ) -> RouteStateResult<usize> {
         let sql = self.sql;
-        if let Some(state) = self.state.as_deref_mut() {
+        let last_replays = if let Some(state) = self.state.as_deref_mut() {
             state.inflight.prune_continuations(&deleted);
             state
                 .run_evidence
                 .prune_continuations_with_dormant(&mut state.dormant_run_evidence, &deleted);
-            Arc::make_mut(&mut state.approval_replays).prune(&deleted);
-        }
+            Arc::make_mut(&mut state.approval_replays).prune(&deleted)
+        } else {
+            Vec::new()
+        };
+        self.prune_card_replays(last_replays)?;
         if let Some(state) = self.admissions() {
             for original in state.prune_continuations(&deleted) {
                 MAINTENANCE_READS.fetch_add(1, Ordering::Relaxed);
