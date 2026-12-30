@@ -688,7 +688,19 @@ async fn fork_of_all_bad_parents_have_identical_answer_bytes() {
                                     decision_id: row.decision_id.clone(),
                                     created_at: NOW as i64,
                                 })?;
-                                tx.insert_admission(&row)
+                                tx.insert_admission(&row)?;
+                                // The copy shares the parent's decision, so a
+                                // fresh load reads the parent's terms for it.
+                                let terms = tx
+                                    .search_terms("reserved:class-runner", "parent")
+                                    .unwrap()
+                                    .clone();
+                                tx.set_search_terms(
+                                    "reserved:class-runner",
+                                    "wrong-provider",
+                                    terms,
+                                );
+                                Ok(())
                             },
                         )
                         .unwrap();

@@ -96,6 +96,8 @@ fn outside_writer_counter_detects_each_account_table_bypass() {
                     .map(|(_, ty)| {
                         if ty.contains("INT") || ty.contains("REAL") {
                             "1"
+                        } else if ty == "BLOB" {
+                            "x'01'"
                         } else {
                             "'bypass'"
                         }

@@ -45,7 +45,9 @@ pub(super) fn saved_request(
 
 pub(in crate::routing_v1) fn enabled(_credentials: &crate::SharedBrocaCredentials) -> bool {
     #[cfg(test)]
-    return _credentials.lock().unwrap().spending_key_search;
+    return _credentials
+        .lock()
+        .is_ok_and(|credentials| credentials.spending_key_search);
     #[cfg(not(test))]
     true
 }
