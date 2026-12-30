@@ -340,6 +340,9 @@ pub(super) fn assert_or_record_with_fingerprint(
             }
         }
         builtin_grades_delta::apply(file, &mut expected);
+        if file == "report-outcomes" {
+            expect_report_admission_attribution(&mut expected);
+        }
         // The replayed settings state the defaults of the recording's time.
         observed = serde_json::from_str(&super::conformance_tests::with_recorded_digests(
             observed.to_string(),
@@ -351,6 +354,41 @@ pub(super) fn assert_or_record_with_fingerprint(
             first_difference("$", &observed, &expected)
         );
     }
+}
+
+fn expect_report_admission_attribution(expected: &mut Value) {
+    // Both state snapshots include the admission made by the unscoped runner.
+    // New admissions record that neither payer name was supplied; the capture
+    // predates the member. Keep the recorded replies and other fields intact.
+    let mut snapshots = 0;
+    for case in expected["cases"].as_array_mut().unwrap() {
+        for step in case
+            .get_mut("steps")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for decision in step
+                .get_mut("state")
+                .and_then(|state| state.get_mut("account_decision"))
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if decision["admission_id"] != "report-replay" {
+                    continue;
+                }
+                let input = decision["context_json"]["continuation_input"]
+                    .as_object_mut()
+                    .unwrap();
+                assert!(input
+                    .insert("spending_attribution".into(), json!({}))
+                    .is_none());
+                snapshots += 1;
+            }
+        }
+    }
+    assert_eq!(snapshots, 2);
 }
 
 // Recordings without limits encode unknown output as zero or a window-sized

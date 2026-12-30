@@ -783,7 +783,7 @@ async fn answer_account_request(
                 credentials.as_deref(),
                 decision,
             )
-            .with_attributed_agent(caller)
+            .with_spending_attribution(caller)
         };
         let limits =
             CallerBearingLimits::new(Arc::clone(settings.config()), settings.path(), caller).await;

@@ -4,6 +4,7 @@ use crate::routing_v1::conformance_tests::budget_tests::{
     wait_answer_tests::{assert_wait, capable, opted_in},
 };
 
+mod attribution_tests;
 mod card_choice_tests;
 mod choice_merge_tests;
 mod delegated_billing_tests;

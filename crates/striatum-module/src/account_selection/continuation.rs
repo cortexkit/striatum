@@ -15,7 +15,7 @@ use striatum_store::{
 };
 
 mod inputs;
-pub(crate) use inputs::Inputs;
+pub(crate) use inputs::{ContinuationOrigin, Inputs};
 pub(super) mod paid_candidates;
 
 #[cfg(test)]
@@ -509,7 +509,7 @@ pub(crate) fn continue_account(
 ) -> Result<Value, Refusal> {
     let decision = RequestDecision::read(ctx.store, Some(&request.previous_decision_id));
     continue_account_with_call(
-        request, principal, runner, project, ctx, None, None, None, &decision, None,
+        request, principal, runner, project, ctx, None, None, None, &decision, None, None,
     )
 }
 
@@ -526,6 +526,7 @@ pub(crate) fn continue_account_with_call(
     // The one that `previous_decision_id` names.
     decision: &RequestDecision,
     choice: Option<cortexkit_role_routing::errors::SpendingChoice>,
+    origin: Option<ContinuationOrigin>,
 ) -> Result<Value, Refusal> {
     let local_choice = choice.clone().filter(|_| budget.is_none());
     let budget = budget.or_else(|| {
@@ -621,21 +622,24 @@ pub(crate) fn continue_account_with_call(
         let bound = previous
             .as_ref()
             .is_some_and(|previous| previous.selection.is_some());
-        let admitted = crate::account_state::open_preflight_admission(
-            ctx.store,
-            principal,
-            &request.admission_id,
-            ctx.now_ms,
-        )
-        .map_err(unavailable)?;
-        let (original, input) =
-            inputs::original(request, principal, runner, bound, admitted.as_ref(), ctx)?;
-        let cost = admitted
+        let origin = match origin {
+            Some(origin) => origin,
+            None => ContinuationOrigin::read(
+                ctx.store,
+                principal,
+                &request.admission_id,
+                ctx.now_ms,
+                false,
+            )?,
+        };
+        let cost = origin
+            .admitted
             .as_ref()
             .map(CostFact::from_admission)
             .transpose()
             .map_err(unavailable)?
             .flatten();
+        let (original, input) = inputs::original(request, principal, runner, bound, origin, ctx)?;
         let original_decision = evidence.map(|_| {
             let id = original
                 .as_ref()
@@ -1005,7 +1009,7 @@ pub(crate) fn continue_account_with_call(
             };
             let salt = tx.salt(ctx.now_ms, fresh_salt)?;
             if previous.selection.as_ref().is_some_and(|selection| selection.runner_module != runner
-                || project.is_some_and(|project| selection.project_id.as_deref() != Some(project)))
+                || (!billing && project.is_some_and(|project| selection.project_id.as_deref() != Some(project))))
                 || admitted.run_id.as_deref() != Some(&request.run_id)
                 || admitted.state != "started"
                 || admitted.conversation_hash != conversation_hash(&salt, principal, &request.conversation_key)
