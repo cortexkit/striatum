@@ -36,6 +36,7 @@ fn synthetic_state(value: f64) -> BlockState {
             provider: "float-provider".into(),
             credential_id: "credential".into(),
             last_used_at: SqlValue::Real(real),
+            latest_ordering_at: SqlValue::Real(real),
         }))),
     );
     state.tables[5].put(

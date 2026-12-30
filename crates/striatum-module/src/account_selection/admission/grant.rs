@@ -48,7 +48,7 @@ pub(super) fn check_admission(
     if let Some(budget) = params
         .budget
         .as_ref()
-        .filter(|_| params.cost_restriction.is_none())
+        .filter(|_| params.cost_restriction.is_none() && !params.decision.project_nonpayable())
     {
         budget.note_paid_credits(admission.uses_paid_credits);
         if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {

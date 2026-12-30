@@ -149,10 +149,15 @@ impl ClassContext {
         admission: Option<&AccountForParams>,
     ) -> Option<i64> {
         let fact = self.fact_for(provider, model)?;
-        self.class(fact, priced)
+        let project_nonpayable =
+            admission.is_some_and(|params| params.decision.project_nonpayable());
+        self.request_class(fact, priced, project_nonpayable)
             .rows
             .into_iter()
             .filter_map(|row| {
+                if project_nonpayable && self.payable_bought_credit(row, fact).is_some() {
+                    return None;
+                }
                 let account = self.account_id(row);
                 if admission.is_some_and(|params| {
                     !params.offers_pair(account, &row.id)
@@ -258,6 +263,7 @@ impl ClassContext {
             lifetime: fallback,
             account_limit: false,
             credential_code: None,
+            due_probe: false,
         };
         let Some(fact) = self.fact_for(provider, model) else {
             return block;
@@ -268,20 +274,35 @@ impl ClassContext {
         for row in self.class(fact, priced).rows {
             let account = self.account_id(row);
             for origin in self.indexed_origins(provider, account, &row.id, model) {
+                let due = self.origin_due(origin, account, model);
+                let held_due =
+                    self.holds_due_probes && due && self.probe_held_for(provider, model, &row.id);
                 if !self.origin_applies(origin, provider, account, &row.id, model)
-                    || self.origin_due(origin, account, model)
+                    || (due && !held_due)
                     || reset_at_ms.is_some_and(|reset| {
                         self.recheck_hint(origin, account, model) != reset
                             && self.probe_reserved_until(provider, &row.id) != Some(reset)
+                            && !(held_due && origin.reset_check_at == Some(reset))
                     })
                 {
                     continue;
                 }
                 // Only origins participating in the named recovery determine
                 // its class; a later non-quota block origin on another account is unrelated.
+                block.due_probe |= held_due;
                 if origin.quota {
                     if !non_quota {
                         block.lifetime = LifetimeClass::Quota;
+                    }
+                    // Report the provider reset when it outlasts the due recheck
+                    // that the read-only selection cannot claim.
+                    if held_due {
+                        block.quota_reset_at_ms = origin
+                            .reset_check_at
+                            .filter(|at| *at > self.now_ms)
+                            .into_iter()
+                            .chain(block.quota_reset_at_ms)
+                            .min();
                     }
                     continue;
                 }

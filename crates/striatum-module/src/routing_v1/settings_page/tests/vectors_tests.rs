@@ -316,13 +316,16 @@ fn paid_keys_schema() -> BTreeMap<String, Value> {
     BTreeMap::from([("/properties/paid_keys".into(), entry.clone())])
 }
 
-/// The same with the description that set 1.2 was published with.
-fn paid_keys_schema_of_set_two() -> BTreeMap<String, Value> {
+/// The same with the description that a published set was recorded with.
+fn paid_keys_schema_described(as_published: &str) -> BTreeMap<String, Value> {
     let mut schema = paid_keys_schema();
     let entry = schema.get_mut("/properties/paid_keys").unwrap();
-    entry["description"] = json!("Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).");
+    entry["description"] = json!(as_published);
     schema
 }
+
+const PAID_KEYS_IN_SET_TWO: &str = "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).";
+const PAID_KEYS_IN_SET_SIX: &str = "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.";
 
 #[tokio::test]
 async fn settings_page_frames_match_the_desktop_samples() {
@@ -583,7 +586,10 @@ async fn settings_page_frames_match_the_desktop_samples() {
     record_set(
         "route-settings-page-v1.2",
         [
-            ("config-schema.json", paid_keys_schema_of_set_two()),
+            (
+                "config-schema.json",
+                paid_keys_schema_described(PAID_KEYS_IN_SET_TWO),
+            ),
             ("page.json", built_in_samples().await),
             ("simulate.json", used_up_week_samples().await),
         ],
@@ -603,10 +609,17 @@ async fn settings_page_frames_match_the_desktop_samples() {
     record_set(
         "route-settings-page-v1.6",
         [
-            ("config-schema.json", paid_keys_schema()),
+            (
+                "config-schema.json",
+                paid_keys_schema_described(PAID_KEYS_IN_SET_SIX),
+            ),
             (page, pages),
             simulations,
         ],
+    );
+    record_set(
+        "route-settings-page-v1.7",
+        [("config-schema.json", paid_keys_schema())],
     );
 }
 

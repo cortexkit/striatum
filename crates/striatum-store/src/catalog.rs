@@ -298,6 +298,9 @@ impl CatalogPublication {
 #[derive(Clone)]
 pub struct CatalogFactsSnapshot {
     pub generation: CatalogFingerprintKey,
+    /// Persistent catalog version from the same reader transaction as the facts.
+    /// Writer-only fact snapshots do not compute it.
+    pub fingerprint: Option<String>,
     pub facts: Vec<ModelFact>,
     pub providers: BTreeSet<String>,
     pub efforts: Arc<BTreeMap<String, crate::CatalogEfforts>>,
@@ -503,7 +506,7 @@ impl SqliteRouteStateStore {
         {
             return Ok(Arc::clone(snapshot));
         }
-        let (rows, efforts, reasoning) = self
+        let (rows, efforts, reasoning, fingerprint) = self
             .store
             .with_read(|connection| {
                 // A pooled reader arrives inside its own read transaction. The
@@ -516,14 +519,16 @@ impl SqliteRouteStateStore {
                 };
                 let (rows, efforts) = self.load_resolved_facts(connection)?;
                 let reasoning = reasoning_catalog::read_reasoning_catalog(connection)?;
+                let fingerprint = calculate_catalog_fingerprint(connection)?;
                 if let Some(tx) = tx {
                     crate::connection_store::timed_commit(tx)?;
                 }
-                Ok((rows, efforts, reasoning))
+                Ok((rows, efforts, reasoning, fingerprint))
             })
             .map_err(err)?;
         let snapshot = Arc::new(CatalogFactsSnapshot {
             generation,
+            fingerprint: Some(fingerprint),
             quota_capacities: Default::default(),
             efforts: Arc::new(efforts),
             reasoning: Some(Arc::new(reasoning)),
@@ -574,6 +579,7 @@ impl SqliteRouteStateStore {
         Ok(CatalogFactsSnapshot {
             quota_capacities: Default::default(),
             generation,
+            fingerprint: None,
             providers,
             efforts,
             reasoning: None,

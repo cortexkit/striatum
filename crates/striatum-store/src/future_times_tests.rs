@@ -22,6 +22,133 @@ fn correct(store: &SqliteRouteStateStore, now: i64) -> Option<FutureTimes> {
         .unwrap()
 }
 
+#[test]
+fn private_clock_correction_matches_an_independent_durable_correction() {
+    use striatum_core::accounts::{
+        ConfirmationSource, Fence, FenceScope, GeneralWindow, ResetTime,
+    };
+
+    fn seed(store: &SqliteRouteStateStore) {
+        let ahead = NOW + DAY;
+        let scope = FenceScope::General(GeneralWindow::SevenDay);
+        let fence = Fence {
+            account_id: "account".into(),
+            pool: Some(scope.into()),
+            recovery_set: Vec::new(),
+            observed_at_ms: ahead,
+            reset: ResetTime::At(NOW + 3 * DAY),
+            retry_hint_ms: None,
+            source: ConfirmationSource::BrocaAccountLimit,
+        };
+        store
+            .account_transaction(|tx| {
+                tx.insert_fence(&crate::AccountFenceRow {
+                    fence_id: "pending".into(),
+                    provider: "p".into(),
+                    account_id: "account".into(),
+                    scope_json: serde_json::to_string(&scope).unwrap(),
+                    fence_json: serde_json::to_string(&fence).unwrap(),
+                    source: "test".into(),
+                    principal: "test".into(),
+                    admission_id: None,
+                    observation_id: None,
+                    observed_at: ahead,
+                    created_at: ahead,
+                    cleared_at: None,
+                    cleared_reason: None,
+                })
+            })
+            .unwrap();
+        store
+            .pool_wall(
+                "pool",
+                "future",
+                PoolWallKind::RateLimited,
+                ahead + 30_000,
+                "rate_limited",
+                ahead,
+            )
+            .unwrap();
+        store
+            .pool_wall(
+                "pool",
+                "expired",
+                PoolWallKind::RateLimited,
+                NOW - 1,
+                "rate_limited",
+                NOW - 31_000,
+            )
+            .unwrap();
+        store
+            .pool_wall(
+                "pool",
+                "within-skew",
+                PoolWallKind::Billing,
+                NOW + HOUR,
+                "billing_exhausted",
+                NOW + 1_000,
+            )
+            .unwrap();
+    }
+
+    let (_source_dir, source) = store("private-clock-source");
+    let (_durable_dir, durable) = store("private-clock-durable");
+    seed(&source);
+    seed(&durable);
+    let read =
+        |store: &SqliteRouteStateStore| store.with_reader_for_test(BlockState::load).unwrap();
+    let before = read(&source);
+    assert_eq!(before, read(&durable));
+    let mut private = before.clone();
+    let acquisitions = source.writer_acquisition_count_for_test();
+    let commits = source.writer_commit_count_for_test();
+    private.pull_back_future_times(NOW).unwrap();
+    assert_eq!(source.writer_acquisition_count_for_test(), acquisitions);
+    assert_eq!(source.writer_commit_count_for_test(), commits);
+    assert_eq!(read(&source), before);
+
+    assert!(correct(&durable, NOW).is_some());
+    assert_eq!(private, read(&durable));
+    assert_ne!(private, before);
+    let clocks = private.clock_rechecks();
+    assert_eq!(clocks.len(), 3);
+    let account = clocks.iter().find(|clock| clock.kind == "account").unwrap();
+    assert_eq!(account.due_at(), NOW);
+    assert_eq!(account.reset_check_at, Some(NOW + 3 * DAY));
+    assert!(clocks
+        .iter()
+        .any(|clock| clock.credential_id.as_deref() == Some("future") && clock.due_at() == NOW));
+}
+
+#[test]
+fn private_clock_correction_clamps_last_use_when_a_later_pool_timestamp_is_ahead() {
+    let (_scratch, store) = store("private-clock-pool-order");
+    store
+        .pool_wall(
+            "pool",
+            "future",
+            PoolWallKind::RateLimited,
+            NOW + DAY + 30_000,
+            "rate_limited",
+            NOW + DAY,
+        )
+        .unwrap();
+    store.with_writer_for_test(|conn| conn.execute(
+        "UPDATE pool_key_state SET last_used_at=?1 WHERE provider='pool' AND credential_id='future'",
+        [NOW + 1_000],
+    )).unwrap();
+    let read = || store.with_reader_for_test(BlockState::load).unwrap();
+    let mut private = read();
+    private.pull_back_future_times(NOW).unwrap();
+    assert_eq!(private.pool_key_rows("pool").unwrap()[0].1, Some(NOW));
+    assert_eq!(
+        read().pool_key_rows("pool").unwrap()[0].1,
+        Some(NOW + 1_000)
+    );
+    assert!(correct(&store, NOW).is_some());
+    assert_eq!(private, read());
+}
+
 /// A pause of an API key, stored a day ahead, is due at once, and a report
 /// that comes after the correction counts as newer.
 #[test]

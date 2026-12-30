@@ -517,6 +517,77 @@ async fn automatic_alias_choice_uses_distinct_profiles_and_grades_for_colliding_
 }
 
 #[tokio::test]
+async fn pinnable_inventory_keeps_alias_pairs_but_omits_their_speed_twins() {
+    use super::super::pinnable_models::{search, Request};
+    use std::collections::BTreeSet;
+
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let subject = ServingFixture::new().await;
+    let reference = ServingFixture::new().await;
+    for fixture in [&subject, &reference] {
+        let mut twin = panels_tests::in_memory_fact(CATALOG, "team/turbo", None);
+        twin.mode_of = Some(striatum_core::model_facts::SpeedTwin {
+            mode: striatum_core::model_facts::SpeedTwinMode::Fast,
+            model_id: "team".into(),
+        });
+        fixture
+            .harness
+            .store()
+            .upsert_fact(&twin, FactSource::Override)
+            .unwrap();
+        crate::account_state::initialize(fixture.harness.store()).unwrap();
+    }
+    let deps = subject.deps();
+    let caller = subject.owner.caller_for_test();
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        let page = search(
+            Request {
+                consumer: fixture::SUMMARY,
+                query: "team",
+                limit: Some(1),
+                cursor: cursor.as_deref(),
+            },
+            &caller,
+            &deps,
+        )
+        .await
+        .unwrap();
+        for row in page.rows {
+            assert!(seen.insert((row.id.provider().to_owned(), row.id.model().to_owned())));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            (CATALOG, "team"),
+            (CATALOG, "team/small"),
+            ("p", "team"),
+            ("p", "team/small")
+        ]
+        .into_iter()
+        .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
+        .collect()
+    );
+
+    let answer = reference
+        .call(
+            "route.select",
+            json!({
+                "consumer":fixture::SUMMARY, "requirements":{"iq":0}, "pin":"p/team/turbo",
+            }),
+        )
+        .await;
+    assert_eq!(answer["route"]["provider"], "p");
+    assert_eq!(answer["route"]["model"], "team");
+}
+
+#[tokio::test]
 async fn alias_panel_refill_and_speed_pin_keep_the_serving_model_and_account() {
     let fixture = ServingFixture::new().await;
     let store = fixture.harness.store();

@@ -1134,6 +1134,7 @@ fn select_request(
                 login_not_required: false,
                 cost_restriction: None,
                 respects_keep_free: false,
+                project_nonpayable: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
                 task: None,

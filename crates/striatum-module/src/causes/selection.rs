@@ -124,6 +124,17 @@ const TASK_NOT_ALLOWED: Definition = Definition::new(
     "permission",
     "This program cannot act for the task it named.",
 );
+pub(crate) const PROJECT_PROVIDER_NOT_ALLOWED: Definition = Definition::new(
+    "project_provider_not_allowed",
+    "settings",
+    "The project's delegated_providers in .cortexkit/striatum.jsonc does not allow this choice.",
+)
+.with_values(&[PROVIDER]);
+pub(crate) const PROJECT_PROVIDER_RULE_UNUSABLE: Definition = Definition::new(
+    "project_provider_rule_unusable",
+    "settings",
+    "The project's delegated_providers in .cortexkit/striatum.jsonc could not be applied.",
+);
 
 pub(crate) const DEFINITIONS: &[Definition] = &[
     PROVIDER_VERIFICATION,
@@ -145,6 +156,8 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     ENGINE_UNAVAILABLE,
     TASK_MISSING,
     TASK_NOT_ALLOWED,
+    PROJECT_PROVIDER_NOT_ALLOWED,
+    PROJECT_PROVIDER_RULE_UNUSABLE,
 ];
 
 pub(crate) fn engine_unavailable(kind: &str) -> Option<Cause> {

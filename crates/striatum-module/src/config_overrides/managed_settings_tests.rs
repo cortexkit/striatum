@@ -217,7 +217,7 @@ fn new_settings_load_as_written() {
         "panels":{"audit":{"top_k":2,"extra":1,"by":"iq","extra_by":"eq"}}
     });
     std::fs::write(&path, settings.to_string()).unwrap();
-    let result = super::check_config_offline(&path, crate::DEFAULT_MODULE_ID, None);
+    let result = super::check_config_offline(&path, crate::DEFAULT_MODULE_ID, None, |_| {});
     super::live_configs().lock().unwrap().remove(&path);
     std::fs::remove_dir_all(&scratch).unwrap();
     assert!(result.unwrap().contains("runner_route_rules="));
@@ -350,7 +350,12 @@ fn schema_pins_field_metadata_and_omission() {
                     )
             );
             if project_layers || !path.is_empty() {
-                let expected = if project_layers {
+                let expected = if matches!(
+                    (owner, path),
+                    ("Root", "/delegated_providers" | "/delegated_providers/*")
+                ) {
+                    json!(["project"])
+                } else if project_layers {
                     json!(["user", "workspace", "project"])
                 } else {
                     json!(["user"])
@@ -388,7 +393,7 @@ fn schema_pins_field_metadata_and_omission() {
         });
     }
     let groups = [
-        ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /purchased_credit_for/* /purchased_credit_for/*/* /quality_at_100 /quota_model_pools/* /runners/* /subscription_multipliers/*"),
+        ("Root", "/consumer_priorities/* /consumers/* /delegated_providers /delegated_providers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /purchased_credit_for/* /purchased_credit_for/*/* /quality_at_100 /quota_model_pools/* /runners/* /subscription_multipliers/*"),
         ("AlfonsoModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
         ("AlfonsoTokenLimits", "/context_tokens /output_tokens"),
         ("AccountPoolFloor", "/model /pool /window_minutes"),
@@ -533,6 +538,46 @@ fn routing_settings_schema_declares_exact_fleet_settings() {
             .review_fleet_value(pointer, &value, &context)
             .expect_err("computer-specific setting accepted as a fleet value");
         assert_eq!(refusal.code, RefusalCode::LayerForbidden, "{pointer}");
+    }
+}
+
+#[test]
+fn delegated_providers_schema_accepts_only_project_arrays_of_provider_ids() {
+    use serde_json::json;
+    use subc_config::{Layer, LayerValue, Schema, ValidationContext};
+
+    let schema = Schema::new(serde_json::from_str(&super::routing_config_schema()).unwrap())
+        .expect("routing settings declaration refused");
+    let review = |layer, list| {
+        let project_id =
+            matches!(&layer, Layer::Workspace | Layer::Project).then(|| "example-project".into());
+        schema.review_tuple(
+            &[LayerValue::new(layer, json!({"delegated_providers": list}))],
+            &ValidationContext::new(crate::DEFAULT_MODULE_ID, project_id),
+        )
+    };
+    for list in [json!([]), json!(["9:gateway", "example", "example"])] {
+        assert_eq!(
+            review(Layer::Project, list.clone()).unwrap().effective["delegated_providers"],
+            list
+        );
+        for layer in [Layer::User, Layer::Workspace] {
+            assert!(review(layer, list.clone()).is_err());
+        }
+    }
+    for value in [
+        json!(false),
+        json!(null),
+        json!([7]),
+        json!([""]),
+        json!(["example/model"]),
+        json!(["a b"]),
+        json!(["a\u{85}b"]),
+    ] {
+        assert!(
+            review(Layer::Project, value.clone()).is_err(),
+            "accepted {value}"
+        );
     }
 }
 

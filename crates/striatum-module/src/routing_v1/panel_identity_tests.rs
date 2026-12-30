@@ -114,6 +114,7 @@ fn canonical_id_of_reloaded_seat_comes_from_its_ungraded_catalog_row() {
         ),
         history: BTreeSet::from(["p/m".into()]),
         served_history: BTreeSet::from(["p/m:high".into()]),
+        binding: None,
     };
     let state: StoredPanel = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
     let (_, rejected, _) = rank_with_standing(

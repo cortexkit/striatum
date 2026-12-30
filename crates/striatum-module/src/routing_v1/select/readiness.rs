@@ -2,6 +2,27 @@
 
 use super::*;
 
+pub(super) async fn await_billing(deps: &Deps<'_>) -> Result<(), Refusal> {
+    use crate::broca_credentials::BillingReadiness;
+    let billing =
+        crate::broca_credentials::billing_readiness(deps.broca_credentials, BILLING_WAIT).await;
+    if billing == BillingReadiness::Loaded {
+        return Ok(());
+    }
+    let mut refusal = ask_again((
+        "routing pricing is awaiting its first billing-plane load; retry shortly",
+        1000,
+    ));
+    if billing == BillingReadiness::Pending {
+        use crate::causes::{self, common};
+        causes::attach_to_fields(
+            &mut refusal.detail,
+            common::single(&common::PRICES_PENDING).as_ref(),
+        );
+    }
+    Err(refusal)
+}
+
 /// The answer for a choice that found nothing, when routing hasn't read the
 /// logins or the runners yet. Such a refusal without a time is final for the
 /// caller, who would give up work that can run a moment later. `None` when the
@@ -45,7 +66,14 @@ fn depends_on_lists(refusal: &Refusal) -> bool {
 /// The answer while routing misses what every choice needs.
 pub(in crate::routing_v1) fn not_ready(deps: &Deps<'_>) -> Option<Refusal> {
     let credentials = deps.broca_credentials.lock().ok()?;
-    let (message, retry_after_ms, cause) = credentials.unread_for_selection(now_ms())?;
+    not_ready_in(&credentials, now_ms())
+}
+
+pub(super) fn not_ready_in(
+    credentials: &crate::broca_credentials::BrocaCredentials,
+    now: u64,
+) -> Option<Refusal> {
+    let (message, retry_after_ms, cause) = credentials.unread_for_selection(now)?;
     let mut refusal = ask_again((message, retry_after_ms));
     crate::causes::attach_to_fields(
         &mut refusal.detail,

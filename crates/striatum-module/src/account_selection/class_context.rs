@@ -14,6 +14,7 @@ pub(super) use allowance::{AllowanceBlocks, LoginAllowance, TransientPause};
 mod bought_credit;
 mod continuation_credit;
 mod coverage_identity;
+mod selection_payment;
 pub(crate) use bought_credit::BoughtCredit;
 pub(super) use continuation_credit::Balance as ContinuationBalance;
 mod credit_expiry;
@@ -103,10 +104,13 @@ pub(crate) struct ClassContext {
     /// Set only while building a tier-specific selection for a restricted request.
     pub(crate) restricted_selection: bool,
     pub(super) continuation_credential: Option<String>,
+    pub(super) selection_nonpayable: bool,
+    pub(super) nonpayable_routes: Option<std::sync::Arc<striatum_core::RouteSet>>,
     pub(super) media_route: bool,
     pub(super) probe_scope:
         std::sync::Weak<std::sync::Mutex<crate::broca_credentials::BrocaCredentials>>,
     pub(super) probe_owner: Option<String>,
+    pub(super) holds_due_probes: bool,
     pub(super) selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
     /// Only in an evaluation of several tasks.
     pub(super) shared_answers: Option<std::sync::Arc<shared_answers::SharedAnswers>>,
@@ -131,6 +135,8 @@ pub(crate) struct AccountBlock {
     /// isn't quota, so its time is the next test and not a quota recheck.
     pub account_limit: bool,
     pub credential_code: Option<String>,
+    /// Selection may not take this due probe. Only provider reset evidence can date it.
+    pub due_probe: bool,
 }
 
 impl AccountBlock {
@@ -179,7 +185,7 @@ pub(super) type ClassMemo = std::collections::HashMap<
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ClassRowInputs {
-    serving: bool,
+    index: usize,
     covered: bool,
     metered: bool,
     usable: bool,
@@ -314,6 +320,10 @@ impl ClassContext {
     /// A copy that keeps the indexes and shared answers. Whatever changes one
     /// of their inputs also takes the index away, as for the original.
     pub(crate) fn clone_with_indexes(&self) -> Self {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ClassClone,
+        );
         Self {
             indexes: self.indexes.for_equal_context(),
             ..self.clone()
@@ -1646,11 +1656,12 @@ impl ClassContext {
         let mut pool_walls = if pools.is_empty() {
             BTreeSet::new()
         } else {
-            let read_walls = || match sweep {
-                Some(sweep) => sweep.pool_walls(now_ms),
-                None => crate::account_writer::held_pool_keys(store, now_ms, choice_probe),
-            };
-            read_walls()?
+            crate::account_writer::held_pool_keys(
+                store,
+                now_ms,
+                choice_probe,
+                sweep.map(Sweep::published),
+            )?
         };
         pool_walls.retain(|(provider, _)| pools.contains(provider.as_str()));
         let read_quota = || {
@@ -1832,9 +1843,12 @@ impl ClassContext {
             tier_accounts: None,
             restricted_selection: false,
             continuation_credential: None,
+            selection_nonpayable: false,
+            nonpayable_routes: None,
             media_route: false,
             probe_scope,
             probe_owner: None,
+            holds_due_probes: sweep.is_some_and(|sweep| sweep.holds_due_probes),
             opened: Default::default(),
             selection_probes: None,
             shared_answers,
@@ -1949,10 +1963,16 @@ impl ClassContext {
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
         consider: impl Fn(&striatum_core::ModelFact) -> bool,
     ) -> Result<(), StoreFailure> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ProbeReservation,
+        );
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
             for fact in self.facts() {
-                if consider(fact) && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
+                if consider(fact)
+                    && self.may_reserve_selection_probe(fact, &row.id)
+                    && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
                 {
                     probes.push((fact.provider_id.clone(), row.id.clone()));
                 }
@@ -2010,6 +2030,10 @@ impl ClassContext {
         priced: bool,
         decision: &str,
     ) -> RouteStateResult<ProbeBinding> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::ProbeBinding,
+        );
         self.bind_route_probe(
             store,
             route.capacity().provider(),
@@ -2208,6 +2232,9 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
         priced_per_token: bool,
     ) -> RouteClass<'_> {
+        if self.selection_limits_payment(&fact.provider_id, &fact.model_id) {
+            return self.nonpayable_class(fact, priced_per_token);
+        }
         self.indexed_class(fact, priced_per_token).reborrow(self)
     }
 
@@ -2263,25 +2290,30 @@ impl ClassContext {
                 Outcome::Admit(admission) if admission.account_id == self.account_id(&rows[row.index])
             )
         };
-        let mut inputs: Vec<_> = rows
-            .iter()
-            .map(|row| ClassRowInputs {
-                serving: self.media_route && media_credential_serves(row, &fact.provider_id),
-                covered: false,
-                metered: false,
-                usable: false,
-            })
-            .collect();
-        if !self.media_route {
-            for row in &serving {
-                inputs[row.index] = ClassRowInputs {
-                    serving: true,
+        let mut inputs: Vec<_> = if self.media_route {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| media_credential_serves(row, &fact.provider_id))
+                .map(|(index, _)| ClassRowInputs {
+                    index,
+                    covered: false,
+                    metered: false,
+                    usable: false,
+                })
+                .collect()
+        } else {
+            serving
+                .iter()
+                .map(|row| ClassRowInputs {
+                    index: row.index,
                     covered: row.covered,
                     metered: row.metered,
                     usable: fallback && usable(row),
-                };
-            }
-        }
+                })
+                .collect()
+        };
+        // Keep vault order, including for serving indexes built in route order.
+        inputs.sort_unstable_by_key(|row| row.index);
         let slot = usize::from(priced_per_token) + 2 * usize::from(self.media_route);
         let mut memo = self.class_memo.lock().unwrap();
         let cached = memo
@@ -2291,26 +2323,18 @@ impl ClassContext {
         if let Some(entry) = cached.filter(|entry| entry.inputs == inputs) {
             return entry.class.clone();
         }
-        let can_fallback = fallback
-            && inputs
-                .iter()
-                .any(|row| row.serving && !row.covered && row.usable);
+        let can_fallback = fallback && inputs.iter().any(|row| !row.covered && row.usable);
         let subscription = !self.media_route
             && !priced_per_token
-            && inputs.iter().any(|row| row.serving && row.covered)
-            && (!can_fallback
-                || inputs
-                    .iter()
-                    .any(|row| row.serving && row.covered && row.usable));
+            && inputs.iter().any(|row| row.covered)
+            && (!can_fallback || inputs.iter().any(|row| row.covered && row.usable));
         let indices = inputs
             .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                row.serving
-                    && (self.media_route
-                        || (row.covered == subscription && (!priced_per_token || row.metered)))
+            .filter(|row| {
+                self.media_route
+                    || (row.covered == subscription && (!priced_per_token || row.metered))
             })
-            .map(|(i, _)| i)
+            .map(|row| row.index)
             .collect();
         let class = IndexedRouteClass {
             indices,
@@ -2327,6 +2351,35 @@ impl ClassContext {
             .entry(fact.model_id.clone())
             .or_insert_with(|| std::array::from_fn(|_| None))[slot] = Some(entry);
         class
+    }
+
+    /// Ways to pay that the vault listing and consumer allow, before any
+    /// account availability checks. A plan and an enabled metered fallback
+    /// give no single answer until scoring chooses a payer.
+    pub(crate) fn standing_pin_billing(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+    ) -> Option<striatum_core::billing::RouteBilling> {
+        use striatum_core::billing::RouteBilling;
+        let entry = self.serving_index.fact(
+            &self.config,
+            &self.credentials,
+            fact,
+            &self.catalog.auth,
+            &self.catalog.targets,
+        );
+        let covered = !priced_per_token && entry.selection.iter().any(|row| row.covered);
+        let metered = (!covered || self.config.metered_fallback(&fact.provider_id))
+            && entry
+                .selection
+                .iter()
+                .any(|row| !row.covered && (!priced_per_token || row.metered));
+        match (covered, metered) {
+            (true, false) => Some(RouteBilling::Subscription),
+            (false, true) => Some(RouteBilling::from_priced_fact(fact, false)),
+            _ => None,
+        }
     }
 
     /// Read the chosen login's plan coverage from the same serving rows that
@@ -2348,6 +2401,64 @@ impl ClassContext {
             .selection
             .iter()
             .any(|row| row.covered && rows[row.index].id == credential)
+    }
+
+    /// Resolve a bound decision's roster before metered fallback has a chance
+    /// to substitute payable keys for a plan that is busy or out of quota.
+    pub(super) fn request_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced: bool,
+        project_nonpayable: bool,
+    ) -> RouteClass<'_> {
+        if !project_nonpayable {
+            return self.class(fact, priced);
+        }
+        self.nonpayable_class(fact, priced)
+    }
+
+    fn nonpayable_class(&self, fact: &striatum_core::ModelFact, priced: bool) -> RouteClass<'_> {
+        self.indexed_nonpayable_class(fact, priced).reborrow(self)
+    }
+
+    fn indexed_nonpayable_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced: bool,
+    ) -> IndexedRouteClass {
+        let rows = self.credentials.listed_credentials();
+        let serving = self.serving_index.fact(
+            &self.config,
+            &self.credentials,
+            fact,
+            &self.catalog.auth,
+            &self.catalog.targets,
+        );
+        let continuation = self
+            .continuation_credential
+            .as_deref()
+            .map(|id| self.method(id));
+        let indices: Vec<_> = serving
+            .selection
+            .iter()
+            .filter_map(|entry| {
+                let row = &rows[entry.index];
+                (continuation.is_none_or(|method| {
+                    method != "unknown" && row.auth_method.as_deref() == Some(method)
+                }) && !priced
+                    && entry.covered
+                    && !crate::routing_v1::budget::pays_for_use(
+                        row.auth_method.as_deref(),
+                        false,
+                        || entry.covered,
+                    ))
+                .then_some(entry.index)
+            })
+            .collect();
+        IndexedRouteClass {
+            subscription: !indices.is_empty(),
+            indices: indices.into(),
+        }
     }
 
     /// Whether `row` serves `fact` in the account class a routing decision
@@ -2617,10 +2728,7 @@ impl ClassContext {
                     || self.indexed_origin_due(origin, self.account_id(row), &fact.model_id),
                 )
             })
-            && (!self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
-                || self
-                    .probe_reserved_until(&fact.provider_id, &row.id)
-                    .is_none())
+            && !self.probe_held_for(&fact.provider_id, &fact.model_id, &row.id)
             && self.service_tier_allows(fact.route_id().capacity(), &row.id)
             && !self
                 .block_index()
@@ -2649,11 +2757,45 @@ impl ClassContext {
         model: &str,
         row: &cortexkit_claustrum_client::ListedCredential,
     ) -> Option<i64> {
+        self.probe_hold_retry(provider, model, row).flatten()
+    }
+
+    pub(super) fn probe_held_for(&self, provider: &str, model: &str, credential: &str) -> bool {
+        self.probe_eligible(provider, model, credential)
+            && (self.holds_due_probes || self.probe_reserved_until(provider, credential).is_some())
+    }
+
+    // The outer option denotes a held probe, the inner an actual later time.
+    pub(super) fn probe_hold_retry(
+        &self,
+        provider: &str,
+        model: &str,
+        row: &cortexkit_claustrum_client::ListedCredential,
+    ) -> Option<Option<i64>> {
+        if self.holds_due_probes {
+            if !self.probe_eligible(provider, model, &row.id) {
+                return None;
+            }
+            let account = self.account_id(row);
+            return Some(
+                self.indexed_origins(provider, account, &row.id, model)
+                    .filter(|origin| self.origin_applies(origin, provider, account, &row.id, model))
+                    .filter_map(|origin| {
+                        if self.origin_due(origin, account, model) {
+                            origin.reset_check_at
+                        } else {
+                            Some(self.recheck_at(origin, account, model))
+                        }
+                    })
+                    .filter(|at| *at > self.now_ms)
+                    .max(),
+            );
+        }
         let until = self
             .probe_eligible(provider, model, &row.id)
             .then(|| self.probe_reserved_until(provider, &row.id))
             .flatten()?;
-        Some(
+        Some(Some(
             self.rechecks
                 .iter()
                 .filter(|origin| {
@@ -2663,7 +2805,7 @@ impl ClassContext {
                 .map(|origin| self.recheck_hint(origin, self.account_id(row), model))
                 .max()
                 .map_or(until, |at| at.max(until)),
-        )
+        ))
     }
 
     /// The accounts a request may use that the class context left out of
@@ -3216,6 +3358,7 @@ impl ClassContext {
                 priced_per_token,
                 false,
                 RosterPayment::Ordinary,
+                self.selection_limits_payment(provider, model),
             );
             roster.skip_route_fenced(&fenced);
             fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
@@ -3230,12 +3373,14 @@ impl ClassContext {
         provider: &str,
         model: &str,
         priced_per_token: bool,
+        project_nonpayable: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.roster_before_login_conditions_for_payment(
             provider,
             model,
             priced_per_token,
             RosterPayment::Ordinary,
+            project_nonpayable,
         )
     }
 
@@ -3245,8 +3390,16 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
         payment: RosterPayment<'_>,
+        project_nonpayable: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        self.build_route_roster(provider, model, priced_per_token, true, payment)
+        self.build_route_roster(
+            provider,
+            model,
+            priced_per_token,
+            true,
+            payment,
+            project_nonpayable,
+        )
     }
 
     fn indexed_quota_continuation_class(
@@ -3324,6 +3477,7 @@ impl ClassContext {
         priced_per_token: bool,
         include_conditioned: bool,
         payment: RosterPayment<'_>,
+        project_nonpayable: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         let (roster, fenced, _) = self.build_route_roster_with_class(
             provider,
@@ -3331,6 +3485,7 @@ impl ClassContext {
             priced_per_token,
             include_conditioned,
             payment,
+            project_nonpayable,
         );
         (roster, fenced)
     }
@@ -3342,6 +3497,7 @@ impl ClassContext {
         priced_per_token: bool,
         include_conditioned: bool,
         payment: RosterPayment<'_>,
+        project_nonpayable: bool,
     ) -> (
         RosterBuild,
         BTreeMap<String, i64>,
@@ -3354,6 +3510,7 @@ impl ClassContext {
             priced_per_token,
             include_conditioned,
             payment,
+            project_nonpayable,
         )
     }
 
@@ -3365,6 +3522,7 @@ impl ClassContext {
         priced_per_token: bool,
         include_conditioned: bool,
         payment: RosterPayment<'_>,
+        project_nonpayable: bool,
     ) -> (
         RosterBuild,
         BTreeMap<String, i64>,
@@ -3376,6 +3534,9 @@ impl ClassContext {
             .map(|fact| self.nothing_extra_allocation_class(fact, priced_per_token));
         let fenced = self.route_fenced_accounts(provider, model);
         let class = fact.and_then(|fact| match &payment {
+            _ if project_nonpayable && !restricted => {
+                Some(self.indexed_nonpayable_class(fact, priced_per_token))
+            }
             RosterPayment::Ordinary | RosterPayment::NothingExtra => {
                 Some(self.indexed_class(fact, priced_per_token))
             }
@@ -3405,7 +3566,10 @@ impl ClassContext {
                     .map(|row| (row, false)),
             );
             for (row, _) in rows.filter(|(row, covered)| {
-                (include_conditioned || *covered || row.condition.is_none())
+                (!project_nonpayable
+                    || restricted
+                    || self.payable_bought_credit(row, fact).is_none())
+                    && (include_conditioned || *covered || row.condition.is_none())
                     && if *covered {
                         // Keep existing blocks so the allowance check can name
                         // the provider's reset without reserving a probe.
@@ -3497,7 +3661,8 @@ impl ClassContext {
         {
             return None;
         }
-        let (mut roster, fenced) = self.roster_before_login_conditions(provider, model, priced);
+        let (mut roster, fenced) =
+            self.roster_before_login_conditions(provider, model, priced, false);
         if !fenced.is_empty() {
             return None;
         }
@@ -3848,6 +4013,8 @@ impl ClassContext {
         }
         let mut inputs = self.allocation_context(provider, model);
         inputs.hold_ok = Some(hold_ok);
+        inputs.project_nonpayable |=
+            admission.is_some_and(|(params, _)| params.decision.project_nonpayable());
         // A continuation spends its existing prompt cache. Reuse affinity's
         // fence checks, retaining a healthy account even when quota readings are
         // missing or stale, rather than making a cold choice.
@@ -3869,10 +4036,30 @@ impl ClassContext {
             })
         });
         inputs.mid_run = affinity.is_some();
-        let mut roster = self.roster_for(provider, model, priced);
         // The allocator has to know of a paused account that will serve again:
         // it waits for that account's free quota instead of paying credit.
-        let (open, mut paused) = self.roster_and_fences_for(provider, model, priced);
+        let (open, mut paused) = if inputs.project_nonpayable {
+            let (mut roster, mut fenced) = self.build_route_roster(
+                provider,
+                model,
+                priced,
+                false,
+                RosterPayment::Ordinary,
+                true,
+            );
+            roster.skip_route_fenced(&fenced);
+            fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
+            (roster, fenced)
+        } else {
+            self.roster_and_fences_for(provider, model, priced)
+        };
+        let mut roster = if inputs.project_nonpayable {
+            let mut roster = open.clone();
+            self.avoid_transient_accounts(&mut roster, provider, model);
+            roster
+        } else {
+            self.roster_for(provider, model, priced)
+        };
         if !paused.is_empty() {
             // An account behind a reported limit isn't paused: another one goes
             // on to its bought credit meanwhile, as it does in the admission.
@@ -3889,7 +4076,14 @@ impl ClassContext {
         {
             roster = if fenced {
                 let mut all = self
-                    .build_route_roster(provider, model, priced, false, RosterPayment::Ordinary)
+                    .build_route_roster(
+                        provider,
+                        model,
+                        priced,
+                        false,
+                        RosterPayment::Ordinary,
+                        inputs.project_nonpayable,
+                    )
                     .0;
                 self.skip_limited_logins(&mut all, provider, model);
                 all
@@ -4369,6 +4563,7 @@ impl ClassContext {
         let mut context = self.shared_allocation(provider, model, || {
             self.find_allocation_context(provider, model)
         });
+        context.project_nonpayable = self.selection_limits_payment(provider, model);
         if !self.opened.is_empty() {
             context.last_percent.clone_from(&self.opened.last_percent);
             context.at_limit.clone_from(&self.opened.at_limit);

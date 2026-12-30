@@ -16,7 +16,7 @@ jobs:
   test:
     name: Test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.minutes || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +31,16 @@ jobs:
           # differ in places from the newest one's.
           - platform: macOS 15
             runner: macos-15
+          # GitHub's Intel Macs are about four times slower than its newer ones,
+          # so two of them share the suite.
+          - platform: macOS 15 Intel, part 1 of 2
+            runner: macos-15-intel
+            minutes: 120
+            partition: --partition count:1/2 --no-fail-fast
+          - platform: macOS 15 Intel, part 2 of 2
+            runner: macos-15-intel
+            minutes: 120
+            partition: --partition count:2/2 --no-fail-fast
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -44,8 +54,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The generated comparisons only compute, for minutes on this machine when
+      # they aren't optimized. That passes the time limit meant for hung tests.
+      - name: Optimize the tests on a slow machine
+        if: matrix.partition
+        run: echo 'CARGO_PROFILE_TEST_OPT_LEVEL=1' >> "$GITHUB_ENV"
+
       - name: Run the routing test gate
-        run: bash scripts/rust-test-gate.sh
+        run: bash scripts/rust-test-gate.sh ${{ matrix.partition }}
 
   service-test:
     name: Test (with the CortexKit service)
@@ -61,12 +77,12 @@ jobs:
 
       - uses: taiki-e/install-action@cargo-nextest
 
-      # The commit is the first one of the oldest service version that a release
-      # accepts (STRIATUM_REQUIRES_CORE in release.yml), so raise both together.
+      # Use the release commit of the oldest supported service version
+      # (STRIATUM_REQUIRES_CORE in release.yml). Raise both together.
       # A fixed commit also keeps another repository's work from failing this run.
       - name: Run routing under the real service
         env:
-          SUBCONSCIOUS_REF: 8b59be09e2be42b68c2ca647dc3681c071903d05
+          SUBCONSCIOUS_REF: 72dcaa1c6122229f7f5c8b313ed4e40b3658a85c
         run: bash scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
 
   windows-test:

@@ -73,6 +73,12 @@ mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
 #[cfg(test)]
+pub(crate) mod pin_search_trace;
+mod pinnable_models;
+mod pinnable_models_wire;
+#[cfg(test)]
+mod project_providers_samples_tests;
+#[cfg(test)]
 mod readiness_tests;
 mod reads;
 pub(crate) mod report;
@@ -81,6 +87,7 @@ pub(crate) mod request_cpu_bench;
 pub(crate) mod resolved_limits;
 #[cfg(test)]
 mod resolved_limits_samples_tests;
+mod row_details;
 pub(crate) mod runners;
 #[cfg(test)]
 mod search_tests;
@@ -100,6 +107,7 @@ mod settings_simulate;
 #[cfg(test)]
 mod settings_simulate_tests;
 mod shapes;
+mod source_inventory;
 #[cfg(test)]
 mod subscription_incident_tests;
 mod task_preview;
@@ -221,6 +229,7 @@ pub(crate) const V1_ONLY_OPS: &[&str] = &[
     ops::ROUTE_BUDGET_QUOTE,
     ops::ROUTE_CONSUMER_MODELS,
     ops::ROUTE_MEDIA_CHOICES,
+    ops::ROUTE_PINNABLE_MODELS,
 ];
 
 /// Whether the `routing/v1` surface answers this request body.
@@ -432,7 +441,6 @@ async fn scoped_settings(
     ),
     Refusal,
 > {
-    use cortexkit_role_routing::select::ProjectSettings;
     let stamped_project = caller.stamped_project();
     if let Some(settings) = settings {
         settings.check_project_stamp(stamped_project)?;
@@ -447,6 +455,29 @@ async fn scoped_settings(
         Some(views) => views.get(deps.settings.path(), project).await,
         None => crate::managed_settings::project_view(deps.settings.path(), project).await,
     };
+    scoped_layers(
+        view.as_deref(),
+        stamped_project,
+        requested_project,
+        deps,
+        config,
+    )
+}
+
+fn scoped_layers(
+    view: Option<&crate::project_settings::Overrides>,
+    stamped_project: Option<&str>,
+    requested_project: Option<&str>,
+    deps: &Deps<'_>,
+    config: &crate::config_overrides::LiveConfig,
+) -> Result<
+    (
+        crate::tier_settings::Layers,
+        Option<cortexkit_role_routing::select::ProjectSettings>,
+    ),
+    Refusal,
+> {
+    use cortexkit_role_routing::select::ProjectSettings;
     let Some(view) = view else {
         return Ok((
             crate::tier_settings::Layers::default(),
@@ -820,6 +851,7 @@ pub(crate) fn record_call(
                 | crate::ROUTE_SETTINGS_PAGE_OP
                 | crate::ROUTE_SETTINGS_SIMULATE_OP
                 | ops::ROUTE_POOL_BLOCK
+                | ops::ROUTE_PINNABLE_MODELS
         ) {
             return Ok(());
         }
@@ -921,6 +953,7 @@ async fn answer_inner(
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
+        ops::ROUTE_PINNABLE_MODELS => pinnable_models_wire::list(params, caller, deps).await,
         other => Err(Refusal::new(
             RefusalCode::parse("unknown_method"),
             format!("unknown method '{other}'"),

@@ -487,6 +487,60 @@ fn select(consumer: &str) -> Value {
     json!({ "consumer": consumer, "requirements": { "iq": 30 } })
 }
 
+#[tokio::test]
+async fn inventory_fails_if_a_pool_view_cannot_be_read() {
+    use super::{source_inventory::SourceInventory, Deps};
+
+    let harness = harness();
+    crate::account_state::initialize(harness.store()).unwrap();
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let caller = route.caller_for_test();
+    let creds = harness.credentials();
+    let quota = Default::default();
+    let deps = Deps {
+        store: harness.store(),
+        settings: crate::request_settings::RequestSettings::read(&harness.config_path_for_test()),
+        quota_cache: &quota,
+        broca_credentials: &creds,
+    };
+    let layers = Default::default();
+    let injected = striatum_core::RouteStateStoreError::other("injected pool read failure");
+    let mut failed_reads = 0;
+    let result = SourceInventory::prepare_with_pool_reader(
+        "mason",
+        &caller,
+        &deps,
+        &layers,
+        |pool, target, now, blocks| {
+            if pool == POOL {
+                assert_eq!(target, POOL_VENDOR);
+                failed_reads += 1;
+                Err(injected.clone())
+            } else {
+                deps.store.read_pool_key_view(pool, target, now, blocks)
+            }
+        },
+    )
+    .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a pool without its lease view produced an inventory"),
+    };
+    assert_eq!(failed_reads, 1);
+    let expected = super::store_refusal(injected);
+    assert_eq!(error.code, expected.code);
+    assert_eq!(error.message, expected.message);
+    assert_eq!(error.detail, expected.detail);
+
+    let source = SourceInventory::prepare("mason", &caller, &deps, &layers)
+        .await
+        .unwrap();
+    assert!(source
+        .candidates()
+        .iter()
+        .any(|row| row.id.provider() == POOL));
+}
+
 fn answered_route(reply: &(FrameType, Value)) -> String {
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
     let route = &reply.1["result"]["route"];
@@ -1004,6 +1058,52 @@ async fn a_covered_legacy_pick_does_not_reuse_an_affinity_lease_on_a_metered_sib
         states.get(METERED).is_none_or(|key| key.in_flight == 0),
         "{states:?}"
     );
+}
+
+#[tokio::test]
+async fn captured_pool_uses_a_free_key_but_not_one_that_needs_a_probe() {
+    use super::select::pin_trials::tests::trial_for;
+    use striatum_core::route_state_store::CredentialRefusal;
+    const NOW: u64 = 1_800_000_000_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    let sibling = key("apikey:pool-vendor:second", &[POOL], &[POOL_VENDOR]);
+    let harness = harness_with_pool_keys(None, &[sibling]);
+    let credentials = harness.credentials();
+    let fence = |credential: &str| {
+        crate::credential_fences::record(
+            harness.store(),
+            &credentials,
+            &CredentialRefusal {
+                provider_id: POOL.into(),
+                credential_id: credential.into(),
+                code: "ENTITLEMENT_ERROR".into(),
+            },
+            NOW as i64 - 7_200_000,
+        )
+        .unwrap();
+    };
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let pin = striatum_core::RouteId::from_parts(POOL, POOL_MODEL_SHORT, None);
+    fence("apikey:pool-vendor:main");
+    let usable = trial_for(&harness, &caller, "mason", pin).await.unwrap();
+    assert_eq!(usable.route.as_view(), pin);
+    assert_eq!(
+        usable.billing,
+        striatum_core::billing::RouteBilling::PayPerToken
+    );
+    fence("apikey:pool-vendor:second");
+    let blocked = trial_for(&harness, &caller, "mason", pin)
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.refusal.code.as_str(), "pin_unavailable");
+    assert!(!blocked.refusal.detail.contains_key("reset_at_ms"));
+    let live = caller
+        .call(
+            "route.select",
+            &json!({"consumer":"mason","pin":pin.legacy_pin(),"requirements":{"iq":0}}),
+        )
+        .await;
+    assert_eq!(answered_route(&live), pin.legacy_pin());
 }
 
 #[tokio::test]

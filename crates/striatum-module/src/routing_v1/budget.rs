@@ -580,6 +580,19 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     })
 }
 
+/// Whether work on the chosen login can draw money, regardless of its quote.
+/// A plan may cover an API key too, unless the next request draws bought credit.
+pub(crate) fn pays_for_use(
+    method: Option<&str>,
+    uses_paid_credits: bool,
+    subscription_covers: impl FnOnce() -> bool,
+) -> bool {
+    uses_paid_credits
+        || may_pay_by_use(method)
+            && (!method.is_some_and(striatum_core::billing::is_api_metered_auth_method)
+                || !subscription_covers())
+}
+
 fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> Value {
     // Older runners discard the whole detail if either object contains a field
     // they don't recognize. A runner may know one extension but not the other.
@@ -1233,7 +1246,7 @@ impl Pass {
         select_task_usd: Option<f64>,
         route_terms: (&str, &str, Option<&str>),
         input_tokens: u64,
-        covered_only: bool,
+        nonpayable: bool,
         subscription_covers: impl FnOnce(&str) -> bool,
         price_inputs: impl FnOnce() -> (
             Option<ModelFact>,
@@ -1246,7 +1259,7 @@ impl Pass {
         if result["reason"]["decision_id"] != self.decision_id {
             return Ok(());
         }
-        if covered_only {
+        if nonpayable {
             match self.phase {
                 Phase::Commit { .. } => return Err(AdmissionError::Budget),
                 _ if !self.is_choice_probe() => return Ok(()),
@@ -1259,15 +1272,6 @@ impl Pass {
         let chosen_tier = result["service_tier_chosen"].as_str();
         let method = account["method"].as_str();
         let metered = may_pay_by_use(method);
-        // API keys and gateways can draw included quota instead of paying per token.
-        let pays_for_use = |uses_paid_credits| {
-            !covered_only
-                && (uses_paid_credits
-                    || metered
-                        && (!method
-                            .is_some_and(striatum_core::billing::is_api_metered_auth_method)
-                            || !subscription_covers(credential_id)))
-        };
         match &self.phase {
             Phase::Propose {
                 output,
@@ -1284,7 +1288,10 @@ impl Pass {
                     return Err(AdmissionError::Refusal(refusal));
                 }
                 let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
-                let pays = pays_for_use(uses_paid_credits);
+                let pays = !nonpayable
+                    && pays_for_use(method, uses_paid_credits, || {
+                        subscription_covers(credential_id)
+                    });
                 if !probe && !pays {
                     return Ok(());
                 }
@@ -1364,14 +1371,18 @@ impl Pass {
                         != proposal.route
                         || input_tokens != proposal.input_tokens
                         || paid_credits != proposal.uses_paid_credits
-                        || !pays_for_use(paid_credits)
+                        || !pays_for_use(method, paid_credits, || {
+                            subscription_covers(credential_id)
+                        })
                         || (choice.checks_run_price()
                             && select_task_usd != proposal.select_task_usd))
                         .then(price_moved)
                 } else if let Some(check) = extension_check {
                     let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
                     if uses_paid_credits != proposal.uses_paid_credits
-                        || !pays_for_use(uses_paid_credits)
+                        || !pays_for_use(method, uses_paid_credits, || {
+                            subscription_covers(credential_id)
+                        })
                     {
                         Some(price_moved())
                     } else {

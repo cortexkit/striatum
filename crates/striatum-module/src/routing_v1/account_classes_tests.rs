@@ -703,7 +703,7 @@ fn exhaust_oauth(harness: &Harness, provider: &str) {
     exhaust_oauth_until(harness, provider, NOW as i64 + 600_000);
 }
 
-fn exhaust_oauth_until(harness: &Harness, provider: &str, reset_at_ms: i64) {
+pub(super) fn exhaust_oauth_until(harness: &Harness, provider: &str, reset_at_ms: i64) {
     let scope = FenceScope::General(GeneralWindow::FiveHour);
     let fence = Fence {
         account_id: "oauth-account".into(),

@@ -37,7 +37,7 @@ pub(crate) struct SelectionPass<'a> {
     pub policy_memo: &'a crate::config_overrides::SelectionPolicyMemo,
 }
 
-impl SelectionPass<'_> {
+impl<'a> SelectionPass<'a> {
     pub fn routing_config(&self) -> RoutingConfig {
         let policy = self.operator_config.consumer_policy(
             if self.consumer.is_empty() {
@@ -89,26 +89,63 @@ impl SelectionPass<'_> {
             self.key_plan_covered,
             self.free_routes,
         );
+        let facts = self
+            .facts
+            .iter()
+            .map(|fact| {
+                annotate(&mut snapshot, fact);
+                fact.clone()
+            })
+            .collect();
+        self.scoring_input(
+            available.clone(),
+            snapshot,
+            facts,
+            operator_exclude_keys,
+            computed_operator_exclusions,
+            move |route| subscription_covered(priced_per_token, &subscription_keys, route),
+        )
+    }
+
+    pub fn pin_input(
+        &self,
+        available: RouteSet,
+        snapshot: striatum_core::ModelRouteStateSnapshot,
+        facts: Vec<ModelFact>,
+    ) -> SelectModelRouteInput<'a> {
+        let (priced_per_token, subscription_keys) = (self.priced_per_token, self.subscription_keys);
+        self.scoring_input(
+            available,
+            snapshot,
+            facts,
+            Vec::new(),
+            Vec::new(),
+            move |route| subscription_covered(priced_per_token, subscription_keys, route),
+        )
+    }
+
+    fn scoring_input<'s>(
+        &self,
+        available_models: RouteSet,
+        snapshot: striatum_core::ModelRouteStateSnapshot,
+        facts: Vec<ModelFact>,
+        operator_exclude_keys: Vec<String>,
+        computed_operator_exclusions: Vec<RouteId>,
+        is_subscription: impl Fn(RouteId<&str>) -> bool + 's,
+    ) -> SelectModelRouteInput<'s> {
         SelectModelRouteInput {
             target_agent: self.target_agent.to_owned(),
             target_is_head: self.operator_config.is_head_agent(self.target_agent),
             requirements: self.requirements,
-            available_models: available.clone(),
-            facts: self
-                .facts
-                .iter()
-                .map(|fact| {
-                    annotate(&mut snapshot, fact);
-                    fact.clone()
-                })
-                .collect(),
+            available_models,
+            facts,
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: self.exclude.to_vec(),
             operator_exclude_keys,
             computed_operator_exclusions,
             required_capabilities: self.required_capabilities,
             is_subscription_route: Some(Box::new(move |route| {
-                subscription_covered(priced_per_token, &subscription_keys, route.id().as_view())
+                is_subscription(route.id().as_view())
             })),
             min_best_effort_adequacy: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,

@@ -185,7 +185,7 @@ def release_program():
 
 
 def write_mac_app(path, *, left_out=None, beside=None, mode=0o100755):
-    program = ZipInfo(assets.member_name(assets.MAC_TARGET))
+    program = ZipInfo(assets.member_name(assets.MAC_TARGETS[0]))
     program.create_system = 3
     program.external_attr = mode << 16
     files = {
@@ -210,7 +210,7 @@ class MacAppTests(unittest.TestCase):
     def member(self, **changes):
         write_mac_app(self.path, **changes)
         with ZipFile(self.path) as archive:
-            return assets.archive_member(archive, assets.MAC_TARGET).filename
+            return assets.archive_member(archive, assets.MAC_TARGETS[0]).filename
 
     def test_finds_the_program_inside_the_app(self):
         self.assertEqual(self.member(), "AI Model Routing.app/Contents/MacOS/ck-striatum")
@@ -245,7 +245,7 @@ class ReleaseManifestTests(unittest.TestCase):
         for target in assets.TARGETS:
             directory = self.built / f"build-{target}"
             path = assets.archive_path(directory, target)
-            if target == assets.MAC_TARGET:
+            if target in assets.MAC_TARGETS:
                 directory.mkdir(parents=True)
                 write_mac_app(path)
             else:
@@ -292,8 +292,10 @@ class ReleaseManifestTests(unittest.TestCase):
     def test_check_release_uses_the_native_archive_to_verify_causes(self):
         self.assemble()
         args = argparse.Namespace(directory=self.output, revision=REVISION, page=self.page)
-        for platform, target in (("linux", "linux-x64"), ("darwin", "darwin-arm64")):
-            with self.subTest(platform=platform), mock.patch.object(assets.sys, "platform", platform), \
+        for system, machine, target in (("linux", "x86_64", "linux-x64"), ("darwin", "arm64", "darwin-arm64"),
+                                        ("darwin", "x86_64", "darwin-x64")):
+            with self.subTest(target=target), mock.patch.object(assets.sys, "platform", system), \
+                    mock.patch.object(assets.platform, "machine", return_value=machine), \
                     mock.patch.object(assets, "CAUSES_BASELINE", self.baseline), \
                     mock.patch.dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"), \
                     mock.patch.object(assets, "packaged_causes", return_value=CAUSES_BYTES) as probe, \
@@ -402,7 +404,7 @@ class ReleaseManifestTests(unittest.TestCase):
         self.write_checksum(causes)
         result = self.check_release()
         self.assertEqual(result.returncode, 1, result.stdout)
-        target = "darwin-arm64" if sys.platform == "darwin" else "linux-x64"
+        target = assets.native_target()
         self.assertIn(f"differs from ck-striatum-{target}.zip --causes", result.stderr)
 
     def test_assemble_and_check_release_refuse_duplicate_zip_members(self):
@@ -586,6 +588,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                  r"            rust_target: (\S+)$", build, re.M))
         self.assertEqual(matrix, {
             "darwin-arm64": "aarch64-apple-darwin",
+            "darwin-x64": "x86_64-apple-darwin",
             "linux-x64": "x86_64-unknown-linux-gnu",
             "linux-arm64": "aarch64-unknown-linux-gnu",
             "windows-x64": "x86_64-pc-windows-msvc",

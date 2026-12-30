@@ -58,6 +58,7 @@ struct PoolTelemetry {
     provider: String,
     credential_id: String,
     last_used_at: SqlValue,
+    latest_ordering_at: SqlValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2030,7 +2031,7 @@ fn select(table: usize) -> String {
         1 => "SELECT rowid,json_array(owner,kind,origin_key),owner,kind,origin_key,evidence,evidence_at,claimed_at,claim_generation FROM probe_authorization".into(),
         2 => "SELECT rowid,json_array(fence_id,pool_key_json),fence_id,pool_key_json,evidence_at,healed_at FROM success_proof".into(),
         3 => "SELECT rowid,json_array(kind,origin_key,evidence) FROM retirement_tombstone".into(),
-        4 => "SELECT rowid,json_array(provider,credential_id),provider,credential_id,last_used_at FROM pool_key_state".into(),
+        4 => format!("SELECT rowid,json_array(provider,credential_id),provider,credential_id,last_used_at,{} FROM pool_key_state", crate::future_times::pool_ordering_latest_sql()),
         5 => "SELECT rowid,json_array(provider_key),provider_key,NULL,NULL,quota_pressure,NULL,last_error FROM provider_cooldown_state".into(),
         6 => "SELECT rowid,identity_key,provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0,model_id,variant,1 FROM model_route_state".into(),
         7 => "SELECT rowid,json_array(provider,credential_id,model),provider,credential_id,model,listing_fingerprint,code,observed_at FROM account_eligibility".into(),
@@ -2090,6 +2091,7 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
             provider: row.get(2)?,
             credential_id: row.get(3)?,
             last_used_at: row.get(4)?,
+            latest_ordering_at: row.get(5)?,
         }),
         5 => Record::Provider(ProviderTelemetry {
             provider_key: row.get(2)?,

@@ -72,6 +72,7 @@ mod plans_before_keys_tests;
 mod pool_reset_kit_tests;
 mod pool_reset_reachability_tests;
 mod pool_reset_samples_tests;
+mod project_provider_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;
@@ -1696,6 +1697,9 @@ impl RoutingSubject for KitSubject {
     async fn reset(&self) -> Result<(), String> {
         let mut harness = self.harness.lock().unwrap();
         *harness = harness.fresh_kit_case();
+        // A read-only lookup needs the snapshot normally published at startup.
+        // It must not depend on an earlier account request creating one.
+        crate::account_state::initialize(harness.store()).map_err(|error| error.to_string())?;
         *self.media.lock().unwrap() = Default::default();
         Ok(())
     }
@@ -2633,26 +2637,24 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
-    // The routing kit fixture does not simulate per-key spending limits.
-    "key_search_admits_second",
-    "key_search_exhaustion",
-    "key_search_wider_limit",
-    "key_search_another_key_limit",
-    "key_search_pinned",
-    "key_search_lost_answer",
-    "key_search_older_owner",
 ];
 
-// Consumer priority is read for classification. concurrency_full is a refusal
-// reason, not a capability: `route.account_for` serves it only with
-// concurrency enforcement on, and `select` does not serve it yet.
+// Runner key search is not declared. Media alternate-key admission is a
+// separate capability and does not implement these runner replay cases.
 const PENDING_READERS: &[(&str, &[&str])] = &[(
     cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY,
     &[
-        "key_search_provisional",
-        "key_search_unknown_or_foreign_admission",
+        "key_search_admits_second",
+        "key_search_another_key_limit",
+        "key_search_exhaustion",
         "key_search_full_list",
+        "key_search_lost_answer",
+        "key_search_older_owner",
+        "key_search_pinned",
+        "key_search_provisional",
         "key_search_repeat_after_prior_end",
+        "key_search_unknown_or_foreign_admission",
+        "key_search_wider_limit",
     ],
 )];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
@@ -2899,6 +2901,32 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
     let actual: std::collections::BTreeSet<_> = report.not_applicable().into_iter().collect();
     let expected: std::collections::BTreeSet<_> = expected_not_applicable.into_iter().collect();
     assert_eq!(actual, expected, "{}", report.render());
+}
+
+#[tokio::test]
+async fn worker_model_lookup_matches_the_contract() {
+    let subject = KitSubject::for_suite("kit-pinnable");
+    let report = run_suite(&subject).await;
+    for check in [
+        "pinnable_models_valid",
+        "pinnable_models_unknown_consumer",
+        "pinnable_models_unknown_member_refused",
+        "pinnable_models_bad_query_refused",
+        "pinnable_models_bad_limit_refused",
+        "pinnable_models_query_matches",
+        "pinnable_models_without_query",
+        "pinnable_models_paging",
+        "pinnable_models_cursor_query_refused",
+        "pinnable_models_select_agreement",
+        "pinnable_models_read_only",
+    ] {
+        assert_eq!(
+            report.outcome(check),
+            Some(&cortexkit_role_routing_conformance::CheckOutcome::Passed),
+            "{check}: {}",
+            report.render()
+        );
+    }
 }
 
 #[tokio::test]

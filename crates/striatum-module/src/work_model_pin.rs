@@ -39,13 +39,22 @@ pub(crate) fn split_model_and_variant<'a, 'f>(
     requested_model: &'a str,
     facts: impl IntoIterator<Item = &'f ModelFact>,
 ) -> (&'a str, Option<&'a str>) {
+    split_model_and_variant_with(provider, requested_model, |capacity| {
+        facts
+            .into_iter()
+            .any(|fact| matches_capacity(fact, capacity))
+    })
+}
+
+pub(crate) fn split_model_and_variant_with<'a>(
+    provider: &str,
+    requested_model: &'a str,
+    has_model: impl FnOnce(CapacityId<&str>) -> bool,
+) -> (&'a str, Option<&'a str>) {
     let Some((id, tier)) = requested_model.rsplit_once(':') else {
         return (requested_model, None);
     };
-    if facts
-        .into_iter()
-        .any(|fact| matches_capacity(fact, CapacityId::from_parts(provider, requested_model)))
-    {
+    if has_model(CapacityId::from_parts(provider, requested_model)) {
         (requested_model, None)
     } else {
         (id, Some(tier))
@@ -94,12 +103,12 @@ fn matches_route(fact: &ModelFact, route: RouteId<&str>) -> bool {
 /// A pin can synthesize an effort, but catalog checks still judge the row
 /// from which it borrows capabilities and lifecycle status.
 pub(crate) fn source_row<'a>(
-    facts: &'a [ModelFact],
+    facts: impl IntoIterator<Item = &'a ModelFact>,
     requested: RouteId<&str>,
 ) -> Option<&'a ModelFact> {
     let (mut base, mut first) = (None, None);
     for fact in facts
-        .iter()
+        .into_iter()
         .filter(|fact| matches_capacity(fact, *requested.capacity()))
     {
         if matches_route(fact, requested) {
@@ -127,14 +136,14 @@ pub(crate) fn pin_parts(pin: &RouteRef) -> RouteId<&str> {
 
 pub(crate) fn resolve_route_keys<'a>(
     pin: RouteId<&'a str>,
-    facts: &'a [ModelFact],
+    facts: impl IntoIterator<Item = &'a ModelFact>,
 ) -> RouteId<&'a str> {
     if pin.variant().is_some() {
         return pin;
     }
     let capacity = *pin.capacity();
     let variant = facts
-        .iter()
+        .into_iter()
         .filter(|fact| matches_capacity(fact, capacity))
         .min_by_key(|fact| usize::from(fact.variant.is_some()))
         .and_then(|fact| fact.variant.as_deref());
@@ -202,8 +211,9 @@ pub(crate) fn select_with_availability(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn select_with_parts(
+fn select_with_parts(
     pin: &str,
     ranked: Option<RouteId<&str>>,
     mut input: SelectModelRouteInput<'_>,
@@ -225,14 +235,57 @@ pub(crate) fn select_with_parts(
         Some(route) => (route.capacity().provider(), route.capacity().model()),
         None => pin.split_once('/').ok_or_else(&invalid)?,
     };
+    let requested = ranked.unwrap_or_else(|| {
+        let (model, variant) = split_model_and_variant(provider, requested_model, &input.facts);
+        RouteId::from_parts(provider, model, variant)
+    });
+    let known_provider = input.facts.iter().any(|fact| fact.provider_id == provider);
+    let facts = std::mem::take(&mut input.facts);
+    select_resolved(
+        pin,
+        requested,
+        known_provider,
+        source_row(&facts, requested),
+        input,
+        config,
+        slots,
+        catalog,
+        catalog_targets,
+        availability_rejections,
+        classifier,
+        tools_required,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_resolved(
+    pin: &str,
+    requested: RouteId<&str>,
+    known_provider: bool,
+    source: Option<&ModelFact>,
+    mut input: SelectModelRouteInput<'_>,
+    config: &RoutingConfig,
+    slots: Option<&ConcurrencySlots>,
+    catalog: Option<&ReasoningCatalog>,
+    catalog_targets: &BTreeMap<String, String>,
+    availability_rejections: &AvailabilityRejections,
+    classifier: bool,
+    tools_required: bool,
+) -> Result<SelectedModelRoute, Refusal> {
+    let capacity = *requested.capacity();
+    let provider = capacity.provider();
+    let model = capacity.model();
     if provider.is_empty()
         || provider.contains(':')
-        || requested_model.is_empty()
+        || (model.is_empty() && requested.variant().is_none())
         || pin.chars().any(char::is_whitespace)
     {
-        return Err(invalid());
+        return Err(refuse(
+            "invalid_model_pin",
+            format!("{pin:?}: expected provider/model or provider/model:variant"),
+        ));
     }
-    if !input.facts.iter().any(|fact| fact.provider_id == provider) {
+    if !known_provider {
         return Err(refuse(
             "unknown_model_provider",
             format!(
@@ -240,17 +293,9 @@ pub(crate) fn select_with_parts(
             ),
         ));
     }
-    // Only external pins need to distinguish a literal colon model from an
-    // effort suffix. The panel already knows which model it ranked.
-    let requested = ranked.unwrap_or_else(|| {
-        let (model, variant) = split_model_and_variant(provider, requested_model, &input.facts);
-        RouteId::from_parts(provider, model, variant)
-    });
-    let capacity = *requested.capacity();
-    let model = capacity.model();
     let variant = requested.variant();
     let identity = capacity.legacy_capacity_key();
-    let Some(source) = source_row(&input.facts, requested) else {
+    let Some(source) = source else {
         return Err(refuse("unknown_model", format!("unknown model {model:?} for provider {provider:?}; valid variants: none (unknown model)")));
     };
     let variant_warning =

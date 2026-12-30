@@ -44,6 +44,39 @@ pub(super) fn unqualified_refusal(
     ))
 }
 
+/// A kept login cannot switch to another credential when its billing changes.
+pub(super) fn project_login_refusal(
+    classes: Option<&ClassContext>,
+    provider: &str,
+    model: &str,
+    credential: &str,
+    now: i64,
+) -> Option<OpReply> {
+    let classes = classes?;
+    let fact = classes.fact_for(provider, model)?;
+    let Some(row) = classes
+        .credentials
+        .listed_credentials()
+        .iter()
+        .find(|row| row.id == credential)
+    else {
+        return Some(admission::project_payment_unservable());
+    };
+    let covered = classes.subscription_covers(fact, credential);
+    if !covered
+        || crate::routing_v1::budget::pays_for_use(row.auth_method.as_deref(), false, || covered)
+    {
+        return Some(unservable_refusal(
+            cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount,
+            vec![credential.to_owned()],
+            Vec::new(),
+        ));
+    }
+    classes
+        .payable_bought_credit(row, fact)
+        .map(|credit| project_credit_refusal([(classes.account_id(row), credential, credit)], now))
+}
+
 /// `None` when the renewed run has ended since `parsed` was judged to extend it.
 /// Nothing was decided then, and the request has to be prepared as one without a
 /// run: it may use fewer logins, and nothing may get it past a block.
@@ -57,6 +90,7 @@ pub(super) fn prepare_and_admit(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<Option<OpReply>, OpReply> {
     let class = decision_class(&parsed)?;
+    let project_nonpayable = parsed.decision.project_nonpayable();
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
     let bound = BoundTier::prepare(&parsed, ctx, &provider)?;
     let tier = bound
@@ -75,6 +109,8 @@ pub(super) fn prepare_and_admit(
             let mut accounts = Vec::new();
             if let Some(fact) = classes.fact_for(&provider, model) {
                 for row in classes.credentials.listed_credentials() {
+                    // This roster preserves the exact login for a fork or a
+                    // renewal. The writer checks its current billing first.
                     let mut view = classes.view(row, fact);
                     let unavailable = row.state != "active" || row.condition.is_some();
                     // A signed-out or conditioned login isn't in the serving
@@ -102,6 +138,7 @@ pub(super) fn prepare_and_admit(
                 context: json!({}),
             }
         }
+        None if project_nonpayable => return Err(admission::project_payment_unservable()),
         None => {
             let mut roster = roster_for_model(ctx, &provider, Some(model));
             if let (Some(bound), Some(roster)) = (&bound, &mut roster.roster) {

@@ -91,16 +91,33 @@ unsafe fn trigger_event(statement: *mut c_void, text: &str) -> bool {
 /// Statements seen since the last [`GroupReads::take`].
 #[derive(Default)]
 pub struct GroupReads {
-    statements: std::sync::atomic::AtomicUsize,
+    total_statements: std::sync::atomic::AtomicUsize,
     reads: Mutex<Vec<String>>,
     keyed: Mutex<Vec<String>>,
     reader_decisions: Mutex<Vec<String>>,
     writer_decisions: Mutex<Vec<String>>,
+    statements: Option<Mutex<StatementCounts>>,
+}
+
+/// Top-level statements counted by SQLite's read-only classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatementCounts {
+    pub reader_reads: usize,
+    pub writer_reads: usize,
+    pub writes: usize,
 }
 
 impl GroupReads {
     pub fn statement_count(&self) -> usize {
-        self.statements.load(std::sync::atomic::Ordering::Relaxed)
+        self.total_statements
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts since the previous call; available on the opt-in statement trace.
+    pub fn take_statement_counts(&self) -> Option<StatementCounts> {
+        Some(std::mem::take(
+            &mut *self.statements.as_ref()?.lock().unwrap(),
+        ))
     }
 
     /// Reads of a decision's tables: (on pooled readers, on the writer),
@@ -121,7 +138,7 @@ impl GroupReads {
     }
 
     fn record(&self, sql: &str, on_writer: bool) {
-        self.statements
+        self.total_statements
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if reads_tables(sql, &DECISION_TABLES) {
             let list = if on_writer {
@@ -165,6 +182,17 @@ unsafe extern "C" fn on_statement(
     // part of the write that fired them.
     if !unsafe { trigger_event(statement, &text) } {
         let tap = unsafe { &*(context as *const GroupTap) };
+        if let Some(statements) = &tap.reads.statements {
+            let mut counts = statements.lock().unwrap();
+            // SAFETY: this is the live sqlite3_stmt for SQLITE_TRACE_STMT.
+            if unsafe { ffi::sqlite3_stmt_readonly(statement.cast()) } == 0 {
+                counts.writes += 1;
+            } else if tap.on_writer {
+                counts.writer_reads += 1;
+            } else {
+                counts.reader_reads += 1;
+            }
+        }
         tap.reads.record(&text, tap.on_writer);
     }
     0
@@ -187,7 +215,19 @@ impl SqliteRouteStateStore {
     /// Trace admission-group reads on the writer and on every pooled reader.
     /// Each reader is checked out at once, so none can escape the trace.
     pub fn trace_admission_group_reads_for_test(&self) -> RouteStateResult<&'static GroupReads> {
-        let reads: &'static GroupReads = Box::leak(Box::default());
+        self.attach_group_trace(GroupReads::default())
+    }
+
+    /// Also count every top-level SQL statement on the writer and pooled readers.
+    pub fn trace_sql_statements_for_test(&self) -> RouteStateResult<&'static GroupReads> {
+        self.attach_group_trace(GroupReads {
+            statements: Some(Mutex::default()),
+            ..Default::default()
+        })
+    }
+
+    fn attach_group_trace(&self, reads: GroupReads) -> RouteStateResult<&'static GroupReads> {
+        let reads: &'static GroupReads = Box::leak(Box::new(reads));
         let writer: &'static GroupTap = Box::leak(Box::new(GroupTap {
             reads,
             on_writer: true,

@@ -145,27 +145,21 @@ fn route<'a>(
     classes: &'a ClassContext,
     fact: &striatum_core::ModelFact,
     policy: &AllocatorPolicy,
-    priced: bool,
-    restricted: bool,
+    rows: Vec<&'a ListedCredential>,
     size: Option<u32>,
     just_refused: Option<&str>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Route<'a> {
     Route {
         model: fact.model_id.clone(),
-        logins: if restricted {
-            classes.nothing_extra_class(fact, priced)
-        } else {
-            classes.class(fact, priced)
-        }
-        .rows
-        .into_iter()
-        .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
-        .map(|row| {
-            let refused = just_refused == Some(classes.account_id(row));
-            login(classes, fact, policy, row, refused)
-        })
-        .collect(),
+        logins: rows
+            .into_iter()
+            .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
+            .map(|row| {
+                let refused = just_refused == Some(classes.account_id(row));
+                login(classes, fact, policy, row, refused)
+            })
+            .collect(),
     }
 }
 
@@ -183,13 +177,20 @@ pub(crate) fn route_for_selection<'a>(
         classes,
         fact,
         policy,
-        priced,
-        restricted,
+        if restricted {
+            classes.nothing_extra_class(fact, priced)
+        } else {
+            classes.request_class(fact, priced, classes.selection_blocks_payment(fact))
+        }
+        .rows,
         None,
         None,
         |row| {
             classes.service_tier_allows(route_id.capacity(), &row.id)
                 && (!restricted || row.condition.is_none())
+                && (!restricted
+                    || !classes.selection_blocks_payment(fact)
+                    || project_covered_login(row))
         },
     )
 }
@@ -226,12 +227,19 @@ pub(super) fn next(
             classes,
             fact,
             &policy,
-            priced,
-            params.cost_restriction.is_some(),
+            if params.cost_restriction.is_some() {
+                classes.nothing_extra_class(fact, priced)
+            } else {
+                classes.request_class(fact, priced, params.decision.project_nonpayable())
+            }
+            .rows,
             Some(size),
             asker.refused_account,
             |row| {
                 tier_pair_matches(params, classes.account_id(row), &row.id)
+                    && (params.cost_restriction.is_none()
+                        || !params.decision.project_nonpayable()
+                        || project_covered_login(row))
                     && params
                         .bound_tier
                         .as_ref()
@@ -241,6 +249,10 @@ pub(super) fn next(
         )]
     };
     next_for(classes, find, &params.opened, asker)
+}
+
+fn project_covered_login(row: &ListedCredential) -> bool {
+    !crate::routing_v1::budget::pays_for_use(row.auth_method.as_deref(), false, || true)
 }
 
 /// The routes of one provider of saved resets that stand in a request's way.
@@ -328,15 +340,28 @@ pub(crate) fn next_for<'a>(
     opened: &Opened,
     asker: &Asker<'_>,
 ) -> Next {
+    next_for_with_snapshot(classes, routes, opened, asker, None)
+}
+
+pub(crate) fn next_for_with_snapshot<'a>(
+    classes: &'a ClassContext,
+    routes: impl FnOnce() -> Vec<Route<'a>>,
+    opened: &Opened,
+    asker: &Asker<'_>,
+    captured: Option<&crate::saved_resets::SavedResetSnapshot>,
+) -> Next {
     let resets = &classes.quota.saved_resets;
     if let Some((provider, credential, owner)) = opened
         .place
         .as_ref()
         .and_then(|(provider, credential)| Some((provider, credential, asker.owner?)))
+        .filter(|_| captured.is_none())
     {
         resets.not_sent(provider, credential, owner);
     }
-    if !opened.at_limit.is_empty() || !resets.can_help() {
+    if !opened.at_limit.is_empty()
+        || !captured.map_or_else(|| resets.can_help(), |snapshot| snapshot.can_help())
+    {
         // Let through, and still no account: something else is in the way.
         return Next::Refuse;
     }
@@ -348,7 +373,12 @@ pub(crate) fn next_for<'a>(
             .iter()
             .filter_map(|login| {
                 crate::credential_fences::latest_reading_for_account(&classes.quota, login.account)
-                    .filter(|reading| resets.used_when_work_stops(&reading.provider))
+                    .filter(|reading| {
+                        captured.map_or_else(
+                            || resets.used_when_work_stops(&reading.provider),
+                            |snapshot| snapshot.used_when_work_stops(&reading.provider),
+                        )
+                    })
                     .map(|reading| (login.account, reading))
             })
             .collect();
@@ -398,7 +428,11 @@ pub(crate) fn next_for<'a>(
         return Next::Refuse;
     }
     let candidates: Vec<_> = groups.iter().map(|group| group.candidate(asker)).collect();
-    match resets.help(&candidates, asker.owner, classes.now_ms) {
+    let help = match captured {
+        Some(snapshot) => snapshot.wait(&candidates, classes.now_ms),
+        None => resets.help(&candidates, asker.owner, classes.now_ms),
+    };
+    match help {
         None => Next::Refuse,
         Some(Help::Wait(wait)) => Next::Wait(wait.retry_at_ms),
         Some(Help::LetThrough(credential)) => {

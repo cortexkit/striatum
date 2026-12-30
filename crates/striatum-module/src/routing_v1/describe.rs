@@ -36,6 +36,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA,
     "consumer_models",
     "media_choices",
+    cortexkit_role_routing::capabilities::PINNABLE_MODELS,
     "explain",
     "budget_quote",
     "account_status",

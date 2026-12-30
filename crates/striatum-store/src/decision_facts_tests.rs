@@ -53,6 +53,7 @@ fn facts() -> DecisionFacts {
         login_not_required: true,
         cost_restriction: None,
         respects_keep_free: false,
+        project_nonpayable: false,
         hold_wait_max_s: Some(120),
         estimated_task_usd: Some(0.25),
         task: Some(TaskAttribution {
@@ -138,6 +139,7 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
                 login_not_required: false,
                 cost_restriction: None,
                 respects_keep_free: false,
+                project_nonpayable: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
                 task: None,
@@ -300,6 +302,7 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
             login_not_required: false,
             cost_restriction: None,
             respects_keep_free: false,
+            project_nonpayable: false,
             hold_wait_max_s: None,
             estimated_task_usd: Some(0.25),
             task: None,
@@ -357,6 +360,44 @@ fn a_move_writes_the_facts_of_an_older_binding_into_its_copy() {
     assert_eq!(
         rig.store.bound_decision("moved").unwrap().unwrap().facts,
         facts()
+    );
+}
+
+#[test]
+fn a_project_payment_limit_is_additive_and_survives_moves_and_reload() {
+    let ordinary = serde_json::to_value(facts()).unwrap();
+    assert!(ordinary.get("project_nonpayable").is_none());
+    assert!(
+        !serde_json::from_value::<DecisionFacts>(ordinary)
+            .unwrap()
+            .project_nonpayable
+    );
+
+    let rig = rig("decision-facts-project-limit");
+    let restricted = DecisionFacts {
+        project_nonpayable: true,
+        ..facts()
+    };
+    assert_eq!(
+        serde_json::to_value(&restricted).unwrap()["project_nonpayable"],
+        true
+    );
+    rig.select("restricted", &restricted).unwrap();
+    rig.store.forget_ledger_row_for_test("restricted").unwrap();
+    let read = rig
+        .store
+        .bound_decision("restricted")
+        .unwrap()
+        .unwrap()
+        .facts;
+    rig.store
+        .account_transaction(|tx| tx.link_continued_decision("restricted", "moved", 50, 60, &read))
+        .unwrap();
+    drop(rig.store);
+    let store = SqliteRouteStateStore::open(&descriptor(&rig._scratch)).unwrap();
+    assert_eq!(
+        store.bound_decision("moved").unwrap().unwrap().facts,
+        restricted
     );
 }
 

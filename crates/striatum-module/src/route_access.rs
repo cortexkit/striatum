@@ -91,6 +91,7 @@ pub(crate) const RULES: &[Rule] = &[
     rule(ops::ROUTE_SELECT_ENGINE, CONSUMER_OWNER),
     rule(ops::ROUTE_CONSUMER_MODELS, CONSUMER_OWNER),
     rule(ops::ROUTE_MEDIA_CHOICES, CONSUMER_OWNER),
+    rule(ops::ROUTE_PINNABLE_MODELS, CONSUMER_OWNER),
     rule(ops::ROUTE_REPORT, SELECTING_CALLER),
     rule(ops::ROUTE_BUDGET_QUOTE, SELECTING_CALLER),
     two_shapes(

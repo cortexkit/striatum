@@ -547,6 +547,7 @@ impl SearchContext {
             true,
             true,
             super::class_context::RosterPayment::Ordinary,
+            false,
         );
         if let Some(roster) = &mut roster.roster {
             for account in &mut roster.accounts {

@@ -6,6 +6,8 @@ mod doctor_tests;
 mod help_tests;
 mod managed_settings;
 mod module_page_tests;
+#[cfg(unix)]
+mod pipe_output_tests;
 mod real_daemon_e2e;
 #[path = "../support/real_programs_tests.rs"]
 mod real_programs;

@@ -13,6 +13,187 @@ pub enum DryRunRepair {
 }
 
 impl BlockState {
+    /// Correct the times in a private account capture when one of its blocks
+    /// came from a clock ahead of `now`. Provider reset times are not local
+    /// clock evidence and are left alone.
+    pub fn pull_back_future_times(&mut self, now: i64) -> striatum_core::RouteStateResult<()> {
+        use crate::future_times::{block_ahead, pull_back_block, CLOCK_SKEW_MS};
+
+        if !self.has_future_times(now) {
+            return Ok(());
+        }
+        // The ordinary correction first registers any pending source clocks.
+        self.sync_private_clocks(now).map_err(crate::err)?;
+        let rows: Vec<_> = self
+            .block_rows()
+            .filter(|row| block_ahead(row, now))
+            .cloned()
+            .collect();
+        for mut row in rows {
+            pull_back_block(&mut row, now)?;
+            self.replace_captured_block(row);
+        }
+
+        let latest = now.saturating_add(CLOCK_SKEW_MS);
+        for table in [1, 2, 4, 7, MODEL_RETIRED_TABLE] {
+            let updates: Vec<_> = self.tables[table]
+                .rows
+                .iter()
+                .filter_map(|(id, (key, record))| {
+                    let updated = match record.as_ref() {
+                        Record::Authorization(row)
+                            if row.evidence_at.max(row.claimed_at) > latest =>
+                        {
+                            let mut row = row.clone();
+                            row.evidence_at = row.evidence_at.min(now);
+                            row.claimed_at = row.claimed_at.min(now);
+                            Record::Authorization(row)
+                        }
+                        Record::Success(row) if row.evidence_at.max(row.healed_at) > latest => {
+                            let mut row = row.clone();
+                            row.evidence_at = row.evidence_at.min(now);
+                            row.healed_at = row.healed_at.min(now);
+                            Record::Success(row)
+                        }
+                        Record::Pool(row)
+                            if match row.latest_ordering_at {
+                                SqlValue::Integer(at) => at > latest,
+                                SqlValue::Real(at) => at.as_f64() > latest as f64,
+                                _ => false,
+                            } =>
+                        {
+                            let mut row = row.clone();
+                            row.latest_ordering_at = SqlValue::Integer(now);
+                            if match row.last_used_at {
+                                SqlValue::Integer(at) => at > now,
+                                SqlValue::Real(at) => at.as_f64() > now as f64,
+                                _ => false,
+                            } {
+                                row.last_used_at = SqlValue::Integer(now);
+                            }
+                            Record::Pool(row)
+                        }
+                        Record::Eligibility(row) if row.observed_at > latest => {
+                            let mut row = row.clone();
+                            row.observed_at = now;
+                            Record::Eligibility(row)
+                        }
+                        Record::ModelRetired(row) if row.observed_at_ms > latest => {
+                            let mut row = row.clone();
+                            row.observed_at_ms = now;
+                            Record::ModelRetired(row)
+                        }
+                        _ => return None,
+                    };
+                    Some((*id, key.clone(), Some(Arc::new(updated))))
+                })
+                .collect();
+            for (id, key, record) in updates {
+                self.tables[table].put(id, key, record);
+            }
+        }
+        Ok(())
+    }
+
+    /// Project the clock reconciliation onto a private capture, without
+    /// retiring evidence or registering a clock in the store.
+    pub(crate) fn sync_private_clocks(&mut self, now: i64) -> rusqlite::Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let retiring = fence_rechecks::clock_retirements(self, now);
+        let authorizations: Vec<_> = self
+            .rows(1)
+            .filter_map(|(id, record)| match record {
+                Record::Authorization(row)
+                    if fence_rechecks::retires_authorization(&retiring, row) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in authorizations {
+            self.tables[1].remove(id);
+        }
+        for origin in retiring {
+            if let Some(id) = self
+                .block(&origin.kind, &origin.origin_key)
+                .map(|row| row.rowid)
+            {
+                self.tables[0].remove(id);
+            }
+        }
+
+        // Retiring a covering provider wall can reveal a route's own block.
+        // Register clocks against the resulting source view.
+        let view = self.view_origins_in_scan_order();
+        for origin in &view {
+            let Some(mut row) = self.block(&origin.kind, &origin.origin_key).cloned() else {
+                return Err(crate::block_state::diverged(
+                    "source missing while registering its clock",
+                ));
+            };
+            if row.managed {
+                continue;
+            }
+            let (quota, next, reset) = fence_rechecks::registration_schedule(origin, &row.block);
+            row.block.lifetime = LifetimeClass::from_quota(quota);
+            row.block.classified = false;
+            row.block.next_recheck_at = next;
+            row.block.reset_check_at = reset
+                .map(|at| {
+                    if at.fract() == 0.0 && at >= i64::MIN as f64 && at < i64::MAX as f64 {
+                        Ok(at as i64)
+                    } else {
+                        Err(rusqlite::Error::InvalidColumnType(
+                            15,
+                            "reset_check_at".into(),
+                            rusqlite::types::Type::Real,
+                        ))
+                    }
+                })
+                .transpose()?;
+            row.block.claim_owner = None;
+            row.managed = true;
+            row.cleared_at = None;
+            row.cleared_by = None;
+            self.replace_captured_block(row);
+        }
+        let live: std::collections::HashSet<_> = view
+            .iter()
+            .map(|origin| (origin.kind.as_str(), origin.origin_key.as_str()))
+            .collect();
+        let obsolete: Vec<_> = self
+            .block_rows()
+            .filter(|row| {
+                row.managed
+                    && row.is_origin
+                    && row.block.kind != "observation"
+                    && !live.contains(&(row.block.kind.as_str(), row.block.origin_key.as_str()))
+            })
+            .cloned()
+            .collect();
+        for mut row in obsolete {
+            let block = &mut row.block;
+            row.managed = false;
+            block.claim_owner = None;
+            block.last_claimed_at = None;
+            block.claim_generation = 0;
+            self.replace_captured_block(row);
+        }
+        Ok(())
+    }
+
+    fn replace_captured_block(&mut self, row: StoredBlock) {
+        let key = serde_json::json!([row.block.kind, row.block.origin_key]).to_string();
+        self.tables[0].put(
+            row.rowid,
+            key,
+            row.held().then(|| Arc::new(Record::Block(row))),
+        );
+    }
+
     fn edit_blocks(&mut self, mut edit: impl FnMut(&mut StoredBlock)) {
         let rows: Vec<_> = self.block_rows().cloned().collect();
         for mut row in rows {

@@ -1114,6 +1114,11 @@ pub(crate) fn account_for_parsed(
         *slot.lock().unwrap() = None;
     }
     if !ctx.flags.enabled {
+        match parsed.decision.get() {
+            Ok(_) if parsed.decision.project_nonpayable() => return project_payment_unservable(),
+            Err(error) => return store_error(error),
+            Ok(_) => {}
+        }
         return OpReply::typed(
             DISABLED_CODE,
             format!(
@@ -1256,7 +1261,12 @@ pub(crate) fn account_for_parsed(
                             refusal,
                             &prepared.params,
                             ctx.classes.as_ref(),
-                            &ctx.provider_policy(&normalize(&prepared.params.provider)),
+                            &ctx.classes.as_ref().map_or_else(
+                                || ctx.policy.clone(),
+                                |classes| {
+                                    seated_policy(classes, &normalize(&prepared.params.provider))
+                                },
+                            ),
                             None,
                             None,
                             None,
@@ -1730,7 +1740,7 @@ fn prepare_and_admit(
                 // Keep temporary exclusions on the existing retry path.
                 let accounts: BTreeSet<_> = classes.facts()
                     .filter(|fact| fact.provider_id == provider && fact.model_id == parsed.model)
-                    .flat_map(|fact| classes.class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly).rows)
+                    .flat_map(|fact| classes.request_class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly, parsed.decision.project_nonpayable()).rows)
                     .map(|row| classes.account_id(row).to_owned()).collect();
                 return Err(because("candidates_filter", OpReply::typed(
                     "account_selection_unavailable",
@@ -1904,8 +1914,10 @@ pub(super) fn budget_checked(
     let Some(pass) = &params.budget else {
         return Ok(());
     };
-    let covered_only = params.cost_restriction.is_some();
-    let validate_approval = !covered_only && result["reason"]["decision_id"] == pass.decision_id();
+    // Both rules rule out a paid verdict, but an echoed choice still has to
+    // compare the live placement before it can commit an answer.
+    let nonpayable = params.cost_restriction.is_some() || params.decision.project_nonpayable();
+    let validate_approval = !nonpayable && result["reason"]["decision_id"] == pass.decision_id();
     if validate_approval {
         pass.check_exclusion(tx)?;
         if let Some(refusal) = pass.retry_approval() {
@@ -1946,7 +1958,7 @@ pub(super) fn budget_checked(
             params.request_input_tokens,
             params.initial_input_bytes,
         ),
-        covered_only,
+        nonpayable,
         |credential| {
             route.is_some_and(|(classes, fact)| {
                 // A plan pays for its key's usage, but not for bought credit.
@@ -1955,7 +1967,7 @@ pub(super) fn budget_checked(
             })
         },
         || {
-            if covered_only {
+            if nonpayable {
                 return (None, Default::default(), None);
             }
             (
@@ -1983,6 +1995,7 @@ pub(super) fn check_plan_reply(
     // the spending limit reply that the caller will actually see.
     if matches!(reply, OpReply::Error { .. })
         && params.cost_restriction.is_none()
+        && !params.decision.project_nonpayable()
         && params.budget.as_ref().is_some_and(|pass| pass.plans_only())
     {
         return Err(crate::routing_v1::accounts::AdmissionError::Budget);
@@ -2117,6 +2130,15 @@ fn prepare_roster_capturing_class(
     });
     (prepared, original)
 }
+
+pub(super) fn project_payment_unservable() -> OpReply {
+    unservable_refusal(
+        cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
@@ -2158,15 +2180,32 @@ fn prepare_roster_for_payment(
     };
     let provider = normalize(&parsed.provider);
     let class = decision_class(parsed)?;
+    let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+    let project_nonpayable = parsed.decision.project_nonpayable();
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
+            if project_nonpayable && parsed.cost_restriction.is_none() {
+                if let Some(fact) = classes.fact_for(&provider, &parsed.model) {
+                    let route = classes.request_class(fact, priced, true);
+                    if route.rows.is_empty()
+                        && classes
+                            .credentials
+                            .listed_credentials()
+                            .iter()
+                            .any(|row| classes.serves_decision_class(row, fact, false))
+                    {
+                        return Err(project_payment_unservable());
+                    }
+                }
+            }
             let (roster, fenced, original) = classes.build_route_roster_with_class(
                 &provider,
                 &parsed.model,
-                class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
+                priced,
                 true,
                 payment,
+                project_nonpayable,
             );
             if let Some(original) = original {
                 capture(original);
@@ -2174,12 +2213,27 @@ fn prepare_roster_for_payment(
             route_fenced = fenced;
             roster
         }
+        None if project_nonpayable => return Err(project_payment_unservable()),
         None => roster_for_model(ctx, &provider, Some(&parsed.model)),
     };
     if !keep_route_fenced {
         roster.skip_route_fenced(&route_fenced);
     }
     let bound_tier = BoundTier::prepare(parsed, ctx, &provider)?;
+    if project_nonpayable && parsed.cost_restriction.is_none() {
+        if let Some(refusal) = ctx.classes.as_ref().and_then(|classes| {
+            project_credit_roster_refusal(
+                classes,
+                &provider,
+                parsed,
+                priced,
+                bound_tier.as_ref(),
+                ctx.now_ms,
+            )
+        }) {
+            return Err(refusal);
+        }
+    }
     if let (Some(bound), Some(roster)) = (&bound_tier, &mut roster.roster) {
         for account in &mut roster.accounts {
             account
@@ -2255,8 +2309,15 @@ pub(crate) fn preflight_model_for_class(
     model: &str,
     priced_per_token: bool,
 ) -> Result<(), (String, String)> {
-    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token, None)
-        .map_err(|refusal| (refusal.code, refusal.message))
+    preflight_model_for_class_with_reset(
+        ctx,
+        ctx.classes.as_ref(),
+        provider,
+        model,
+        priced_per_token,
+        None,
+    )
+    .map_err(|refusal| (refusal.code, refusal.message))
 }
 pub(crate) struct PreflightRefusal {
     pub code: String,
@@ -2275,12 +2336,23 @@ pub(crate) struct PreflightRefusal {
 /// limits nobody reported.
 pub(crate) fn preflight_model_for_class_with_reset(
     ctx: &Ctx<'_>,
+    classes: Option<&ClassContext>,
     provider: &str,
     model: &str,
     priced_per_token: bool,
     private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
-    preflight_account(ctx, provider, model, priced_per_token, private, None, None).map(drop)
+    preflight_account(
+        ctx,
+        classes,
+        provider,
+        model,
+        priced_per_token,
+        private,
+        None,
+        None,
+    )
+    .map(drop)
 }
 
 /// A read-only check for the exact route of a restricted selection. It shares
@@ -2328,6 +2400,7 @@ fn preflight_restricted(
 ) -> Result<Vec<restricted_allocation::EligibleLogin>, PreflightRefusal> {
     preflight_account(
         ctx,
+        ctx.classes.as_ref(),
         &fact.provider_id,
         &fact.model_id,
         priced_per_token,
@@ -2337,8 +2410,10 @@ fn preflight_restricted(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preflight_account(
     ctx: &Ctx<'_>,
+    classes: Option<&ClassContext>,
     provider: &str,
     model: &str,
     priced_per_token: bool,
@@ -2358,7 +2433,7 @@ fn preflight_account(
         }
         return Ok(Vec::new());
     }
-    let roster = ctx.classes.as_ref().map_or_else(
+    let roster = classes.map_or_else(
         || roster_for_model(ctx, provider, Some(model)),
         |classes| match restricted_fact {
             Some(fact) => {
@@ -2370,13 +2445,17 @@ fn preflight_account(
                         priced_per_token,
                         false,
                         RosterPayment::NothingExtra,
+                        classes.selection_blocks_payment(fact),
                     )
                     .0
             }
             None => classes.roster_for(provider, model, priced_per_token),
         },
     );
-    let policy = ctx.provider_policy(provider);
+    let policy = classes.map_or_else(
+        || ctx.policy.clone(),
+        |classes| seated_policy(classes, provider),
+    );
     // Providers outside the account allocator retain their normal credential
     // admission. Restricted preflight lets the allocator diagnose a stale
     // roster before interpreting an empty list as absent credentials.
@@ -2385,7 +2464,7 @@ fn preflight_account(
         .as_ref()
         .filter(|roster| roster.accounts.is_empty())
     {
-        if ctx.classes.is_some() {
+        if classes.is_some() {
             if restricted_fact.is_none()
                 || ctx.now_ms - empty.fetched_at_ms < policy.roster_max_age_ms
             {
@@ -2395,15 +2474,13 @@ fn preflight_account(
                         "{}: no eligible account",
                         make_capacity_key(provider, model)
                     ),
-                    reset_at_ms: ctx
-                        .classes
-                        .as_ref()
-                        .filter(|_| restricted_fact.is_none())
-                        .and_then(|classes| {
+                    reset_at_ms: classes.filter(|_| restricted_fact.is_none()).and_then(
+                        |classes| {
                             classes
                                 .blocked_reset(provider, model, priced_per_token)
                                 .flatten()
-                        }),
+                        },
+                    ),
                     transient_retry_at_ms: None,
                     returns_soon: false,
                 });
@@ -2413,12 +2490,12 @@ fn preflight_account(
         }
     }
     let request = synthetic_request(provider, model, "worker-model-preflight".into());
-    let inputs = ctx
-        .classes
-        .as_ref()
-        .map_or_else(Default::default, |classes| {
-            classes.allocation_context(provider, model)
-        });
+    let mut inputs = classes.map_or_else(Default::default, |classes| {
+        classes.allocation_context(provider, model)
+    });
+    inputs.project_nonpayable |= classes
+        .zip(restricted_fact)
+        .is_some_and(|(classes, fact)| classes.selection_blocks_payment(fact));
     // Demand comes from the published account state; a private projection
     // has none and reads SQL.
     let state = if let Some(private) = private {
@@ -2448,13 +2525,18 @@ fn preflight_account(
     // Fences come from the same published state as the demand, so one
     // decision never mixes two generations.
     let fences = match &state {
-        Some(state) if state.blocks.enabled() => load_fences(
-            &crate::account_state::Published::State {
-                state: std::sync::Arc::clone(state),
-                now_ms: ctx.now_ms,
-            },
-            provider,
-        ),
+        Some(state)
+            if classes.is_some_and(|classes| classes.holds_due_probes)
+                || state.blocks.enabled() =>
+        {
+            load_fences(
+                &crate::account_state::Published::State {
+                    state: std::sync::Arc::clone(state),
+                    now_ms: ctx.now_ms,
+                },
+                provider,
+            )
+        }
         _ => crate::account_state::published(ctx.store, ctx.now_ms)
             .and_then(|blocks| load_fences(&blocks, provider)),
     }
@@ -2494,7 +2576,6 @@ fn preflight_account(
     let mut transient_retry_at_ms = None;
     let mut allowance_reset_at_ms = None;
     let decision = if let Some(fact) = restricted_fact {
-        let classes = ctx.classes.as_ref();
         let logins = restricted_allocation::Logins::new(
             classes,
             Some(fact),
@@ -2649,7 +2730,7 @@ fn preflight_account(
             Err(PreflightRefusal {
                 message: format!("{}: {code}{clearing}", make_capacity_key(provider, model)),
                 code,
-                reset_at_ms: ctx.classes.as_ref().map_or(reset_at_ms, |classes| {
+                reset_at_ms: classes.map_or(reset_at_ms, |classes| {
                     classes
                         .blocked_reset(provider, model, priced_per_token)
                         .flatten()
@@ -3181,6 +3262,19 @@ fn evaluate_admission(
             *slot.lock().unwrap() = Some(login);
         }
     }
+    if params.decision.project_nonpayable() {
+        if let Some(refusal) = fork_parent.as_ref().and_then(|parent| {
+            fork::project_login_refusal(
+                ctx.classes.as_ref(),
+                provider,
+                &params.model,
+                &parent.credential_id,
+                now,
+            )
+        }) {
+            return Ok(Evaluation::Reply(refusal));
+        }
+    }
     let established = match affinity_row.as_ref() {
         Some(affinity) => tx.pin_has_started(affinity)?,
         None => false,
@@ -3235,6 +3329,19 @@ fn evaluate_admission(
     {
         return Ok(Evaluation::Reply(refusal));
     }
+    if params.mode == RequestMode::Renew && params.decision.project_nonpayable() {
+        if let Some(refusal) = affinity_row.as_ref().and_then(|pin| {
+            fork::project_login_refusal(
+                ctx.classes.as_ref(),
+                provider,
+                &params.model,
+                &pin.credential_id,
+                now,
+            )
+        }) {
+            return Ok(Evaluation::Reply(refusal));
+        }
+    }
     let quota_without_source = ctx
         .classes
         .as_ref()
@@ -3261,6 +3368,7 @@ fn evaluate_admission(
             classes.allocation_context(provider, &params.model)
         });
     inputs.hold_ok = params.hold_ok;
+    inputs.project_nonpayable = params.decision.project_nonpayable();
     inputs.renewal = renewal;
     inputs.renewal_without_run = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
     inputs.reassigning = params.mode == RequestMode::Reassign;
@@ -3515,6 +3623,8 @@ fn evaluate_admission(
                 })
                 .any(|origin| binding_reading(origin, &account.account_id));
             if !fresh
+                && !(inputs.project_nonpayable
+                    && can_draw_paid_credits(&inputs, &account.account_id))
                 && origins.iter().any(|origin| {
                     origin.quota
                         && account.credentials.iter().any(|credential| {
@@ -3557,7 +3667,9 @@ fn evaluate_admission(
     }
     let mut fences = block_fences.clone();
     fences.retain(|fence| {
-        if params.keeps_login() {
+        if params.keeps_login()
+            || (inputs.project_nonpayable && can_draw_paid_credits(&inputs, &fence.account_id))
+        {
             return true;
         }
         let due = origins.iter().find(|origin| {
@@ -4607,6 +4719,17 @@ fn evaluate_admission(
             )))
         }
     }.map(Evaluation::Reply)
+}
+
+fn can_draw_paid_credits(
+    inputs: &striatum_core::accounts::policy::AllocationContext,
+    account: &str,
+) -> bool {
+    inputs.older_credit.contains_key(account)
+        || inputs
+            .credits
+            .get(account)
+            .is_some_and(|credit| credit.spendable)
 }
 
 /// Whether a request with the id of `existing` asks the same as it did. A

@@ -211,7 +211,14 @@ impl Selection<'_> {
             block
                 .map(account_block_pin_reason)
                 .unwrap_or(PinUnavailableReason::NotAvailable),
-            refusal.wait_until_ms(),
+            if let Some(block) = block.filter(|block| block.due_probe) {
+                block
+                    .reset_at_ms
+                    .and_then(|at| u64::try_from(at).ok())
+                    .filter(|at| *at > self.now as u64)
+            } else {
+                refusal.wait_until_ms()
+            },
         );
         pin_refusal.message = "No account can serve the pinned route right now. \
              The detail gives the reason and, when known, the time to retry."
@@ -311,7 +318,8 @@ impl Selection<'_> {
         let consumer_policy = self.consumer_policy;
         let facts = self.facts;
         let (usable, available) = (self.usable, self.available);
-        let project_pin = self.project_pin;
+        let automatic = self.pins == run::Pins::Automatic;
+        let project_pin = self.project_pin.filter(|_| !automatic);
         // A continuing model may be outside the settings order or a later
         // member. With nothing-extra, start at the top of the settings order.
         let continuing = self
@@ -331,9 +339,10 @@ impl Selection<'_> {
         let mut request_pin = request
             .pin
             .clone()
-            .or_else(|| self.slot_pin.map(str::to_owned));
+            .or_else(|| self.slot_pin.map(str::to_owned))
+            .filter(|_| !automatic);
         let mut pin_reason = None;
-        if request.pin_slot.is_some() && request_pin.is_none() {
+        if !automatic && request.pin_slot.is_some() && request_pin.is_none() {
             if restricted_cost::pin_falls_back(request) {
                 pin_reason = Some("unknown_slot".into());
             } else {
@@ -350,7 +359,7 @@ impl Selection<'_> {
                 }));
             }
         }
-        if restricted_cost::pin_falls_back(request) {
+        if self.pins == run::Pins::Normal && restricted_cost::pin_falls_back(request) {
             if let Some(Err(refusal)) = request_pin
                 .as_deref()
                 .map(|pin| self.pin(pin, available, request_pin_exempt, false))
@@ -564,14 +573,7 @@ impl Selection<'_> {
             }
             _ => false,
         };
-        if (concurrency_failure && crate::select_concurrency::head(operator_config, self.consumer))
-            || (!self
-                .sources
-                .live_config
-                .concurrency_caps()
-                .enforcement_enabled
-                && self.use_concurrency.get())
-        {
+        if self.retries_without_caps(concurrency_failure) {
             if concurrency_failure
                 && provenance.is_some()
                 && !crate::select_concurrency::head(operator_config, self.consumer)
@@ -615,6 +617,17 @@ impl Selection<'_> {
             choice.past_plan_limit = hold_preferred_paid;
         }
         Ok(choice)
+    }
+
+    pub(super) fn retries_without_caps(&self, concurrency_failure: bool) -> bool {
+        (concurrency_failure
+            && crate::select_concurrency::head(self.sources.operator_config, self.consumer))
+            || (!self
+                .sources
+                .live_config
+                .concurrency_caps()
+                .enforcement_enabled
+                && self.use_concurrency.get())
     }
 
     /// Choose a route for this selection's demand. `provenance` is present for a
@@ -725,6 +738,20 @@ impl Selection<'_> {
                 (selected, basis, explicit)
             }
             Err(select_policy::OrderFailure::Pin(refusal)) => {
+                if pin_reason.as_deref() == Some(project::REASON)
+                    && project::is_project_refusal(&refusal)
+                {
+                    let denied_provider = request_pin
+                        .as_deref()
+                        .or(self.project_pin)
+                        .and_then(|pin| self.pin_parts(pin))
+                        .map(|route| route.capacity().provider().to_owned())
+                        .filter(|provider| !self.providers.permits(provider));
+                    return Err(Undecided::Refused(project::denied(
+                        None,
+                        denied_provider.as_deref(),
+                    )));
+                }
                 if refusal.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
                 {
                     if let Some(provenance) = provenance {

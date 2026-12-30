@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use subc_protocol::config::{ConfigView, Layer};
+use subc_protocol::config::{ConfigLayer, ConfigView, Layer};
 
 use crate::{
     config_overrides::{settings_shape, ModelLimits},
@@ -18,6 +18,74 @@ pub(crate) struct Overrides {
     pub(crate) names: BTreeSet<String>,
     pub(crate) applied: bool,
     pub(crate) ignored_policy: bool,
+    pub(crate) delegated_providers: DelegatedProviders,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DelegatedProviders {
+    #[default]
+    Omitted,
+    Allow(BTreeSet<String>),
+    Unusable,
+}
+
+impl DelegatedProviders {
+    fn read(value: Option<&Value>, view: &ConfigView) -> Self {
+        const POINTER: &str = "/delegated_providers";
+        let within_rule = |path: &str| {
+            path == POINTER
+                || path
+                    .strip_prefix(POINTER)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        };
+        if view.more_left_out.unwrap_or_default() > 0
+            || view.left_out.iter().any(|row| {
+                row.layer == ConfigLayer::Project && (row.path.is_empty() || within_rule(&row.path))
+            })
+        {
+            return Self::Unusable;
+        }
+        let Some(value) = value else {
+            return Self::Omitted;
+        };
+        // Settings can report the source at the array or its items. The
+        // list replaces lower layers whole, so its sources must agree on
+        // whether it came from the project.
+        let mut project_source = None;
+        for (_, layer) in view.source_layers().filter(|(path, _)| within_rule(path)) {
+            let Some(layer) = layer.known_layer() else {
+                return Self::Unusable;
+            };
+            let project = layer == Layer::Project;
+            if project_source
+                .replace(project)
+                .is_some_and(|previous| previous != project)
+            {
+                return Self::Unusable;
+            }
+        }
+        match project_source {
+            Some(false) => Self::Omitted,
+            Some(true) => value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .filter(|id| {
+                                    !id.is_empty()
+                                        && !id.contains('/')
+                                        && !id.chars().any(char::is_whitespace)
+                                })
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<_>>()
+                })
+                .map_or(Self::Unusable, Self::Allow),
+            None => Self::Unusable,
+        }
+    }
 }
 
 impl Overrides {
@@ -45,13 +113,17 @@ impl Overrides {
         let consumers = consumer_map(effective).ok_or_else(fail)?;
         let global_consumers = consumer_map(global).ok_or_else(fail)?;
         let mut result = Self::default();
+        result.delegated_providers =
+            DelegatedProviders::read(effective.get("delegated_providers"), view);
         result.applied = Self::has_scoped_layer(view);
         // The view names the layer that set each value. Its values must not be
         // compared with `global`: the two can come from different versions of
         // the user's file, and an edit would then look like a project setting.
         result.ignored_policy = effective.keys().any(|key| {
-            !matches!(key.as_str(), "consumers" | "model_limits")
-                && scoped_source(&view.sources, &format!("/{}", pointer_token(key)), true)
+            !matches!(
+                key.as_str(),
+                "consumers" | "model_limits" | "delegated_providers"
+            ) && scoped_source(&view.sources, &format!("/{}", pointer_token(key)), true)
         });
         if scoped_source(&view.sources, "/model_limits/alfonsos", true) {
             return Err(vec![

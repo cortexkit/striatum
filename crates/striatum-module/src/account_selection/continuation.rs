@@ -567,6 +567,7 @@ pub(crate) fn continue_account_with_call(
         _ => request,
     };
     let billing = request.exhausted.limit_window == BILLING_EXHAUSTED;
+    let project_nonpayable = decision.project_nonpayable();
     let evidence = budget
         .as_ref()
         .and_then(|pass| pass.choice_continuation_inputs());
@@ -691,7 +692,9 @@ pub(crate) fn continue_account_with_call(
                 // A run that moved before names its first selection here, and
                 // the request the copy that the last move made of it.
                 params.decision = original_decision.clone().unwrap_or_else(|| {
-                    if params.model_decision_id.as_ref() == Some(&request.previous_decision_id) {
+                    if project_nonpayable
+                        || params.model_decision_id.as_ref() == Some(&request.previous_decision_id)
+                    {
                         decision.clone()
                     } else {
                         RequestDecision::read(ctx.store, params.model_decision_id.as_deref())
@@ -1024,6 +1027,9 @@ pub(crate) fn continue_account_with_call(
             }
             let preparation_refusal = prepared.as_ref().and_then(|result| result.as_ref().err()).and_then(preparation_answer);
             if billing {
+                if project_nonpayable || parsed.as_ref().is_some_and(|params| params.decision.project_nonpayable()) {
+                    return Ok(unknown_pay_per_use());
+                }
                 if !input.as_ref().zip(ctx.classes.as_ref()).is_some_and(|(input, classes)| {
                     input.known_pay_per_use(classes, &current.credential_id)
                 }) {
@@ -1130,7 +1136,14 @@ pub(crate) fn continue_account_with_call(
                 let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError::other(e.to_string()))?;
                 record_observation(tx,&scoped,principal,principal,false,false,true,&observation,&raw,&roster_facts)?;
             }
-            if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
+            if !ctx.flags.enabled {
+                if project_nonpayable {
+                    let refusal = Refusal::account_unservable(
+                        cortexkit_role_routing::errors::AccountUnservableReason::NoEligibleAccount, vec![], vec![]);
+                    return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(refusal.code.as_str(), json!(refusal.detail))));
+                }
+                return Ok(refuse("account_selection_disabled", "account selection is disabled"));
+            }
             if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
                 return Ok(answer);
             }

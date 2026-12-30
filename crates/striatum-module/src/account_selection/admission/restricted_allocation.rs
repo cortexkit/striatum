@@ -69,6 +69,17 @@ impl Logins {
                         .nothing_extra_allocation_class(fact, priced_per_token)
                         .rows
                         .into_iter()
+                        .filter(|row| {
+                            // Uncovered rows may explain a refusal, but a
+                            // project-nonpayable decision cannot use a login
+                            // whose authentication can charge despite coverage.
+                            !inputs.project_nonpayable
+                                || !crate::routing_v1::budget::pays_for_use(
+                                    row.auth_method.as_deref(),
+                                    false,
+                                    || true,
+                                )
+                        })
                         .map(|row| {
                             let allowance = classes
                                 .nothing_extra_allowance_with(row, fact, pool, inputs, &standing);

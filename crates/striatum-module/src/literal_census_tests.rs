@@ -76,6 +76,12 @@ const EXEMPTIONS: &[Exemption] = &[
         file: "striatum-store/src/test_exe.rs",
         item: ExemptItem::Module,
     },
+    // A test-only module (declared under `#[cfg(test)]`) that counts the work
+    // of one model search; it names no provider or runner.
+    Exemption {
+        file: "striatum-module/src/routing_v1/pin_search_trace.rs",
+        item: ExemptItem::Module,
+    },
     // A test-only module (declared under `#[cfg(all(test, feature =
     // "heap-measure"))]`) of opt-in heap probes. Its fixtures name providers
     // to build live-shaped sample rows; no routing decision reads them.

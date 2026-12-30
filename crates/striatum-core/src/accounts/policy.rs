@@ -90,6 +90,8 @@ pub struct AllocationContext {
     pub keep_free_percent: f64,
     /// Place this request on a plan or not at all, because paying is refused.
     pub plans_only: bool,
+    /// The selection did not authorize paid credit, even for an existing run.
+    pub project_nonpayable: bool,
     /// The retry time of a short observation backoff on the established pin.
     pub pinned_backoff_until_ms: Option<EpochMs>,
     /// A live account view excluded from continuation placement, used only to

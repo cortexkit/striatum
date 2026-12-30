@@ -54,9 +54,18 @@ pub(crate) fn held_pool_keys(
     store: &SqliteRouteStateStore,
     now_ms: i64,
     require_reconciled: bool,
+    captured: Option<crate::account_state::Published<'_>>,
 ) -> RouteStateResult<BTreeSet<(String, String)>> {
     #[cfg(test)]
     let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::held_pool_keys");
+    if let Some(captured) = captured {
+        // A sweep must read its own overlay, not reconcile the live clocks.
+        return Ok(captured
+            .fence_rechecks()?
+            .iter()
+            .filter_map(|clock| clock.held_pool_key(now_ms))
+            .collect());
+    }
     let published = crate::account_state::published(store, now_ms)?;
     let state = published.block_state();
     // A spending preview may only use the published holds, not reconcile them.

@@ -1763,6 +1763,61 @@ fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
 
 // ── Observed generation speed ──────────────────────────────────
 
+#[test]
+fn selection_catalog_fingerprint_survives_observed_speed_and_reopen() {
+    let rig = Rig::new("selection-catalog-fingerprint");
+    let store = rig.open();
+    let mut model = fact("test-provider", "model");
+    store.upsert_fact(&model, FactSource::Override).unwrap();
+    let (before, measured) = store
+        .get_facts_with_observed_speed_and_generation(10_000.0, &Default::default())
+        .unwrap();
+    let speed = |facts: &[ModelFact]| {
+        facts
+            .iter()
+            .find(|f| f.provider_id == "test-provider" && f.model_id == "model")
+            .unwrap()
+            .scores
+            .speed
+    };
+    assert_eq!(speed(&measured), 90.0);
+    let version = store.catalog_fingerprint().unwrap();
+    assert_eq!(before.fingerprint.as_deref(), Some(version.as_str()));
+
+    for i in 0..5 {
+        store
+            .record_speed_sample_delivery(&obs(
+                &format!("speed-{i}"),
+                "test-provider/model",
+                1000.0,
+                1000.0,
+                1000.0 + f64::from(i),
+            ))
+            .unwrap();
+    }
+    drop(store);
+    let store = rig.open();
+    let (after, measured) = store
+        .get_facts_with_observed_speed_and_generation(10_000.0, &Default::default())
+        .unwrap();
+    assert_eq!(speed(&measured), 1000.0);
+    assert_eq!(after.fingerprint.as_deref(), Some(version.as_str()));
+    assert_eq!(store.catalog_fingerprint().unwrap(), version);
+
+    model.scores.elo += 1.0;
+    store.upsert_fact(&model, FactSource::Override).unwrap();
+    let updated = store.catalog_fingerprint().unwrap();
+    assert_ne!(updated, version);
+    assert_eq!(
+        store
+            .get_selection_catalog()
+            .unwrap()
+            .fingerprint
+            .as_deref(),
+        Some(updated.as_str())
+    );
+}
+
 fn obs(
     id: &str,
     route: &str,

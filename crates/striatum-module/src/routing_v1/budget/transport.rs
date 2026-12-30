@@ -298,6 +298,10 @@ impl Endpoint {
         timeout: Duration,
         declares_limits: bool,
     ) -> Result<Vec<u8>, CallError> {
+        #[cfg(test)]
+        crate::routing_v1::pin_search_trace::count(
+            crate::routing_v1::pin_search_trace::Event::SpendingCall,
+        );
         let options = Self::call_options(timeout, declares_limits);
         self.consumer
             .call(

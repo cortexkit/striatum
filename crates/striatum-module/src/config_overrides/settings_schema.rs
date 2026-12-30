@@ -8,6 +8,8 @@ use striatum_core::{
     MIN_BEST_EFFORT_ADEQUACY,
 };
 
+const PROVIDER: &str = r"^[^/\s]+$";
+
 pub(super) fn render() -> String {
     let mut schema = schemars::schema_for!(RoutingConfigFile).to_value();
     let mut defs = schema.as_object_mut().unwrap().remove("$defs").unwrap();
@@ -27,6 +29,10 @@ pub(super) fn render() -> String {
     }
     allow_project_consumers(&mut schema, defs);
     allow_project_model_limits(&mut schema, defs);
+    let delegated = &mut schema["properties"]["delegated_providers"];
+    delegated["x-ck-layers"] = json!(["project"]);
+    delegated["items"]["x-ck-layers"] = json!(["project"]);
+    delegated["items"]["pattern"] = json!(PROVIDER);
     apply_levels(&mut schema, defs);
     apply_fleet_settings(&mut schema);
     schema["$defs"] = json!(defs);
@@ -200,6 +206,7 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
     for (name, level) in [
         ("accounts", "simple"),
         ("consumers", "advanced"),
+        ("delegated_providers", "advanced"),
         ("model_limits", "advanced"),
         ("models", "advanced"),
         ("providers", "advanced"),
@@ -542,7 +549,6 @@ fn effective_default(owner: &str, field: &str) -> Option<Value> {
 
 fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
     const NAME: &str = r"^\S+$";
-    const PROVIDER: &str = r"^[^/\s]+$";
     const PROVIDER_AND_ID: &str = r"^[^/]+/.+$";
     // Match a provider or provider/model, except bare `alfonsos`. The named
     // property must not also match the rule pattern, even in validators that
@@ -587,6 +593,7 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
 
 fn item_description(owner: &str, field: &str) -> &'static str {
     match (owner, field) {
+        ("", "delegated_providers") => "Exact serving provider ID, with no slash or whitespace.",
         ("", "pin_origin_callers") => "Full identity of one trusted caller.",
         ("", "head_agents") => "Name of one agent allowed to use reserved quota.",
         // The items of a root map's entries: today only `purchased_credit_for`

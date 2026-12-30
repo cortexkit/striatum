@@ -59,8 +59,10 @@ pub(in crate::routing_v1) async fn select_typed_with_fallback(
         Some(&shared.project_views),
     )
     .await?;
-    let mut inputs =
-        prepare_selection(params, &caller, &deps, &shared, &layers, None, None).await?;
+    let mut inputs = prepare_selection(
+        params, &caller, &deps, &shared, &layers, None, None, None, false,
+    )
+    .await?;
     // The parser requires a wire pin or slot with fallback. Exercise the
     // selector's invariant directly after the settings pin has been resolved.
     inputs.request.pin_fallback = Some(PinFallback::Route);
@@ -76,9 +78,10 @@ pub(in crate::routing_v1) async fn select_typed_with_fallback(
         false,
         &shared,
         &mut inputs,
-        None,
+        Run::live(Default::default()),
     )
     .await
+    .map(Answer::wire)
 }
 
 fn listing(harness: &Harness, provider: &str, method: &str, state: &str, basis: ChargeBasis) {

@@ -570,9 +570,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.27.0"
+version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "118f58f595790deb277b69d2fd1dda91cf3329b8b40e7db7fa1d0e607769c6db"
+checksum = "67554fa96057547f27e71843028f75b94b3e13a1b5e07b2ad2cdecbae1b91cbb"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -587,13 +587,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortexkit-doctor"
-version = "0.7.7"
+name = "cortexkit-cli-output"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2718ac3025b2fce0997ad3eeb1c2f57a6406cfe6e84f5756027680d54640aac7"
+checksum = "1b3a29ed8ee311b6ca8cca4696c19a96ca6bcced035e1d61c920ab8005f41a5e"
+
+[[package]]
+name = "cortexkit-doctor"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99bccda6d3a384d46117218675564aed62c16d440ec9ac6ffb483bb4e6259441"
 dependencies = [
  "chrono",
  "cortexkit-causes",
+ "cortexkit-cli-output",
  "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-store-types",
@@ -610,9 +617,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.7"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deaab14d8269562ac47673d4a2c45cc5684517d2c7ae86490db63b33e7256840"
+checksum = "450e92f8d3767b0473e1479523ec2751f4de0bcd5087a709ee5b9ca439c9145d"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -707,9 +714,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.109"
+version = "0.10.114"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c03bb99856fb57206b0798036d2123f573e732ce2f4a14c0fe3532b1560e2926"
+checksum = "0b702868be83ff4afa997de5630d2eded2e150b5cd805b4cf6e5e0d2baf2e34e"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -738,9 +745,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.30"
+version = "0.10.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d036d030d367e053edeaaa60e41bcd9a1bdf18ba9fd8167170b6870cf5ad87b8"
+checksum = "90fd3bbe713cb4baf26f0f7451c490143006b566cf2f8b0fe8836342024d5591"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -750,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing-conformance"
-version = "0.12.36"
+version = "0.12.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66f1493889f768bcc49207d1a49c97cbf522b494d2a195d9b59f4375bdf89c8f"
+checksum = "1016fe7fe06be3e3bd34fd15afa1d06ea0d2c1eb0358915332d076b6352d8f85"
 dependencies = [
  "async-trait",
  "cortexkit-role-routing",
@@ -826,9 +833,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18a5d44ed91a5fe8bfbc1f879af600488ae4149d3f3461e0dd0eea0d7526c8c5"
+checksum = "3bec8a3528ce09d58f93c6de26eaf13ffe54beed88e5b8604e3eadb2eddbdfbd"
 
 [[package]]
 name = "cpufeatures"
@@ -2361,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "striatum-module"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -2373,6 +2380,7 @@ dependencies = [
  "cortexkit-bus-trait",
  "cortexkit-causes",
  "cortexkit-claustrum-client",
+ "cortexkit-cli-output",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-log-manifest",

@@ -577,9 +577,21 @@ pub(crate) fn snapshot(store: &SqliteRouteStateStore) -> RouteStateResult<Arc<Ac
         );
         store.reload_account_state_if_pending_for_test()?;
     }
+    captured_snapshot(store)
+}
+
+/// Observe the published state without queuing a load or publishing a replacement.
+pub(crate) fn captured_snapshot(
+    store: &SqliteRouteStateStore,
+) -> RouteStateResult<Arc<AccountState>> {
     store
         .account_state_bridge()
-        .unwrap()
+        .ok_or_else(|| {
+            RouteStateStoreError::new(
+                StoreErrorKind::Loading,
+                "account state has not been published",
+            )
+        })?
         .snapshot()?
         .downcast::<AccountState>()
         .map_err(|_| RouteStateStoreError::other("account state publisher has the wrong type"))

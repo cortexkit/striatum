@@ -532,8 +532,9 @@ pub fn check_config_offline(
     path: &Path,
     module_id: &str,
     store_path: Option<&Path>,
+    report_warning: impl FnMut(&str),
 ) -> Result<String, String> {
-    let active = load_offline_config(path, module_id, report_config_warning)
+    let active = load_offline_config(path, module_id, report_warning)
         .map_err(|error| error.message(path))?;
     let (facts, roster) = store_path
         .map(striatum_store::read_counts_offline)
@@ -1716,7 +1717,7 @@ struct RoutingConfigFile {
     concurrency: crate::concurrency_caps::CapSettings,
     #[serde(flatten)]
     model_routing: ModelRoutingSection,
-    /// Limit tokens by provider, model, workload, or attributed Alfonso, never above what the Model Catalog states. A limit from a workspace or project settings file comes before your general ones, also when it is higher.
+    /// Limit tokens by provider, model, task or Fonso. Workspace and project limits take priority over your general limits, even when higher. No limit can exceed the Model Catalog maximum.
     #[serde(default)]
     #[schemars(title = "Model token limits")]
     model_limits: model_limits::ModelLimits,
@@ -1728,11 +1729,15 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Consumers")]
     consumers: BTreeMap<String, ConsumerPolicy>,
+    /// Limit delegated work to these providers for this project; an empty list blocks all providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Providers for delegated work")]
+    delegated_providers: Option<Vec<String>>,
     /// Modules that can run models, in order of preference.
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
     runners: Vec<RunnerPolicy>,
-    /// Allow these callers to mark the model that a job names. A marked model may use the quota kept free by `keep_free_percent`, whether a person or an agent named it.
+    /// Allow these callers to mark a model as explicitly chosen. The job can then use the weekly quota kept free for agents, whether a person or an agent chose the model.
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Callers allowed to mark user choices")]
     pin_origin_callers: Vec<String>,
@@ -1798,6 +1803,7 @@ impl Default for RoutingConfigFile {
             model_limits: Default::default(),
             providers: Default::default(),
             consumers: Default::default(),
+            delegated_providers: None,
             runners: Default::default(),
             pin_origin_callers: default_pin_origin_callers(),
             head_agents: default_head_agents(),
@@ -2131,7 +2137,7 @@ struct ModelRoutingSection {
     #[schemars(transform = positive_number)]
     #[schemars(title = "Quality score for difficulty 100")]
     quality_at_100: Option<f64>,
-    /// Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.
+    /// Use a pay-per-use key only when no plan can do the job, or whenever the key costs less. With plans first, Routing waits for a busy plan and tries a larger model on a plan before using a paid key.
     #[serde(default)]
     #[schemars(title = "When to use pay-per-use keys")]
     paid_keys: PaidKeys,
@@ -2196,7 +2202,7 @@ impl Default for ModelRoutingSection {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
-    /// Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
+    /// Add a penalty or multiply the estimated cost. If you leave this unset, Routing multiplies the cost unless you set a starting penalty or either extra reasoning score. Then it adds a penalty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         with = "OverqualificationMode",

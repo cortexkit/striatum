@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -16,11 +17,11 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 BINARY = "ck-striatum"
 NOTICES = "THIRD-PARTY-NOTICES.md"
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 REFERENCE_TARGET = "linux-x64"
 # The macOS program comes inside an app, which the workflow makes with CortexKit's
 # shared step. Its signature covers the whole app, so the program never runs alone.
-MAC_TARGET = "darwin-arm64"
+MAC_TARGETS = ("darwin-arm64", "darwin-x64")
 MAC_APP = "AI Model Routing.app"
 GLIBC_FLOOR = (2, 28)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -42,12 +43,19 @@ STORES = {
 }
 
 
+def native_target():
+    """The archive whose program this computer can start."""
+    if sys.platform != "darwin":
+        return REFERENCE_TARGET
+    return "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
+
+
 def archive_path(directory, target):
     return directory / f"{BINARY}-{target}.zip"
 
 
 def member_name(target):
-    if target == MAC_TARGET:
+    if target in MAC_TARGETS:
         return f"{MAC_APP}/Contents/MacOS/{BINARY}"
     return f"{BINARY}.exe" if target.startswith("windows-") else BINARY
 
@@ -82,7 +90,7 @@ def archive_member(archive, target):
     entries = {entry.filename: entry for entry in members}
     if len(entries) != len(members):
         raise ValueError(f"{archive.filename}: duplicate ZIP member names")
-    if target == MAC_TARGET:
+    if target in MAC_TARGETS:
         # The shared step has compared every file of the app, which takes a Mac.
         # The job that collects all targets runs on Linux, so it only checks
         # that the ZIP holds the app and nothing else.
@@ -106,7 +114,7 @@ def extract(path, target, scratch):
     """Unpack what a customer starts and return the program's path."""
     with ZipFile(path) as archive:
         member = archive_member(archive, target)
-        if target != MAC_TARGET:
+        if target not in MAC_TARGETS:
             executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
             with archive.open(member) as source, executable.open("xb") as destination:
                 shutil.copyfileobj(source, destination)
@@ -191,7 +199,7 @@ def verify_target(args):
     # Test the extracted release bytes, including the effect of hardened
     # runtime on macOS, not just the pre-signing build in target/release.
     # macOS can take minutes to let a new program in $TMPDIR start, but not in /tmp.
-    with tempfile.TemporaryDirectory(dir="/tmp" if args.target == MAC_TARGET else None) as scratch:
+    with tempfile.TemporaryDirectory(dir="/tmp" if args.target in MAC_TARGETS else None) as scratch:
         executable = extract(path, args.target, Path(scratch))
         if args.target.startswith("windows-"):
             checker = Path(__file__).with_name("check_windows_imports.py")
@@ -277,7 +285,7 @@ def check_archive(path, target):
 
 
 def packaged_causes(path, target, revision):
-    with tempfile.TemporaryDirectory(dir="/tmp" if target == MAC_TARGET else None) as scratch:
+    with tempfile.TemporaryDirectory(dir="/tmp" if target in MAC_TARGETS else None) as scratch:
         executable = extract(path, target, Path(scratch))
         check_program_manifest(executable, path, revision)
         return probe_causes(executable, path)
@@ -335,7 +343,7 @@ def check_release(args):
     causes = args.directory / CAUSES
     if (args.directory / f"{CAUSES}.sha256").read_bytes() != checksum(causes):
         raise ValueError(f"{causes}.sha256: checksum does not match the causes list")
-    target = MAC_TARGET if sys.platform == "darwin" else REFERENCE_TARGET
+    target = native_target()
     native = archive_path(args.directory, target)
     if causes.read_bytes() != packaged_causes(native, target, args.revision):
         raise ValueError(f"{causes}: differs from {native.name} --causes")
@@ -396,7 +404,7 @@ def main():
     packaging = commands.add_parser("pack")
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
-    packaging.add_argument("target", choices=[target for target in TARGETS if target != MAC_TARGET])
+    packaging.add_argument("target", choices=[target for target in TARGETS if target not in MAC_TARGETS])
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)

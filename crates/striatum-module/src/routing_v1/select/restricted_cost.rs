@@ -15,7 +15,7 @@ pub(super) mod tests;
 
 pub(in crate::routing_v1) type Blocks = HashMap<RouteId, PreflightRefusal>;
 
-const NO_COVERAGE: &str = "none_without_extra_cost";
+pub(super) const NO_COVERAGE: &str = "none_without_extra_cost";
 pub(super) const RUNNER_UNAVAILABLE: &str = "runner_unavailable";
 
 impl RequestInputs {
@@ -312,7 +312,8 @@ impl Selection<'_> {
 
     fn route_except_account_block(&self, route: &RouteId, block: &PreflightRefusal) -> bool {
         let id = route.as_view();
-        if !self.ladder_names(id)
+        if !self.providers.permits(id.capacity().provider())
+            || !self.ladder_names(id)
             || !self
                 .classifier_order
                 .as_ref()

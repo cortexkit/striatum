@@ -14,7 +14,7 @@ use super::{
 use crate::broca_credentials::BrocaCredentials;
 mod busy_plan_tests;
 mod combined_mode_band_select_tests;
-mod credit_order_tests;
+pub(super) mod credit_order_tests;
 mod finish_rollback_tests;
 mod follow_up_tests;
 #[path = "media_batch2_tier_tests.rs"]
@@ -1448,6 +1448,14 @@ async fn stamped_select_inherits_project_tier_advertised_only_to_consumers() {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let reply = route.call("route.select", &request).await;
+            if reply.1["detail"]["reason"] == "project_settings" {
+                // Delegated work is told to ask again until routing has read
+                // the project's settings, which a slow computer may not manage
+                // within the first request.
+                assert_eq!(reply.1["code"], "routing_not_ready", "{}", reply.1);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
             assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
             let result = reply.1["result"].clone();
             if daemon.module_describes() > 0 || daemon.gets(ID) > 0 {

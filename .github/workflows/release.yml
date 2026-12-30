@@ -21,10 +21,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The lowest version of the CortexKit service that this release works with. On
-  # a new computer, older versions refuse every request that a phone or a paired
-  # app sends to routing. ci.yml tests with the first commit of this version.
-  STRIATUM_REQUIRES_CORE: '0.25.37'
+  # Routing must distinguish a project rule the service left out from a
+  # project with no rule. Test this minimum service version in ci.yml.
+  STRIATUM_REQUIRES_CORE: '0.25.47'
 
 jobs:
   verify:
@@ -79,13 +78,13 @@ jobs:
             # Skipped jobs can leave the workflow green without running the
             # tests on every platform.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
-              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15)", "Test (macOS)", "Test (windows-arm64, part 1 of 2)", "Test (windows-arm64, part 2 of 2)", "Test (windows-x64, part 1 of 2)", "Test (windows-x64, part 2 of 2)", "Test (with the CortexKit service)"]')
+              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15 Intel, part 1 of 2)", "Test (macOS 15 Intel, part 2 of 2)", "Test (macOS 15)", "Test (macOS)", "Test (windows-arm64, part 1 of 2)", "Test (windows-arm64, part 2 of 2)", "Test (windows-x64, part 1 of 2)", "Test (windows-x64, part 2 of 2)", "Test (with the CortexKit service)"]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"
               exit 0
             fi
           done
-          echo "::error::no ci.yml push run on main for $REVISION passed the tests natively on all five release targets"
+          echo "::error::no ci.yml push run on main for $REVISION passed the tests natively on all six release targets"
           exit 1
 
   build:
@@ -101,6 +100,11 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+          # The notices step has no tool for an Intel Mac. The finished app still
+          # has to start on one below.
+          - target: darwin-x64
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
@@ -174,8 +178,9 @@ jobs:
 
       - name: Build and stamp ck-striatum
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
+          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH:$RUNNER_OS" in
+            arm64:ARM64:*|x64:X64:*) ;;
+            x64:ARM64:macOS) rustup target add "$RUST_TARGET" ;;
             *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
           esac
           bash scripts/release-build.sh "$RUST_TARGET"
@@ -229,7 +234,7 @@ jobs:
       - name: Make, sign and notarize the macOS app
         if: runner.os == 'macOS'
         id: app
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: striatum
           program: ${{ env.RELEASE_DIR }}/ck-striatum
@@ -242,7 +247,7 @@ jobs:
 
       - name: Check the finished macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           mode: check
           module-id: striatum
@@ -325,23 +330,31 @@ jobs:
 
   # The build runs on a newer macOS than the oldest one that people may have.
   start-on-macos-15:
-    name: Start the finished app on macOS 15
+    name: Start the finished ${{ matrix.target }} app on macOS 15
     needs: [verify, build]
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
     env:
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: build-darwin-arm64
+          name: build-${{ matrix.target }}
           path: package
       - name: Unpack it like a browser's download and start it
         run: |
           set -euxo pipefail
           sw_vers
           cd package
-          unzip -q ck-striatum-darwin-arm64.zip
+          unzip -q ck-striatum-${{ matrix.target }}.zip
           app=$(echo *.app)
           program="$app/Contents/MacOS/ck-striatum"
           # With this mark macOS checks the app with Apple before its first start.
@@ -349,6 +362,12 @@ jobs:
           codesign --verify --strict --deep --verbose=2 "$app"
           codesign --verify --check-notarization --test-requirement='=notarized' --verbose=2 "$app"
           xcrun stapler validate "$app"
+          # These computers have Homebrew, so a start alone doesn't show that the
+          # program needs one of its libraries.
+          if otool -L "$program" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "::error::the program needs a library that a Mac doesn't bring"
+            exit 1
+          fi
           "$program" --version | grep -F "$RELEASE_REVISION"
           "$program" --manifest | python3 -m json.tool > /dev/null
           export XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CONFIG_HOME="$RUNNER_TEMP/config"

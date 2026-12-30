@@ -400,6 +400,7 @@ fn original_class_counts_seats_not_logins_and_preserves_known_mode_restrictions(
         false,
         true,
         super::class_context::RosterPayment::Ordinary,
+        false,
     );
     let class = class.unwrap().reborrow(&classes);
     assert_eq!(class.rows.len(), 4);

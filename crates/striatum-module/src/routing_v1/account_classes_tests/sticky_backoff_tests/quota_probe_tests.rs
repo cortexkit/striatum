@@ -11,6 +11,58 @@ const RESET_AT: u64 = NOW + 21 * 3_600_000;
 const AFTER_RECHECK: u64 = NOW + 15 * 60_000 + 1;
 
 #[tokio::test]
+async fn pin_trial_of_a_due_quota_probe_keeps_the_provider_reset() {
+    use crate::routing_v1::select::pin_trials::tests::trial_for;
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, thalamus, broca) = fixture_with_logins(&[(LOGIN_A, ACCOUNT_A)]).await;
+    head_and_broca_run(&thalamus, &broca).await;
+    report_limit_window(&broca, "seven_day", RESET_AT).await;
+    let _after_recheck = crate::InjectedClock::set(AFTER_RECHECK);
+    // The runner's list of served models expires before the quota recheck.
+    // Refresh the list so the pin fails only because of the quota block.
+    set_logins_at(
+        &harness,
+        "subscription-logins",
+        &[(LOGIN_A, ACCOUNT_A)],
+        AFTER_RECHECK,
+    );
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let pin = striatum_core::RouteId::from_parts("anthropic", MODEL, None);
+    let blocked = trial_for(&harness, &caller, "mason", pin)
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.refusal.code.as_str(), "pin_unavailable");
+    assert_eq!(blocked.refusal.detail["reason"], "quota_exhausted");
+    assert_eq!(blocked.refusal.detail["reset_at_ms"], RESET_AT);
+
+    let credentials = harness.credentials();
+    let mut owner = crate::account_selection::ClassContext::load(
+        harness.store(),
+        &credentials,
+        harness.operator_config(),
+        crate::ACCOUNT_QUOTA.get(),
+        AFTER_RECHECK as i64,
+    )
+    .unwrap();
+    owner
+        .reserve_selection_probes(harness.store(), &credentials)
+        .unwrap();
+    let live = caller
+        .call(
+            "route.select",
+            &json!({"consumer":"mason","pin":pin.legacy_pin(),"requirements":{"iq":0}}),
+        )
+        .await;
+    assert_eq!(live.0, FrameType::Error, "{}", live.1);
+    assert_eq!(live.1["code"], "pin_unavailable");
+    assert_eq!(live.1["detail"]["reason"], blocked.refusal.detail["reason"]);
+    assert_eq!(
+        live.1["detail"].get("causes"),
+        blocked.refusal.detail.get("causes")
+    );
+}
+
+#[tokio::test]
 async fn sticky_head_moves_off_due_quota_probe() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, thalamus, broca) = fixture_with_logins(THREE_LOGINS).await;

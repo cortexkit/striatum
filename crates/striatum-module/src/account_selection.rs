@@ -194,13 +194,6 @@ impl Ctx<'_> {
             reply_limits: None,
         }
     }
-
-    fn provider_policy(&self, provider: &str) -> AllocatorPolicy {
-        self.classes.as_ref().map_or_else(
-            || self.policy.clone(),
-            |classes| seated_policy(classes, provider),
-        )
-    }
 }
 
 /// The provider's allocator policy, with the vault workspace of each seat so an
@@ -450,6 +443,15 @@ pub(crate) fn handle_with_budget(
         };
     }
     if !ctx.flags.enabled {
+        if method == ACCOUNT_FOR_OP {
+            match decision.get() {
+                Ok(_) if decision.project_nonpayable() => {
+                    return admission::project_payment_unservable()
+                }
+                Err(error) => return store_error(error),
+                Ok(_) => {}
+            }
+        }
         return OpReply::typed(
             DISABLED_CODE,
             format!("{method} is not served: account selection is disabled in routing policy"),

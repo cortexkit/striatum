@@ -318,16 +318,10 @@ pub(crate) use legacy::{retire_expired, snapshot_origins, sync_at};
 #[path = "fence_rechecks/native_fixture/tests.rs"]
 mod native_fixture;
 
-/// Reconcile the command's captured source rows with their durable clocks.
-/// Evidence retired here is archived before its enforcement trigger clears it.
-pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<()> {
-    if !enabled(tx.conn)? {
-        return Ok(());
-    }
-    let state = match tx.working_blocks().map_err(carried)? {
-        Some(state) => state.into_owned(),
-        None => crate::BlockState::read(tx.conn)?,
-    };
+/// Plan retirements before refreshing the remaining clocks. Check even the
+/// route blocks a provider-wide block suppresses, so an expired route block
+/// cannot resume enforcement after the provider-wide block retires.
+pub(crate) fn clock_retirements(state: &crate::BlockState, now: i64) -> Vec<ViewOrigin> {
     let mut retiring: Vec<_> = state
         .view_origins_in_scan_order()
         .into_iter()
@@ -361,20 +355,27 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
             retiring.push(origin);
         }
     }
+    retiring
+}
+
+/// Reconcile the command's captured source rows with their durable clocks.
+/// Evidence retired here is archived before its enforcement trigger clears it.
+pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<()> {
+    if !enabled(tx.conn)? {
+        return Ok(());
+    }
+    let state = match tx.working_blocks().map_err(carried)? {
+        Some(state) => state.into_owned(),
+        None => crate::BlockState::read(tx.conn)?,
+    };
+    let retiring = clock_retirements(&state, now);
     for origin in &retiring {
         state.check_source(tx.conn, &origin.kind, &origin.origin_key, &origin.provider)?;
         state.check_clock(tx.conn, &origin.kind, &origin.origin_key)?;
     }
     let authorizations: Vec<_> = state
         .authorizations()
-        .filter(|row| {
-            retiring.iter().any(|origin| {
-                origin.kind == "observation"
-                    && origin.origin_key == row.origin_key
-                    && origin.evidence == row.evidence
-                    && origin.evidence_at == row.evidence_at
-            })
-        })
+        .filter(|row| retires_authorization(&retiring, row))
         .cloned()
         .collect();
     for row in authorizations {
@@ -426,6 +427,18 @@ pub(crate) fn sync_on(tx: &crate::AccountTx<'_>, now: i64) -> rusqlite::Result<(
         delete_clock_on(tx, &clock.kind, &clock.origin_key, &clock.evidence)?;
     }
     Ok(())
+}
+
+pub(crate) fn retires_authorization(
+    retiring: &[ViewOrigin],
+    row: &crate::block_state::ProbeAuthorization,
+) -> bool {
+    retiring.iter().any(|origin| {
+        origin.kind == "observation"
+            && origin.origin_key == row.origin_key
+            && origin.evidence == row.evidence
+            && origin.evidence_at == row.evidence_at
+    })
 }
 
 pub(crate) fn register_on(
@@ -551,14 +564,7 @@ fn upsert_clock_on(
             "source missing while registering its clock",
         ));
     };
-    let quota = origin.quota.unwrap_or(false);
-    let (mut next, reset) =
-        clock_schedule(quota, origin.evidence_at, origin.deadline, origin.reset_at);
-    let claimed = prior.last_claimed_at.unwrap_or(i64::MIN);
-    if origin.evidence_at < claimed {
-        next = next.max(prior.next_recheck_at);
-    }
-    let reset = reset.filter(|reset| *reset > claimed as f64);
+    let (quota, next, reset) = registration_schedule(origin, prior);
     let changed = tx.conn.execute(
         "UPDATE block SET quota=?3,classified=0,next_recheck_at=?4,reset_check_at=?5,
         managed=1,cleared_at=NULL,cleared_by=NULL,claim_owner=NULL
@@ -584,6 +590,20 @@ fn upsert_clock_on(
             origin.kind, origin.origin_key
         ),
     )
+}
+
+pub(crate) fn registration_schedule(
+    origin: &ViewOrigin,
+    prior: &Block,
+) -> (bool, i64, Option<f64>) {
+    let quota = origin.quota.unwrap_or(false);
+    let (mut next, reset) =
+        clock_schedule(quota, origin.evidence_at, origin.deadline, origin.reset_at);
+    let claimed = prior.last_claimed_at.unwrap_or(i64::MIN);
+    if origin.evidence_at < claimed {
+        next = next.max(prior.next_recheck_at);
+    }
+    (quota, next, reset.filter(|reset| *reset > claimed as f64))
 }
 
 fn delete_clock_on(
