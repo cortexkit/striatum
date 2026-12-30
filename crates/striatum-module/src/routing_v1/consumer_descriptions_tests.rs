@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use cortexkit_role_routing::capabilities::{ACCOUNT_CONTINUE_BILLING, COST_NOTHING_EXTRA};
+use cortexkit_role_routing::capabilities::{
+    ACCOUNT_CONTINUE_BILLING, COST_NOTHING_EXTRA, MEDIA_OTHER_KEY,
+};
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
@@ -27,6 +29,7 @@ const SAMPLES_ENV: &str = "UPDATE_ROUTE_CONSUMER_DESCRIPTIONS_VECTORS";
 pub(super) fn consumer_sample_capabilities(reply: &Value) -> Vec<Value> {
     let mut groups = reply["result"]["capabilities"].as_array().unwrap().clone();
     for name in [
+        MEDIA_OTHER_KEY,
         "select_media_preferred",
         COST_NOTHING_EXTRA,
         "pool_block_runner",

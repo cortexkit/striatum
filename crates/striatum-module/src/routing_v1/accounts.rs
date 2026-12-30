@@ -933,18 +933,18 @@ fn account_for_inner(
             "cost is only served for language models",
         ));
     }
-    if media_caller && choice.is_some() {
-        return Err(Refusal::invalid_request(
-            "choice",
-            "Media providers do not use routing spending choices",
-        ));
-    }
     if media_caller
         && !super::consumers::media_pair(authority.module, &request.provider, &request.model)
     {
         return Err(super::provider_refusal(
             "account_not_authorized",
             "This provider and model aren't a remote engine your module declared in its verified media slot, so routing won't choose an account for it.",
+        ));
+    }
+    if media_caller && choice.is_some() {
+        return Err(Refusal::invalid_request(
+            "choice",
+            "Media providers do not use routing spending choices",
         ));
     }
     let choice = spending_choice::parse(choice, caller)?;

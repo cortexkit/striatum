@@ -1648,8 +1648,7 @@ impl ClassContext {
         } else {
             let read_walls = || match sweep {
                 Some(sweep) => sweep.pool_walls(now_ms),
-                None if choice_probe => crate::account_writer::preview_pool_keys(store, now_ms),
-                None => crate::account_writer::held_pool_keys(store, now_ms),
+                None => crate::account_writer::held_pool_keys(store, now_ms, choice_probe),
             };
             read_walls()?
         };

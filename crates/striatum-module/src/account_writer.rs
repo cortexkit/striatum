@@ -53,27 +53,19 @@ pub(crate) fn pull_back_future_times(
 pub(crate) fn held_pool_keys(
     store: &SqliteRouteStateStore,
     now_ms: i64,
+    require_reconciled: bool,
 ) -> RouteStateResult<BTreeSet<(String, String)>> {
     #[cfg(test)]
     let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::held_pool_keys");
     let published = crate::account_state::published(store, now_ms)?;
-    store.held_pool_keys(now_ms, published.block_state())
-}
-
-/// A spending preview must not reconcile pool clocks. Read the published holds
-/// only when the mirror agrees with the store.
-pub(crate) fn preview_pool_keys(
-    store: &SqliteRouteStateStore,
-    now_ms: i64,
-) -> RouteStateResult<BTreeSet<(String, String)>> {
-    let published = crate::account_state::published(store, now_ms)?;
-    let state = published
-        .block_state()
-        .filter(|state| !state.needs_sync())
-        .ok_or_else(|| {
-            striatum_core::RouteStateStoreError::other("account pool clocks need reconciliation")
-        })?;
-    store.held_pool_keys(now_ms, Some(state))
+    let state = published.block_state();
+    // A spending preview may only use the published holds, not reconcile them.
+    if require_reconciled && state.is_none_or(|state| state.needs_sync()) {
+        return Err(striatum_core::RouteStateStoreError::other(
+            "account pool clocks need reconciliation",
+        ));
+    }
+    store.held_pool_keys(now_ms, state)
 }
 
 pub(crate) fn prune_unserved_unpicked_facts(
