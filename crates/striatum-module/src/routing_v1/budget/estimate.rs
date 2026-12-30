@@ -44,7 +44,7 @@ pub(super) const UNPRICED_MINIMUM_RULE: &str = "unpriced_minimum";
 /// when no price is known.
 pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct TokenRates {
     pub(super) input: f64,
     pub(super) output: f64,
@@ -85,7 +85,7 @@ impl Proposal {
 
     pub(super) fn whole_run_quote(&self, now_ms: u64) -> Option<Quote> {
         let estimate = self.whole_run_estimate(now_ms)?;
-        let rates = self.standard_rates().rates;
+        let rates = self.standard_token_rates();
         Some(Quote {
             estimate,
             chosen: rates,
@@ -93,6 +93,10 @@ impl Proposal {
             output_tokens: None,
             task_usd: self.select_task_usd,
         })
+    }
+
+    pub(super) fn standard_token_rates(&self) -> Option<TokenRates> {
+        self.standard_rates().rates
     }
 
     /// Estimate the next step from its prompt and the catalog. Name no amount

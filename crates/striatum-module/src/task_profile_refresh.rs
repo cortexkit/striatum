@@ -123,6 +123,13 @@ impl ProfileCache {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(snapshot));
     }
+
+    fn publish_empty_if_unpublished(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Arc::default);
+    }
 }
 
 pub(crate) fn cache() -> &'static ProfileCache {
@@ -533,9 +540,11 @@ pub(crate) fn refresh_cache(
 /// share one rebuild.
 const MODEL_CHECK: Duration = Duration::from_secs(5);
 const MAX_FIRST_REFRESH_BACKOFF: Duration = Duration::from_secs(60);
+const HISTORY_STARTUP_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct RefreshSchedule {
+    loaded: bool,
     /// Earliest retry and the delay used to set that deadline.
     first_retry: Option<(Instant, Duration)>,
 }
@@ -550,8 +559,8 @@ impl RefreshSchedule {
         models_changed: bool,
     ) -> Option<Pass> {
         match self.first_retry {
-            // Only model ticks retry an unpublished first snapshot, even if an
-            // hourly tick arrives before the backoff expires.
+            // Retry the first load on the short polling interval. The hourly
+            // refresh must not bypass the backoff after an error.
             Some((retry_at, _)) => (!hourly && tick >= retry_at).then_some(Pass::Full),
             None if hourly => Some(Pass::hourly(kept, now)),
             None if kept.is_some() && models_changed => Some(Pass::Models),
@@ -559,8 +568,10 @@ impl RefreshSchedule {
         }
     }
 
-    fn completed(&mut self, completed_at: Instant, cache: &ProfileCache) {
-        self.first_retry = if cache.published_snapshot().is_some() {
+    fn completed(&mut self, completed_at: Instant, succeeded: bool) {
+        // A fallback snapshot makes quoting possible but doesn't end startup retries.
+        self.loaded |= succeeded;
+        self.first_retry = if self.loaded {
             None
         } else {
             let delay = self.first_retry.map_or(MODEL_CHECK, |(_, previous)| {
@@ -632,6 +643,28 @@ pub(crate) async fn refresh_loop(
     path: PathBuf,
     credentials: crate::SharedBrocaCredentials,
 ) {
+    let deadline = Instant::now() + HISTORY_STARTUP_WAIT;
+    let first_failure = tokio::sync::Notify::new();
+    let fallback = async {
+        // A first read on a large store can take a long time without failing.
+        // Only fall back after an error, and don't wait for an in-flight retry.
+        first_failure.notified().await;
+        tokio::time::sleep_until(deadline).await;
+        cache.publish_empty_if_unpublished();
+    };
+    tokio::join!(
+        refresh_with_retries(cache, store, path, credentials, &first_failure),
+        fallback,
+    );
+}
+
+async fn refresh_with_retries(
+    cache: &'static ProfileCache,
+    store: Arc<SqliteRouteStateStore>,
+    path: PathBuf,
+    credentials: crate::SharedBrocaCredentials,
+    first_failure: &tokio::sync::Notify,
+) {
     wait_for_first_catalog(&credentials).await;
     let every = |period| {
         let mut interval = tokio::time::interval(period);
@@ -685,7 +718,11 @@ pub(crate) async fn refresh_loop(
             }),
         )
         .await;
-        schedule.completed(Instant::now(), cache);
+        let succeeded = matches!(&next, Ok((_, Ok(_))));
+        if !succeeded && !schedule.loaded {
+            first_failure.notify_one();
+        }
+        schedule.completed(Instant::now(), succeeded);
         match next {
             Ok((held, published)) => {
                 kept = held;
@@ -1305,7 +1342,7 @@ mod tests {
             // Give the failed read a duration so the next deadline cannot be
             // measured from when the read started.
             let completed = began + Duration::from_secs(7);
-            schedule.completed(completed, &cache);
+            schedule.completed(completed, false);
             let retry = completed + Duration::from_secs(seconds);
             let early = retry - Duration::from_millis(1);
             assert_eq!(schedule.pass(false, early, None, NOW, true), None);
@@ -1325,7 +1362,7 @@ mod tests {
             .published_snapshot()
             .expect("an empty history was published");
         assert!(empty.cells.is_empty());
-        schedule.completed(began, &cache);
+        schedule.completed(began, true);
 
         // A later failure must keep the published snapshot and the normal schedule.
         raw.execute_batch("DROP TABLE model_route_usage;").unwrap();
@@ -1336,7 +1373,7 @@ mod tests {
             .unwrap();
         assert!(run_pass(pass, &cache, &mut kept, &rig.store, &rig.config, now, None).is_err());
         assert!(Arc::ptr_eq(&empty, &cache.published_snapshot().unwrap()));
-        schedule.completed(later, &cache);
+        schedule.completed(later, false);
         let next_model = later + MODEL_CHECK;
         assert_eq!(
             schedule.pass(false, next_model, kept.as_ref(), now, false),
