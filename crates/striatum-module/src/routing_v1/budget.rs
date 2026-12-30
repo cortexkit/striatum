@@ -25,6 +25,7 @@ mod key_tests;
 mod model_spend;
 mod moves;
 mod pending_cards;
+mod price_check;
 mod record_writer;
 mod recovered_holds;
 #[cfg(test)]
@@ -333,7 +334,7 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
-        extension_check: Option<ExtensionCheck>,
+        price_check: Option<price_check::Check>,
         hold_check: Option<release::CommitHoldCheck>,
         approval_check: Option<approvals::GrantCheck>,
         approval_resolution: Option<approval_resolution::GrantResolution>,
@@ -374,12 +375,6 @@ struct Proposal {
     /// A subscription pays this request from bought credit.
     on_credit: bool,
     uses_paid_credits: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ExtensionCheck {
-    nanos: Option<u64>,
-    paid_credits: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -958,7 +953,7 @@ impl Pass {
         let paid_credits = match &self.phase {
             Phase::Propose { paid_credits, .. } => paid_credits,
             Phase::Commit {
-                extension_check: Some(check),
+                price_check: Some(check),
                 ..
             } => &check.paid_credits,
             _ => return,
@@ -1342,12 +1337,15 @@ impl Pass {
                 choice,
                 run,
                 changed,
-                extension_check,
+                price_check,
                 ..
             } => {
                 let live = run.lock().unwrap().clone();
                 let old_tier = proposal.chosen_tier.as_deref();
-                let tier_changed = if extension_check.is_some() {
+                let tier_changed = if price_check
+                    .as_ref()
+                    .is_some_and(price_check::Check::is_extension)
+                {
                     normalized_tier(chosen_tier) != normalized_tier(old_tier)
                 } else {
                     chosen_tier != old_tier
@@ -1376,49 +1374,20 @@ impl Pass {
                         || (choice.checks_run_price()
                             && select_task_usd != proposal.select_task_usd))
                         .then(price_moved)
-                } else if let Some(check) = extension_check {
-                    let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
-                    if uses_paid_credits != proposal.uses_paid_credits
-                        || !pays_for_use(method, uses_paid_credits, || {
-                            subscription_covers(credential_id)
-                        })
-                    {
-                        Some(price_moved())
-                    } else {
-                        let (mut fact, time_windows, catalog) = price_inputs();
-                        let (provider, model, requested_model) = route_terms;
-                        if let (Some(tier), Some(fact), Some(catalog)) =
-                            (chosen_tier, &mut fact, catalog)
-                        {
-                            estimate::attach_mode_rates(fact, catalog, tier);
-                        }
-                        let free = normalized_tier(chosen_tier) == "standard"
-                            && fact.as_ref().is_some_and(estimate::is_explicitly_free);
-                        let live = Proposal {
-                            fact,
+                } else if let Some(check) = price_check {
+                    (!check.covers(
+                        proposal,
+                        price_check::Live {
+                            route: route_terms,
+                            method,
+                            tier: chosen_tier,
                             input_tokens,
-                            time_windows,
-                            chosen_tier: chosen_tier.map(str::to_owned),
-                            route: choice_digest::RouteTerms::new(
-                                provider,
-                                model,
-                                requested_model,
-                                method,
-                            ),
-                            ..proposal.clone()
-                        };
-                        (free
-                            || !live
-                                .step_estimate(
-                                    crate::now_ms(),
-                                    task_profile_refresh::cache()
-                                        .published_snapshot()
-                                        .as_deref(),
-                                    || {},
-                                )
-                                .is_ok_and(|estimate| estimate.nanos == check.nanos))
-                        .then(price_moved)
-                    }
+                            select_task_usd,
+                        },
+                        || subscription_covers(credential_id),
+                        price_inputs,
+                    ))
+                    .then(price_moved)
                 } else {
                     None
                 };
@@ -4208,6 +4177,7 @@ impl Budget {
             }
             return Attempt::Answered(R::refused(spend_check_unavailable()));
         }
+        let allowed = matches!(&verdict, Some(Verdict::Allow { .. }));
         let returned_hold_id = match &verdict {
             Some(Verdict::Allow { hold_id, .. }) => hold_id.clone(),
             _ => None,
@@ -4282,18 +4252,21 @@ impl Budget {
                     caller,
                     continuation,
                     endpoint,
+                    price_check: extension_replay
+                        .map(|prior| prior.estimate)
+                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
+                        .map(|estimate| price_check::Check::extension(estimate.nanos))
+                        .or_else(|| {
+                            (allowed
+                                && !unpriced
+                                && estimate.rule != estimate::UNPRICED_MINIMUM_RULE)
+                                .then(|| price_check::Check::priced(&proposal, &request))
+                        }),
                     proposal,
                     request,
                     hold,
                     returned_hold_id,
                     estimate,
-                    extension_check: extension_replay
-                        .map(|prior| prior.estimate)
-                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
-                        .map(|estimate| ExtensionCheck {
-                            nanos: estimate.nanos,
-                            paid_credits: Arc::default(),
-                        }),
                     run_hold,
                     existing_hold,
                     saved_owner: saved_owner.as_deref(),

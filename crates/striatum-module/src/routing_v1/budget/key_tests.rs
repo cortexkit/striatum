@@ -204,7 +204,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
                 rule: "fixture",
                 nanos: Some(1),
             },
-            extension_check: None,
+            price_check: None,
             hold_check: None,
             approval_check: None,
             approval_resolution: None,
