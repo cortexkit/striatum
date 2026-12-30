@@ -19,9 +19,9 @@ const FIXTURE: &str = "
     INSERT INTO account_admission (principal,admission_id,request_fingerprint,request_mode,
         decision_id,conversation_hash,provider,model,account_id,credential_id,pin_id,
         pin_generation,state,charged,request_bytes,request_bytes_estimated,committed_at,
-        admission_valid_until,lease_valid_until,reply_json,model_decision_id)
+        admission_valid_until,lease_valid_until,reply_json,model_decision_id,last_observed_at)
       VALUES ('owner','live','req','admit','dec','conv','provider','model','account','credential',
-          'pin',1,'started',0,0,0,1,2,3,'{}','d2');
+          'pin',1,'started',0,0,0,1,2,3,'{}','d2',100);
     INSERT INTO account_continue (principal,selection_id,request_json,answer_json,run_id,
         admission_id,previous_decision_id,decision_id,valid_until_ms)
       VALUES ('owner','continue','{}','{}','run','live','d3','d4',12);

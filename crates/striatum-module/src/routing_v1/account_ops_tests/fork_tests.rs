@@ -710,10 +710,13 @@ async fn fork_of_all_bad_parents_have_identical_answer_bytes() {
                     }
                     "past-retention" => {
                         response(&runner.call("route.account_observe", &json!({"event_id":"finished", "kind":"run_finished", "admission_id":"parent"})).await);
+                        let cutoff = NOW as i64 + 86_400_000;
+                        crate::account_writer::prune_v1_admissions(harness.store(), cutoff, 256)
+                            .unwrap();
                         assert_eq!(
                             crate::account_writer::prune_account_admissions(
                                 harness.store(),
-                                NOW as i64 + 86_400_000,
+                                cutoff,
                                 256,
                                 NOW as i64 + 40 * 86_400_000
                             )

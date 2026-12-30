@@ -31,9 +31,11 @@ const REPLAY_ALLOCATION_KEY: &str = "
 // Retention, not the idle sweep, removes abandoned started rows. An old
 // state label cannot keep both records forever, but a recent observation or
 // renewed deadline still protects the reply to a run that began long ago.
+// Use the history cutoff itself so the reply does not keep its allocation
+// beyond the minimum history window after all of the run's clocks age out.
 const REPLAY_ACTIVITY: &str = "MAX(a.committed_at, a.admission_valid_until,
     a.lease_valid_until, COALESCE(a.started_at,0), COALESCE(a.last_observed_at,0))
-    >= ?1 - 30 * 60 * 1000";
+    >= ?1";
 
 #[derive(Clone, Copy)]
 pub(super) enum Replay {

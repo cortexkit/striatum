@@ -578,8 +578,9 @@ fn window_ms(count: u64, unit_ms: i64) -> i64 {
 
 /// One retention pass over every log, synchronous. Run it on a blocking
 /// thread: it sleeps between batches. Account-selection history goes leaf
-/// first (admissions, holds, affinity and unneeded pins, then the decisions
-/// they referenced), so one pass can retire a whole expired conversation.
+/// first (replay records, admissions, holds, affinity and unneeded pins,
+/// then the decisions they referenced), so one pass can retire a whole
+/// expired conversation.
 #[cfg(test)]
 pub fn run_retention_pass(
     store: &SqliteRouteStateStore,
@@ -629,6 +630,17 @@ fn run_retention_pass_with_affinity_sweep(
         batches,
         || counted(store.purge_shadow_decisions(rows)),
     );
+    // An allocation is replay proof while the v1 answer exists. Sweep the
+    // answers first so an old allocation can be removed in the same pass.
+    let replay_before = before(now_ms, V1_REPLAY_WINDOW_MS);
+    let (v1_admissions, v1_admissions_drained) =
+        drain("routing_v1_admission", control, per_table, batches, || {
+            counted(crate::account_writer::prune_v1_admissions(
+                store,
+                replay_before,
+                rows,
+            ))
+        });
     let history_before = before(now_ms, window_ms(windows.account_selection_days, DAY_MS));
     let (admissions, admissions_drained) = drain_batches(
         "account_admission",
@@ -795,7 +807,6 @@ fn run_retention_pass_with_affinity_sweep(
                 rows,
             ))
         });
-    let replay_before = before(now_ms, V1_REPLAY_WINDOW_MS);
     let (mut v1_reports, mut v1_report_deliveries) = (0, 0);
     let (v1_decisions, v1_decisions_drained) =
         drain("routing_v1_decision", control, per_table, batches, || {
@@ -818,14 +829,6 @@ fn run_retention_pass_with_affinity_sweep(
         batches,
         || counted(store.prune_orphan_v1_report_deliveries(replay_before, rows)),
     );
-    let (v1_admissions, v1_admissions_drained) =
-        drain("routing_v1_admission", control, per_table, batches, || {
-            counted(crate::account_writer::prune_v1_admissions(
-                store,
-                replay_before,
-                rows,
-            ))
-        });
     let prune_spending = |table, name, batches: &mut usize| {
         drain(name, control, per_table, batches, || {
             counted(crate::account_writer::prune_spending_holds(
@@ -2078,6 +2081,13 @@ mod tests {
             None,
             (old, None, None),
         );
+        connection
+            .execute(
+                "UPDATE account_admission SET last_observed_at=?1
+                 WHERE admission_id IN ('live','live-original')",
+                [NOW - 60_000],
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO account_continue (principal, selection_id, request_json, \

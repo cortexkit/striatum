@@ -987,6 +987,7 @@ async fn closed_rows_on_the_current_pin_can_be_pruned_while_the_grant_runs() {
         let closed = h.store().account_read(|tx| tx.admission_success_by_key(PRINCIPAL, "later-on-current-pin")).unwrap().unwrap();
         let cutoff = closed.row.lease_valid_until + 1;
         let _retention_clock = crate::InjectedClock::set(cutoff as u64);
+        crate::account_writer::prune_v1_admissions(h.store(), cutoff, 256).unwrap();
         assert_eq!(crate::account_writer::execute(h.store(), AccountCommandKind::Maintenance, move |tx| {
             tx.delete_account_admissions(cutoff, &[closed.rowid], cutoff)
         }).unwrap(), 1);
