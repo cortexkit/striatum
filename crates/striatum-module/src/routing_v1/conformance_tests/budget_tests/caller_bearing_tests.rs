@@ -3,10 +3,8 @@ use cortexkit_role_routing::account::AccountForAnswer;
 
 mod replaced_pin_replay_tests;
 
-fn caller_bearing(id: &str) -> Value {
-    let mut params = request(id);
-    params["caller"] = json!({"runner":fixture::RUNNER_ONE});
-    params
+pub(super) fn caller_bearing(id: &str) -> Value {
+    on_account_surface(request(id), true)
 }
 
 async fn bind_head(harness: &Arc<Harness>) -> Route {

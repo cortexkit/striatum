@@ -528,6 +528,13 @@ fn request(id: &str) -> Value {
         "conversation_key":id,"admission_id":id,"initial_input_bytes":4096})
 }
 
+fn on_account_surface(mut params: Value, caller_bearing: bool) -> Value {
+    if caller_bearing {
+        params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    params
+}
+
 /// A side question shares the parent's key, not its spending reservation.
 #[tokio::test]
 async fn a_paid_side_question_gets_its_own_hold_and_replays_it() {

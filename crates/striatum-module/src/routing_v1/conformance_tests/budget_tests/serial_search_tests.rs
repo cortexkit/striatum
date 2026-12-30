@@ -195,6 +195,97 @@ async fn own_limit_searches_and_moves_an_existing_conversation_pin() {
 }
 
 #[tokio::test]
+async fn caller_bearing_search_moves_the_pin_and_replays_the_grant() {
+    let (subject, runner) = computer(false, true).await;
+    let harness = subject.harness();
+    let witness = harness.clone();
+    let owner = Provider::script(
+        &harness,
+        strict_owner(),
+        vec![
+            Reply::Now(json!({"decision":"allow"})),
+            Reply::Now(own_limit(B)),
+            Reply::Apply(Box::new(move |call| {
+                verify_question(&call["params"], ID, A);
+                let entry = record(&witness, ID).expect("alternate question was not saved");
+                assert!(entry.record.own_limits.contains_key(B));
+                assert_eq!(entry.record.outstanding.body.credential_id, A);
+                assert_eq!(
+                    entry.record.outstanding.body.decision_id.as_deref(),
+                    call["params"]["decision_id"].as_str()
+                );
+                Reply::Now(allow())
+            })),
+            Reply::Now(json!({"decision":"allow"})),
+        ],
+    )
+    .await;
+
+    let order = |first, second| {
+        harness.replace_settings(|config| {
+            config["providers"][fixture::SUBSCRIPTION_PROVIDER]["accounts"] =
+                json!({"strategy":"ordered", "order":[first, second]});
+        });
+    };
+    order("account-2", "account-1");
+    let initial = caller_bearing_tests::caller_bearing("runner-conversation");
+    let (ty, first) = runner.call("route.account_for", &initial).await;
+    assert_eq!(ty, FrameType::Response, "{first}");
+    assert_eq!(first["result"]["account"]["credential_id"], B);
+
+    order("account-1", "account-2");
+    let mut next = caller_bearing_tests::caller_bearing(ID);
+    next["conversation_key"] = initial["conversation_key"].clone();
+    let (ty, grant) = runner.call("route.account_for", &next).await;
+    assert_eq!(ty, FrameType::Response, "{grant}");
+    let _: cortexkit_role_routing::account::AccountForAnswer =
+        serde_json::from_value(grant["result"].clone()).unwrap();
+    assert_eq!(grant["result"]["account"]["credential_id"], A);
+    assert_eq!(grant["result"]["budget_hold"]["hold_id"], HOLD);
+    assert_ne!(first["result"]["pin"]["id"], grant["result"]["pin"]["id"]);
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    assert!(harness
+        .store()
+        .v1_admission(&principal, ID)
+        .unwrap()
+        .is_none());
+    assert!(harness
+        .store()
+        .account_read(|tx| tx.admission(&principal, ID))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        runner.call("route.account_for", &next).await,
+        (ty, grant.clone())
+    );
+    let mut changed = next;
+    changed["conversation_key"] = json!("different-runner-conversation");
+    let (ty, conflict) = runner.call("route.account_for", &changed).await;
+    assert_eq!(ty, FrameType::Error, "{conflict}");
+    assert_eq!(conflict["code"], "admission_conflict", "{conflict}");
+    assert!(record(&harness, ID).is_none());
+
+    // Prefer the limited key again, so ordinary ordering cannot explain the
+    // later turn staying on the replacement.
+    order("account-2", "account-1");
+    let later_id = "runner-later-turn";
+    let mut later = caller_bearing_tests::caller_bearing(later_id);
+    later["conversation_key"] = initial["conversation_key"].clone();
+    let (ty, answer) = runner.call("route.account_for", &later).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["credential_id"], A);
+    assert!(record(&harness, later_id).is_none());
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    verify_question(&calls[1]["params"], ID, B);
+    assert_eq!(
+        calls[2]["params"]["decision_id"],
+        grant["result"]["reason"]["decision_id"]
+    );
+    verify_question(&calls[3]["params"], later_id, A);
+}
+
+#[tokio::test]
 async fn ordinary_placements_keep_their_question_form() {
     for (one, enabled, pinned, older, card) in [
         (false, false, false, false, false),
@@ -346,6 +437,12 @@ async fn an_unreadable_alternate_never_uses_the_first_refusal_or_grants() {
 
 #[tokio::test]
 async fn stored_wait_names_and_repeats_only_the_outstanding_alternate() {
+    for caller_bearing in [false, true] {
+        check_stored_wait(caller_bearing).await;
+    }
+}
+
+async fn check_stored_wait(caller_bearing: bool) {
     let (subject, _) = computer(false, true).await;
     let harness = subject.harness();
     let runner = first_wait_tests::opted_in(&subject).await;
@@ -359,7 +456,7 @@ async fn stored_wait_names_and_repeats_only_the_outstanding_alternate() {
         ],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     let choice =
         first_wait_tests::choice(runner.call("route.account_for", &params).await, Some(450));
     let waiting = record(&harness, ID).unwrap();
@@ -466,6 +563,12 @@ async fn closes_on_live_change(price_rise: bool) {
 
 #[tokio::test]
 async fn reloaded_settings_do_not_restart_the_first_key_or_reselect_an_allowed_alternate() {
+    for caller_bearing in [false, true] {
+        check_reloaded_settings(caller_bearing).await;
+    }
+}
+
+async fn check_reloaded_settings(caller_bearing: bool) {
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     let (refuse, first_waits) = tokio::sync::oneshot::channel();
@@ -476,7 +579,7 @@ async fn reloaded_settings_do_not_restart_the_first_key_or_reselect_an_allowed_a
         vec![Reply::Wait(first_waits), Reply::Wait(second_waits)],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 1).await;
         harness.replace_settings(|config| {

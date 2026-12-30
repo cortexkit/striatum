@@ -1862,8 +1862,10 @@ impl Budget {
                 None,
             ),
         };
-        let search_enabled = surface == Surface::RoutingV1 && key_search::enabled(credentials);
-        let linked = search_enabled && params.get("other_key").is_some();
+        let search_enabled = !continuation && key_search::enabled(credentials);
+        // Requests with other_key go through the routing v1 parser and source checks.
+        let linked =
+            search_enabled && surface == Surface::RoutingV1 && params.get("other_key").is_some();
         let stated_card_never = super::accounts::requested_card(params).is_some();
         let card = if linked {
             Some(CardPolicy::Never)

@@ -788,7 +788,9 @@ async fn answer_account_request(
         let limits =
             CallerBearingLimits::new(Arc::clone(settings.config()), settings.path(), caller).await;
         let answer = |current: &crate::request_settings::RequestSettings, pass| {
-            let reloaded = choice.as_ref().map(|_| limits.under(current.config()));
+            // A spending grant may commit under newer settings than its question.
+            let reloaded = (!Arc::ptr_eq(current.config(), settings.config()))
+                .then(|| limits.under(current.config()));
             answer_legacy_account(
                 method,
                 body,
