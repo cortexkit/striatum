@@ -133,7 +133,6 @@ fn closing_move_retains_all_possible_predecessors_without_overwriting_other_owne
             issuer: b.into(),
             hold_id: Some("same-opaque-hold".into()),
             inherited: false,
-            return_until_ms: None,
         };
         let expected = prior.clone();
         crate::account_writer::execute(&store, AccountCommandKind::Repair, move |tx| {

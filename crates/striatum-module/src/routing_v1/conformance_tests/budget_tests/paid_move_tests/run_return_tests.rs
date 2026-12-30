@@ -2,49 +2,6 @@ use super::recovered_hold_tests::{records, reopen, sees};
 use super::*;
 
 #[tokio::test]
-async fn an_unused_offer_with_no_hold_in_its_reply_leaves_the_return_to_routing() {
-    for restart in [false, true] {
-        let (subject, _) = setup(true, false).await;
-        let (runner, owner) = strict_pair(
-            &subject,
-            [no_hold(), no_hold(), allow(), has_released()]
-                .map(Reply::Now)
-                .into(),
-        )
-        .await;
-        let (first, params) = start(&runner, Continue).await;
-        let offer = granted(&runner, Continue, &params).await;
-        assert!(first.get("budget_hold").is_none(), "{first}");
-        assert!(offer.get("budget_hold").is_none(), "{offer}");
-        let asked = calls(&owner);
-        assert_eq!(asked.len(), 3, "{asked:?}");
-        looks_for_hold(&asked[1]);
-        checks_new_key(&asked[2], &first);
-        let (_subject, runner, owner) = if restart {
-            let (fresh, route) = reopen(&subject, false).await;
-            let owner = recovered_hold_tests::owner(
-                &fresh,
-                BUDGET_MODULE,
-                vec![Reply::Now(has_released())],
-            )
-            .await;
-            (fresh, route, owner)
-        } else {
-            (subject, runner, owner)
-        };
-        let prior = calls(&owner);
-        assert_eq!(granted(&runner, Continue, &params).await, offer);
-        assert_eq!(
-            calls(&owner),
-            prior,
-            "replaying an offer must not spend again"
-        );
-        finish(&runner, RUN, "fixture-finished-without-taking-offer").await;
-        assert_eq!(releases(&owner), 1, "restart={restart}");
-    }
-}
-
-#[tokio::test]
 async fn a_used_offer_leaves_the_reservation_to_settle_even_after_restart() {
     let (subject, _) = setup(true, false).await;
     let (runner, owner) = strict_pair(
@@ -120,7 +77,7 @@ async fn vetoed_offer(
 }
 
 #[tokio::test]
-async fn an_unannounced_paid_allow_survives_restart_until_the_run_ends() {
+async fn ending_a_restored_run_does_not_return_its_recovered_paid_allow() {
     let (subject, _) = setup(true, false).await;
     let (allow_paid, waiting) = tokio::sync::oneshot::channel();
     let (runner, owner) = strict_pair(
@@ -138,8 +95,69 @@ async fn an_unannounced_paid_allow_survives_restart_until_the_run_ends() {
     let wrong = recovered_hold_tests::owner(&fresh, "fixture-different-owner", vec![]).await;
     let owner =
         recovered_hold_tests::owner(&fresh, BUDGET_MODULE, vec![Reply::Now(has_released())]).await;
+    assert_eq!(records(&fresh)[0].hold_id.as_deref(), Some(HOLD));
     finish(&route, RUN, "fixture-finished-after-veto-and-restart").await;
     finish(&route, RUN, "fixture-second-finish").await;
-    assert_eq!(releases(&owner), 1);
+    assert!(calls(&owner).is_empty(), "{:?}", calls(&owner));
     assert!(calls(&wrong).is_empty());
+}
+
+#[tokio::test]
+async fn returning_a_run_hold_blocks_a_reoffer_to_another_runner() {
+    let (subject, _) = setup(true, false).await;
+    let (allow_paid, waiting) = tokio::sync::oneshot::channel();
+    let (reoffer, asked_again) = tokio::sync::oneshot::channel();
+    let (release, releasing) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_tracking_bindings(
+        &subject.harness(),
+        strict_owner(),
+        vec![
+            Reply::Now(no_hold()),
+            Reply::Now(no_hold()),
+            Reply::Wait(waiting),
+            Reply::Wait(asked_again),
+            Reply::Wait(releasing),
+        ],
+    )
+    .await;
+    let runner = strict_runner(&subject).await;
+    vetoed_offer(&subject, &runner, &owner, allow_paid).await;
+
+    // Admission IDs are scoped to a runner in Routing, but the Tracker
+    // matches the bare request ID. Its old hold can still be in the reply.
+    let other = subject
+        .harness()
+        .bind(reserved(fixture::RUNNER_TWO), None)
+        .await;
+    let (checked, check) = tokio::sync::oneshot::channel();
+    crate::account_selection::admission::after_roster_prepared(
+        &format!("return-run-hold:{HOLD}"),
+        move || checked.send(()).unwrap(),
+    );
+    let request = request(RUN);
+    let mut second = std::pin::pin!(other.call("route.account_for", &request));
+    tokio::select! {
+        early = second.as_mut() => panic!("expected a pending verdict: {early:?}"),
+        () = sees(&owner, 4) => {}
+    }
+    let asked = calls(&owner);
+    assert_eq!(asked[2]["params"]["request_id"], RUN);
+    assert_eq!(asked[3]["params"]["request_id"], RUN);
+    let (answer, ()) = tokio::join!(
+        async {
+            check.await.unwrap();
+            reoffer.send(allow()).unwrap();
+            let answer = second.await;
+            release.send(has_released()).unwrap();
+            answer
+        },
+        finish(&runner, RUN, "fixture-finished-during-verdict"),
+    );
+    assert_eq!(releases(&owner), 1);
+    assert_eq!(answer.0, FrameType::Error, "{}", answer.1);
+    assert_eq!(
+        answer.1["detail"]["cause"], "spending_owner_changed",
+        "{}",
+        answer.1
+    );
 }

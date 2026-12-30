@@ -16,7 +16,7 @@ mod first_wait_tests;
 mod generation_tests;
 mod issuer_tests;
 mod recovered_hold_tests;
-mod return_duty_tests;
+mod run_return_tests;
 mod scoped_move_tests;
 mod spending_retention_tests;
 mod strict_placement_tests;

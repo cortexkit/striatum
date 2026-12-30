@@ -57,7 +57,6 @@ impl State {
                 issuer: held.hold.owner().to_owned(),
                 hold_id: Some(held.hold.hold_id.clone()),
                 inherited: held.placed_by.is_none(),
-                return_until_ms: None,
             },
             saved: Some(held.hold.clone()),
         })
@@ -114,7 +113,6 @@ impl Paid {
             issuer: row.issuer.clone(),
             hold_id: Some(hold.hold_id.clone()),
             inherited: false,
-            return_until_ms: None,
         }))
     }
 
@@ -193,7 +191,6 @@ impl Budget {
                         command_expected.effective.is_some(),
                         command_endpoint.module(),
                         command_hold.as_ref(),
-                        None,
                     )
                 },
                 move |result| {

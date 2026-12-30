@@ -290,7 +290,6 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
             issuer: OWNER.into(),
             hold_id: Some(HOLD.into()),
             inherited: true,
-            return_until_ms: None,
         })?;
         // A different session's row with the same public ID isn't associated
         // with the open admission above.
@@ -299,7 +298,6 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
             issuer: OWNER.into(),
             hold_id: Some("fixture-not-in-use".into()),
             inherited: true,
-            return_until_ms: None,
         })?;
         Ok(())
     })
@@ -341,7 +339,6 @@ fn release_exclusion_order_matches_the_allocator_key_of_a_scoped_run() {
         issuer: OWNER.into(),
         hold_id: Some(HOLD.into()),
         inherited: true,
-        return_until_ms: None,
     };
     crate::account_writer::execute(&store, AccountCommandKind::Admit, move |cmd| {
         cmd.insert_admission(&admission)?;

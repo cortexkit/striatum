@@ -133,7 +133,6 @@ impl AccountState {
                 issuer: hold.owner().to_owned(),
                 hold_id: Some(hold.hold_id.clone()),
                 inherited,
-                return_until_ms: None,
             },
             saved: Some(hold),
         })
@@ -201,69 +200,13 @@ impl AccountCommand<'_> {
         self.state.as_ref()?.run_binding(run)
     }
 
-    pub(crate) fn clear_run_return_duty(
-        &mut self,
-        run: &budget::Key,
-        hold: &BudgetHold,
-    ) -> RouteStateResult<()> {
-        let Some(row) = self
-            .state
-            .as_ref()
-            .and_then(|state| state.spending_records.recovered().get(run))
-            .filter(|row| {
-                row.return_until_ms.is_some()
-                    && row.issuer == hold.owner()
-                    && row.hold_id.as_deref() == Some(&hold.hold_id)
-            })
-            .cloned()
-        else {
-            return Ok(());
-        };
-        self.replace_recovered_run_hold(&row, row.hold_id.clone(), false, None)?;
-        Ok(())
-    }
-
-    /// The offer reply omits the hold, but its internal reservation names it.
-    /// Consuming that reservation means routing must not return its hold unused.
-    pub(super) fn continuation_spending_hold(
-        &self,
-        decision: &str,
-        now: i64,
-    ) -> Option<(budget::Key, BudgetHold)> {
-        let state = self.state.as_ref()?;
-        let selection = state
-            .admissions
-            .offer_by_decision
-            .get(&decision.to_owned())?;
-        let offer = state.admissions.offers.get(selection)?;
-        if offer.valid_until_ms <= now {
-            return None;
-        }
-        let run = accounts::recorded_admission_key((
-            selection.0.to_string(),
-            offer.admission_id.clone(),
-        ))?;
-        state
-            .spending_records
-            .recovered()
-            .get(&run)?
-            .return_until_ms?;
-        let reservation = state
-            .admissions
-            .open_admission(&selection.0, &offer.reservation_id)?;
-        Some((run, budget::stored_hold(&reservation.row.reply_json).ok()??))
-    }
-
     pub(crate) fn set_run_binding(&mut self, row: &RecoveredRunHold) -> RouteStateResult<bool> {
         let previous = self.spending_records()?.recovered().get(&row.run).cloned();
         match previous {
             Some(previous) if previous.issuer != row.issuer => Ok(false),
-            Some(previous) => self.replace_recovered_run_hold(
-                &previous,
-                row.hold_id.clone(),
-                row.inherited,
-                row.return_until_ms,
-            ),
+            Some(previous) => {
+                self.replace_recovered_run_hold(&previous, row.hold_id.clone(), row.inherited)
+            }
             None => self.insert_recovered_run_hold(row),
         }
     }
@@ -275,7 +218,6 @@ impl AccountCommand<'_> {
         had_binding: bool,
         issuer: &str,
         found: Option<&BudgetHold>,
-        return_until_ms: Option<i64>,
     ) -> RouteStateResult<RecoveryWrite> {
         let Some(state) = self.state.as_ref() else {
             return Ok(RecoveryWrite::RunEnded);
@@ -307,7 +249,6 @@ impl AccountCommand<'_> {
             issuer: issuer.to_owned(),
             hold_id: id,
             inherited: false,
-            return_until_ms,
         })?;
         Ok(if saved {
             RecoveryWrite::Saved
@@ -326,7 +267,6 @@ impl AccountCommand<'_> {
         &mut self,
         run: &budget::Key,
         hold: &cortexkit_role_routing::account::BudgetHold,
-        return_until_ms: Option<i64>,
     ) -> RouteStateResult<RecoveryWrite> {
         let Some(state) = self.state.as_ref() else {
             return Ok(RecoveryWrite::RunEnded);
@@ -362,7 +302,6 @@ impl AccountCommand<'_> {
             issuer: hold.owner().to_owned(),
             hold_id: Some(hold.hold_id.clone()),
             inherited: false,
-            return_until_ms,
         })?;
         Ok(RecoveryWrite::Saved)
     }
@@ -383,23 +322,13 @@ impl AccountCommand<'_> {
         if !RunBinding::same(current.as_ref(), expected) {
             return Ok(RecoveryWrite::Conflict);
         }
-        // A paid placement under the run's ID made this hold before the grant
-        // failed. Unlike a lookup, routing knows it never told the runner of it.
-        let return_until_ms = Some(i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX));
         if current
             .as_ref()
             .is_some_and(|binding| binding.row.hold_id.is_none())
         {
-            return self.save_lookup_binding(
-                run,
-                expected,
-                true,
-                hold.owner(),
-                Some(hold),
-                return_until_ms,
-            );
+            return self.save_lookup_binding(run, expected, true, hold.owner(), Some(hold));
         }
-        self.save_first_run_hold(run, hold, return_until_ms)
+        self.save_first_run_hold(run, hold)
     }
 
     pub(super) fn retain_closing_move_hold(
@@ -455,7 +384,6 @@ impl AccountCommand<'_> {
                     issuer: binding.row.issuer.clone(),
                     hold_id: binding.row.hold_id.clone(),
                     inherited: binding.row.hold_id.is_some(),
-                    return_until_ms: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -635,10 +563,9 @@ impl AccountCommand<'_> {
         expected: &RecoveredRunHold,
         hold_id: Option<String>,
         inherited: bool,
-        return_until_ms: Option<i64>,
     ) -> RouteStateResult<bool> {
         self.with_spending_records(|records, tx| {
-            records.replace_recovered_run_hold(tx, expected, hold_id, inherited, return_until_ms)
+            records.replace_recovered_run_hold(tx, expected, hold_id, inherited)
         })
     }
 

@@ -232,6 +232,69 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
 }
 
 #[test]
+fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
+    let output = Arc::default();
+    let probe = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+            run: Arc::default(),
+            inheritance: None,
+            changed_owner: None,
+            plans_only: false,
+            probe: false,
+            needs_live_terms: false,
+            choice_probe: false,
+            choice_inputs: None,
+            approval_retry: None,
+        },
+    };
+    let result = json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"apikey"},
+        "reason":{"decision_id":"fixture-decision"}
+    });
+    let check = |pass: &Pass| {
+        pass.check(
+            &result,
+            "same-input",
+            None,
+            None,
+            ("fixture-provider", "fixture-model", None),
+            42,
+            false,
+            |_| false,
+            || (None, Default::default(), None),
+        )
+    };
+    assert!(matches!(check(&probe), Err(AdmissionError::Budget)));
+    let commit = Pass {
+        decision_id: probe.decision_id,
+        phase: Phase::Commit {
+            proposal: output.lock().unwrap().take().unwrap(),
+            choice: None,
+            hold: None,
+            places_hold: false,
+            estimate: Estimate {
+                rule: "unpriced",
+                nanos: None,
+            },
+            price_check: Some(super::price_check::Check::unpriced()),
+            hold_check: None,
+            approval_check: None,
+            approval_resolution: None,
+            run: Arc::default(),
+            changed: Arc::default(),
+        },
+    };
+    assert!(check(&commit).is_ok());
+    commit.note_paid_credits(true);
+    assert!(matches!(check(&commit), Err(AdmissionError::Budget)));
+}
+
+#[test]
 fn a_login_of_unknown_kind_counts_as_a_key_that_is_paid_by_use() {
     for (method, paid) in [
         (Some("apikey"), true),

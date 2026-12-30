@@ -53,7 +53,7 @@ pub(super) async fn sees(owner: &Provider, count: usize) {
     .unwrap();
 }
 
-fn assert_recovered(subject: &KitSubject, return_until_ms: Option<i64>) {
+fn assert_recovered(subject: &KitSubject) {
     assert_eq!(
         records(subject),
         [RecoveredRunHold {
@@ -61,7 +61,6 @@ fn assert_recovered(subject: &KitSubject, return_until_ms: Option<i64>) {
             issuer: BUDGET_MODULE.into(),
             hold_id: Some(HOLD.into()),
             inherited: false,
-            return_until_ms,
         }]
     );
 }
@@ -123,7 +122,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
                 );
                 found.send(allow()).unwrap();
                 sees(&a, 3).await;
-                assert_recovered(&subject, None);
+                assert_recovered(&subject);
                 assert_eq!(calls(&a)[2]["params"]["hold_id"], HOLD);
                 deny.send(refuse()).unwrap();
             });
@@ -135,7 +134,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
             let params = again(form, &params, 1);
             assert_issuer(route.call("route.account_for", &params).await, wait);
             assert!(calls(&b).is_empty());
-            assert_recovered(&fresh, None);
+            assert_recovered(&fresh);
 
             let (fresh, route) = reopen(&fresh, wait).await;
             let a = owner(
@@ -150,7 +149,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
             assert_eq!(asked.len(), 2, "{asked:?}");
             looks_for_hold(&asked[0]);
             assert_eq!(asked[1]["params"]["hold_id"], HOLD);
-            assert_recovered(&fresh, None);
+            assert_recovered(&fresh);
         }
     }
 }
@@ -206,7 +205,7 @@ async fn failed_first_recovery_save_blocks_in_process_but_not_after_a_crash() {
             )
             .await;
             granted(&runner, Reassign, &params).await;
-            assert_recovered(&subject, None);
+            assert_recovered(&subject);
             assert_eq!(calls(&a).last().unwrap()["params"]["hold_id"], HOLD);
         }
     }
@@ -241,7 +240,7 @@ async fn a_paid_allow_leaves_its_hold_with_the_run_when_the_grant_write_fails() 
             .unwrap();
         let (ty, body) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{body}");
-        assert_recovered(&subject, Some(EXPIRES as i64));
+        assert_recovered(&subject);
         no_admission(&subject, "fixture-moved");
         let asked = calls(&a);
         assert_eq!(asked.len(), if renew { 2 } else { 3 }, "{asked:?}");
@@ -255,6 +254,115 @@ async fn a_paid_allow_leaves_its_hold_with_the_run_when_the_grant_write_fails() 
         let b = owner(&fresh, OTHER, vec![]).await;
         assert_wait(route.call("route.account_for", &params).await);
         assert!(calls(&b).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_vetoed_paid_offer_can_extend_its_recovered_hold_at_the_new_price() {
+    let (subject, _) = setup(true, false).await;
+    let subject = Arc::new(subject);
+    set_input_rate(&subject, 2.0);
+    let repriced = subject.clone();
+    let (runner, owner) = strict_pair(
+        &subject,
+        vec![
+            Reply::Now(no_hold()),
+            Reply::Now(no_hold()),
+            Reply::Apply(Box::new(move |_| {
+                set_input_rate(&repriced, 3.0);
+                Reply::Now(allow())
+            })),
+            Reply::Now(allow()),
+            Reply::Now(allow()),
+        ],
+    )
+    .await;
+    let (first, params) = start(&runner, Continue).await;
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("price changed"),
+        "{answer}"
+    );
+    assert_eq!(records(&subject)[0].hold_id.as_deref(), Some(HOLD));
+    assert_eq!(releases(&owner), 0);
+
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    looks_for_hold(&asked[1]);
+    checks_new_key(&asked[2], &first);
+    // The record of the hold has no expiry, so routing looks it up again.
+    looks_for_hold(&asked[3]);
+    assert_eq!(asked[4]["params"]["hold_id"], HOLD);
+    assert!(
+        asked[4]["params"]["est_cost_nanos"].as_u64().unwrap()
+            > asked[2]["params"]["est_cost_nanos"].as_u64().unwrap()
+    );
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["kind"], "offer", "{answer}");
+}
+
+/// Admission ids belong to one runner, but the Spending Tracker matches the bare
+/// id. So another runner's question can be answered with the hold of a live run.
+#[tokio::test]
+async fn a_vetoed_grant_of_another_runner_leaves_the_runs_hold_usable_at_a_new_price() {
+    for forgotten in [false, true] {
+        let (subject, _) = setup(true, false).await;
+        let subject = Arc::new(subject);
+        set_input_rate(&subject, 2.0);
+        let repriced = subject.clone();
+        let (runner, owner) = strict_pair(
+            &subject,
+            vec![
+                Reply::Now(allow()),
+                Reply::Apply(Box::new(move |_| {
+                    set_input_rate(&repriced, 3.0);
+                    Reply::Now(allow())
+                })),
+                Reply::Now(allow()),
+                Reply::Now(allow()),
+            ],
+        )
+        .await;
+        let (_, params) = start(&runner, Continue).await;
+
+        let other = subject
+            .harness()
+            .bind(reserved(fixture::RUNNER_TWO), None)
+            .await;
+        if forgotten {
+            // Only the stored grant shows that the hold is in use.
+            let shared = subject.harness().credentials();
+            shared
+                .lock()
+                .unwrap()
+                .spending_tracker
+                .forget_holds_for_test();
+        }
+        let (ty, answer) = other.call("route.account_for", &request(RUN)).await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("price changed"),
+            "{answer}"
+        );
+
+        granted(&runner, Continue, &params).await;
+        let asked = calls(&owner);
+        // A run whose hold was forgotten looks for it before it extends it.
+        assert_eq!(asked.len(), if forgotten { 4 } else { 3 }, "{asked:?}");
+        let extension = &asked.last().unwrap()["params"];
+        assert_eq!(extension["hold_id"], HOLD);
+        assert!(
+            extension["est_cost_nanos"].as_u64().unwrap()
+                > asked[1]["params"]["est_cost_nanos"].as_u64().unwrap()
+        );
     }
 }
 
@@ -293,7 +401,7 @@ async fn changed_proposal_does_not_lose_the_hold_named_by_a_paid_allow() {
             .account_read(|tx| tx.admission(&principal(), "fixture-moved"))
             .unwrap()
             .is_none());
-        assert_recovered(&subject, Some(EXPIRES as i64));
+        assert_recovered(&subject);
     }
 }
 
@@ -377,7 +485,6 @@ async fn ending_an_unused_admission_does_not_release_a_hold_known_only_from_a_re
                 issuer: BUDGET_MODULE.into(),
                 hold_id: Some(HOLD.into()),
                 inherited: true,
-                return_until_ms: None,
             })
         },
     )

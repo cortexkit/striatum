@@ -129,14 +129,6 @@ impl Budget {
             inherited_hold: Arc::default(),
             rejected: Arc::default(),
             paid_binding,
-            hold_reply: if continuation {
-                approvals::HoldReply::Offer {
-                    first_placement: recovery_run.is_some(),
-                }
-            } else {
-                hold.clone()
-                    .map_or(approvals::HoldReply::Unchanged, approvals::HoldReply::Names)
-            },
             choice: echo.is_some(),
         };
         let approval_resolution =
@@ -401,7 +393,7 @@ impl Budget {
             let kept = RunHold {
                 placed_by: placed_by(&original, previous.as_ref()),
                 hold: hold.clone(),
-                recovered_from: continuation.then(|| endpoint.clone()).flatten(),
+                recovered_from: None,
                 unannounced: false,
                 run_owned: !releasable,
             };

@@ -16,7 +16,7 @@ pub(super) struct Check {
 #[derive(Clone, Debug)]
 enum Limit {
     Extension(Option<u64>),
-    Step(u64),
+    Step(Option<u64>),
     Run {
         nanos: u64,
         unit_rates: Option<estimate::TokenRates>,
@@ -49,10 +49,19 @@ impl Check {
                 unit_rates: proposal.standard_token_rates(),
             }
         } else {
-            Limit::Step(nanos)
+            Limit::Step(Some(nanos))
         };
         Self {
             limit,
+            paid_credits: Arc::default(),
+        }
+    }
+
+    /// For a question asked while no price was known. It covers only work
+    /// that still has no known price and the same payer.
+    pub(super) fn unpriced() -> Self {
+        Self {
+            limit: Limit::Step(None),
             paid_credits: Arc::default(),
         }
     }
@@ -89,9 +98,9 @@ impl Check {
         if normalized_tier(live.tier) == "standard"
             && fact.as_ref().is_some_and(estimate::is_explicitly_free)
         {
-            // A free first placement is within the approved price. An
-            // extension must still qualify as an extension of paid work.
-            return !self.is_extension();
+            // Free is within a quoted amount. It's still a newly known price
+            // for an unpriced question and is not an extension of paid work.
+            return matches!(self.limit, Limit::Step(Some(_)) | Limit::Run { .. });
         }
         let repriced = Proposal {
             fact,
@@ -117,8 +126,7 @@ impl Check {
                         _ => false,
                     }
             }
-            Limit::Step(nanos) => step_is_covered(&repriced, now, Some(nanos)),
-            Limit::Extension(nanos) => step_is_covered(&repriced, now, nanos),
+            Limit::Step(nanos) | Limit::Extension(nanos) => step_is_covered(&repriced, now, nanos),
         }
     }
 }

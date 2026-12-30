@@ -110,6 +110,60 @@ async fn an_unknown_price_is_left_out_and_the_limit_still_decides() {
 }
 
 #[tokio::test]
+async fn first_placement_rechecks_an_absent_price_without_blocking_a_still_unpriced_model() {
+    for (capabilities, first_cost) in [(&[][..], Some(1)), (&[UNPRICED][..], None)] {
+        for becomes_priced in [false, true] {
+            let (subject, runner) = unpriced_setup(true).await;
+            let (verdict, waiting) = tokio::sync::oneshot::channel();
+            let owner = Provider::script(
+                &subject.harness(),
+                owner_with(capabilities),
+                vec![Reply::Wait(waiting), Reply::Now(allow())],
+            )
+            .await;
+            let id = "fixture-price-at-first-grant";
+            let params = request(id);
+            let (first, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+                owner.received.notified().await;
+                let questions = asked(&owner);
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0]["est_cost_nanos"].as_u64(), first_cost);
+                if becomes_priced {
+                    price(&subject);
+                }
+                // Only the second answer needs a hold; a stale allowance with
+                // no hold is still not authority to commit at a new price.
+                verdict.send(json!({"decision":"allow"})).unwrap();
+            });
+
+            if becomes_priced {
+                assert_eq!(first.0, FrameType::Error, "{}", first.1);
+                assert!(
+                    first.1["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("price changed"),
+                    "{}",
+                    first.1
+                );
+                no_admission(&subject, id);
+                let committed = runner.call("route.account_for", &params).await;
+                assert_eq!(committed.0, FrameType::Response, "{}", committed.1);
+                assert_eq!(committed.1["result"]["budget_hold"]["hold_id"], HOLD);
+                let questions = asked(&owner);
+                assert_eq!(questions.len(), 2, "{questions:?}");
+                assert_eq!(questions[1]["request_id"], id);
+                assert!(questions[1]["est_cost_nanos"].as_u64().unwrap() > 1);
+            } else {
+                assert_eq!(first.0, FrameType::Response, "{}", first.1);
+                assert_eq!(runner.call("route.account_for", &params).await, first);
+                assert_eq!(asked(&owner).len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_known_price_is_always_named() {
     let (subject, runner) = unpriced_setup(true).await;
     price(&subject);

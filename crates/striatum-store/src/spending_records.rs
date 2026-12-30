@@ -49,8 +49,6 @@ pub struct RecoveredRunHold {
     pub issuer: String,
     pub hold_id: Option<String>,
     pub inherited: bool,
-    /// Expiry of a paid placement that routing must return if it goes unused.
-    pub return_until_ms: Option<i64>,
 }
 
 /// Writer forks share unchanged maps. Mutations mirror the SQL change in the
@@ -115,9 +113,6 @@ impl ApprovalIssuer {
 
 impl RecoveredRunHold {
     fn validate(&self) -> RouteStateResult<()> {
-        if self.return_until_ms.is_some() && (self.hold_id.is_none() || self.inherited) {
-            return Err(err("a return duty requires a hold placed for its own run"));
-        }
         validate(
             "recovered run hold",
             &[&self.run.0, &self.run.1, &self.issuer],
@@ -204,7 +199,7 @@ impl AccountTx<'_> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT principal, admission_id, issuer, hold_id, inherited, return_until_ms
+                "SELECT principal, admission_id, issuer, hold_id, inherited
              FROM spending_recovered_run_hold",
             )
             .map_err(err)?;
@@ -215,7 +210,6 @@ impl AccountTx<'_> {
                     issuer: row.get(2)?,
                     hold_id: row.get(3)?,
                     inherited: read_flag(row, 4)?,
-                    return_until_ms: row.get(5)?,
                 })
             })
             .map_err(err)?
@@ -437,9 +431,9 @@ impl SpendingRecords {
             return Ok(false);
         }
         expect_changed(tx.conn.execute(
-            "INSERT INTO spending_recovered_run_hold (principal, admission_id, issuer, hold_id, inherited, return_until_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (principal, admission_id) DO NOTHING",
-            params![row.run.0, row.run.1, row.issuer, row.hold_id, row.inherited, row.return_until_ms],
+            "INSERT INTO spending_recovered_run_hold (principal, admission_id, issuer, hold_id, inherited)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (principal, admission_id) DO NOTHING",
+            params![row.run.0, row.run.1, row.issuer, row.hold_id, row.inherited],
         ))?;
         Arc::make_mut(&mut self.recovered).insert(row.run.clone(), row.clone());
         Ok(true)
@@ -454,12 +448,10 @@ impl SpendingRecords {
         expected: &RecoveredRunHold,
         hold_id: Option<String>,
         inherited: bool,
-        return_until_ms: Option<i64>,
     ) -> RouteStateResult<bool> {
         let updated = RecoveredRunHold {
             hold_id,
             inherited,
-            return_until_ms,
             ..expected.clone()
         };
         if self.recovered.get(&expected.run) != Some(expected) || &updated == expected {
@@ -467,11 +459,18 @@ impl SpendingRecords {
         }
         updated.validate()?;
         expect_changed(tx.conn.execute(
-            "UPDATE spending_recovered_run_hold SET hold_id = ?7, inherited = ?8, return_until_ms = ?9
+            "UPDATE spending_recovered_run_hold SET hold_id = ?6, inherited = ?7
              WHERE principal = ?1 AND admission_id = ?2 AND issuer = ?3 AND hold_id IS ?4
-                 AND inherited = ?5 AND return_until_ms IS ?6",
-            params![expected.run.0, expected.run.1, expected.issuer, expected.hold_id, expected.inherited,
-                    expected.return_until_ms, updated.hold_id, updated.inherited, updated.return_until_ms],
+                 AND inherited = ?5",
+            params![
+                expected.run.0,
+                expected.run.1,
+                expected.issuer,
+                expected.hold_id,
+                expected.inherited,
+                updated.hold_id,
+                updated.inherited
+            ],
         ))?;
         Arc::make_mut(&mut self.recovered).insert(updated.run.clone(), updated);
         Ok(true)

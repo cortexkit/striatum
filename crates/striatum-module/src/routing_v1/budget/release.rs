@@ -50,6 +50,23 @@ impl Drop for ExtensionPin {
     }
 }
 
+struct RunReturn {
+    budget: Budget,
+    identity: Key,
+}
+
+impl Drop for RunReturn {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .lock()
+            .unwrap()
+            .releases
+            .queued
+            .remove(&self.identity);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ApprovedTerms {
     account: String,
@@ -289,17 +306,7 @@ impl Budget {
         terms: Option<ApprovedTerms>,
     ) -> RouteStateResult<Option<oneshot::Receiver<bool>>> {
         let identity = key(hold.owner(), &hold.hold_id);
-        if let Some(terms) = terms {
-            let mut state = self.0.lock().unwrap();
-            if !state.release_excluded(store, &identity.0, &identity.1) {
-                state
-                    .releases
-                    .approved
-                    .entry(identity.clone())
-                    .or_insert(terms);
-            }
-        }
-        crate::account_state::initialize(store)?;
+        let initialized = crate::account_state::initialize(store);
         let hold_expiry = i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX);
         let mut row = ReleaseExclusion {
             issuer: identity.0.clone(),
@@ -325,6 +332,16 @@ impl Budget {
             {
                 return Ok(None);
             }
+            // Remember the terms only when cleanup will try to exclude the
+            // hold. A failed write must not permit reuse at a different price.
+            if let Some(terms) = terms {
+                state
+                    .releases
+                    .approved
+                    .entry(identity.clone())
+                    .or_insert(terms);
+            }
+            initialized?;
             state.releases.queued.insert(identity.clone());
             let job = record_writer::queue(
                 store,
@@ -339,10 +356,9 @@ impl Budget {
                 move |result| {
                     let mut state = budget.0.lock().unwrap();
                     state.releases.queued.remove(&settled_identity);
-                    if matches!(
-                        result,
-                        Ok(ReleaseWrite::Saved | ReleaseWrite::AlreadyExcluded)
-                    ) {
+                    // The writer can also find a grant that took the hold
+                    // ahead of cleanup. In that case the hold isn't unused.
+                    if result.is_ok() {
                         state.releases.approved.remove(&settled_identity);
                     }
                     drop(state);
@@ -377,24 +393,40 @@ impl Budget {
         }
         let principal = principal.to_owned();
         let identity = key(hold.owner(), &hold.hold_id);
+        let checked = identity.clone();
         let job = {
-            let state = self.0.lock().unwrap();
-            if state.hold_known(hold) || state.release_excluded(store, &identity.0, &identity.1) {
+            let mut state = self.0.lock().unwrap();
+            if state.hold_known(hold)
+                || state.releases.extending.contains_key(&identity)
+                || state.release_excluded(store, &identity.0, &identity.1)
+            {
                 return false;
             }
+            // Another caller can ask the Tracker under the same wire request
+            // ID. Block reoffers and extensions until the return settles.
+            state.releases.queued.insert(identity.clone());
             record_writer::queue(
                 store,
                 AccountCommandKind::Release,
                 turn,
                 move |cmd| {
-                    Ok(!cmd.hold_in_use(&principal, &identity.0, &identity.1)
-                        && !cmd.release_is_excluded(&identity.0, &identity.1)?)
+                    Ok(!cmd.hold_in_use(&principal, &checked.0, &checked.1)
+                        && !cmd.release_is_excluded(&checked.0, &checked.1)?)
                 },
                 |_| {},
             )
         };
+        let _returning = RunReturn {
+            budget: self.clone(),
+            identity,
+        };
         if let Ok(job) = job {
             if matches!(job.await, Ok(Ok(true))) {
+                #[cfg(test)]
+                crate::account_selection::admission::run_after_roster_hook(&format!(
+                    "return-run-hold:{}",
+                    hold.hold_id,
+                ));
                 return self.give_back(endpoint, hold).await;
             }
         }
