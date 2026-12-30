@@ -2106,6 +2106,79 @@ impl AccountTx<'_> {
         Ok(released)
     }
 
+    /// An admission may leave the decision authorized to report on its probe.
+    /// Neither that admission nor a legacy runner's report gives the test back
+    /// when the seat is replaced.
+    pub fn release_unused_decision_probe(&self, owner: &str, now: i64) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::fence_rechecks::release_unused_decision_probe",
+        );
+        if !enabled(self.conn).map_err(err)? {
+            return Ok(());
+        }
+        sync_on(self, crate::now_ms()).map_err(err)?;
+        let reported: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM routing_v1_report WHERE decision_id=?1)",
+                [owner],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if reported {
+            return Ok(());
+        }
+        // Admission keeps a reporting authorization but consumes claim_owner.
+        // The owner check leaves that generation with the admitted run.
+        let expected = self.working_blocks()?.map(|blocks| {
+            blocks
+                .probe_release(owner)
+                .into_iter()
+                .filter(|(row, current)| {
+                    *current
+                        && blocks
+                            .clock(&row.kind, &row.origin_key)
+                            .is_some_and(|(clock, _)| clock.claim_owner.as_deref() == Some(owner))
+                })
+                .map(|(row, _)| (row.kind, row.origin_key))
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        let mut released = self
+            .conn
+            .prepare(&format!(
+                "UPDATE block AS r SET next_recheck_at=?2,last_claimed_at={LAST_CLAIM_ON_RELEASE},
+                 claim_owner=NULL,claim_generation=claim_generation+1
+             WHERE r.is_origin=1 AND r.managed=1 AND r.cleared_at IS NULL AND r.claim_owner=?1
+               AND EXISTS (SELECT 1 FROM probe_authorization p WHERE p.owner=?1
+                 AND p.kind=r.kind AND p.origin_key=r.origin_key AND p.evidence=r.evidence
+                 AND p.evidence_at=r.evidence_at AND p.claim_generation=r.claim_generation)
+             RETURNING kind,origin_key"
+            ))
+            .map_err(err)?;
+        let keys = released
+            .query_map(params![owner, now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+            .map_err(err)?;
+        if let Some(expected) = expected.filter(|expected| *expected != keys) {
+            return Err(err(crate::block_state::diverged(format_args!(
+                "unused probes of {owner}: state {expected:?}, SQL {keys:?}"
+            ))));
+        }
+        for (kind, origin_key) in keys {
+            self.conn
+                .execute(
+                    "DELETE FROM probe_authorization WHERE owner=?1 AND kind=?2 AND origin_key=?3",
+                    params![owner, kind, origin_key],
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     /// Anonymous decisions may report a credential discovered only at launch.
     /// Accept it only when the owner's recorded probe authorization names the
     /// credential for the active fence evidence.

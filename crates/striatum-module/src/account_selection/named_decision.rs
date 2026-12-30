@@ -146,6 +146,11 @@ impl RequestDecision {
         self.if_read()
             .is_some_and(|decision| decision.facts().project_nonpayable)
     }
+
+    pub(super) fn panel_spare_nonpayable(&self) -> bool {
+        self.if_read()
+            .is_some_and(|decision| decision.facts().panel_spare_nonpayable)
+    }
 }
 
 #[cfg(test)]

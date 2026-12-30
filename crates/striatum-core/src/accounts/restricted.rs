@@ -5,6 +5,7 @@ use super::*;
 pub enum CostRefusal {
     NoCoverage,
     Allowance { reset_at_ms: Option<EpochMs> },
+    AwaitingReading { retry_at_ms: EpochMs },
 }
 
 pub struct CoveredDecision {
@@ -66,6 +67,7 @@ pub fn decide_without_extra_cost_with_timing(
     let mut has_blocked = false;
     let mut has_uncovered = false;
     let mut earliest = None;
+    let mut reading_retry = None;
     let kept_login = context
         .fork_parent
         .as_ref()
@@ -135,6 +137,10 @@ pub fn decide_without_extra_cost_with_timing(
                 None => has_uncovered = true,
                 Some(AllowanceState::Eligible) => has_eligible = true,
                 Some(AllowanceState::Unknown) => has_blocked = true,
+                Some(AllowanceState::AwaitingReading { retry_at_ms }) => {
+                    has_blocked = true;
+                    reading_retry = reading_retry.into_iter().chain(Some(retry_at_ms)).min();
+                }
                 Some(AllowanceState::Blocked { reset_at_ms }) => {
                     has_blocked = true;
                     earliest = earliest
@@ -149,6 +155,11 @@ pub fn decide_without_extra_cost_with_timing(
         return Err(CostRefusal::NoCoverage);
     }
     if !has_eligible && has_blocked {
+        if let Some(retry_at_ms) =
+            reading_retry.filter(|retry| earliest.is_none_or(|at| *retry < at))
+        {
+            return Err(CostRefusal::AwaitingReading { retry_at_ms });
+        }
         return Err(CostRefusal::Allowance {
             reset_at_ms: earliest,
         });

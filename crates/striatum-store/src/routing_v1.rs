@@ -186,13 +186,7 @@ impl SqliteRouteStateStore {
 
     pub fn v1_update_panel(&self, id: &str, state_json: &str) -> RouteStateResult<()> {
         self.store
-            .with_conn(|c: &Connection| {
-                c.execute(
-                    "UPDATE routing_v1_panel SET state_json=?2 WHERE panel_id=?1",
-                    params![id, state_json],
-                )
-                .map(|_| ())
-            })
+            .with_conn(|c: &Connection| update_panel(c, id, state_json))
             .map_err(err)
     }
 
@@ -496,6 +490,31 @@ impl SqliteRouteStateStore {
                 V1AdmissionWrite::Inserted(row) | V1AdmissionWrite::Standing(row) => Ok(row),
             }
         })
+    }
+}
+
+fn update_panel(connection: &Connection, id: &str, state_json: &str) -> rusqlite::Result<()> {
+    connection
+        .execute(
+            "UPDATE routing_v1_panel SET state_json=?2 WHERE panel_id=?1",
+            params![id, state_json],
+        )
+        .map(|_| ())
+}
+
+impl crate::AccountTx<'_> {
+    pub fn v1_replace_panel_with_probe(
+        &self,
+        id: &str,
+        state_json: &str,
+        previous: &str,
+        now: i64,
+    ) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::routing_v1::v1_replace_panel_with_probe");
+        update_panel(self.conn, id, state_json).map_err(err)?;
+        self.release_unused_decision_probe(previous, now)
     }
 }
 

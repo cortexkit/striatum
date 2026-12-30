@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "return_times_tests.rs"]
+mod return_times_tests;
+
 const PROVIDER: &str = "anthropic-platform";
 const FIRST_RESET: u64 = RESET - 120_000;
 const PAID_RESET: u64 = FIRST_RESET - 120_000;
@@ -202,6 +205,46 @@ async fn a_metered_login_does_not_mask_a_covered_login_that_needs_sign_in() {
     .await;
 }
 
+#[tokio::test]
+async fn a_metered_login_that_needs_sign_in_is_not_a_covered_option() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        let paid = credential("apikey", METERED);
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        for state in ["needs_reauth", "active"] {
+            relist(
+                &harness,
+                &format!("fixture-metered-login-{state}"),
+                |rows| {
+                    rows.retain(|row| row.id == paid);
+                    rows[0].state = state.into();
+                    rows[0].condition = (state == "active").then(|| {
+                        cortexkit_claustrum_client::ListedCredentialCondition {
+                            reason: "needs_reauth".into(),
+                            since_ms: NOW as _,
+                        }
+                    });
+                },
+            );
+            let mut ordinary =
+                admission(PROVIDER, &format!("ordinary-metered-auth-{state}"), false);
+            offer_only(&mut ordinary, &[&paid]);
+            deny(&runner, &ordinary, "auth_required").await;
+
+            let mut covered = restricted(&admission(
+                PROVIDER,
+                &format!("covered-metered-auth-{state}"),
+                false,
+            ));
+            offer_only(&mut covered, &[&paid]);
+            let detail = deny(&runner, &covered, "account_unservable").await;
+            assert_eq!(detail["reason"], "none_without_extra_cost", "{detail}");
+        }
+    })
+    .await;
+}
+
 async fn observe(runner: &Route, admission_id: &str, observation: Value) {
     let mut request = json!({
         "admission_id":admission_id, "run_id":admission_id, "observed_at_ms":NOW,
@@ -289,17 +332,6 @@ async fn a_cost_rule_change_and_a_due_probe_use_the_same_pin_as_the_grant() {
             next["conversation_key"] = first["conversation_key"].clone();
             if !old_covered {
                 next = restricted(&next);
-                if backed_off {
-                    let (frame, body) = runner.call("route.account_for", &next).await;
-                    assert_eq!(frame, FrameType::Error, "{body}");
-                    assert_eq!(body["code"], "account_unservable", "{body}");
-                    assert_eq!(
-                        probe_clock(),
-                        before,
-                        "covered work cannot claim a due probe"
-                    );
-                    continue;
-                }
             }
             let new = ask(&runner, &next).await;
             assert_grant(
@@ -315,11 +347,7 @@ async fn a_cost_rule_change_and_a_due_probe_use_the_same_pin_as_the_grant() {
                 "{old} -> {new}"
             );
             if backed_off {
-                assert_ne!(
-                    probe_clock(),
-                    before,
-                    "the ordinary grant must claim the probe"
-                );
+                assert_ne!(probe_clock(), before, "the grant must claim the due probe");
             }
             assert_eq!(ask(&runner, &next).await, new);
         }
@@ -382,14 +410,18 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
         covered["admission_id"] = json!("covered-probe-due");
         let due = runner.call("route.account_for", &covered).await;
         let after_due = clock();
-        // A probe that is due is not proof of recovery, even with quota room.
+        // The first covered admission after the pause can test the login, but
+        // claiming it must keep other callers out until another check is due.
         assert!(
-            due.0 == FrameType::Error
-                && due.1["detail"]["reset_at_ms"].is_null()
+            due.0 == FrameType::Response
                 && during_pause.as_ref() == Some(&before)
-                && after_due.as_ref() == Some(&before),
+                && after_due.as_ref().is_some_and(|clock| clock.next_recheck_at > PAUSE_END as i64),
             "covered pause: {restricted:?}; ordinary pause: {ordinary:?}; covered probe due: {due:?}; clock before: {before:?}, during: {during_pause:?}, after due: {after_due:?}"
         );
+        assert_grant(&due.1["result"], &plan, Some("nothing_extra"), true);
+        covered["admission_id"] = json!("covered-probe-contender");
+        let held = deny(&runner, &covered, "account_pool_exhausted").await;
+        assert_eq!(held["reset_at_ms"], after_due.unwrap().next_recheck_at, "{held}");
 
         assert_eq!(ordinary.0, FrameType::Error, "{ordinary:?}");
         assert_eq!(ordinary.1["detail"]["retry_after_s"], 30, "{ordinary:?}");

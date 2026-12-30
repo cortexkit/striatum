@@ -737,7 +737,7 @@ fn quota_probe_clock(harness: &Harness) -> striatum_store::FenceRecheck {
 }
 
 #[tokio::test]
-async fn a_failed_selection_insert_allows_the_normal_probe_recheck() {
+async fn a_failed_selection_insert_returns_the_recovery_probe_immediately() {
     let _clock = crate::InjectedClock::set(FENCE_NOW);
     let harness = quota_probe_harness();
     let sql = rusqlite::Connection::open(harness.store_path()).unwrap();
@@ -757,26 +757,128 @@ async fn a_failed_selection_insert_allows_the_normal_probe_recheck() {
         "{refusal:?}"
     );
     let origin = &harness.store().fence_rechecks().unwrap()[0];
-    if let Some(owner) = &origin.claim_owner {
-        assert!(harness.store().get_decision_by_id(owner).unwrap().is_none());
-    }
+    assert!(origin.claim_owner.is_none(), "{origin:?}");
     sql.execute_batch("DROP TRIGGER fail_selected_insert")
         .unwrap();
 
-    // Treat a failed ledger write like a probe whose run never reported.
-    let due = FENCE_NOW + 900_000;
-    assert_eq!(origin.next_recheck_at, due as i64);
-    {
-        let _clock = crate::InjectedClock::set(due - 1);
-        let held = broca_select(&harness, false).await;
-        assert_eq!(broca_selected_route(&held, false), "muse/model");
-    }
-    let _clock = crate::InjectedClock::set(due);
+    assert_eq!(origin.next_recheck_at, FENCE_NOW as i64);
     let retried = broca_select(&harness, false).await;
     assert_eq!(broca_selected_route(&retried, false), "inception/mercury-3");
     let decision = retried.1["result"]["decision_id"].as_str().unwrap();
     let rebound = &harness.store().fence_rechecks().unwrap()[0];
     assert_eq!(rebound.claim_owner.as_deref(), Some(decision));
+}
+
+#[tokio::test]
+async fn an_unpublished_panel_returns_its_seats_recovery_probe_immediately() {
+    let _clock = crate::InjectedClock::set(FENCE_NOW);
+    {
+        let harness = quota_probe_harness();
+        harness.edit_config(|config| {
+            config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+        });
+        let sql = rusqlite::Connection::open(harness.store_path()).unwrap();
+        sql.execute_batch(
+            "CREATE TRIGGER reject_unpublished_fixture BEFORE INSERT ON routing_v1_panel
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected publication'); END;",
+        )
+        .unwrap();
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let request = json!({"class":"audit","consumer":"mason","seed":"fixed","available_routes":["inception/mercury-3"]});
+        let refusal = caller.call("route.select_panel", &request).await;
+        assert_eq!(refusal.0, FrameType::Error, "{refusal:?}");
+        assert!(
+            refusal
+                .1
+                .to_string()
+                .contains("fixture rejected publication"),
+            "{refusal:?}"
+        );
+        sql.execute_batch("DROP TRIGGER reject_unpublished_fixture")
+            .unwrap();
+        let retry = broca_select(&harness, false).await;
+        assert_eq!(
+            broca_selected_route(&retry, false),
+            "inception/mercury-3",
+            "{refusal:?}; retry: {retry:?}"
+        );
+        assert_eq!(
+            quota_probe_clock(&harness).claim_owner.as_deref(),
+            retry.1["result"]["decision_id"].as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_removed_panel_seat_returns_its_unused_recovery_probe() {
+    replace_panel_probe(false, |_| {}).await;
+}
+
+#[tokio::test]
+async fn replacing_a_panel_seat_does_not_release_its_granted_admission_probe() {
+    replace_panel_probe(true, |_| {}).await;
+}
+
+pub(super) async fn replace_panel_probe(admit: bool, compare: impl FnOnce(&Harness)) {
+    let _clock = crate::InjectedClock::set(FENCE_NOW);
+    let harness = quota_probe_harness();
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1,"by":"iq","extra":0,"floor":0});
+    });
+    let caller = harness.bind(reserved("example-consumer"), None).await;
+    let panel = caller
+        .call(
+            "route.select_panel",
+            &json!({"class":"audit","consumer":"mason","seed":"fixed",
+        "available_routes":["inception/mercury-3","muse/model"]}),
+        )
+        .await;
+    assert_eq!(panel.0, FrameType::Response, "{panel:?}");
+    let original = &panel.1["result"]["seats"][0]["answer"];
+    assert_eq!(original["route"]["provider"], "inception", "{panel:?}");
+    assert_eq!(
+        quota_probe_clock(&harness).claim_owner.as_deref(),
+        original["decision_id"].as_str()
+    );
+    let granted_clock = if admit {
+        let runner = harness.bind(reserved("broca"), None).await;
+        let request = broca_account_request(&original["decision_id"], "seat-probe", false);
+        let grant = runner.call("route.account_for", &request).await;
+        assert_eq!(grant.0, FrameType::Response, "{grant:?}");
+        let clock = quota_probe_clock(&harness);
+        assert_ne!(
+            clock.claim_owner.as_deref(),
+            original["decision_id"].as_str()
+        );
+        Some(clock)
+    } else {
+        None
+    };
+    let replaced = caller
+        .call(
+            "route.select_panel",
+            &json!({"replace":{"panel_id":panel.1["result"]["panel_id"],"slot":0}}),
+        )
+        .await;
+    assert_eq!(replaced.0, FrameType::Response, "{replaced:?}");
+    assert_eq!(
+        replaced.1["result"]["seat"]["answer"]["route"]["provider"], "muse",
+        "{replaced:?}"
+    );
+    if let Some(clock) = granted_clock {
+        assert_eq!(quota_probe_clock(&harness), clock);
+    }
+    compare(&harness);
+    let retry = broca_select(&harness, false).await;
+    assert_eq!(
+        broca_selected_route(&retry, false),
+        if admit {
+            "muse/model"
+        } else {
+            "inception/mercury-3"
+        },
+        "replacement: {replaced:?}; retry: {retry:?}"
+    );
 }
 
 #[tokio::test]

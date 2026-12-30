@@ -1,6 +1,7 @@
 use super::*;
 
 mod combined_payment_tests;
+mod seat_charge_tests;
 
 const KEYLESS: &str = "example-keyless";
 

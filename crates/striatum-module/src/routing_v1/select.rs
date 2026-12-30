@@ -1876,7 +1876,7 @@ async fn select_at_tier_attempt(
         return Err(Refusal::no_route(NoRouteReason::ConcurrencyFull, None));
     }
 
-    let mut panel_payable = false;
+    let mut panel_payment = run::Payment::Unknown;
     if run.is_comparison() || run.panel_payment.tracked() {
         let payment = if request.cost.is_some() {
             // Restricted preflight checked the exact offerable covered logins.
@@ -1904,8 +1904,21 @@ async fn select_at_tier_attempt(
                 },
             )));
         }
-        panel_payable = panel::seat_payment(
+        if run.panel_payment.spare() && !keyless {
+            panel::check_spare_allowance(
+                run,
+                selected_fact,
+                priced_per_token,
+                priced.classes.as_ref(),
+                live_config,
+                operator_config,
+                deps,
+                now,
+            )?;
+        }
+        panel_payment = panel::seat_payment(
             run,
+            selected.route_id.as_view(),
             payment,
             keyless,
             registry
@@ -2021,12 +2034,12 @@ async fn select_at_tier_attempt(
             preview["selection"] = serde_json::to_value(selection).map_err(store_refusal)?;
         }
         return Ok(SelectionAttempt::Selected(
-            run.panel_payment.answer(preview, panel_payable),
+            run.panel_payment.answer(preview, panel_payment),
         ));
     }
 
     let project_nonpayable = run.blocks_payment(selected.route_id.as_view())
-        || (run.panel_payment.restricted() && !panel_payable);
+        || (run.panel_payment.restricted() && matches!(panel_payment, run::Payment::Nonpayable));
     // Record the decision in the ledger every selection writes, then bind it.
     let mut decision = crate::decision_input_for(
         &consumer,
@@ -2141,6 +2154,10 @@ async fn select_at_tier_attempt(
     } else {
         None
     };
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    if probe_identity.is_some() {
+        unpublished.earned(decision_id.clone());
+    }
     let service_tier = chosen_tier;
     let now_ms = now_ms();
     let expires_at_ms = now_ms + DECISION_TTL_MS;
@@ -2284,6 +2301,7 @@ async fn select_at_tier_attempt(
         cost_restriction: restriction,
         respects_keep_free,
         project_nonpayable,
+        panel_spare_nonpayable: run.panel_payment.spare(),
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()
@@ -2358,8 +2376,9 @@ async fn select_at_tier_attempt(
         },
     )
     .map_err(store_refusal)?;
+    unpublished.publish(run.panel_probes);
     Ok(SelectionAttempt::Selected(
-        run.panel_payment.answer(value, panel_payable),
+        run.panel_payment.answer(value, panel_payment),
     ))
 }
 

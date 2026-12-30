@@ -613,6 +613,12 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    fn requires_covered_allowance(&self) -> bool {
+        // A no-charge spare uses the same allowance evidence as covered-only
+        // work without changing the caller's saved cost rule for the pin.
+        self.cost_restriction.is_some() || self.decision.panel_spare_nonpayable()
+    }
+
     pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
         self.hold_wait_max_s = Some(seconds);
     }
@@ -2198,7 +2204,8 @@ fn prepare_roster_for_payment(
     payment: RosterPayment<'_>,
     capture: impl FnOnce(PreparedRouteClass),
 ) -> Result<PreparedRoster, OpReply> {
-    let payment = if parsed.cost_restriction.is_some() {
+    let needs_allowance = parsed.requires_covered_allowance();
+    let payment = if needs_allowance {
         RosterPayment::NothingExtra
     } else {
         payment
@@ -2210,7 +2217,7 @@ fn prepare_roster_for_payment(
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
-            if project_nonpayable && parsed.cost_restriction.is_none() {
+            if project_nonpayable && !needs_allowance {
                 if let Some(fact) = classes.fact_for(&provider, &parsed.model) {
                     let route = classes.request_class(fact, priced, true);
                     if route.rows.is_empty()
@@ -2245,7 +2252,7 @@ fn prepare_roster_for_payment(
         roster.skip_route_fenced(&route_fenced);
     }
     let bound_tier = BoundTier::prepare(parsed, ctx, &provider)?;
-    if project_nonpayable && parsed.cost_restriction.is_none() {
+    if project_nonpayable && !needs_allowance {
         if let Some(refusal) = ctx.classes.as_ref().and_then(|classes| {
             project_credit_roster_refusal(
                 classes,
@@ -2285,7 +2292,7 @@ fn prepare_roster_for_payment(
                 })
             })
         };
-        let covered = if parsed.cost_restriction.is_some()
+        let covered = if needs_allowance
             && classes
                 .credentials
                 .listed_credentials()
@@ -2307,6 +2314,12 @@ fn prepare_roster_for_payment(
             offered(account, credential) && (covered.is_empty() || covered.contains(credential))
         });
         if let Some(detail) = detail.filter(|_| route_fenced.is_empty()) {
+            if restricted_allocation::only_metered_offers(classes, &provider, parsed, |_| true) {
+                return Err(restricted_allocation::admission_refusal(
+                    striatum_core::accounts::CostRefusal::NoCoverage,
+                    ctx.now_ms,
+                ));
+            }
             return Err(because("login_condition", OpReply::typed(
                 "auth_required",
                 "The vault lists a provider condition that requires action on the offered logins.",
@@ -3257,7 +3270,7 @@ fn evaluate_admission(
     if let Some(refusal) = params.keyless_refusal() {
         return Ok(Evaluation::Reply(refusal));
     }
-    let restricted = params.cost_restriction.is_some();
+    let restricted = params.requires_covered_allowance();
     let current_rule = affinity_row
         .as_ref()
         .map(|row| cost::pin_rule(&row.pin_id))
@@ -3303,6 +3316,7 @@ fn evaluate_admission(
                 &params.model,
                 &parent.credential_id,
                 now,
+                params.decision.panel_spare_nonpayable(),
             )
         }) {
             return Ok(Evaluation::Reply(refusal));
@@ -3380,6 +3394,7 @@ fn evaluate_admission(
                 &params.model,
                 &pin.credential_id,
                 now,
+                params.decision.panel_spare_nonpayable(),
             )
         }) {
             return Ok(Evaluation::Reply(refusal));
@@ -3784,18 +3799,19 @@ fn evaluate_admission(
     let grant_pin = baseline.as_ref().or(affinity_row.as_ref());
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::<String, i64>::new();
-    let mut note_lost_probe = |account: &str, until: i64| {
-        if details.paid_candidates.is_some() {
-            // Either key can serve a billing replacement, so keep the earlier
-            // wake time if two keys on the same account are held independently.
-            lost_probe_fences
-                .entry(account.to_owned())
-                .and_modify(|at| *at = (*at).min(until))
-                .or_insert(until);
-        } else {
-            lost_probe_fences.insert(account.to_owned(), until);
-        }
-    };
+    let note_lost_probe =
+        |lost_probe_fences: &mut BTreeMap<String, i64>, account: &str, until: i64| {
+            if details.paid_candidates.is_some() {
+                // Either offered key can replace the key that ran out of credit.
+                // Wait only until the first of those keys can be tried again.
+                lost_probe_fences
+                    .entry(account.to_owned())
+                    .and_modify(|at| *at = (*at).min(until))
+                    .or_insert(until);
+            } else {
+                lost_probe_fences.insert(account.to_owned(), until);
+            }
+        };
     let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let decision_id = params
@@ -3807,7 +3823,7 @@ fn evaluate_admission(
     let mut full_covered = None;
     let mut allowance_reset_at_ms = None;
     let mut decision = loop {
-        if let Some(logins) = &restricted_allocation {
+        let mut decision = if let Some(logins) = &restricted_allocation {
             if established && !renewal && params.fork_of.is_none() {
                 if let Some(hold) = logins.transient_hold(&request, &state, now, &inputs) {
                     break hold;
@@ -3822,49 +3838,44 @@ fn evaluate_admission(
                     Some(_) if gate.exhausted(&mut state) => continue,
                     Some(decision) => break decision,
                     None => {
-                        let provider_reset = match refusal {
-                            striatum_core::accounts::CostRefusal::Allowance { reset_at_ms } => {
-                                reset_at_ms
-                            }
-                            striatum_core::accounts::CostRefusal::NoCoverage => None,
-                        };
-                        return Ok(Evaluation::Reply(
-                            logins
-                                .transient_refusal(
-                                    &request,
-                                    params,
-                                    &state,
-                                    now,
-                                    &inputs,
-                                    provider_reset,
-                                )
-                                .unwrap_or_else(|| {
-                                    restricted_allocation::admission_refusal(refusal, now)
-                                }),
-                        ));
+                        return Ok(Evaluation::Reply(logins.wait_refusal(
+                            &request,
+                            params,
+                            &state,
+                            now,
+                            &inputs,
+                            refusal,
+                            &lost_probe_fences,
+                        )));
                     }
                 },
             };
-            // Restricted work never claims a recovery test, including when a
-            // saved-reset retry reaches this same allocating pass.
-            match decision.outcome {
-                Outcome::Admit(_) => match gate.check(
-                    tx, ctx, params, principal, &hash, provider, &decision, &mut state,
-                ) {
-                    concurrency_gate::Check::Next if !renewal => {
-                        full_covered = Some(decision);
-                        continue;
-                    }
+            if renewal
+                || !decision
+                    .admission()
+                    .is_some_and(|grant| logins.needs_probe(&grant.credential_id))
+            {
+                match decision.outcome {
+                    Outcome::Admit(_) => match gate.check(
+                        tx, ctx, params, principal, &hash, provider, &decision, &mut state,
+                    ) {
+                        concurrency_gate::Check::Next if !renewal => {
+                            full_covered = Some(decision);
+                            continue;
+                        }
+                        _ => break decision,
+                    },
+                    _ if gate.exhausted(&mut state) && !renewal => continue,
                     _ => break decision,
-                },
-                _ if gate.exhausted(&mut state) && !renewal => continue,
-                _ => break decision,
+                }
             }
-        }
-        let mut decision = details.paid_candidates.map_or_else(
-            || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
-            |candidates| candidates.decide(&request, &state, now, &inputs),
-        );
+            decision
+        } else {
+            details.paid_candidates.map_or_else(
+                || striatum_core::accounts::decide_with_context(&request, &state, now, &inputs),
+                |candidates| candidates.decide(&request, &state, now, &inputs),
+            )
+        };
         if renewal {
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
@@ -3961,7 +3972,7 @@ fn evaluate_admission(
                 .filter(|at| *at > now)
                 .max()
             {
-                note_lost_probe(&admission.account_id, until);
+                note_lost_probe(&mut lost_probe_fences, &admission.account_id, until);
             }
             if let Some(roster) = &mut state.roster {
                 for account in &mut roster.accounts {
@@ -4032,6 +4043,9 @@ fn evaluate_admission(
         }
         let mut claim = || -> Result<_, crate::routing_v1::accounts::AdmissionError> {
             let ready = applicable.iter().all(|origin| {
+                if restricted && !class_context::covered_recovery_probe(origin) {
+                    return false;
+                }
                 if passive_capacity_quota(origin) {
                     return false;
                 }
@@ -4106,7 +4120,7 @@ fn evaluate_admission(
                 if let Some(classes) = &ctx.classes {
                     classes.note_probe_reserved(provider, &credential, until);
                 }
-                note_lost_probe(&admission.account_id, until);
+                note_lost_probe(&mut lost_probe_fences, &admission.account_id, until);
                 lost_probe_windows.remove(&admission.account_id);
                 inputs.credential_probe_notes.remove(&credential);
                 if let Some(roster) = &mut state.roster {
@@ -4145,7 +4159,7 @@ fn evaluate_admission(
                     if let Some(parent) = &inputs.fork_parent {
                         break fork::hold_after_lost_probe(decision, parent, until, now);
                     }
-                    note_lost_probe(&admission.account_id, until);
+                    note_lost_probe(&mut lost_probe_fences, &admission.account_id, until);
                     let quota_until =
                         striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
                     let window = limit_window::earliest_evidence(
@@ -4931,5 +4945,5 @@ pub(super) fn synthetic_request(provider: &str, model: &str, key: String) -> Acc
 mod grant;
 mod pin_generation;
 use grant::{check_admission, commit_admission};
-mod restricted_allocation;
+pub(super) mod restricted_allocation;
 mod run_exclusions;

@@ -274,8 +274,8 @@ async fn mixed_plan_keys_require_current_allowance_and_record_the_rule() {
                 refused(&caller, &request, "no_route"),
                 selected(&caller, &ordinary),
             );
-            assert_eq!(detail["reason"], "quota_or_cooldown");
-            assert!(detail.get("reset_at_ms").is_none(), "{detail}");
+            assert_eq!(detail["reason"], "accounts_blocked");
+            assert_eq!(detail["reset_at_ms"], NOW + 3_000, "{detail}");
             assert!(control.get("cost").is_none());
 
             key_readings(

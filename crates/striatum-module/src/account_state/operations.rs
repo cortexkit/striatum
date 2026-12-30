@@ -265,4 +265,6 @@ through_sql! {
         now: i64,
     ) -> RouteStateResult<()>;
     fn retire_probe_authorizations(owner: &str) -> RouteStateResult<()>;
+    fn release_unused_decision_probe(owner: &str, now: i64) -> RouteStateResult<()>;
+    fn v1_replace_panel_with_probe(id: &str, state_json: &str, previous: &str, now: i64) -> RouteStateResult<()>;
 }

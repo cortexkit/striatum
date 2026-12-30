@@ -792,8 +792,9 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // each of the 12 outside-state worlds. The separate completion check
         // adds seven states per seed: initial, select, admit and two pairs of
         // a delayed wall and a completion report. Each guarded replay witness
-        // compares the wait, competing admission and replay.
-        assert_eq!((seeds, groups, states), (6, 264, 6_587));
+        // compares the wait, competing admission and replay. Each seed also
+        // compares state after replacing a panel seat with an unused probe.
+        assert_eq!((seeds, groups, states), (6, 264, 6_593));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };
@@ -839,6 +840,23 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
             },
         )
         .await;
+        let first = world.trace.entries().len();
+        crate::routing_v1::metered_tests::replace_panel_probe(false, |harness| {
+            crate::account_state::assert_fresh_load_for_test(
+                harness.store(),
+                crate::now_ms() as i64,
+                "replace panel seat holding an unused probe",
+            );
+            COMPARED_STATES.set(COMPARED_STATES.get() + 1);
+        })
+        .await;
+        world.assert_writes_since(
+            first,
+            &[
+                "account_tx::routing_v1::v1_replace_panel_with_probe",
+                "account_tx::fence_rechecks::release_unused_decision_probe",
+            ],
+        );
         assert_trace_is_declared(&world.trace);
         assert_all_producers_driven(&world.trace);
         world.assert_semantic_coverage();

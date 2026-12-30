@@ -86,7 +86,7 @@ pub(super) async fn select_panel(
     let providers = scope.providers();
     let baseline;
     let evaluated;
-    let pass_policy;
+    let mut pass_policy;
     if request.estimate == Some(true) || !providers.unrestricted() {
         let accounts =
             crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
@@ -200,6 +200,8 @@ pub(super) async fn select_panel(
         answer.cost = request.cost.map(|cost| cost.as_str().to_owned());
         return serde_json::to_value(answer).map_err(store_refusal);
     }
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    pass_policy.probes = Some(&unpublished);
     let seated = seat_panel(&request, policy, caller, deps, None, &shared, pass_policy)
         .await
         .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
@@ -239,6 +241,7 @@ pub(super) async fn select_panel(
             super::now_ms() as i64,
         )
         .map_err(store_refusal)?;
+    unpublished.publish(None);
     serde_json::to_value(state.answer).map_err(store_refusal)
 }
 
@@ -304,7 +307,7 @@ pub(super) struct EvaluatedSeat {
     /// The scorer's rank within the seat's phase; absent for a random extra draw.
     pub rank: Option<usize>,
     pub catalog_choice: Option<super::efforts::Choice>,
-    payable: bool,
+    payment: select::panel::Payment,
 }
 
 /// What a dry-run panel would seat, with the scorer's admission evidence.
@@ -861,7 +864,7 @@ async fn try_seat(
     echo_cost: bool,
 ) -> Result<SeatAdmission<Seat>, Refusal> {
     let phase = seat_phase(slot, top);
-    let mut policy = eligibility.seat(phase.clone(), plan_full);
+    let mut policy = eligibility.seat(&member.route_id, phase.clone(), plan_full);
     policy.echo_cost = echo_cost;
     policy.package_tokens = request.package_tokens;
     let attempted = seat_select(request, member)?;
@@ -881,15 +884,15 @@ async fn try_seat(
         )
         .await?
         .map(|seat| {
-            eligibility.spent(phase, seat.payable);
+            eligibility.spent(phase, seat.payment);
             Seat::Evaluated(seat)
         }),
         None => admit_seat(
             attempted, request, member, slot, top, caller, deps, shared, policy,
         )
         .await?
-        .map(|(seat, payable)| {
-            eligibility.spent(phase, payable);
+        .map(|(seat, payment)| {
+            eligibility.spent(phase, payment);
             Seat::Live(seat)
         }),
     })
@@ -906,8 +909,8 @@ async fn admit_seat(
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
     policy: select::panel::SeatPolicy<'_>,
-) -> Result<SeatAdmission<(PanelSeat, bool)>, Refusal> {
-    let (answer, payable) = match select::panel::pick(
+) -> Result<SeatAdmission<(PanelSeat, select::panel::Payment)>, Refusal> {
+    let (answer, payment) = match select::panel::pick(
         &select,
         crate::work_model_pin::pin_parts(&route),
         caller,
@@ -918,9 +921,9 @@ async fn admit_seat(
     )
     .await
     {
-        Ok((answer, payable)) => (
+        Ok((answer, payment)) => (
             serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
-            payable,
+            payment,
         ),
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -935,7 +938,7 @@ async fn admit_seat(
         .as_ref()
         .and_then(|t| t.get(slot as usize))
         .copied();
-    Ok(SeatAdmission::Seated((seat, payable)))
+    Ok(SeatAdmission::Seated((seat, payment)))
 }
 
 /// `admit_seat` for a dry run: the same pinned select request, checked by
@@ -977,7 +980,7 @@ async fn evaluate_seat(
     .await;
     dry.accounts
         .after_evaluation(deps.settings.path(), true, slot as usize + 1);
-    let (answer, payable) = match evaluated {
+    let (answer, payment) = match evaluated {
         Ok(answer) => answer,
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -995,7 +998,7 @@ async fn evaluate_seat(
         family: member.family.clone(),
         rank,
         catalog_choice: catalog_choice.cloned(),
-        payable,
+        payment,
     }))
 }
 
@@ -1073,7 +1076,7 @@ async fn replace(
             .collect(),
     };
     let baseline;
-    let policy = if providers.unrestricted() {
+    let mut policy = if providers.unrestricted() {
         PassPolicy::ordinary(&scope)
     } else {
         let accounts =
@@ -1140,19 +1143,32 @@ async fn replace(
         }
         PassPolicy::restricted(&scope, providers, baseline())
     };
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    policy.probes = Some(&unpublished);
     let answer = match replacement
         .pick(caller, deps, None, &shared, policy)
         .await?
     {
         Ok(Seat::Live(seat)) => {
+            let previous = state
+                .answer
+                .seats
+                .iter()
+                .find(|old| old.slot == slot)
+                .map(|old| old.answer.decision_id.clone());
             state.history.insert(seat.answer.route.route_key());
             state.served_history.insert(seat.answer.route.pin());
             state.answer.seats.retain(|s| s.slot != slot);
             state.answer.seats.push(seat.clone());
             state.answer.seats.sort_by_key(|s| s.slot);
-            deps.store
-                .v1_update_panel(id, &serde_json::to_string(&state).map_err(store_refusal)?)
-                .map_err(store_refusal)?;
+            super::decision_probes::replace_panel(
+                deps.store,
+                id,
+                serde_json::to_string(&state).map_err(store_refusal)?,
+                previous.as_deref(),
+            )
+            .map_err(store_refusal)?;
+            unpublished.publish(None);
             PanelReplacement::seated(id, seat)
         }
         Ok(Seat::Evaluated(_)) => unreachable!("a live replacement returns a decision"),
@@ -2601,7 +2617,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
-            policy.seat(PanelPhase::Top, false),
+            policy.seat(&member.route_id, PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
@@ -2618,7 +2634,7 @@ mod in_memory_tests {
             &dry,
             &shared,
             None,
-            policy.seat(PanelPhase::Top, false),
+            policy.seat(&member.route_id, PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
