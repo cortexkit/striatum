@@ -626,22 +626,11 @@ fn load_saved_state(
     // backs route.select's facts and runtime snapshot.
     let store = engram_catalog::open_route_state_store(descriptor)?;
     logging::startup_phase("route state store and backup catalog opened");
-    // Apart from damage, the account writer stays up across failed loads and
-    // retries on each account request or maintenance tick.
+    // A failed load does not stop the module: the account writer stays up, and
+    // each account request or Tick loads again.
     match account_state::initialize(store.as_ref()) {
         // A large load frees all the rows it read.
         Ok(()) => memory_trim::schedule(),
-        Err(error)
-            if striatum_store::StorageFault::sqlite_reported_damage(
-                error.kind,
-                error.cause.as_deref(),
-            ) =>
-        {
-            store.close_damaged_startup();
-            return Err(ModuleError::StartupStateDamaged(
-                storage_answers::StoreFailure::from(error).within("load account state"),
-            ));
-        }
         Err(error) => tracing::error!(
             %error,
             "account state did not load; account requests retry the load"
@@ -657,16 +646,7 @@ fn load_saved_state(
     // selection, so a restart does not select with no quota reading until the
     // first live quota update lands. Read first and lock after: health checks
     // are answered from this cache while the snapshot is read.
-    let quota_read =
-        match storage_answers::check_startup_read(store.quota_snapshot(), "restore quota snapshot")
-        {
-            Ok(read) => read,
-            Err(failure) => {
-                store.close_damaged_startup();
-                return Err(failure.at_startup());
-            }
-        };
-    let restored = quota_cache::restore_quota_cache_from(quota_read);
+    let restored = restore_quota_cache(store.as_ref());
     if let Ok(mut cache) = quota_cache.lock() {
         *cache = restored;
     }

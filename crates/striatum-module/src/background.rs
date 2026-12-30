@@ -176,19 +176,12 @@ pub(super) struct Restored {
 pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError> {
     let store = Arc::clone(store);
     crate::shutdown::spawn_blocking(move || {
-        use crate::storage_answers::check_startup_read;
-
-        let now = crate::now_ms() as i64;
-        let newest = check_startup_read(
-            ClockWatch::read_at_start(&store, now),
-            "restore clock state",
-        )?;
-        let clock = ClockWatch::restore(newest, now);
-        let accounts = account_quota::restore_startup_account_state(&store)?;
+        // These reads already have fallbacks. Only a restore error that would
+        // stop routing can leave it registered but unable to serve.
+        let clock = ClockWatch::start(store.as_ref(), crate::now_ms() as i64);
+        let accounts = account_quota::restore_account_state(store.as_ref());
         let mut credentials = BrocaCredentials::default();
-        let listing =
-            check_startup_read(store.account_vault_roster(), "restore credential listing")?;
-        account_quota::restore_credential_listing_from(listing, &mut credentials);
+        account_quota::restore_credential_listing(store.as_ref(), &mut credentials);
         credentials
             .restore_catalog_cursor(store.as_ref())
             .map_err(|error| StoreFailure::from(error).within("restore Fusiform catalog cursor"))?;

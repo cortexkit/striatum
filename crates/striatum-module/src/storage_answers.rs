@@ -159,22 +159,8 @@ pub(crate) fn relay(cause: Option<Cause>) -> Option<Causes> {
     crate::causes::merge(cause, None)
 }
 
-/// Keep the usual fallback for unreadable optional data, except when SQLite
-/// says the underlying state file is damaged during startup.
-pub(crate) fn check_startup_read<T>(
-    read: Result<T, RouteStateStoreError>,
-    step: &str,
-) -> Result<Result<T, RouteStateStoreError>, StoreFailure> {
-    match read {
-        Err(error) if StorageFault::sqlite_reported_damage(error.kind, error.cause.as_deref()) => {
-            Err(StoreFailure::from(error).within(step))
-        }
-        other => Ok(other),
-    }
-}
-
 impl StoreFailure {
-    /// Use only for startup reads known to be from the state file, not history.
+    /// Use only for required startup reads from the state file, not history.
     pub(crate) fn at_startup(self) -> ModuleError {
         if StorageFault::sqlite_reported_damage(self.kind, self.cause()) {
             ModuleError::StartupStateDamaged(self)

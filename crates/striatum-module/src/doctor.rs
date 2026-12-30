@@ -208,8 +208,9 @@ fn not_read_findings(
     Ok(())
 }
 
-/// A running writer can prevent an integrity check. Routing releases its own
-/// lease for damage found at startup, but not for faults found while serving.
+/// A running writer can prevent an integrity check. If damage prevents startup,
+/// routing gives up its reservation to write to the database. It keeps that
+/// reservation for faults it can serve through.
 fn check_while_stopped(finding: Finding) -> Finding {
     finding
         .with_detail(

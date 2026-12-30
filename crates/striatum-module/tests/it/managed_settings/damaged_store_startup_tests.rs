@@ -157,18 +157,15 @@ async fn random_bytes_keep_routing_registered_and_leave_the_database_set_alone()
     restarted.finish().await;
 }
 
-#[tokio::test]
-async fn overwritten_page_in_saved_state_is_reported_by_the_running_module_and_doctor() {
+fn overwrite_table_page(path: &Path, table: &str) {
     use std::io::{Seek, SeekFrom, Write};
 
-    let fixture = Fixture::new();
-    let path = fixture.home.join(DATA).join("store.db");
     let (page, size) = {
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
         let page: u32 = conn
             .query_row(
-                "SELECT rootpage FROM sqlite_schema WHERE name='model_spend_state'",
-                [],
+                "SELECT rootpage FROM sqlite_schema WHERE name=?1",
+                [table],
                 |row| row.get(0),
             )
             .unwrap();
@@ -177,11 +174,17 @@ async fn overwritten_page_in_saved_state_is_reported_by_the_running_module_and_d
             .unwrap();
         (page, size)
     };
-    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
     file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(size)))
         .unwrap();
     file.write_all(&vec![0x4c; size as usize]).unwrap();
-    drop(file);
+}
+
+#[tokio::test]
+async fn overwritten_page_in_saved_state_is_reported_by_the_running_module_and_doctor() {
+    let fixture = Fixture::new();
+    let path = fixture.home.join(DATA).join("store.db");
+    overwrite_table_page(&path, "model_spend_state");
     let before = fs::read(&path).unwrap();
     let binary = fixture.binary.clone();
     let mut rig = fixture.start().await;
@@ -218,6 +221,32 @@ async fn overwritten_page_in_saved_state_is_reported_by_the_running_module_and_d
     assert!(!files(&home)
         .iter()
         .any(|(name, _)| name.contains("set-aside")));
+}
+
+#[tokio::test]
+async fn an_unreadable_quota_snapshot_does_not_prevent_serving() {
+    let fixture = Fixture::new();
+    overwrite_table_page(&fixture.home.join(DATA).join("store.db"), "quota_snapshot");
+    let mut rig = fixture.start().await;
+    timeout(DEADLINE, async {
+        loop {
+            let report = health(&mut rig.peer, rig.ver).await;
+            assert_ne!(report["status"], "failing", "{report}");
+            if report["metrics"]["serving"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("routing did not start without its saved quota reading");
+    rig.bind().await;
+    assert_eq!(rig.explain_missing().await["code"], "not_found");
+    let logs = rig.finish().await;
+    assert!(
+        logs.contains("quota snapshot unreadable; starting with no reading"),
+        "{logs}"
+    );
 }
 
 #[tokio::test]

@@ -555,15 +555,8 @@ pub(super) fn write_quota_snapshot(
 /// and ignores any window whose reset has already passed, so no separate age
 /// cutoff applies. `available` stays false because this process has not reached
 /// insula yet. A missing or unreadable snapshot yields an empty cache.
-#[cfg(test)]
 pub(super) fn restore_quota_cache(store: &SqliteRouteStateStore) -> QuotaCache {
-    restore_quota_cache_from(store.quota_snapshot())
-}
-
-pub(super) fn restore_quota_cache_from(
-    read: striatum_core::RouteStateResult<Option<striatum_store::PersistedQuotaSnapshot>>,
-) -> QuotaCache {
-    let persisted = match read {
+    let persisted = match store.quota_snapshot() {
         Ok(Some(persisted)) => persisted,
         Ok(None) => return QuotaCache::default(),
         Err(error) => {
