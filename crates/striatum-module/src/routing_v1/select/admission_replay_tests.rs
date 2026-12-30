@@ -69,6 +69,55 @@ fn close(harness: &Harness, ids: Vec<String>) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn v1_orphaned_ordinary_admission_replays_but_explicit_cost_is_a_final_refusal() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, shape) = key_fixture("apikey");
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let consumer = harness.bind(reserved("example-consumer"), None).await;
+        let plan = credential("apikey", COVERED);
+        key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET))]);
+
+        let ordinary = set(
+            &admission(PROVIDER, "fixture-orphan-ordinary", false),
+            "decision_id",
+            selected(&consumer, &shape).await["decision_id"].clone(),
+        );
+        let restricted = set(
+            &admission(PROVIDER, "fixture-orphan-restricted", false),
+            "cost",
+            "nothing_extra",
+        );
+        let grant = ask(&runner, &ordinary).await;
+        assert_grant(&ask(&runner, &restricted).await, &plan, Some("nothing_extra"), true);
+
+        let ids = ["fixture-orphan-ordinary", "fixture-orphan-restricted"];
+        close(&harness, ids.map(str::to_owned).to_vec());
+        // Simulate older retention, which could delete the allocation before its v1 answer.
+        let principal = format!("reserved:{RUNNER}");
+        for id in ids {
+            assert_eq!(db(&harness).execute(
+                "DELETE FROM account_admission WHERE principal=?1 AND admission_id=?2 AND state='finished'",
+                params![principal, id],
+            ).unwrap(), 1);
+            assert!(harness.store().v1_admission(&principal, id).unwrap().is_some());
+        }
+
+        let reopened = reopen(&harness);
+        let runner = reopened.bind(reserved(RUNNER), None).await;
+        let before = durable_grants(&reopened);
+        assert_eq!(ask(&runner, &ordinary).await, grant);
+        let (frame, refusal) = runner.call("route.account_for", &restricted).await;
+        assert_eq!(frame, FrameType::Error, "{refusal}");
+        assert_eq!(refusal["code"], "admission_conflict", "{refusal}");
+        assert!(refusal["message"].as_str().unwrap().contains(ids[1]), "{refusal}");
+        assert!(refusal["detail"]["retry_after_s"].is_null(), "{refusal}");
+        deny(&runner, &remove(&restricted, "cost"), "admission_conflict").await;
+        assert_eq!(durable_grants(&reopened), before);
+    }).await;
+}
+
 struct ReplayCases {
     with_caller: bool,
     named: &'static str,
@@ -594,7 +643,7 @@ async fn v1_orphan_replay_does_not_borrow_proof_from_a_different_principal() {
         for current in [harness.clone(), reopen(&harness)] {
             let runner = current.bind(reserved(RUNNER), None).await;
             let before = durable_grants(&current);
-            deny(&runner, &restricted, "account_selection_unavailable").await;
+            deny(&runner, &restricted, "admission_conflict").await;
             deny(&runner, &remove(&restricted, "decision_id"), "admission_conflict").await;
             assert_eq!(ask(&runner, &ordinary).await, plain_reply);
             assert_eq!(durable_grants(&current), before);

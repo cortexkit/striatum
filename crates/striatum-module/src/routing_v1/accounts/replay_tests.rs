@@ -193,7 +193,14 @@ fn committed_no_other_key_replays_across_reopen_with_normalized_identity() {
             move |tx| {
                 Ok(
                     standing_answer(first.clone(), &normalized(&replay)).and_then(|answer| {
-                        replay_admission_tx(tx, answer, None, &replay, PRINCIPAL, &id)
+                        replay_admission_tx(
+                            tx,
+                            answer,
+                            ReplayRule::Known(None),
+                            &replay,
+                            PRINCIPAL,
+                            &id,
+                        )
                     }),
                 )
             }

@@ -25,7 +25,8 @@
 //!   window after its last activity and then deleted leaf first: an
 //!   admission once every time it carries is past the window, also while its
 //!   conversation is still in use, because some conversations never end and
-//!   would otherwise keep every admission they ever made; an affinity row
+//!   would otherwise keep every admission they ever made. A retained v1 reply
+//!   still needs its allocation to verify the cost rule on replay; an affinity row
 //!   (with every pin generation of its conversation) once its idle expiry is
 //!   past the module's grace period, its lease has ended, and no remaining
 //!   admission or hold names one of those pins; a hold once it is past the
@@ -942,13 +943,14 @@ fn admission_candidates(keyed: bool) -> String {
     let reservation_due = admission_due_by_values("r");
     let protects_source = has_succeeded_started_admission(keyed);
     let close_clock = run_evidence::admission_is_close_clock("a");
+    let without_v1_replay = v1::ALLOCATION_WITHOUT_V1_REPLAY;
     let source = if keyed {
         "WHERE a.rowid IN (SELECT value FROM json_each(?5)) AND"
     } else {
         "INDEXED BY account_admission_by_committed WHERE"
     };
     format!(
-        "SELECT a.rowid FROM account_admission a {source} {due}
+        "SELECT a.rowid FROM account_admission a {source} {due} AND {without_v1_replay}
         AND NOT EXISTS (SELECT 1 FROM account_continue used
             JOIN account_admission parent ON parent.principal=used.principal
              AND parent.admission_id=used.admission_id
