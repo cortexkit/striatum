@@ -725,6 +725,14 @@ Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the
 
 Number of leading models to select, from 1 to 8. Required when `/panels/spec` is set.
 
+### `/personal_models`
+
+CortexKit Setup saves the model order you approve for background work in your own
+OpenCode and Pi chats. Routing chooses from the models and sign-ins in that app,
+not from accounts managed by CortexKit. The order lives in your settings on this
+computer. It can include choices for a project, but the project's settings file
+cannot change them.
+
 ### `/pin_origin_callers`
 
 The callers whose jobs may use the quota that `/providers/keep_free_percent` keeps free when they name their model, each written as the caller's full identity as the CortexKit service reports it. Agent Coordination marks every job that names a model this way, whether you named it or an agent did. An empty list allows nobody. Default: Agent Coordination only.
