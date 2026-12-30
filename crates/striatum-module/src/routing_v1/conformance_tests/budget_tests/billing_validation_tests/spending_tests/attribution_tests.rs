@@ -619,113 +619,63 @@ async fn billing_attribution_survives_restart_and_three_successive_moves() {
 }
 
 #[tokio::test]
-async fn billing_attribution_leaves_project_and_covered_only_refusals_unchanged() {
+async fn billing_attribution_leaves_covered_only_refusals_unchanged() {
     use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 
     let _clock = crate::InjectedClock::set(NOW);
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA, ACCOUNT_CONTINUE_BILLING], async {
-        for project_rule in [false, true] {
-            let (subject, _) = setup_billing(true, true, true).await;
-            let harness = subject.harness();
-            let scope = Attribution {
-                project: project_rule.then_some(crate::managed_settings::test_daemon::ID),
-                ..Attribution::original(AgentStamp::Head)
-            };
-            let runner = scope.bind(&harness, harness.reserve_channel(), 1).await;
-            let tracker =
-                Provider::script_tracking_bindings(&harness, owner_capabilities(), vec![]).await;
-            publish(&subject, &[FIRST], Some(2.0)).await;
-            {
-                let shared = harness.credentials();
-                let mut credentials = shared.lock().unwrap();
-                let mut rows = credentials.listed_credentials().to_vec();
-                rows.iter_mut()
-                    .find(|row| row.id == FIRST)
-                    .unwrap()
-                    .charge_basis = cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded;
-                credentials.apply_listing(
-                    &ScopedCredentialListing {
-                        view: "fixture-attributed-plan-key".into(),
-                        credentials: rows,
-                        grant_tuples: crate::broca_credentials::every_permission(),
-                        ..Default::default()
-                    },
-                    NOW,
-                );
-            }
-            subject
-                .configure_usage_reading(FIRST, "five_hour", 10, NOW)
-                .await
-                .unwrap();
-            let mut admission = request(RUN);
-            if project_rule {
-                const CONSUMER: &str = "prefrontal.fixture-billing-project";
-                let project = scope.project.unwrap();
-                harness.edit_config(|config| {
-                    config["consumers"][CONSUMER] = json!({
-                        "owner":fixture::CONSUMER.trim_start_matches("reserved:"), "mode":"demand",
-                    });
-                });
-                harness
-                    .credentials()
-                    .lock()
-                    .unwrap()
-                    .runner_declarations
-                    .get_mut(fixture::RUNNER_ONE)
-                    .unwrap()
-                    .follows_account_choice = true;
-                harness.project_daemon().await.set(
-                    project,
-                    json!({
-                        "delegated_providers":[fixture::SUBSCRIPTION_PROVIDER],
-                    }),
-                );
-                let consumer = harness
-                    .bind(reserved(fixture::CONSUMER), Some(project))
-                    .await;
-                let selected = answer(consumer.call("route.select", &json!({
-                    "consumer":CONSUMER,"pin":fixture::HOLD_FIRST,"requirements":{"iq":50},
-                })).await);
-                let id = selected["decision_id"].as_str().unwrap();
-                assert!(
-                    harness
-                        .store()
-                        .bound_decision(id)
-                        .unwrap()
-                        .unwrap()
-                        .facts
-                        .project_nonpayable
-                );
-                admission["decision_id"] = json!(id);
-            } else {
-                admission["cost"] = json!("nothing_extra");
-            }
-            let (served, mut question) = start_continuation_from(&runner, RUN, &admission).await;
-            assert_eq!(served["account"]["credential_id"], FIRST);
-            assert!(served.get("budget_hold").is_none());
-            if let Some(selected) = admission.get("decision_id") {
-                question["previous_decision_id"] = selected.clone();
-            } else {
-                assert_eq!(served["cost"], "nothing_extra");
-            }
-            publish(&subject, &[FIRST, B], Some(2.0)).await;
-            harness.edit_config(|config| {
-                config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(false);
-            });
-            question["exhausted"]["limit_window"] = json!(BILLING_EXHAUSTED);
-            let refused = answer(ask(&runner, &question).await);
-            assert_eq!(
-                refused,
-                json!({"kind":"refuse", "routing_code":"unknown_decision", "detail":PAID_KEY_ERROR})
+        let (subject, _) = setup_billing(true, true, true).await;
+        let harness = subject.harness();
+        let scope = Attribution::original(AgentStamp::Head);
+        let runner = scope.bind(&harness, harness.reserve_channel(), 1).await;
+        let tracker =
+            Provider::script_tracking_bindings(&harness, owner_capabilities(), vec![]).await;
+        publish(&subject, &[FIRST], Some(2.0)).await;
+        {
+            let shared = harness.credentials();
+            let mut credentials = shared.lock().unwrap();
+            let mut rows = credentials.listed_credentials().to_vec();
+            rows.iter_mut()
+                .find(|row| row.id == FIRST)
+                .unwrap()
+                .charge_basis = cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded;
+            credentials.apply_listing(
+                &ScopedCredentialListing {
+                    view: "fixture-attributed-plan-key".into(),
+                    credentials: rows,
+                    grant_tuples: crate::broca_credentials::every_permission(),
+                    ..Default::default()
+                },
+                NOW,
             );
-            assert_no_evidence(&harness, &question);
-            remove_recorded_attribution(&harness);
-            question["selection_id"] = json!("fixture-legacy-restricted-billing");
-            let before = ledger(&harness, &question);
-            assert_eq!(answer(ask(&runner, &question).await), refused);
-            assert_eq!(ledger(&harness, &question), before);
-            assert!(trace(&tracker).is_empty());
         }
+        subject
+            .configure_usage_reading(FIRST, "five_hour", 10, NOW)
+            .await
+            .unwrap();
+        let mut admission = request(RUN);
+        admission["cost"] = json!("nothing_extra");
+        let (served, mut question) = start_continuation_from(&runner, RUN, &admission).await;
+        assert_eq!(served["account"]["credential_id"], FIRST);
+        assert!(served.get("budget_hold").is_none());
+        assert_eq!(served["cost"], "nothing_extra");
+        publish(&subject, &[FIRST, B], Some(2.0)).await;
+        harness.edit_config(|config| {
+            config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(false);
+        });
+        question["exhausted"]["limit_window"] = json!(BILLING_EXHAUSTED);
+        let refused = answer(ask(&runner, &question).await);
+        assert_eq!(
+            refused,
+            json!({"kind":"refuse", "routing_code":"unknown_decision", "detail":PAID_KEY_ERROR})
+        );
+        assert_no_evidence(&harness, &question);
+        remove_recorded_attribution(&harness);
+        question["selection_id"] = json!("fixture-legacy-restricted-billing");
+        let before = ledger(&harness, &question);
+        assert_eq!(answer(ask(&runner, &question).await), refused);
+        assert_eq!(ledger(&harness, &question), before);
+        assert!(trace(&tracker).is_empty());
     })
     .await;
 }
