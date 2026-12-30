@@ -3079,10 +3079,7 @@ fn evaluate_admission(
         // Public replay was checked before enqueue; the replay insert decides
         // any race, without reading another row or replaying a pin here.
         None
-    } else if params.admission_id_generated
-        || route_refusal.is_some()
-        || details.public_replay_checked
-    {
+    } else if params.admission_id_generated || details.public_replay_checked {
         tx.open_admission_for_replay(principal, &params.admission_id)?
     } else {
         tx.admission_for_replay(principal, &params.admission_id)?

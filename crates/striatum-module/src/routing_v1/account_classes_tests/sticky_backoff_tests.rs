@@ -160,6 +160,60 @@ async fn report_backoff(broca: &Route, retry_at: u64) {
 }
 
 #[tokio::test]
+async fn finished_admission_replays_during_observation_backoff() {
+    for caller_bearing in [false, true] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let (_, _, broca) = fixture_with_logins(&[(LOGIN_A, ACCOUNT_A)]).await;
+        let mut original = admission("fixture-finished-chat", "fixture-finished");
+        if caller_bearing {
+            original["caller"] = json!({"runner":"broca"});
+        }
+        let granted = response(broca.call("route.account_for", &original).await);
+        for kind in ["admission_started", "run_finished"] {
+            let observed = response(
+                broca
+                    .call(
+                        "route.account_observe",
+                        &json!({
+                            "kind":kind,"event_id":kind,"admission_id":"fixture-finished",
+                            "run_id":"fixture-finished-run",
+                        }),
+                    )
+                    .await,
+            );
+            assert_eq!(observed["observation"]["bound"], true, "{observed}");
+        }
+        let closed = response(broca.call("route.account_for", &original).await);
+        // The v1 ledger replays the original wire answer; the caller-bearing
+        // form reports the allocator's current admission state.
+        if caller_bearing {
+            assert_eq!(closed["admission"]["state"], "finished", "{closed}");
+        } else {
+            assert_eq!(closed, granted);
+        }
+        assert_eq!(closed["account"], granted["account"]);
+
+        start_broca_run(&broca).await;
+        report_backoff(&broca, RETRY_AT).await;
+        let fresh = broca
+            .call(
+                "route.account_for",
+                &admission("fixture-fresh-chat", "fixture-fresh"),
+            )
+            .await;
+        assert_eq!(fresh.0, FrameType::Error, "{}", fresh.1);
+        assert_eq!(fresh.1["code"], "account_pool_exhausted", "{}", fresh.1);
+        let (ty, replayed) = broca.call("route.account_for", &original).await;
+        assert_eq!(
+            ty,
+            FrameType::Response,
+            "caller-bearing={caller_bearing}: {replayed}"
+        );
+        assert_eq!(replayed["result"], closed);
+    }
+}
+
+#[tokio::test]
 async fn sticky_head_backoff_holds_then_reuses_the_same_pin() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, thalamus, broca) = fixture().await;
