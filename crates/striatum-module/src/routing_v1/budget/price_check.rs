@@ -89,7 +89,9 @@ impl Check {
         if normalized_tier(live.tier) == "standard"
             && fact.as_ref().is_some_and(estimate::is_explicitly_free)
         {
-            return false;
+            // A free first placement is within the approved price. An
+            // extension must still qualify as an extension of paid work.
+            return !self.is_extension();
         }
         let repriced = Proposal {
             fact,
