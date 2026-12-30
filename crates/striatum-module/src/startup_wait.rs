@@ -43,7 +43,7 @@ const STARTUP_HOLD_LIMIT: usize = 256;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 const SECOND_LOOK: Duration = Duration::from_millis(200);
-const DAMAGED: &str = "AI Model Routing can't choose models or accounts because its database is damaged. Run `ck doctor`.";
+const DAMAGED: &str = "AI Model Routing can't choose models or accounts because its database is damaged. Stop it, move `store.db` and the files that belong to it out of its data folder, and start it again. Your settings and logins stay.";
 
 /// What requests are waiting for, as health checks and refusals name it.
 enum WaitingFor {

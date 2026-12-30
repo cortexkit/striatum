@@ -99,7 +99,7 @@ async fn random_bytes_keep_routing_registered_and_leave_the_database_set_alone()
         "{summary}"
     );
     assert!(summary.contains("database is damaged"), "{summary}");
-    assert!(summary.ends_with("Run `ck doctor`."), "{summary}");
+    assert!(summary.contains("move `store.db`"), "{summary}");
     rig.ping().await;
     rig.bind().await;
     let explain = rig.explain_missing().await;
