@@ -225,9 +225,10 @@ fn failed_video_requirement(
             "capability.aspect_ratios",
         ),
         (
-            // Every engine can make a video without sound, so `false` asks nothing.
-            request.requirements.audio == Some(true)
-                && facts.and_then(|facts| facts.audio) != Some(true),
+            request
+                .requirements
+                .audio
+                .is_some_and(|audio| facts.and_then(|facts| facts.audio) != Some(audio)),
             "capability.output_audio",
         ),
     ]
