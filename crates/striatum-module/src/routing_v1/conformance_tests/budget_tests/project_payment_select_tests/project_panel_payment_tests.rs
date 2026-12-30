@@ -1,5 +1,7 @@
 use super::*;
 
+mod combined_payment_tests;
+
 const KEYLESS: &str = "example-keyless";
 
 fn roster(all_plans: bool) -> Arc<Harness> {

@@ -42,6 +42,22 @@ impl ClassContext {
                 .is_some_and(|routes| routes.contains_exact(fact.route_id()))
     }
 
+    /// Covered-only preflight reports payment separately from login failures.
+    /// A paid-only route still has a login, even when the project cannot use it.
+    pub(crate) fn static_credential_class(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced: bool,
+    ) -> RouteClass<'_> {
+        let class = self.class(fact, priced);
+        if self.restricted_selection && class.rows.is_empty() && self.selection_blocks_payment(fact)
+        {
+            self.indexed_class(fact, priced).reborrow(self)
+        } else {
+            class
+        }
+    }
+
     fn isolate_payment_answers(&mut self) {
         // The same credentials can serve the same models, but the permitted
         // roster has changed, so cached allocation answers no longer apply.

@@ -1087,7 +1087,7 @@ impl ClassContext {
                 if tier.is_standard() {
                     let route = fact.route_id();
                     let mut ids: Vec<_> = self
-                        .class(fact, priced)
+                        .static_credential_class(fact, priced)
                         .rows
                         .iter()
                         .map(|row| row.id.clone())
@@ -1096,7 +1096,7 @@ impl ClassContext {
                         ids.extend(
                             self.nothing_extra_allocation_class(fact, priced)
                                 .rows
-                                .iter()
+                                .into_iter()
                                 .map(|row| row.id.clone()),
                         );
                     }
@@ -1210,7 +1210,7 @@ impl ClassContext {
                 .then(|| self.nothing_extra_allocation_class(fact, priced));
             let class = covered_class
                 .filter(|class| included_logins.is_some() || !class.rows.is_empty())
-                .unwrap_or_else(|| self.class(fact, priced));
+                .unwrap_or_else(|| self.static_credential_class(fact, priced));
             let mut candidates = Vec::new();
             let last_run = match own {
                 OwnLogin::LastRun(id) => class.rows.iter().copied().find(|row| row.id == id),
@@ -4148,7 +4148,7 @@ impl ClassContext {
         }) {
             return None;
         }
-        let class = self.class(fact, priced);
+        let class = self.static_credential_class(fact, priced);
         if class.rows.iter().any(|row| self.eligible(row, fact)) {
             return None;
         }

@@ -143,6 +143,7 @@ async fn every_fixed_model_uses_its_own_coverage_and_never_falls_back() {
                     _ => {}
                 }
             });
+            harness.project_daemon().await.no_overrides(PROJECT);
             let mut plain = select(CONSUMER);
             match source {
                 "request" => plain["pin"] = json!(DEAR),

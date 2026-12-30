@@ -103,12 +103,17 @@ impl RequestDecision {
                 .bound_decision(id)
                 .and_then(|bound| match bound {
                     Some(decision) => Ok(Some(NamedDecision::from(decision))),
-                    // Retention can remove the binding before its ledger row.
-                    // A current selection cannot gain legacy spending authority
-                    // when the binding that carried its limits is gone.
+                    // Retention may leave only the ledger. Old request bodies
+                    // that supply their runner may still read a saved rule that
+                    // requires plan coverage. They cannot recover a pruned
+                    // project's binding or use the ledger as permission to pay.
                     None => Ok(store
                         .unbound_decision(id)?
-                        .filter(|decision| !decision.recorded_with_binding)
+                        .filter(|decision| {
+                            !decision.facts.project_nonpayable
+                                && (!decision.recorded_with_binding
+                                    || decision.facts.cost_restriction.is_some())
+                        })
                         .map(NamedDecision::from)),
                 })
                 .map(|decision| decision.map(std::sync::Arc::new)),

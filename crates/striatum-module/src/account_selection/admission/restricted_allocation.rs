@@ -71,8 +71,8 @@ impl Logins {
                         .into_iter()
                         .filter(|row| {
                             // Uncovered rows may explain a refusal, but a
-                            // project-nonpayable decision cannot use a login
-                            // whose authentication can charge despite coverage.
+                            // project-nonpayable decision cannot spend through
+                            // an unknown login.
                             !inputs.project_nonpayable
                                 || !crate::routing_v1::budget::pays_for_use(
                                     row.auth_method.as_deref(),

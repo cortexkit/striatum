@@ -156,6 +156,7 @@ pub(super) async fn handle_route_explain(
         // caller when somebody named the model.
         members.remove(striatum_store::MODEL_CHOSEN_BY);
         members.remove(striatum_store::COST_RESTRICTION_MEMBER);
+        members.remove(striatum_store::PROJECT_NONPAYABLE_MEMBER);
     }
     let result = json!({
         "decisionID": decision.id,

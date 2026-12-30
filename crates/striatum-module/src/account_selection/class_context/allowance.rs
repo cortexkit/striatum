@@ -115,6 +115,13 @@ impl ClassContext {
             other_blocks: &[],
         };
         let mut blocks = Vec::new();
+        if allocation.project_nonpayable {
+            if let Some(credit) = self.payable_bought_credit(row, fact) {
+                // The plan still covers the route, but its next request would
+                // pay. Keep the known plan reset instead of reporting no coverage.
+                blocks.push(credit.plan_pays_again_at);
+            }
+        }
         if let Some((_, reset)) = standing.continuation_wall.filter(|(id, _)| *id == account) {
             blocks.push(reset);
         }

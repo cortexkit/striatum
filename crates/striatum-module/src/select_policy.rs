@@ -414,7 +414,7 @@ pub(crate) fn prepare_candidates(
                             |_| true,
                         )
                     },
-                    |classes| classes.class(fact, priced_per_token),
+                    |classes| classes.static_credential_class(fact, priced_per_token),
                 );
                 // A covered login on a borrowed route must not clear the
                 // built-in pin-only rule when selection would use a metered login.

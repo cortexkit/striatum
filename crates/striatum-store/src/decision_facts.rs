@@ -64,6 +64,7 @@ pub struct DecisionFacts {
 }
 
 pub const COST_RESTRICTION_MEMBER: &str = "cost_restriction";
+pub const PROJECT_NONPAYABLE_MEMBER: &str = "project_nonpayable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CostRestriction {
@@ -367,7 +368,7 @@ fn ledger_facts(
                         .transpose()
                         .map_err(unreadable)?,
                     respects_keep_free: false,
-                    project_nonpayable: false,
+                    project_nonpayable: requirements[PROJECT_NONPAYABLE_MEMBER] == true,
                     hold_wait_max_s: requirements["hold_wait_max_s"].as_u64(),
                     estimated_task_usd: answer.and_then(estimated_task_usd),
                     task,

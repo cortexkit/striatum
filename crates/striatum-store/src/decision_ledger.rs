@@ -50,12 +50,23 @@ fn with_selection_facts<'a>(
     if let Some(chosen_by) = chosen_by {
         members.insert(MODEL_CHOSEN_BY.into(), chosen_by.as_str().into());
     }
+    // Older account requests can inherit a saved rule requiring plan coverage
+    // even after the binding is gone. Keep the project's flag so that exception
+    // does not also let them use a pruned project decision.
+    let restricted_project =
+        cost_restriction.is_some() && facts.is_some_and(|facts| facts.project_nonpayable);
+    let project_member_changed = if restricted_project {
+        members.insert(PROJECT_NONPAYABLE_MEMBER.into(), true.into());
+        true
+    } else {
+        facts.is_some() && members.remove(PROJECT_NONPAYABLE_MEMBER).is_some()
+    };
     if let Some(restriction) = cost_restriction {
         members.insert(COST_RESTRICTION_MEMBER.into(), restriction.as_str().into());
     } else {
         // Only a selection's typed fact may supply this internal member.
         let removed = facts.is_some() && members.remove(COST_RESTRICTION_MEMBER).is_some();
-        if chosen_by.is_none() && !removed {
+        if chosen_by.is_none() && !removed && !project_member_changed {
             return Ok(requirements_json.into());
         }
     }
