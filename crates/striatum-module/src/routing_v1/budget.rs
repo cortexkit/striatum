@@ -2391,6 +2391,9 @@ impl Budget {
                 Ok(())
             };
         let search = search.map(Mutex::new);
+        let unit_rates = search
+            .as_ref()
+            .and_then(|_| proposal.standard_token_rates());
         let save_question: &transport::SaveQuestion<'_> = &|endpoint, ask| {
             let search = search.as_ref().expect("only a search saves its questions");
             let (turn, original) = (&turn, &original);
@@ -2403,6 +2406,7 @@ impl Budget {
                     &endpoint,
                     &ask,
                     echo.is_some(),
+                    unit_rates,
                 )
                 .await?;
                 self.remember_search(original, &search.lock().unwrap(), echo);
@@ -4419,7 +4423,7 @@ impl Budget {
             let progress = search.lock().unwrap();
             progress
                 .allocation(None, Some(&proposal.credential_id))
-                .for_commit(progress.revision, &request, unpriced)
+                .for_commit(&progress, &request, unpriced)
         });
         Box::pin(
             self.finish_grant(

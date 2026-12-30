@@ -130,13 +130,20 @@ impl Allocation {
 
     pub(super) fn for_commit(
         mut self,
-        revision: Option<SearchRevision>,
+        progress: &Progress,
         asked: &VerdictRequest,
         omitted: bool,
     ) -> Self {
         self.commit = Some(Commit {
-            revision,
-            price_check: price_check::Check::search(asked, omitted),
+            revision: progress.revision,
+            price_check: price_check::Check::search(
+                asked,
+                omitted,
+                progress
+                    .outstanding
+                    .as_ref()
+                    .and_then(|ask| ask.asked_rate_bits),
+            ),
         });
         self
     }
@@ -866,12 +873,23 @@ pub(super) async fn save_send(
     endpoint: &super::transport::Endpoint,
     ask: &VerdictAsk,
     carried_choice: bool,
+    unit_rates: Option<super::estimate::TokenRates>,
 ) -> Result<(), &'static str> {
-    let question = capture(ask, carried_choice).map_err(|_| "unrecordable_key_search_question")?;
+    let mut question =
+        capture(ask, carried_choice, unit_rates).map_err(|_| "unrecordable_key_search_question")?;
     let change = {
         let progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
             return Err("key_search_issuer_changed");
+        }
+        if let Some(sent) = progress
+            .outstanding
+            .as_ref()
+            .filter(|sent| sent.body == question.body)
+        {
+            // A repeat may recover an allowance based on the old rates, not
+            // the rates the catalog happens to have when the answer returns.
+            question.asked_rate_bits = sent.asked_rate_bits;
         }
         progress.change(question.clone())
     };
@@ -932,7 +950,14 @@ pub(super) fn limit_refusal<'a>(
 pub(super) fn capture(
     ask: &VerdictAsk,
     carried_choice: bool,
+    unit_rates: Option<super::estimate::TokenRates>,
 ) -> RouteStateResult<KeySearchQuestion> {
+    let asked_rate_bits = match ask {
+        VerdictAsk::Priced(body) if body.est_covers == Some(super::EstCovers::Run) => {
+            unit_rates.map(|rates| [rates.input.to_bits(), rates.output.to_bits()])
+        }
+        _ => None,
+    };
     let body = match ask {
         VerdictAsk::Priced(body) => serde_json::to_value(body),
         VerdictAsk::Unpriced(body) => serde_json::to_value(body),
@@ -947,6 +972,7 @@ pub(super) fn capture(
         body: serde_json::from_value(body)
             .map_err(|error| RouteStateStoreError::other(error.to_string()))?,
         carried_choice,
+        asked_rate_bits,
     })
 }
 

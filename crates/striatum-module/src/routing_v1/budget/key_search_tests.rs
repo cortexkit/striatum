@@ -81,6 +81,7 @@ fn question(credential_id: &str) -> KeySearchQuestion {
             run_id: Some("fixture-run".into()),
         },
         carried_choice: true,
+        asked_rate_bits: None,
     }
 }
 
@@ -346,7 +347,7 @@ fn key_search_captures_both_wire_forms_without_the_choice() {
         .with_card(CardPolicy::Never);
     for unpriced in [false, true] {
         let ask = transport::as_sent(&request, unpriced);
-        let saved = key_search::capture(&ask, true).unwrap();
+        let saved = key_search::capture(&ask, true, None).unwrap();
         assert_eq!(key_search::restore(&saved).unwrap(), ask);
         assert_eq!(saved.body.est_cost_nanos, (!unpriced).then_some(42));
         assert!(saved.carried_choice);

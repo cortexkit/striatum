@@ -97,6 +97,10 @@ pub struct KeySearchPin {
 pub struct KeySearchQuestion {
     pub body: KeySearchQuestionBody,
     pub carried_choice: bool,
+    /// The input and output rates used for the whole-run price check. Keep
+    /// their exact bits outside the wire body so a repeat sends the same ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_rate_bits: Option<[u64; 2]>,
 }
 
 /// The model question's wire fields. No raw params or caller-supplied choice
@@ -189,6 +193,10 @@ impl KeySearchRecord {
             && body.hold_id.is_none()
             && (body.est_cost_nanos.is_some()
                 || (body.max_cost_nanos.is_none() && body.est_covers.is_none()))
+            && self.outstanding.asked_rate_bits.is_none_or(|rates| {
+                body.est_covers == Some(KeySearchEstimateCoverage::Run)
+                    && rates.into_iter().map(f64::from_bits).all(f64::is_finite)
+            })
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
             && self.first_refused.as_ref().map_or_else(
                 || {
