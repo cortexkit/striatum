@@ -1,7 +1,67 @@
 //! What a renewal extends: a run in progress, or a pin whose run is over.
 
-use super::admission::{CandidateParams, CandidatesParams};
+use super::admission::{cost, CandidateParams, CandidatesParams};
+use super::media_admission::renewal::Renewal;
 use super::*;
+
+/// A rule change may move affinity to another login without interrupting an
+/// existing reservation or run. Use its pin only to renew that same work.
+pub(super) fn displaced(
+    params: &AccountForParams,
+    current: Option<&AccountAffinityRow>,
+    find_live: impl FnOnce(&AccountAffinityRow, (&str, u64)) -> Option<AccountAdmissionRow>,
+) -> RouteStateResult<Option<Renewal>> {
+    let (Some((id, generation)), Some(current)) = (params.pin_to_renew(), current) else {
+        return Ok(None);
+    };
+    if params.media.is_some() || generation >= current.pin_generation {
+        return Ok(None);
+    }
+    let Some(row) = find_live(current, (id, generation)) else {
+        return Ok(None);
+    };
+    let rule = cost::pin_rule(id)?;
+    if rule == cost::pin_rule(&current.pin_id)?
+        || params
+            .cost_restriction
+            .as_ref()
+            .is_some_and(|fact| Some(fact.rule) != rule)
+    {
+        return Ok(None);
+    }
+    let pin = AccountAffinityRow {
+        principal: row.principal,
+        conversation_hash: row.conversation_hash,
+        provider: row.provider,
+        affinity_model: row.model,
+        pin_id: row.pin_id,
+        pin_generation: row.pin_generation,
+        account_id: row.account_id,
+        credential_id: row.credential_id,
+        credential_binding_revision: 0,
+        policy_version: current.policy_version,
+        initial_demand_bytes: row.request_bytes,
+        created_at: row.committed_at,
+        last_used_at: row.committed_at,
+        expires_at: row.lease_valid_until,
+        lease_valid_until: Some(row.lease_valid_until),
+    };
+    Ok(Some(Renewal::attached_off_pin(
+        pin,
+        row.admission_id,
+        row.state == "reserved",
+    )))
+}
+
+pub(super) fn attached_run(plan: &Renewal) -> RenewedRun {
+    match (&plan.off_pin, &plan.owner) {
+        (Some(pin), Some(owner)) => RenewedRun::Running {
+            admission: owner.clone(),
+            login: pin.credential_id.clone(),
+        },
+        _ => RenewedRun::Unknown,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) enum RenewedRun {

@@ -53,6 +53,17 @@ pub(in crate::account_selection) struct Renewal {
 }
 
 impl Renewal {
+    pub fn attached_off_pin(pin: AccountAffinityRow, owner: String, extend_start: bool) -> Self {
+        Self {
+            off_pin: Some(pin),
+            owner: Some(owner),
+            attached: true,
+            extend_start,
+            keep_decision_binding: true,
+            ..Self::default()
+        }
+    }
+
     pub fn constrain(&self, params: &mut AccountForParams) {
         if let Some(terms) = &self.frozen_terms {
             params.service_tier_chosen = Some(terms.chosen_tier);
@@ -232,12 +243,7 @@ pub(in crate::account_selection) fn plan(
         lease_valid_until: Some(row.lease_valid_until),
     };
     Ok(Ok(Renewal {
-        off_pin: Some(off_pin),
-        owner: Some(row.admission_id.clone()),
-        current_grant_lease_owner: None,
-        attached: true,
-        extend_start: row.state == "reserved",
-        keep_decision_binding: true,
         frozen_terms: Some(metadata),
+        ..Renewal::attached_off_pin(off_pin, row.admission_id.clone(), row.state == "reserved")
     }))
 }

@@ -52,14 +52,25 @@ pub(super) fn check_admission(
     {
         budget.note_paid_credits(admission.uses_paid_credits);
         if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {
+            let attached_run = media_renewal
+                .owner
+                .as_deref()
+                .filter(|_| params.media.is_none());
             // Waiting for approval can pause a run for hours. While that run
             // is open, keep its hold on it rather than on a later run on this pin.
             let asked = match budget.asked_run() {
-                Some(run) if tx.open_admission(principal, &run.key)?.is_some() => Some(run.clone()),
+                Some(run)
+                    if attached_run.is_none_or(|owner| owner == run.key)
+                        && tx.open_admission(principal, &run.key)?.is_some() =>
+                {
+                    Some(run.clone())
+                }
                 _ => None,
             };
             let served = asked.or_else(|| {
-                tx.live_run_on_pin(principal, hash, provider, &pin.account_id)
+                attached_run
+                    .map(str::to_owned)
+                    .or_else(|| tx.live_run_on_pin(principal, hash, provider, &pin.account_id))
                     .or_else(|| params.renewed_run.running().map(str::to_owned))
                     .map(|key| crate::routing_v1::budget::ServedRun {
                         admission_id: crate::routing_v1::accounts::sent_admission_id(
@@ -416,7 +427,7 @@ pub(super) fn commit_admission(
         ),
         params.model_decision_id.as_deref(),
     )?;
-    if media_renewal.off_pin.is_some() {
+    if params.media.is_some() && media_renewal.off_pin.is_some() {
         reply[media_admission::FROZEN_RENEWAL_TIER] = json!(params.service_tier_chosen);
     }
     Ok(OpReply::Result(reply))
