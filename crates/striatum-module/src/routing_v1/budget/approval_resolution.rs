@@ -131,6 +131,8 @@ pub(super) fn backfill(
     state: &mut State,
     spending_records: &striatum_store::SpendingRecords,
 ) -> RouteStateResult<()> {
+    // Restore owns this state outright, before wrapping it in Budget's mutex.
+    // It can wait for the account writer without holding the Budget lock.
     let mut missing = BTreeSet::new();
     for row in store.account_read(|tx| tx.continuation_card_history())? {
         if row.started {

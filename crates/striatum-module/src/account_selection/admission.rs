@@ -3092,10 +3092,7 @@ fn evaluate_admission(
         // Public replay was checked before enqueue; the replay insert decides
         // any race, without reading another row or replaying a pin here.
         None
-    } else if params.admission_id_generated
-        || route_refusal.is_some()
-        || details.public_replay_checked
-    {
+    } else if params.admission_id_generated || details.public_replay_checked {
         tx.open_admission_for_replay(principal, &params.admission_id)?
     } else {
         tx.admission_for_replay(principal, &params.admission_id)?
@@ -3328,6 +3325,16 @@ fn evaluate_admission(
             roster
         });
     let roster = paid_roster.as_ref().unwrap_or(roster);
+    let billing_excluded = run_exclusions::for_reassignment(
+        tx,
+        params,
+        principal,
+        &hash,
+        provider,
+        affinity_row.as_ref(),
+    )?;
+    let filtered_roster = run_exclusions::filter(roster, &billing_excluded);
+    let roster = filtered_roster.as_ref().unwrap_or(roster);
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
     // the claim of the recovery test below refuses them with the pause's end.
@@ -4182,6 +4189,9 @@ fn evaluate_admission(
                 .map(|pin| pin.account_id.as_str()),
             Some(keep_free_percent),
             |_, credential| {
+                if billing_excluded.contains(credential) {
+                    return false;
+                }
                 !state.principal_exclusions.iter().any(|exclusion| {
                     exclusion.principal == principal
                         && exclusion.credential_id == credential
@@ -4910,3 +4920,4 @@ mod grant;
 mod pin_generation;
 use grant::{check_admission, commit_admission};
 mod restricted_allocation;
+mod run_exclusions;

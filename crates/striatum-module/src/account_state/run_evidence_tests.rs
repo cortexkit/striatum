@@ -6,6 +6,7 @@ use striatum_core::route_state_store::CredentialRefusal;
 use striatum_store::{AccountCommandKind, BillingContinuationMarker, ObservationEvidence};
 
 mod dormant_tests;
+mod generated_tests;
 
 const PRINCIPAL: &str = "runner-a";
 const RUN: &str = "run-a";

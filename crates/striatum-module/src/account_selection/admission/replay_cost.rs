@@ -56,6 +56,14 @@ impl ReplayRequest {
                 Some(cost::CostSource::Decision { id: original }) if original == id);
             return Ok(match self.decision.get()? {
                 Some(decision) => {
+                    // Legacy callers may rename model provenance on a retry,
+                    // but a nonpayable decision cannot adopt an existing grant
+                    // that did not have to pass its payment rule.
+                    if decision.facts().project_nonpayable
+                        && recorded.original_model_decision_id.as_ref() != Some(id)
+                    {
+                        return Ok(Comparison::Conflict);
+                    }
                     let named = decision.facts().cost_restriction;
                     if original_decision {
                         cost::check_decision_rule(stored, named)?;
