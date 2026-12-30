@@ -207,6 +207,20 @@ fn without_pool_reset(bytes: &[u8]) -> Vec<u8> {
     [&bytes[..start], &bytes[end..]].concat()
 }
 
+/// These recordings predate the payer names that an admission now stores. Their
+/// callers have none, so only the empty form may appear here.
+fn without_unnamed_payer(context: &str) -> String {
+    let stored = context.matches("\"spending_attribution\":").count();
+    let old = context
+        .replace("\"spending_attribution\":{},", "")
+        .replace(",\"spending_attribution\":{}", "");
+    assert!(
+        stored <= 1 && !old.contains("spending_attribution"),
+        "{context}"
+    );
+    old
+}
+
 fn stored_effects(harness: &Harness) -> Value {
     use rusqlite::types::ValueRef;
     let db = rusqlite::Connection::open_with_flags(
@@ -255,6 +269,11 @@ fn stored_effects(harness: &Harness) -> Value {
                             if table == "account_continue" && column == "answer_json" =>
                         {
                             json!(String::from_utf8(without_pool_reset(value)).unwrap())
+                        }
+                        ValueRef::Text(value)
+                            if table == "account_decision" && column == "context_json" =>
+                        {
+                            json!(without_unnamed_payer(std::str::from_utf8(value).unwrap()))
                         }
                         ValueRef::Text(value) => json!(std::str::from_utf8(value).unwrap()),
                     };
