@@ -234,6 +234,144 @@ async fn billing_keeps_the_paid_sibling_when_ordinary_admissions_prefer_a_plan()
 }
 
 #[tokio::test]
+async fn covered_plan_key_cannot_be_reoffered_by_late_billing_continuation() {
+    use cortexkit_role_routing::capabilities::{ACCOUNT_OBSERVE_SUCCESS, COST_NOTHING_EXTRA};
+
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(
+        &[
+            COST_NOTHING_EXTRA,
+            ACCOUNT_CONTINUE_BILLING,
+            ACCOUNT_OBSERVE_SUCCESS,
+        ],
+        async {
+            let (subject, runner) = setup_billing(true, true, true).await;
+            subject.configure_catalog(&catalog(&[A])).await.unwrap();
+            let harness = subject.harness();
+            {
+                let shared = harness.credentials();
+                let mut credentials = shared.lock().unwrap();
+                let mut rows = credentials.listed_credentials().to_vec();
+                rows.iter_mut()
+                    .find(|row| row.id == A)
+                    .unwrap()
+                    .charge_basis = cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded;
+                credentials.apply_listing(
+                    &ScopedCredentialListing {
+                        view: "fixture-covered-billing-key".into(),
+                        credentials: rows,
+                        grant_tuples: crate::broca_credentials::every_permission(),
+                        ..Default::default()
+                    },
+                    NOW,
+                );
+            }
+            subject
+                .configure_usage_reading(SHARED, "five_hour", 10, NOW)
+                .await
+                .unwrap();
+            let mut admission = request(RUN);
+            admission["cost"] = json!("nothing_extra");
+            let (original, mut question) = start_continuation_from(&runner, RUN, &admission).await;
+            assert_eq!(original["account"]["credential_id"], A, "{original}");
+            assert_eq!(original["cost"], "nothing_extra", "{original}");
+            assert!(original.get("budget_hold").is_none());
+
+            let refused = answer(
+                runner
+                    .call(
+                        "route.account_observe",
+                        &json!({
+                            "kind":"credential_refused", "event_id":"fixture-covered-empty",
+                            "admission_id":RUN,"run_id":RUN,"served_account_id":SHARED,
+                            "credential_id":A,"provider_code":BILLING_EXHAUSTED,
+                        }),
+                    )
+                    .await,
+            );
+            assert_eq!(refused["observation"]["bound"], true, "{refused}");
+            assert!(block(&harness, &question).is_some(), "{refused}");
+
+            // Let an admission without a cost restriction take the due probe.
+            let reprobe = NOW + crate::credential_fences::FENCE_PROBE_RECHECK_MS as u64 + 1;
+            let _later = crate::InjectedClock::set(reprobe);
+            subject
+                .configure_usage_reading(SHARED, "five_hour", 10, reprobe)
+                .await
+                .unwrap();
+            let sibling = request("fixture-covered-sibling");
+            let served = answer(runner.call("route.account_for", &sibling).await);
+            assert_eq!(served["account"]["credential_id"], A, "{served}");
+            answer(
+                runner
+                    .call(
+                        "route.account_observe",
+                        &json!({
+                            "kind":"attempt","event_id":"fixture-covered-sibling-success",
+                            "admission_id":"fixture-covered-sibling","served_account_id":SHARED,
+                            "credential_id":A,"attempt_outcome":{"status":"served"},
+                        }),
+                    )
+                    .await,
+            );
+            assert!(block(&harness, &question).is_none());
+            question["exhausted"]["limit_window"] = json!(BILLING_EXHAUSTED);
+            assert_not_pay_per_use(ask(&runner, &question).await);
+            assert_no_evidence(&harness, &question);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reassign_cannot_return_to_a_run_only_billing_exclusion() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, true).await;
+    let question = start(&subject, &runner, true).await;
+    let _later = crate::InjectedClock::set(NOW + 1_000);
+    subject.configure_catalog(&catalog(&[A, B])).await.unwrap();
+    credit(A, NOW + 1_000, NOW + 86_400_000, 20);
+    let moved = answer(ask(&runner, &question).await);
+    assert_eq!(moved["kind"], "offer", "{moved}");
+    assert_eq!(moved["credential_id"], B, "{moved}");
+    let harness = subject.harness();
+    assert_eq!(
+        saved_question(&harness, &question).unwrap()["routing_billing"],
+        json!({"credential_id":A,"block_written":false})
+    );
+    assert!(block(&harness, &question).is_none());
+    let used = report(
+        &runner,
+        "fixture-use-billing-move",
+        "admission_started",
+        &moved["account"],
+        Some(&moved["credential_id"]),
+    )
+    .await;
+    assert_eq!(used["observation"]["bound"], true, "{used}");
+
+    let mut original = request(RUN);
+    original["decision_id"] = question["previous_decision_id"].clone();
+    let pinned = answer(runner.call("route.account_for", &original).await);
+    assert_eq!(pinned["account"]["credential_id"], B, "{pinned}");
+    subject.configure_catalog(&catalog(&[A])).await.unwrap();
+    let independent = answer(
+        runner
+            .call("route.account_for", &request("fixture-unrelated-run"))
+            .await,
+    );
+    assert_eq!(independent["account"]["credential_id"], A, "{independent}");
+
+    let mut reassign =
+        account_change_tests::under_pin("fixture-reassign-billing", "reassign", &pinned);
+    reassign["conversation_key"] = json!(RUN);
+    let (ty, reply) = runner.call("route.account_for", &reassign).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_ne!(reply["code"], "pin_conflict", "{reply}");
+    assert_ne!(reply["code"], "invalid_request", "{reply}");
+}
+
+#[tokio::test]
 async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
     let _clock = crate::InjectedClock::set(NOW);
     let ids = [A, B, C, MISSING, BLOCKED, EMPTY];
