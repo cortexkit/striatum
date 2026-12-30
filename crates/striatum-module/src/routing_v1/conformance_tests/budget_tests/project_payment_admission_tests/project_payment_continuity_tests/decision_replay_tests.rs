@@ -70,7 +70,7 @@ async fn project_payment_switched_decision_on_reused_id_conflicts_or_replays_wit
         let mut switched = initial.clone();
         switched["decision_id"] = json!(second_decision);
         let (ty, answer) = runner.call("route.account_for", &switched).await;
-        if legacy {
+        if legacy && first_restricted {
             assert_eq!(ty, FrameType::Response, "{answer}");
             let replayed = &answer["result"];
             assert_eq!(
@@ -120,6 +120,19 @@ async fn project_payment_switched_decision_on_reused_id_conflicts_or_replays_wit
             assert_no_eligible(&fresh);
             assert_no_kit_grant(&harness, "fresh");
             assert_eq!(owner.calls.lock().unwrap().len(), calls_before);
+
+            let finished = json!({"kind":"run_finished", "admission_id":"reused",
+                "run_id":"fixture-run", "event_id":"finished"});
+            let (ty, observed) = runner.call("route.account_observe", &finished).await;
+            assert_eq!(ty, FrameType::Response, "{observed}");
+            assert_eq!(
+                observed["result"]["observation"]["bound"], true,
+                "{observed}"
+            );
+            switched["admission_id"] = json!("reused");
+            let (ty, answer) = runner.call("route.account_for", &switched).await;
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            assert_eq!(answer["code"], "admission_conflict", "{answer}");
         }
     }
 }

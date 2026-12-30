@@ -349,6 +349,7 @@ fn expand_open_replay(open: &admissions::OpenAdmission) -> AdmissionReplayRow {
         row: compact_rows::expand_admission(&open.row),
         original_without_model_decision: open.input_size_class.is_some()
             && open.model_decision_id.is_none(),
+        original_model_decision_id: open.model_decision_id.as_deref().map(str::to_owned),
     }
 }
 
