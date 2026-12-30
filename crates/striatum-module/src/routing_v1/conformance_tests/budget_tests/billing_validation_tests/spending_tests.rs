@@ -290,16 +290,20 @@ async fn billing_grant_uses_the_price_at_commit_time() {
         crate::routing_clock::INJECTED_NOW_MS.set(Some(boundary));
         allow_first.send(allow_with_limits()).unwrap();
     };
-    let mut pending = std::pin::pin!(ask(&runner, &question));
-    let (ty, refused) = tokio::select! {
+    let decision = crate::account_selection::RequestDecision::of_request(
+        "route.account_for",
+        &question,
+        harness.store(),
+    );
+    // The frame dispatcher copies the test thread's clock. Enter the handler
+    // directly so the pending verdict and the clock advance share a thread.
+    let mut pending = std::pin::pin!(runner.account_for_with_decision(&question, &decision));
+    let refused = tokio::select! {
         early = pending.as_mut() => panic!("expected a pending off-peak check: {early:?}"),
         () = update => pending.await,
-    };
-    assert_eq!(ty, FrameType::Error, "{refused}");
-    assert_eq!(
-        refused["code"], "account_selection_unavailable",
-        "{refused}"
-    );
+    }
+    .expect_err("the off-peak allowance cannot commit a peak-price offer");
+    assert_eq!(refused.code.as_str(), "account_selection_unavailable");
     assert_uncommitted(&harness, &question);
     assert_eq!(trace(&owner).len(), 2, "don't release the run's hold");
 
