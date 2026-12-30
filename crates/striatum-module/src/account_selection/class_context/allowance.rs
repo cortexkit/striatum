@@ -22,6 +22,7 @@ pub(in crate::account_selection) struct AllowanceBlocks<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::account_selection) struct LoginAllowance {
     pub state: AllowanceState,
+    pub reading_retry_at_ms: Option<i64>,
     /// Kept separate from quota evidence: a pause can be rechecked without a provider reset.
     pub transient_pause: Option<TransientPause>,
     pub needs_probe: bool,
@@ -225,8 +226,45 @@ impl ClassContext {
                 other => other,
             };
         }
+        let reading_retry_at_ms = (state == AllowanceState::Unknown && !self.quota_module_absent)
+            .then(|| {
+                let interval = crate::account_quota::ACCOUNT_REFRESH_INTERVAL.as_millis() as i64;
+                // A completely empty reply with no provider declarations
+                // leaves the same account snapshot as before the first poll.
+                let unseen_poll = self.quota.readings.completeness.is_empty()
+                    && self.quota.readings.readings.is_empty();
+                // A healthy reading may need replacing when it ages out or
+                // when a window it measured has just reset.
+                let recent = self.now_ms.saturating_sub(interval);
+                let just_aged = entry.is_some_and(|entry| {
+                    entry.error.is_none() && entry.error_class.is_none() && entry.stale.is_none()
+                }) && match (AllowanceEvidence {
+                    fences: &[],
+                    ..allowance
+                })
+                .evaluate(recent, policy)
+                {
+                    AllowanceState::Eligible => true,
+                    AllowanceState::Blocked {
+                        reset_at_ms: Some(at),
+                    } => {
+                        at <= self.now_ms
+                            && observed
+                                .is_some_and(|at| recent.saturating_sub(at) < policy.full_band_ms)
+                    }
+                    _ => false,
+                };
+                let delay = if self.quota.last_insula_error.is_none() && (unseen_poll || just_aged)
+                {
+                    3_000
+                } else {
+                    60_000
+                };
+                self.now_ms.saturating_add(delay)
+            });
         LoginAllowance {
             state,
+            reading_retry_at_ms,
             transient_pause: pause_with_room,
             needs_probe,
         }

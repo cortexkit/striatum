@@ -3820,6 +3820,8 @@ fn evaluate_admission(
         .map_or_else(|| new_id("acd"), |pass| pass.decision_id().to_owned());
     let mut prospective = None;
 
+    // Keep an otherwise eligible covered decision when the concurrency gate
+    // removes its login. The allowance check cannot explain the empty roster.
     let mut full_covered = None;
     let mut allowance_reset_at_ms = None;
     let mut decision = loop {
@@ -3943,7 +3945,10 @@ fn evaluate_admission(
             match gate.check(
                 tx, ctx, params, principal, &hash, provider, &decision, &mut state,
             ) {
-                concurrency_gate::Check::Next => continue,
+                concurrency_gate::Check::Next => {
+                    full_covered = restricted_allocation.is_some().then_some(decision);
+                    continue;
+                }
                 concurrency_gate::Check::Room | concurrency_gate::Check::Full => break decision,
             }
         }
@@ -4028,7 +4033,10 @@ fn evaluate_admission(
             tx, ctx, params, principal, &hash, provider, &decision, &mut state,
         ) {
             concurrency_gate::Check::Room => {}
-            concurrency_gate::Check::Next => continue,
+            concurrency_gate::Check::Next => {
+                full_covered = restricted_allocation.is_some().then_some(decision);
+                continue;
+            }
             concurrency_gate::Check::Full => break decision,
         }
         // Do not claim a credential probe for a grant that must wait for an

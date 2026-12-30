@@ -438,6 +438,87 @@ async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
 }
 
 #[tokio::test]
+async fn covered_probe_at_a_full_login_waits_without_claiming_unless_it_is_a_head_turn() {
+    const PAUSE_END: u64 = NOW + 5_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, _) = key_fixture("apikey");
+        let plan = credential("apikey", COVERED);
+        let paid = credential("apikey", METERED);
+        relist(&harness, "fixture-one-full-plan", |rows| {
+            rows.retain(|row| row.id == plan || row.id == paid);
+        });
+        harness.edit_config(|config| {
+            config["providers"][PROVIDER]["subscription"] = json!(true);
+            config["concurrency"] =
+                json!({"enforcement_enabled":true,"providers":{PROVIDER:{"limit":1}}});
+        });
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[(&plan, NOW, 20, Some(RESET)), (&paid, NOW, 20, Some(RESET))],
+        );
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let holder = restricted(&admission(PROVIDER, "slot-holder", false));
+        assert_grant(
+            &ask(&runner, &holder).await,
+            &plan,
+            Some("nothing_extra"),
+            true,
+        );
+        harness
+            .store()
+            .record_transient_account_route_fence(&striatum_store::AccountRouteFence {
+                provider: PROVIDER.into(),
+                credential_id: plan.clone(),
+                model: "claude".into(),
+                until_ms: PAUSE_END as i64,
+                recorded_at: NOW as i64,
+                decision_id: String::new(),
+            })
+            .unwrap();
+        let _due = crate::InjectedClock::set(PAUSE_END + 1);
+        let probe = || {
+            crate::account_state::published(harness.store(), crate::now_ms() as i64)
+                .unwrap()
+                .fence_rechecks()
+                .unwrap()
+                .into_iter()
+                .find(|fence| {
+                    fence.kind == "transient_route" && fence.credential_id.as_deref() == Some(&plan)
+                })
+                .unwrap()
+        };
+        let before = probe();
+        assert_eq!(before.next_recheck_at, PAUSE_END as i64, "{before:?}");
+        let worker = restricted(&admission(PROVIDER, "worker-at-full-plan", false));
+        let refusal = deny(&runner, &worker, "no_route").await;
+        assert_eq!(refusal["reason"], "concurrency_full", "{refusal}");
+        assert_eq!(refusal["reset_at_ms"], PAUSE_END + 1 + 30_000, "{refusal}");
+        let state = crate::account_state::snapshot(harness.store()).unwrap();
+        let waiters: Vec<_> = state.waiters.live(crate::now_ms() as i64).collect();
+        assert_eq!(waiters.len(), 1, "{waiters:?}");
+        assert_eq!(waiters[0].1.retry_at_ms, (PAUSE_END + 1 + 30_000) as i64);
+        assert_eq!(
+            probe(),
+            before,
+            "a concurrency waiter must not claim the probe"
+        );
+
+        let mut head = restricted(&admission(PROVIDER, "head-at-full-plan", false));
+        head["head_turn"] = json!(true);
+        assert_grant(
+            &ask(&runner, &head).await,
+            &plan,
+            Some("nothing_extra"),
+            true,
+        );
+        assert_ne!(probe(), before, "the admitted head claims the due probe");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn established_covered_chat_keeps_its_pin_during_account_wide_backoff() {
     const PAUSE_END: u64 = NOW + 30_000;
     let _clock = crate::InjectedClock::set(NOW);

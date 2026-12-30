@@ -127,8 +127,8 @@ async fn restricted_admission_grants_only_current_plan_keys_with_explicit_echo()
             for with_caller in [false, true] {
                 let mut request = admission(provider, "stale-headroom", with_caller);
                 request["cost"] = json!("nothing_extra");
-                let refusal = deny(&runner, &request, "account_unservable").await;
-                assert_eq!(refusal["reason"], "none_without_extra_cost", "{refusal}");
+                let refusal = deny(&runner, &request, "account_selection_unavailable").await;
+                assert_eq!(refusal["retry_after_s"], 60, "{refusal}");
                 assert!(refusal.get("reset_at_ms").is_none(), "{refusal}");
             }
         }

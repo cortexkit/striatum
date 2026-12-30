@@ -113,7 +113,7 @@ fn providers(panel: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn project_panels_do_not_spend_phase_allowance_on_a_zero_rate_key() {
+async fn project_panels_require_and_spend_phase_permission_for_a_zero_rate_key() {
     let _clock = crate::InjectedClock::set(classes::NOW);
     let harness = panel_pair(false);
     let daemon = harness.project_daemon().await;
@@ -142,7 +142,24 @@ async fn project_panels_do_not_spend_phase_allowance_on_a_zero_rate_key() {
             &[PLAN][..]
         };
         assert_eq!(providers(&baseline), expected, "{baseline}");
-        assert_eq!(providers(&restricted), expected, "{restricted}");
+        // The baseline's priced key grants one payable seat when both routes
+        // are offered. The zero-rate key uses it; alone it grants no permission.
+        assert_eq!(
+            providers(&restricted),
+            if paired { &[PLAN][..] } else { &[] },
+            "{restricted}"
+        );
+        assert!(
+            restricted["shortfall"]["detail"]["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |cause| cause["model"] == if paired { KEY_PIN } else { PLAN_PIN }
+                        && cause["reason"] == "project_settings"
+                ),
+            "{restricted}"
+        );
     }
 }
 
@@ -251,6 +268,85 @@ async fn an_ordinary_panel_leaves_a_busy_plan_seat_empty_instead_of_charging_for
         assert!(!refusal.1.to_string().contains("project"), "{refusal:?}");
     }
     assert_eq!(tracker.calls.lock().unwrap().len(), control_calls);
+}
+
+#[tokio::test]
+async fn restricted_project_spare_requires_allowance_at_selection_and_admission() {
+    let _clock = crate::InjectedClock::set(classes::NOW);
+    let harness = panel_pair(true);
+    harness.edit_config(|config| {
+        config["paid_keys"] = json!("after_plans");
+        config["panels"]["audit"]["top_k"] = json!(1);
+        config["concurrency"]["enforcement_enabled"] = json!(true);
+        config["concurrency"]["providers"][PLAN] = json!({"limit":1});
+        config["providers"][PLAN]["subscription"] = json!(true);
+        config["providers"][KEY]["subscription"] = json!(true);
+    });
+    let daemon = harness.project_daemon().await;
+    daemon.set(ID, json!({"delegated_providers":[PLAN, KEY]}));
+    let project = harness.bind(reserved(classes::OWNER), Some(ID)).await;
+    let runner = harness.bind(reserved(classes::RUNNER), None).await;
+    spare_quota(&harness, 100, false);
+
+    let initial = result(project.call("route.select_panel", &panel_request()).await);
+    assert_eq!(providers(&initial), [PLAN], "{initial}");
+    let booked = result(
+        runner
+            .call(
+                "route.account_for",
+                &admission(&initial["seats"][0], "full-project-plan"),
+            )
+            .await,
+    );
+    assert_eq!(booked["account"]["credential_id"], "oauth:test", "{booked}");
+
+    let blocked = result(project.call("route.select_panel", &panel_request()).await);
+    assert_eq!(providers(&blocked), Vec::<&str>::new(), "{blocked}");
+    assert!(
+        blocked["shortfall"]
+            .to_string()
+            .contains("concurrency_full"),
+        "{blocked}"
+    );
+
+    let _later = crate::InjectedClock::set(classes::NOW + 1_000);
+    spare_quota(&harness, 10, true);
+    let panel = result(project.call("route.select_panel", &panel_request()).await);
+    assert_eq!(providers(&panel), [KEY], "{panel}");
+    let seat = &panel["seats"][0];
+    let facts = harness
+        .store()
+        .bound_decision(seat["answer"]["decision_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .facts;
+    assert!(
+        facts.project_nonpayable && facts.panel_spare_nonpayable,
+        "{facts:?}"
+    );
+    let permitted = result(
+        runner
+            .call(
+                "route.account_for",
+                &admission(seat, "included-project-spare"),
+            )
+            .await,
+    );
+    assert_eq!(
+        permitted["account"]["credential_id"], "oauth:spare",
+        "{permitted}"
+    );
+
+    let _later = crate::InjectedClock::set(classes::NOW + 2_000);
+    spare_quota(&harness, 100, true);
+    let refusal = runner
+        .call(
+            "route.account_for",
+            &admission(seat, "exhausted-project-spare"),
+        )
+        .await;
+    assert_eq!(refusal.0, FrameType::Error, "{refusal:?}");
+    assert!(!refusal.1.to_string().contains("project"), "{refusal:?}");
 }
 
 fn spare_quota(harness: &Harness, used: u32, publish_summary: bool) {

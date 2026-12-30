@@ -15,7 +15,7 @@ pub(in crate::routing_v1) enum PaymentCheck<'a> {
     Restricted {
         denied: Option<&'a str>,
         can_pay: bool,
-        same_zero_rate_route: bool,
+        spare: bool,
     },
 }
 
@@ -29,7 +29,10 @@ impl PaymentCheck<'_> {
     }
 
     pub(super) fn spare(self) -> bool {
-        matches!(self, Self::WithoutCharge)
+        matches!(
+            self,
+            Self::WithoutCharge | Self::Restricted { spare: true, .. }
+        )
     }
 
     pub(super) fn answer(self, wire: Value, payment: Payment) -> Answer {
@@ -59,7 +62,7 @@ pub(super) fn seat_payment(
 ) -> Result<Payment, Refusal> {
     use run::Payment;
 
-    if run.panel_payment.spare() {
+    if matches!(run.panel_payment, PaymentCheck::WithoutCharge) {
         return if payment == Payment::Nonpayable {
             Ok(payment)
         } else {
@@ -71,17 +74,11 @@ pub(super) fn seat_payment(
         };
     }
 
-    let PaymentCheck::Restricted {
-        can_pay,
-        same_zero_rate_route,
-        ..
-    } = run.panel_payment
-    else {
+    let PaymentCheck::Restricted { can_pay, .. } = run.panel_payment else {
         return Ok(payment);
     };
     match payment {
-        Payment::Payable if can_pay && !run.limits_payment() => return Ok(payment),
-        Payment::ZeroRateKey if same_zero_rate_route && !run.limits_payment() => {
+        Payment::Payable | Payment::ZeroRateKey if can_pay && !run.limits_payment() => {
             return Ok(payment)
         }
         Payment::Payable | Payment::ZeroRateKey => return Err(run.panel_payment.charge_denied()),

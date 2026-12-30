@@ -372,6 +372,125 @@ async fn reassign_cannot_return_to_a_run_only_billing_exclusion() {
 }
 
 #[tokio::test]
+async fn late_reassignment_approval_cannot_offer_a_key_refused_to_its_run() {
+    pending_move_excludes_its_runs_key(false).await;
+}
+
+#[tokio::test]
+async fn reassignment_approval_excludes_its_runs_key_even_with_another_live_run_on_the_pin() {
+    pending_move_excludes_its_runs_key(true).await;
+}
+
+async fn pending_move_excludes_its_runs_key(other_run: bool) {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup_billing(true, false, false).await;
+    let harness = subject.harness();
+    subject.configure_catalog(&catalog(&[A, C])).await.unwrap();
+    let pending = json!({"decision":"pending","limit":limit(),"card_id":"fixture-pending-move"});
+    let mut replies = vec![Some(allow()), Some(pending)];
+    if other_run {
+        replies.push(Some(json!({"decision":"allow"})));
+    }
+    replies.push(Some(allow()));
+    let owner = Provider::register(&harness, running_owner(), replies).await;
+    let only = |account, login| {
+        json!({
+            "view_digest":"fixture-move-logins","accounts":[{"account_id":account,"credential_id":login}],
+        })
+    };
+    let mut first_request = request(RUN);
+    first_request["candidates"] = only(C, C);
+    let first = answer(runner.call("route.account_for", &first_request).await);
+    assert_eq!(first["account"]["credential_id"], C, "{first}");
+    assert_eq!(first["budget_hold"]["hold_id"], HOLD, "{first}");
+    answer(runner.call("route.account_observe", &json!({
+        "kind":"admission_started","event_id":"fixture-move-source-start","admission_id":RUN,"run_id":RUN,
+    })).await);
+
+    let mut move_request =
+        account_change_tests::under_pin("fixture-pending-reassign", "reassign", &first);
+    move_request["conversation_key"] = json!(RUN);
+    move_request["candidates"] = only(SHARED, A);
+    let (ty, paused) = runner.call("route.account_for", &move_request).await;
+    assert_eq!(ty, FrameType::Error, "{paused}");
+    assert_eq!(
+        paused["detail"]["card_id"], "fixture-pending-move",
+        "{paused}"
+    );
+    assert_eq!(owner.calls.lock().unwrap()[1]["params"]["credential_id"], A);
+
+    let _later = crate::InjectedClock::set(NOW + if other_run { 1_000 } else { 45 * 60_000 });
+    if other_run {
+        let next = "fixture-newer-run";
+        let mut new_request = request(next);
+        new_request["conversation_key"] = json!(RUN);
+        new_request["candidates"] = only(C, C);
+        let new = answer(runner.call("route.account_for", &new_request).await);
+        assert_eq!(new["pin"]["id"], first["pin"]["id"], "{first} -> {new}");
+        answer(runner.call("route.account_observe", &json!({
+            "kind":"admission_started","event_id":"fixture-newer-run-start","admission_id":next,"run_id":next,
+        })).await);
+    }
+
+    // A billing answer may arrive while the move is waiting for its card.
+    // Keep the key usable for other runs, but exclude it for this card's run.
+    let record = striatum_store::V1Recorded {
+        body_json: json!({"run_id":RUN,"admission_id":RUN,"exhausted":{
+            "account":SHARED,"credential_id":A,"limit_window":BILLING_EXHAUSTED,
+        }})
+        .to_string(),
+        answer_json: json!({"kind":"hold"}).to_string(),
+    };
+    let marker = striatum_store::BillingContinuationMarker {
+        credential_id: A.into(),
+        block_written: false,
+    };
+    crate::account_writer::execute(
+        harness.store(),
+        striatum_store::AccountCommandKind::Repair,
+        move |tx| {
+            let row = tx.open_admission(&principal(), RUN)?.unwrap();
+            assert_eq!(
+                tx.live_run_on_pin(
+                    &principal(),
+                    &row.conversation_hash,
+                    &row.provider,
+                    &row.account_id
+                )
+                .as_deref(),
+                other_run.then_some("fixture-newer-run"),
+            );
+            tx.record_continuation(
+                &principal(),
+                "fixture-late-billing-answer",
+                striatum_store::ContinuationRecord::Billing {
+                    record: &record,
+                    marker: &marker,
+                },
+                RUN,
+                RUN,
+                first["reason"]["decision_id"].as_str().unwrap(),
+                None,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(exclusions(&harness), [A.to_owned()].into());
+
+    let (ty, reply) = runner.call("route.account_for", &move_request).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_ne!(
+        reply["detail"]["card_id"], "fixture-pending-move",
+        "{reply}"
+    );
+    assert!(harness
+        .store()
+        .v1_admission(&principal(), "fixture-pending-reassign")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
     let _clock = crate::InjectedClock::set(NOW);
     let ids = [A, B, C, MISSING, BLOCKED, EMPTY];
