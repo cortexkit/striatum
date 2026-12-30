@@ -2343,6 +2343,7 @@ impl Budget {
                     own_card.as_ref(),
                     owner.module(),
                     card,
+                    choice_attempt::CardReply::Definitive,
                 ),
                 _ => false,
             };
@@ -2442,6 +2443,7 @@ impl Budget {
                         own_card.as_ref(),
                         issuer,
                         card_id,
+                        choice_attempt::CardReply::Pending,
                     ) {
                         older_card_returned.store(true, Ordering::Relaxed);
                         return Err(());
