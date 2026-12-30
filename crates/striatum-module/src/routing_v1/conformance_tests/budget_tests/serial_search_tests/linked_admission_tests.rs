@@ -26,7 +26,7 @@ fn set_linked_rates(subject: &KitSubject) {
     );
 }
 
-async fn source_request(subject: &KitSubject) -> Value {
+pub(super) async fn source_request(subject: &KitSubject) -> Value {
     set_linked_rates(subject);
     let harness = subject.harness();
     harness.edit_config(|config| {
