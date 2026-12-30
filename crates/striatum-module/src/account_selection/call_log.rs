@@ -21,9 +21,17 @@ pub(crate) struct AccountCall {
     surface: &'static str,
     consumer: Option<String>,
     runner_module: Option<String>,
-    pub(super) attributed_agent: Option<crate::route_binding::AttributedAgent>,
+    pub(super) spending_attribution: SpendingAttribution,
     pub(crate) head_call: bool,
     attempt: Arc<Mutex<Attempt>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SpendingAttribution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) attributed_agent: Option<crate::route_binding::AttributedAgent>,
 }
 
 #[derive(Debug, Default)]
@@ -33,8 +41,11 @@ struct Attempt {
 }
 
 impl AccountCall {
-    pub(crate) fn with_attributed_agent(mut self, caller: &crate::routing_v1::Caller) -> Self {
-        self.attributed_agent = caller.attributed_agent().cloned();
+    pub(crate) fn with_spending_attribution(mut self, caller: &crate::routing_v1::Caller) -> Self {
+        self.spending_attribution = SpendingAttribution {
+            project_id: caller.stamped_project().map(str::to_owned),
+            attributed_agent: caller.attributed_agent().cloned(),
+        };
         self
     }
 
@@ -103,7 +114,7 @@ impl AccountCall {
                 .filter(|decision| runner == Some(&decision.runner_module))
                 .map(|decision| decision.consumer.clone()),
         )
-        .with_attributed_agent(caller)
+        .with_spending_attribution(caller)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -128,7 +139,7 @@ impl AccountCall {
             surface,
             consumer,
             runner_module: runner.map(str::to_owned),
-            attributed_agent: None,
+            spending_attribution: SpendingAttribution::default(),
             head_call,
             attempt: Arc::default(),
         }

@@ -36,6 +36,10 @@ pub(crate) struct Inputs {
     model_decision_id: Option<String>,
     harness: String,
     owner_scope: Value,
+    // Missing means the admission predates spending attribution. An empty
+    // object means its binding supplied neither name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spending_attribution: Option<call_log::SpendingAttribution>,
     parent_conversation_key: Option<String>,
     initial_input_bytes: u64,
     initial_input_estimated: bool,
@@ -93,6 +97,10 @@ impl Inputs {
                 "owner":selection.map_or(principal, |s| s.principal.as_str()),
                 "project_id":selection.and_then(|s|s.project_id.as_deref()),
             }),
+            spending_attribution: params
+                .call
+                .as_ref()
+                .map(|call| call.spending_attribution.clone()),
             parent_conversation_key: params.parent_conversation_key.clone(),
             initial_input_bytes: params.initial_input_bytes,
             initial_input_estimated: params.initial_input_estimated,
@@ -188,6 +196,65 @@ impl Inputs {
     }
 }
 
+pub(crate) struct ContinuationOrigin {
+    pub(super) admitted: Option<AccountAdmissionRow>,
+    has_decision: bool,
+    context: serde_json::Result<Option<Value>>,
+}
+
+impl ContinuationOrigin {
+    pub(crate) fn read(
+        store: &SqliteRouteStateStore,
+        principal: &str,
+        admission: &str,
+        now_ms: i64,
+        include_closed: bool,
+    ) -> Result<Self, Refusal> {
+        let mut admitted =
+            crate::account_state::open_preflight_admission(store, principal, admission, now_ms)
+                .map_err(unavailable)?;
+        // A saved billing answer can still replay after its admission closes.
+        if admitted.is_none() && include_closed {
+            admitted = crate::account_state::closed_admission(store, principal, admission)
+                .map_err(unavailable)?
+                .map(|closed| closed.row);
+        }
+        let decision = admitted
+            .as_ref()
+            .map(|row| store.account_decision(&row.decision_id))
+            .transpose()
+            .map_err(unavailable)?
+            .flatten();
+        if let Some((admission, decision)) = admitted.as_ref().zip(decision.as_ref()) {
+            cost::validate_recorded_fact(&decision.decision_json, &admission.pin_id)
+                .map_err(unavailable)?;
+        }
+        Ok(Self {
+            admitted,
+            has_decision: decision.is_some(),
+            context: decision
+                .and_then(|decision| decision.context_json)
+                .map(|context| serde_json::from_str(&context))
+                .transpose(),
+        })
+    }
+
+    pub(crate) fn billing_refusal(&self, call: &call_log::AccountCall) -> Option<Value> {
+        let recorded = self
+            .context
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|context| context.get("continuation_input"))
+            .and_then(|input| input.get("spending_attribution"))
+            .and_then(|attribution| call_log::SpendingAttribution::deserialize(attribution).ok());
+        // Without matching attribution the caller has no proof this key was
+        // admitted for their use. Give the same refusal as for a non-payable key.
+        (recorded.as_ref() != Some(&call.spending_attribution))
+            .then(|| json!(unknown_pay_per_use()))
+    }
+}
+
 /// What the run was admitted with. `bound` says that the run has a selection,
 /// which keeps what a move must respect. Without one only the admission's
 /// account decision has it, and that is history: once it was pruned, the run is
@@ -197,29 +264,13 @@ pub(super) fn original(
     principal: &str,
     runner: &str,
     bound: bool,
-    admitted: Option<&AccountAdmissionRow>,
+    origin: ContinuationOrigin,
     ctx: &Ctx<'_>,
 ) -> Result<(Option<Value>, Option<Inputs>), Refusal> {
-    let decision = admitted
-        .map(|row| ctx.store.account_decision(&row.decision_id))
-        .transpose()
-        .map_err(unavailable)?
-        .flatten();
-    if let Some((admission, decision)) = admitted.zip(decision.as_ref()) {
-        super::super::admission::cost::validate_recorded_fact(
-            &decision.decision_json,
-            &admission.pin_id,
-        )
-        .map_err(unavailable)?;
-    }
-    if decision.is_none() && !bound {
+    if !origin.has_decision && !bound {
         return Ok((None, None));
     }
-    let context = decision
-        .and_then(|decision| decision.context_json)
-        .map(|context| serde_json::from_str::<Value>(&context))
-        .transpose();
-    let Ok(context) = context else {
+    let Ok(context) = origin.context else {
         return Ok((Some(Value::Null), None));
     };
     let snapshot = context.and_then(|context| context.get("continuation_input").cloned());

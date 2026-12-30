@@ -11,7 +11,7 @@ use cortexkit_role_routing::account::{
     parse_account_for_request_serving, Account, AccountForAnswer, AccountForRequest, AccountMode,
     AccountPin, AccountReason, AccountReasonCode, Admission,
 };
-use cortexkit_role_routing::account_continue::parse_continue_request;
+use cortexkit_role_routing::account_continue::{parse_continue_request, BILLING_EXHAUSTED};
 use cortexkit_role_routing::cost::Cost;
 use cortexkit_role_routing::describe::RoleDescribe;
 use cortexkit_role_routing::errors::{
@@ -1879,6 +1879,28 @@ fn continue_account(
         }
         request
     };
+    // Both allocation and saved-answer replay need the original payer, even
+    // if the live account listing is unavailable. A choice dispatch already
+    // checked the same binding and uses the allocation probe's saved inputs.
+    let origin = if request.exhausted.limit_window == BILLING_EXHAUSTED
+        && !budget
+            .as_ref()
+            .is_some_and(super::budget::Pass::at_choice_dispatch)
+    {
+        let origin = account_selection::ContinuationOrigin::read(
+            deps.store,
+            &authority.principal,
+            &request.admission_id,
+            crate::now_ms() as i64,
+            true,
+        )?;
+        if let Some(refusal) = origin.billing_refusal(call) {
+            return Ok(refusal);
+        }
+        Some(origin)
+    } else {
+        None
+    };
     let config = super::operator_config(deps);
     let flags = config.account_flags();
     let policy = config.allocator_policy("");
@@ -1928,6 +1950,7 @@ fn continue_account(
         Some(limits),
         decision,
         choice,
+        origin,
     )?;
     super::budget::project_hold(&mut answer, caller);
     Ok(answer)

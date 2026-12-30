@@ -634,7 +634,7 @@ impl AccountForParams {
         if let Some(agent) = self
             .call
             .as_ref()
-            .and_then(|call| call.attributed_agent.as_ref())
+            .and_then(|call| call.spending_attribution.attributed_agent.as_ref())
         {
             value["attributed_agent"] = json!(agent);
         }

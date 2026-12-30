@@ -120,7 +120,7 @@ pub(crate) struct DecisionScope {
     pub(crate) attributed_agent: Option<AttributedAgent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AttributedAgent {
     AgentId(String),
