@@ -93,6 +93,11 @@ pub(super) fn check_admission(
             return Err(RouteStateStoreError::other(STALE_VAULT_ACCOUNT).into());
         }
     }
+    let method = ctx
+        .classes
+        .as_ref()
+        .map_or("oauth", |classes| classes.method(&admission.credential_id));
+    let paid_extra = budget::is_paid_extra(admission.uses_paid_credits, method);
     if let Some(budget) = spending(params) {
         budget.note_paid_credits(admission.uses_paid_credits);
         if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {
@@ -103,15 +108,21 @@ pub(super) fn check_admission(
             let served = serving_run(tx, params, principal, hash, provider, pin, attached_run)?
                 .map(|run| match run {
                     ServingRun::Asked(run) => run.clone(),
-                    ServingRun::Admission(key) => budget::ServedRun {
-                        admission_id: crate::routing_v1::accounts::sent_admission_id(
-                            principal,
-                            key.clone(),
-                        ),
-                        key,
-                        stays: pin.credential_id == admission.credential_id
-                            && pin.account_id == admission.account_id,
-                    },
+                    ServingRun::Admission(key) => {
+                        let admission_id =
+                            crate::routing_v1::accounts::sent_admission_id(principal, key.clone());
+                        let stays = pin.credential_id == admission.credential_id
+                            && pin.account_id == admission.account_id
+                            && (!paid_extra
+                                || tx.was_asked_about_paid_extra(pin, &key, |hold| {
+                                    budget.is_hold_of_run(&admission_id, hold)
+                                }));
+                        budget::ServedRun {
+                            admission_id,
+                            key,
+                            stays,
+                        }
+                    }
                 });
             if let Some(run) = &served {
                 budget.note_saved_hold(
@@ -203,7 +214,7 @@ pub(super) fn check_admission(
             "account_id": admission.account_id,
             "credential_id": admission.credential_id,
             "refresh_adapter": refresh_adapter,
-            "method": ctx.classes.as_ref().map_or("oauth", |classes| classes.method(&admission.credential_id)),
+            "method": method,
         },
         "pin": {
             "id": pin_id,
@@ -233,6 +244,10 @@ pub(super) fn check_admission(
         let method = reply["account"]["method"].as_str().unwrap_or("oauth");
         reply["limits"] =
             json!(limits.resolve(ctx.classes.as_ref(), provider, &params.model, method));
+    }
+    // Freeze the source of payment before storing either form of the reply.
+    if paid_extra {
+        reply[crate::routing_v1::budget::PAID_CREDITS] = json!(true);
     }
     if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
         reply["budget_hold"] = json!(hold);

@@ -158,6 +158,7 @@ impl Budget {
                 approval_check: Some(approval_check.clone()),
                 approval_resolution: approval_resolution.clone(),
                 run: live_run.clone(),
+                paid_credits: Arc::default(),
                 changed: changed.clone(),
             },
         };
@@ -323,8 +324,8 @@ impl Budget {
             let live = live_run.lock().unwrap().take();
             let run_changed = changed.is_some()
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
-            if run_changed || (moving && changed.is_some()) {
-                // A pending approval for another run or login doesn't
+            if run_changed || changed == Some(Change::Price) || (moving && changed.is_some()) {
+                // A pending approval for another run, login or source of payment doesn't
                 // answer any question about this allocation.
                 let mut state = self.0.lock().unwrap();
                 if continuation {
@@ -347,7 +348,7 @@ impl Budget {
             // A changed placement needs its own verdict. The runner decides
             // whether to try again after this admission failed.
             return Attempt::Answered(echo.map_or_else(
-                || changed.map_or(answer, R::refused),
+                || changed.map_or(answer, |change| R::refused(change.into())),
                 |echo| R::refused(echo.retry()),
             ));
         }

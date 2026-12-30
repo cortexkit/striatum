@@ -1,5 +1,5 @@
 use super::moves::{extension_id, Move};
-use super::{AdmissionError, Estimate, Pass, Phase};
+use super::{estimate, AdmissionError, Estimate, Pass, Phase, PriceInputs, Proposal};
 use cortexkit_role_budget::{Kind, VerdictRequest};
 use serde_json::json;
 use std::sync::Arc;
@@ -103,6 +103,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            credit_at_ms: 0,
             run: Arc::default(),
             inheritance: None,
             changed_owner: None,
@@ -128,7 +129,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             42,
             false,
             |_| true,
-            || (None, Default::default(), None),
+            |_| PriceInputs::default(),
         )
         .is_ok());
     pass.note_paid_credits(true);
@@ -142,7 +143,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             42,
             false,
             |_| true,
-            || (None, Default::default(), None),
+            |_| PriceInputs::default(),
         ),
         Err(AdmissionError::Budget)
     ));
@@ -150,6 +151,89 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         output.lock().unwrap().as_ref().unwrap().credential_id,
         "fixture-credential"
     );
+}
+
+#[test]
+fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
+    let output = Arc::default();
+    let pass = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+            credit_at_ms: 99,
+            run: Arc::default(),
+            inheritance: None,
+            changed_owner: None,
+            plans_only: false,
+            probe: false,
+            needs_live_terms: false,
+            choice_probe: false,
+            choice_inputs: None,
+            approval_retry: None,
+        },
+    };
+    let result = json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"oauth"},
+        "reason":{"decision_id":"fixture-decision"}
+    });
+    // At 100 no credit price is available. Rechecking an earlier
+    // proposal should still ask for the price at 99.
+    let prices = |at_ms| PriceInputs {
+        credit_rates: (at_ms == Some(99)).then_some((2.0, 0.0)),
+        ..Default::default()
+    };
+    pass.note_paid_credits(true);
+    assert!(matches!(
+        pass.check(
+            &result,
+            "same-input",
+            None,
+            None,
+            ("fixture-provider", "fixture-model", None),
+            1,
+            false,
+            |_| true,
+            prices
+        ),
+        Err(AdmissionError::Budget)
+    ));
+    let proposal = output.lock().unwrap().take().unwrap();
+    let estimate = proposal.step_estimate(99, None, || unreachable!()).unwrap();
+    assert_eq!(estimate.nanos, Some(2_000));
+    let commit = Pass {
+        decision_id: pass.decision_id,
+        phase: Phase::Commit {
+            proposal,
+            choice: None,
+            hold: None,
+            places_hold: false,
+            estimate,
+            price_check: Some(super::price_check::Check::extension(estimate.nanos)),
+            hold_check: None,
+            approval_check: None,
+            approval_resolution: None,
+            run: Arc::default(),
+            paid_credits: Arc::default(),
+            changed: Arc::default(),
+        },
+    };
+    commit.note_paid_credits(true);
+    assert!(commit
+        .check(
+            &result,
+            "same-input",
+            None,
+            None,
+            ("fixture-provider", "fixture-model", None),
+            1,
+            false,
+            |_| true,
+            prices
+        )
+        .is_ok());
 }
 
 #[test]
@@ -162,6 +246,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            credit_at_ms: 0,
             run: Arc::default(),
             inheritance: None,
             changed_owner: None,
@@ -188,7 +273,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             42,
             false,
             |_| false,
-            || (None, Default::default(), None),
+            |_| PriceInputs::default(),
         ),
         Err(AdmissionError::Budget)
     ));
@@ -209,6 +294,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             approval_check: None,
             approval_resolution: None,
             run: Arc::default(),
+            paid_credits: Arc::default(),
             changed: Arc::default(),
         },
     };
@@ -222,13 +308,131 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             42,
             false,
             |_| false,
-            || unreachable!(),
+            |_| unreachable!(),
         )
     };
     assert!(check(&result).is_ok());
     result["service_tier_chosen"] = json!("ultrafast");
     assert!(matches!(check(&result), Err(AdmissionError::Budget)));
     assert!(commit.rolled_back());
+}
+
+fn paid_by(method: &str) -> serde_json::Value {
+    json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":method},
+        "reason":{"decision_id":"fixture-decision"}
+    })
+}
+
+fn check_unpriced(pass: &Pass, method: &str) -> Result<(), AdmissionError> {
+    pass.check(
+        &paid_by(method),
+        "same-input",
+        None,
+        None,
+        ("fixture-provider", "fixture-model", None),
+        42,
+        false,
+        |_| false,
+        |_| PriceInputs::default(),
+    )
+}
+
+/// What is asked about work that draws credit on a login of this kind.
+fn credit_proposal(method: &str) -> Proposal {
+    let output = Arc::default();
+    let propose = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+            credit_at_ms: 0,
+            run: Arc::default(),
+            inheritance: None,
+            changed_owner: None,
+            plans_only: false,
+            probe: false,
+            needs_live_terms: false,
+            choice_probe: false,
+            choice_inputs: None,
+            approval_retry: None,
+        },
+    };
+    propose.note_paid_credits(true);
+    let asks = check_unpriced(&propose, method);
+    assert!(matches!(asks, Err(AdmissionError::Budget)));
+    let proposal = output.lock().unwrap().take();
+    proposal.unwrap()
+}
+
+const UNPRICED: Estimate = Estimate {
+    rule: "fixture",
+    nanos: None,
+};
+
+/// A login whose kind was unknown can turn out to be a plan's that charges
+/// extra. The Spending Tracker allowed the first case only, also when it placed
+/// no hold.
+#[test]
+fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
+    for (asked, now, admits) in [
+        ("unknown", "unknown", true),
+        ("unknown", "oauth", false),
+        ("oauth", "oauth", true),
+        ("oauth", "unknown", false),
+        ("apikey", "apikey", true),
+    ] {
+        let commit = Pass {
+            decision_id: "fixture-decision".into(),
+            phase: Phase::Commit {
+                proposal: credit_proposal(asked),
+                choice: None,
+                hold: None,
+                places_hold: false,
+                estimate: UNPRICED,
+                price_check: None,
+                hold_check: None,
+                approval_check: None,
+                approval_resolution: None,
+                run: Arc::default(),
+                paid_credits: Arc::default(),
+                changed: Arc::default(),
+            },
+        };
+        commit.note_paid_credits(true);
+        let admitted = check_unpriced(&commit, now).is_ok();
+        assert_eq!(admitted, admits, "{asked} to {now}");
+        assert_eq!(commit.rolled_back(), !admits, "{asked} to {now}");
+    }
+}
+
+/// The same for an open card. The questions are alike in everything that the
+/// contract compares.
+#[test]
+fn an_open_card_covers_no_other_source_of_payment() {
+    for (asked, now, covered) in [
+        ("unknown", "unknown", true),
+        ("unknown", "oauth", false),
+        ("oauth", "oauth", true),
+        ("oauth", "unknown", false),
+    ] {
+        let mut request = VerdictRequest::new("run", Kind::Model, estimate::UNPRICED_MINIMUM_NANOS)
+            .with_strict_placement();
+        request.credential_id = Some("fixture-credential".into());
+        let card = super::QuestionTerms {
+            proposal: credit_proposal(asked),
+            request,
+            unpriced: true,
+            estimate: UNPRICED,
+            paid: None,
+            recovery: false,
+        };
+        let live = credit_proposal(now);
+        let answer = live.covered_quote(&card, None, None, 0, None, None, None);
+        assert_eq!(answer.unwrap().is_some(), covered, "{asked} to {now}");
+    }
 }
 
 #[test]
@@ -241,6 +445,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            credit_at_ms: 0,
             run: Arc::default(),
             inheritance: None,
             changed_owner: None,
@@ -266,7 +471,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             42,
             false,
             |_| false,
-            || (None, Default::default(), None),
+            |_| PriceInputs::default(),
         )
     };
     assert!(matches!(check(&probe), Err(AdmissionError::Budget)));
@@ -286,6 +491,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             approval_check: None,
             approval_resolution: None,
             run: Arc::default(),
+            paid_credits: Arc::default(),
             changed: Arc::default(),
         },
     };

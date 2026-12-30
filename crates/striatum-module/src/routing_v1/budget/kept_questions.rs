@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use cortexkit_role_budget::VerdictAsk;
 
 use super::{
-    moved, normalized_tier, price_moved, run_moved, tier_moved, transport, Budget, ContinueRequest,
-    EndWatch, Key, Proposal, QuestionTerms, Refusal, RunHold,
+    normalized_tier, transport, Budget, Change, ContinueRequest, EndWatch, Key, Proposal,
+    QuestionTerms, Refusal, RunHold,
 };
 
 #[derive(Clone, Copy)]
@@ -222,13 +222,13 @@ impl QuestionTerms {
         if self.proposal.credential_id != live.credential_id
             || self.proposal.account_id != live.account_id
         {
-            return Some(moved());
+            return Some(Change::Login.into());
         }
         if self.proposal.chosen_tier != live.chosen_tier {
-            return Some(tier_moved());
+            return Some(Change::Tier.into());
         }
         if self.proposal.run_id() != live.run_id() {
-            return Some(run_moved());
+            return Some(Change::Run.into());
         }
         let estimate = if self.request.est_covers.is_some() {
             live.whole_run_estimate(now)
@@ -242,10 +242,11 @@ impl QuestionTerms {
             )
             .ok()
         };
-        (self.request.agent_id.as_deref() != agent
+        (self.proposal.paid_extra != live.paid_extra
+            || self.request.agent_id.as_deref() != agent
             || self.request.project_id.as_deref() != project
             || !estimate.is_some_and(|live| live.nanos == self.estimate.nanos))
-        .then(price_moved)
+        .then(|| Change::Price.into())
     }
 }
 

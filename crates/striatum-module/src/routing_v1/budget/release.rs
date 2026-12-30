@@ -73,6 +73,7 @@ pub(super) struct ApprovedTerms {
     tier: Option<String>,
     on_credit: bool,
     uses_paid_credits: bool,
+    paid_extra: bool,
     asked: VerdictRequest,
     omitted: bool,
 }
@@ -90,6 +91,7 @@ impl ApprovedTerms {
             tier: proposal.chosen_tier.clone(),
             on_credit: proposal.on_credit,
             uses_paid_credits: proposal.uses_paid_credits,
+            paid_extra: proposal.paid_extra,
             asked,
             omitted,
         }

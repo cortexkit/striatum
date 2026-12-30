@@ -28,6 +28,8 @@ fn terms(id: &str) -> QuestionTerms {
             inherited: None,
             on_credit: false,
             uses_paid_credits: false,
+            paid_extra: false,
+            credit_step: None,
         },
         request: VerdictRequest::new(id, Kind::Model, 1),
         unpriced: false,

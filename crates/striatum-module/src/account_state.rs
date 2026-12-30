@@ -851,6 +851,39 @@ impl AccountCommand<'_> {
         )
     }
 
+    /// Evidence that the live run already had this extra checked. Uncertain
+    /// evidence requires another question, not permission to spend.
+    pub(crate) fn was_asked_about_paid_extra(
+        &self,
+        pin: &AccountAffinityRow,
+        run: &str,
+        holds_now: impl FnOnce(&cortexkit_role_routing::account::BudgetHold) -> bool,
+    ) -> bool {
+        use crate::routing_v1::budget::{marked_extra, same_hold, stored_hold};
+        use admissions::RunChoice;
+        let Some(state) = self.admission_state() else {
+            return false;
+        };
+        match state.current_choice(pin, run) {
+            Some(RunChoice::Admitted(row)) => marked_extra(&row.reply_json).is_some(),
+            Some(RunChoice::Offered(row)) => marked_extra(&row.reply_json).flatten().is_some(),
+            // A renewal can belong to another run sharing this conversation.
+            Some(RunChoice::Renewed(row)) => {
+                marked_extra(&row.reply_json).flatten().is_some_and(|hold| {
+                    let used = state.latest_used_reservation(&pin.principal, run);
+                    [Some(run), used.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| state.open_admission(&pin.principal, id))
+                        .filter_map(|open| stored_hold(&open.row.reply_json).ok().flatten())
+                        .any(|own| same_hold(&own, &hold))
+                        || holds_now(&hold)
+                })
+            }
+            None => false,
+        }
+    }
+
     /// The ledger and the waiters of the working state, for the concurrency
     /// check. `None` when this view has no working state (a private copy
     /// built for a preview or a test), which keeps neither.

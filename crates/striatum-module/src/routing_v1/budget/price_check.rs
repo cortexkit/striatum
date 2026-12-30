@@ -1,16 +1,10 @@
 use super::{
-    choice_digest, estimate, normalized_tier, pays_for_use, ModelFact, PlaneCatalog, Proposal,
-    RouteTimeWindows, VerdictRequest,
-};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    choice_digest, estimate, normalized_tier, pays_for_use, PriceInputs, Proposal, VerdictRequest,
 };
 
 #[derive(Clone, Debug)]
 pub(super) struct Check {
     limit: Limit,
-    pub(super) paid_credits: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -29,13 +23,13 @@ pub(super) struct Live<'a> {
     pub(super) tier: Option<&'a str>,
     pub(super) input_tokens: u64,
     pub(super) select_task_usd: Option<f64>,
+    pub(super) paid_credits: bool,
 }
 
 impl Check {
     pub(super) fn extension(nanos: Option<u64>) -> Self {
         Self {
             limit: Limit::Extension(nanos),
-            paid_credits: Arc::default(),
         }
     }
 
@@ -51,10 +45,7 @@ impl Check {
         } else {
             Limit::Step(Some(nanos))
         };
-        Self {
-            limit,
-            paid_credits: Arc::default(),
-        }
+        Self { limit }
     }
 
     /// For a question asked while no price was known. It covers only work
@@ -62,7 +53,6 @@ impl Check {
     pub(super) fn unpriced() -> Self {
         Self {
             limit: Limit::Step(None),
-            paid_credits: Arc::default(),
         }
     }
 
@@ -75,27 +65,33 @@ impl Check {
         proposal: &Proposal,
         live: Live<'_>,
         subscription_covers: impl FnOnce() -> bool,
-        price_inputs: impl FnOnce() -> (
-            Option<ModelFact>,
-            RouteTimeWindows,
-            Option<&'a PlaneCatalog>,
-        ),
+        price_inputs: impl FnOnce(Option<u64>) -> PriceInputs<'a>,
     ) -> bool {
         let (provider, model, requested_model) = live.route;
         let route = choice_digest::RouteTerms::new(provider, model, requested_model, live.method);
-        let paid_credits = self.paid_credits.load(Ordering::Relaxed);
         if route != proposal.route
-            || paid_credits != proposal.uses_paid_credits
-            || !pays_for_use(live.method, paid_credits, subscription_covers)
+            || live.paid_credits != proposal.uses_paid_credits
+            || !pays_for_use(live.method, live.paid_credits, subscription_covers)
         {
             return false;
         }
 
-        let (mut fact, time_windows, catalog) = price_inputs();
-        if let (Some(tier), Some(fact), Some(catalog)) = (live.tier, &mut fact, catalog) {
+        // Re-read the rates for the paid request's instant; the verdict's wait
+        // must not move that request into another pricing window.
+        let credit_at_ms = proposal.credit_step.map(|step| step.at_ms);
+        let PriceInputs {
+            mut fact,
+            time_windows,
+            catalog,
+            credit_rates,
+        } = price_inputs(credit_at_ms);
+        if let (None, Some(tier), Some(fact), Some(catalog)) =
+            (credit_at_ms, live.tier, &mut fact, catalog)
+        {
             estimate::attach_mode_rates(fact, catalog, tier);
         }
-        if normalized_tier(live.tier) == "standard"
+        if credit_at_ms.is_none()
+            && normalized_tier(live.tier) == "standard"
             && fact.as_ref().is_some_and(estimate::is_explicitly_free)
         {
             // Free is within a quoted amount. It's still a newly known price
@@ -109,6 +105,10 @@ impl Check {
             select_task_usd: live.select_task_usd,
             chosen_tier: live.tier.map(str::to_owned),
             route,
+            credit_step: credit_at_ms.map(|at_ms| estimate::CreditStep {
+                at_ms,
+                rates: credit_rates,
+            }),
             ..proposal.clone()
         };
         let now = crate::now_ms();

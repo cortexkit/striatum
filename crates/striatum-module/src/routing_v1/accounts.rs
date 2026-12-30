@@ -2303,6 +2303,9 @@ fn account_for_answer(
     if let Some(hold) = super::budget::hold_in(result).map_err(internal_unavailable)? {
         answer = answer.with_budget_hold(hold);
     }
+    if result[super::budget::PAID_CREDITS] == true {
+        answer = answer.with_paid_credits();
+    }
     if let Some(limits) = limits {
         answer = answer.with_limits(limits);
     }

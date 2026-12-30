@@ -258,6 +258,33 @@ async fn a_paid_allow_leaves_its_hold_with_the_run_when_the_grant_write_fails() 
 }
 
 #[tokio::test]
+async fn a_lower_price_at_grant_still_covers_a_run_hold_extension() {
+    let (subject, _) = setup(true, false).await;
+    let subject = Arc::new(subject);
+    set_input_rate(&subject, 3.0);
+    let repriced = subject.clone();
+    let (runner, owner) = strict_pair(
+        &subject,
+        vec![
+            Reply::Now(no_hold()),
+            Reply::Now(allow()),
+            Reply::Apply(Box::new(move |_| {
+                set_input_rate(&repriced, 2.0);
+                Reply::Now(allow())
+            })),
+        ],
+    )
+    .await;
+    let (_, params) = start(&runner, Continue).await;
+    granted(&runner, Continue, &params).await;
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    looks_for_hold(&asked[1]);
+    assert_eq!(asked[2]["params"]["hold_id"], HOLD);
+    assert_eq!(asked[2]["params"]["est_cost_nanos"], 3_072_000);
+}
+
+#[tokio::test]
 async fn a_vetoed_paid_offer_can_extend_its_recovered_hold_at_the_new_price() {
     let (subject, _) = setup(true, false).await;
     let subject = Arc::new(subject);

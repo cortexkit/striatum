@@ -1962,10 +1962,13 @@ pub(super) fn budget_checked(
         let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;
         Some((classes, fact))
     });
-    let fact = || {
+    let fact = |ordinary_price: bool| {
         let (classes, fact) = (*route)?;
         let mut fact = fact.clone();
-        if let Some(method) = result["account"]["method"].as_str() {
+        if let Some(method) = result["account"]["method"]
+            .as_str()
+            .filter(|_| ordinary_price)
+        {
             classes
                 .credentials
                 .price_for_method(&mut fact, method, classes.config.pricing());
@@ -1997,19 +2000,34 @@ pub(super) fn budget_checked(
                     && !classes.spends_bought_credit(credential, fact)
             })
         },
-        || {
+        |credit_at_ms| {
             if nonpayable {
-                return (None, Default::default(), None);
+                return Default::default();
             }
-            (
-                fact(),
-                (*route)
+            let credit_rates = credit_at_ms.and_then(|at_ms| {
+                let (classes, fact) = (*route)?;
+                classes.credentials.paid_extra_rates(
+                    fact,
+                    result["account"]["method"].as_str()?,
+                    result["service_tier_chosen"].as_str(),
+                    crate::routing_v1::budget::proposal_input_tokens(
+                        params.request_input_tokens,
+                        params.initial_input_bytes,
+                    ),
+                    at_ms,
+                )
+            });
+            crate::routing_v1::budget::PriceInputs {
+                fact: fact(credit_at_ms.is_none()),
+                time_windows: (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
-                ctx.classes
+                catalog: ctx
+                    .classes
                     .as_ref()
                     .map(|classes| &classes.credentials.billing_catalog),
-            )
+                credit_rates,
+            }
         },
     )?;
     if validate_approval {

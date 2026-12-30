@@ -358,6 +358,43 @@ mod project_payment_continuity_tests;
 mod retained_admission_replay_tests;
 
 #[tokio::test]
+async fn project_payment_cannot_admit_on_a_plan_extra_after_tracker_recovery() {
+    let (subject, runner) = setup(false, false).await;
+    let harness = subject.harness();
+    kit_bind(&harness);
+    credit_conversation_tests::readings(100.0);
+
+    let modules = wait_answer_tests::capable();
+    let tracker =
+        Provider::script_tracking_bindings(&harness, modules.clone(), vec![Reply::Now(allow())])
+            .await;
+    let budget = wait_answer_tests::tracked(&subject);
+    let mut offline = modules.clone();
+    offline[0]["state"] = json!("stopped");
+    for (catalog, id) in [
+        (&offline, "fixture-extra-project-offline"),
+        (&modules, "fixture-extra-project-online"),
+    ] {
+        budget.observe_catalog(catalog, Some(true), &tracker.consumer);
+        let params = kit_admission(id, true);
+        let (kind, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(kind, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "account_pool_reserve_limited", "{reply}");
+        assert_no_kit_grant(&harness, id);
+        assert!(tracker.calls.lock().unwrap().is_empty());
+    }
+    let (kind, control) = runner
+        .call(
+            "route.account_for",
+            &request("fixture-extra-project-control"),
+        )
+        .await;
+    assert_eq!(kind, FrameType::Response, "{control}");
+    assert_eq!(control["result"]["paid_credits"], true, "{control}");
+    assert_eq!(tracker.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn project_payment_renewal_and_fork_never_draw_paid_extras_from_a_warm_login() {
     for paid_credits in [true, false] {
         let (subject, runner) = setup(false, true).await;
