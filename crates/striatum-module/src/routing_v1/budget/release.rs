@@ -466,7 +466,7 @@ impl Budget {
         turn: &Arc<OwnedMutexGuard<()>>,
         original: &Key,
         expected: SearchRevision,
-        unused: Option<(&BudgetHold, ApprovedTerms)>,
+        unused: Option<(&BudgetHold, Option<ApprovedTerms>)>,
     ) -> RouteStateResult<()> {
         let returning = unused.and_then(|(hold, terms)| {
             let identity = key(hold.owner(), &hold.hold_id);
@@ -478,11 +478,13 @@ impl Budget {
             {
                 return None;
             }
-            state
-                .releases
-                .approved
-                .entry(identity.clone())
-                .or_insert(terms);
+            if let Some(terms) = terms {
+                state
+                    .releases
+                    .approved
+                    .entry(identity.clone())
+                    .or_insert(terms);
+            }
             state.releases.queued.insert(identity.clone());
             Some((
                 RunReturn {

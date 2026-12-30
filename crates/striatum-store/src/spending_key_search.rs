@@ -21,6 +21,8 @@ pub type SearchRevision = [u8; 16];
 pub struct KeySearchRecord {
     pub request_fingerprint: String,
     pub card_permitted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stated_card_never: bool,
     pub own_limits: BTreeMap<String, u64>,
     pub first_refused: Option<KeySearchRefusal>,
     pub wider_refused: Option<KeySearchRefusal>,
@@ -97,6 +99,10 @@ pub struct KeySearchPin {
 pub struct KeySearchQuestion {
     pub body: KeySearchQuestionBody,
     pub carried_choice: bool,
+    /// The input and output rates used for the whole-run price check. Keep
+    /// their exact bits outside the wire body so a repeat sends the same ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_rate_bits: Option<[u64; 2]>,
 }
 
 /// The model question's wire fields. No raw params or caller-supplied choice
@@ -151,6 +157,9 @@ pub enum KeySearchEstimateCoverage {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KeySearchOutcome {
     Outstanding,
+    // Keep the final ask for an exact retry, but a reset limit can now make a
+    // different ask safe. An unanswered ask cannot be skipped on a reset.
+    Refused,
     AccountSelectionUnavailable {
         // A reference to the exclusion in the spending records, not another
         // hold or a record of its settlement.
@@ -185,25 +194,29 @@ impl KeySearchRecord {
             && !self.issuer.is_empty()
             && !body.request_id.is_empty()
             && !body.credential_id.is_empty()
-            && body.strict_placement == Some(true)
+            && (body.strict_placement == Some(true)
+                || (self.source.is_some() && body.strict_placement.is_none()))
             && body.hold_id.is_none()
             && (body.est_cost_nanos.is_some()
                 || (body.max_cost_nanos.is_none() && body.est_covers.is_none()))
+            && self.outstanding.asked_rate_bits.is_none_or(|rates| {
+                body.est_covers == Some(KeySearchEstimateCoverage::Run)
+                    && rates.into_iter().map(f64::from_bits).all(f64::is_finite)
+            })
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
-            && self.first_refused.as_ref().map_or_else(
-                || {
-                    self.own_limits.is_empty()
-                        && self.wider_refused.is_some()
-                        && body.card.is_none()
-                },
-                |first| own(first) && self.own_limits.contains_key(&first.credential_id),
-            )
+            && !(self.card_permitted && self.stated_card_never)
+            && self
+                .first_refused
+                .as_ref()
+                .map_or_else(|| self.own_limits.is_empty(), own)
             && self.own_limits.keys().all(|id| !id.is_empty())
             && self
                 .wider_refused
                 .as_ref()
                 .is_none_or(|refusal| !own(refusal))
-            && self.source.as_ref().is_none_or(|_| !self.card_permitted)
+            && self.source.as_ref().is_none_or(|source| {
+                !self.card_permitted && !source.limited_keys.contains(&body.credential_id)
+            })
     }
 }
 
@@ -292,8 +305,15 @@ pub enum KeySearchChange {
     Advance {
         expected: SearchRevision,
         own_limits: BTreeMap<String, u64>,
+        first_refused: Option<KeySearchRefusal>,
         wider_refused: Option<KeySearchRefusal>,
         outstanding: KeySearchQuestion,
+    },
+    FinishRefused {
+        expected: SearchRevision,
+        own_limits: BTreeMap<String, u64>,
+        first_refused: Option<KeySearchRefusal>,
+        wider_refused: Option<KeySearchRefusal>,
     },
     SavePending {
         expected: SearchRevision,
@@ -303,6 +323,9 @@ pub enum KeySearchChange {
         expected: SearchRevision,
         hold_id: Option<String>,
         hold_expires_at_ms: Option<u64>,
+    },
+    ConfirmReturn {
+        expected: SearchRevision,
     },
     Delete {
         expected: SearchRevision,
@@ -361,7 +384,7 @@ impl SpendingRecords {
             } else if record
                 .first_refused
                 .as_ref()
-                .is_none_or(|first| record.outstanding.body.credential_id == first.credential_id)
+                .is_some_and(|first| record.outstanding.body.credential_id == first.credential_id)
             {
                 return Err(stale_search());
             }
@@ -395,8 +418,10 @@ impl SpendingRecords {
         let expected = match change {
             KeySearchChange::Create(_) | KeySearchChange::CreatePending { .. } => unreachable!(),
             KeySearchChange::Advance { expected, .. }
+            | KeySearchChange::FinishRefused { expected, .. }
             | KeySearchChange::SavePending { expected, .. }
             | KeySearchChange::Close { expected, .. }
+            | KeySearchChange::ConfirmReturn { expected }
             | KeySearchChange::Delete { expected } => *expected,
         };
         let Some(KeySearchLoad::OutstandingOrClosed(entry)) = self.key_search(key) else {
@@ -409,31 +434,58 @@ impl SpendingRecords {
             self.remove_key_search(tx, key, expected, true)?;
             return Ok(KeySearchWrite::Deleted);
         }
-        if entry.record.outcome != KeySearchOutcome::Outstanding {
-            return Err(stale_search());
-        }
         let mut record = (*entry.record).clone();
+        let keeps_limits = |saved: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>| {
+            let now = now_ms.max(0) as u64;
+            saved
+                .iter()
+                .all(|(id, reset)| *reset <= now || new.contains_key(id))
+        };
         match change {
             KeySearchChange::Advance {
                 own_limits,
+                first_refused,
                 wider_refused,
                 outstanding,
                 ..
             } => {
                 if outstanding.body.request_id != record.outstanding.body.request_id
-                    || record
-                        .own_limits
-                        .keys()
-                        .any(|id| !own_limits.contains_key(id))
-                    || (record.wider_refused.is_some() && wider_refused.is_none())
+                    || !keeps_limits(&record.own_limits, own_limits)
+                    || matches!(
+                        record.outcome,
+                        KeySearchOutcome::AccountSelectionUnavailable {
+                            excluded_hold_id: Some(_)
+                        }
+                    )
                 {
                     return Err(stale_search());
                 }
                 record.own_limits.clone_from(own_limits);
+                record.first_refused.clone_from(first_refused);
                 record.wider_refused.clone_from(wider_refused);
                 record.outstanding.clone_from(outstanding);
+                record.outcome = KeySearchOutcome::Outstanding;
+            }
+            KeySearchChange::FinishRefused {
+                own_limits,
+                first_refused,
+                wider_refused,
+                ..
+            } => {
+                if record.outcome != KeySearchOutcome::Outstanding
+                    || !keeps_limits(&record.own_limits, own_limits)
+                {
+                    return Err(stale_search());
+                }
+                record.own_limits.clone_from(own_limits);
+                record.first_refused.clone_from(first_refused);
+                record.wider_refused.clone_from(wider_refused);
+                record.outcome = KeySearchOutcome::Refused;
             }
             KeySearchChange::SavePending { approval, .. } => {
+                if record.outcome != KeySearchOutcome::Outstanding {
+                    return Err(stale_search());
+                }
                 self.save_search_approval(tx, key, &record, approval)?;
                 record.issuer.clone_from(&approval.key.issuer);
             }
@@ -442,6 +494,9 @@ impl SpendingRecords {
                 hold_expires_at_ms,
                 ..
             } => {
+                if record.outcome != KeySearchOutcome::Outstanding {
+                    return Err(stale_search());
+                }
                 if let Some(hold_id) = hold_id {
                     let exclusion = ReleaseExclusion {
                         issuer: record.issuer.clone(),
@@ -469,6 +524,14 @@ impl SpendingRecords {
                 }
                 record.outcome = KeySearchOutcome::AccountSelectionUnavailable {
                     excluded_hold_id: hold_id.clone(),
+                };
+            }
+            KeySearchChange::ConfirmReturn { .. } => {
+                if self.key_search_return(key).is_none() {
+                    return Err(stale_search());
+                }
+                record.outcome = KeySearchOutcome::AccountSelectionUnavailable {
+                    excluded_hold_id: None,
                 };
             }
             KeySearchChange::Create(_)

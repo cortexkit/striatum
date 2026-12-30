@@ -17,6 +17,9 @@ use super::{price_check, CardPolicy, VerdictRequest};
 use super::{record_writer, AccountUnservableReason, AdmissionError, Pass, Phase, Refusal};
 use super::{AllocationReply, Budget, Caller, Key, Proposal, RefusalCode, SpendLimitReached};
 
+mod settlement;
+pub(super) use settlement::Settlement;
+
 pub(super) fn saved_request(
     question: &KeySearchQuestion,
 ) -> RouteStateResult<(VerdictRequest, bool)> {
@@ -78,6 +81,7 @@ pub(crate) struct Allocation {
     pub(crate) exhausted: Arc<AtomicBool>,
     pub(crate) writer_failed: Arc<AtomicBool>,
     matched_body: Arc<AtomicBool>,
+    source_ineligible: Arc<AtomicBool>,
     fingerprint: String,
     linked: Option<Arc<std::sync::OnceLock<striatum_store::KeySearchSource>>>,
     stop: Option<Refusal>,
@@ -101,6 +105,7 @@ impl Allocation {
             exhausted: Arc::default(),
             writer_failed: Arc::default(),
             matched_body: Arc::default(),
+            source_ineligible: Arc::default(),
             fingerprint: String::new(),
             linked: Some(Arc::default()),
             stop: None,
@@ -122,6 +127,20 @@ impl Allocation {
         }
     }
 
+    pub(in crate::routing_v1) fn reject_source(&self) {
+        self.source_ineligible.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn source_ineligible(&self) -> bool {
+        self.source_ineligible.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::routing_v1) fn closed_refusal(&self) -> Option<Refusal> {
+        self.stop
+            .clone()
+            .filter(|stop| stop.code == RefusalCode::AccountSelectionUnavailable)
+    }
+
     pub(crate) fn excluded_keys(&self) -> BTreeSet<String> {
         let mut excluded = self.excluded.clone();
         if let Some(source) = self.source() {
@@ -132,13 +151,20 @@ impl Allocation {
 
     pub(super) fn for_commit(
         mut self,
-        revision: Option<SearchRevision>,
+        progress: &Progress,
         asked: &VerdictRequest,
         omitted: bool,
     ) -> Self {
         self.commit = Some(Commit {
-            revision,
-            price_check: price_check::Check::search(asked, omitted),
+            revision: progress.revision,
+            price_check: price_check::Check::search(
+                asked,
+                omitted,
+                progress
+                    .outstanding
+                    .as_ref()
+                    .and_then(|ask| ask.asked_rate_bits),
+            ),
         });
         self
     }
@@ -156,7 +182,10 @@ impl Allocation {
             return Some(super::admission_conflict());
         }
         self.matched_body.store(true, Ordering::Relaxed);
-        self.stop.clone()
+        // A linked retry rechecks its source even if it is only returning a hold.
+        self.stop.clone().filter(|stop| {
+            self.source().is_none() || stop.code != RefusalCode::AccountSelectionUnavailable
+        })
     }
 }
 
@@ -166,6 +195,7 @@ impl Allocation {
 pub(super) struct Progress {
     fingerprint: String,
     card_permitted: bool,
+    stated_card_never: bool,
     issuer: String,
     chosen_tier: Option<String>,
     source: Option<striatum_store::KeySearchSource>,
@@ -175,9 +205,14 @@ pub(super) struct Progress {
     wider_refused: Option<KeySearchRefusal>,
     own_limits: BTreeMap<String, u64>,
     pub(super) revision: Option<SearchRevision>,
-    pub(super) outstanding: Option<KeySearchQuestion>,
+    outstanding: Option<Arc<KeySearchQuestion>>,
     final_key: Option<String>,
-    pub(super) closed: bool,
+    closed: bool,
+    return_needed: bool,
+    finished_refused: bool,
+    // Even when the settled ask only lived in memory, its successor concerns
+    // another key and must survive a restart.
+    force_save: bool,
     pub(super) repeating: bool,
     pub(super) expired_when_loaded: bool,
 }
@@ -187,10 +222,12 @@ impl Progress {
         proposal: &Proposal,
         issuer: &str,
         card: Option<CardPolicy>,
+        stated_card_never: bool,
     ) -> Option<Self> {
         Some(Self {
             fingerprint: fingerprint(proposal.admission_body.as_deref()?),
             card_permitted: card.is_none(),
+            stated_card_never,
             issuer: issuer.to_owned(),
             chosen_tier: proposal.chosen_tier.clone(),
             source: None,
@@ -203,6 +240,9 @@ impl Progress {
             outstanding: None,
             final_key: None,
             closed: false,
+            return_needed: false,
+            finished_refused: false,
+            force_save: false,
             repeating: false,
             expired_when_loaded: false,
         })
@@ -212,8 +252,14 @@ impl Progress {
         proposal: &Proposal,
         endpoint: &super::transport::Endpoint,
         source: striatum_store::KeySearchSource,
+        stated_card_never: bool,
     ) -> Option<Self> {
-        let mut progress = Self::first(proposal, endpoint.module(), Some(CardPolicy::Never))?;
+        let mut progress = Self::first(
+            proposal,
+            endpoint.module(),
+            Some(CardPolicy::Never),
+            stated_card_never,
+        )?;
         progress.source = Some(source);
         progress.strict = endpoint.accepts_strict_placement();
         Some(progress)
@@ -232,23 +278,35 @@ impl Progress {
         Self {
             fingerprint: record.request_fingerprint.clone(),
             card_permitted: record.card_permitted,
+            stated_card_never: record.stated_card_never,
             issuer: record.issuer.clone(),
             chosen_tier: record.chosen_tier.clone(),
             source: record.source.clone(),
-            strict: true,
+            strict: record.outstanding.body.strict_placement == Some(true),
             first_refused: record.first_refused.clone(),
             last_refused: None,
             wider_refused: record.wider_refused.clone(),
             own_limits: record.own_limits.clone(),
             revision: Some(entry.revision),
-            outstanding: Some(record.outstanding.clone()),
+            outstanding: Some(Arc::new(record.outstanding.clone())),
             final_key: record
                 .outstanding
                 .body
                 .card
                 .is_none()
                 .then(|| record.outstanding.body.credential_id.clone()),
-            closed: record.outcome != KeySearchOutcome::Outstanding,
+            closed: matches!(
+                record.outcome,
+                KeySearchOutcome::AccountSelectionUnavailable { .. }
+            ),
+            return_needed: matches!(
+                record.outcome,
+                KeySearchOutcome::AccountSelectionUnavailable {
+                    excluded_hold_id: Some(_)
+                }
+            ),
+            finished_refused: record.outcome == KeySearchOutcome::Refused,
+            force_save: false,
             repeating: true,
             expired_when_loaded: record.own_limits.values().any(|reset| *reset <= now),
         }
@@ -269,6 +327,7 @@ impl Progress {
             exhausted: Arc::default(),
             writer_failed: Arc::default(),
             matched_body: Arc::default(),
+            source_ineligible: Arc::default(),
             fingerprint: self.fingerprint.clone(),
             linked: self
                 .source
@@ -279,14 +338,40 @@ impl Progress {
         }
     }
 
-    pub(super) fn validate(&self, allocation: &mut Allocation, card: Option<CardPolicy>) {
-        allocation.stop = if self.card_permitted != card.is_none() {
+    pub(super) fn validate(&self, allocation: &mut Allocation, stated_card_never: bool) {
+        // The admission fingerprint does not include card policy. Compare what
+        // the caller actually sent, not the current setting's default.
+        allocation.stop = if self.stated_card_never != stated_card_never {
             Some(super::admission_conflict())
         } else if self.closed {
             Some(cannot_grant())
         } else {
             None
         };
+    }
+
+    pub(super) fn card_policy(&self) -> Option<CardPolicy> {
+        (!self.card_permitted).then_some(CardPolicy::Never)
+    }
+
+    pub(super) fn prepare_retry(&mut self, now: u64) {
+        if (self.closed && !self.return_needed)
+            || (self.finished_refused && self.own_limits.values().any(|reset| *reset <= now))
+        {
+            self.resume(now);
+        }
+    }
+
+    fn resume(&mut self, now: u64) {
+        self.outstanding = None;
+        self.final_key = None;
+        self.repeating = false;
+        self.closed = false;
+        self.return_needed = false;
+        self.finished_refused = false;
+        self.wider_refused = None;
+        self.own_limits.retain(|_, reset| *reset > now);
+        self.expired_when_loaded = false;
     }
 
     pub(super) fn endpoint_matches(&self, endpoint: &super::transport::Endpoint) -> bool {
@@ -382,10 +467,17 @@ impl Progress {
     }
 
     pub(super) fn only(&self) -> Option<&str> {
-        self.outstanding
-            .as_ref()
+        self.repeated_question()
             .map(|question| question.body.credential_id.as_str())
             .or(self.final_key.as_deref())
+    }
+
+    pub(super) fn repeated_question(&self) -> Option<&KeySearchQuestion> {
+        self.outstanding.as_deref().filter(|_| self.repeating)
+    }
+
+    pub(super) fn has_open_question(&self) -> bool {
+        self.repeated_question().is_some() && !self.finished_refused && !self.closed
     }
 
     pub(super) fn final_exhausted<R: AllocationReply>(
@@ -406,7 +498,7 @@ impl Progress {
         let allocation = proof.allocation(None, Some(&proposal.credential_id));
         let _ = allocate(
             settings,
-            Pass::key_search_probe().with_search(allocation.clone()),
+            Pass::key_search_probe().with_search(Arc::new(allocation.clone())),
         );
         allocation.exhausted.load(Ordering::Relaxed)
     }
@@ -424,7 +516,7 @@ impl Progress {
         let allocation = self.allocation(None, Some(&proposal.credential_id));
         let _ = allocate(
             settings,
-            Pass::key_search_probe().with_search(allocation.clone()),
+            Pass::key_search_probe().with_search(Arc::new(allocation.clone())),
         );
         self.finish(caller, Some(&allocation))
     }
@@ -434,8 +526,13 @@ impl Progress {
     }
 
     pub(super) fn next(mut self) -> Self {
+        if let Some(sent) = self.repeated_question() {
+            let asked_key = sent.body.credential_id.clone();
+            let now = crate::now_ms();
+            self.own_limits
+                .retain(|key, reset| *reset > now || key == &asked_key);
+        }
         self.repeating = false;
-        self.outstanding = None;
         self
     }
 
@@ -444,9 +541,13 @@ impl Progress {
             Some(expected) => KeySearchChange::Advance {
                 expected,
                 own_limits: self.own_limits.clone(),
+                first_refused: self.first_refused.clone(),
                 wider_refused: self.wider_refused.clone(),
                 outstanding,
             },
+            None if self.force_save || self.is_linked() => {
+                KeySearchChange::Create(Box::new(self.record(outstanding)))
+            }
             None if self.first_refused.is_some() && !self.is_final() => {
                 KeySearchChange::Create(Box::new(self.record(outstanding)))
             }
@@ -454,10 +555,22 @@ impl Progress {
         })
     }
 
+    fn finish_refused(&mut self) -> Option<KeySearchChange> {
+        self.outstanding.as_ref()?;
+        self.finished_refused = true;
+        Some(KeySearchChange::FinishRefused {
+            expected: self.revision?,
+            own_limits: self.own_limits.clone(),
+            first_refused: self.first_refused.clone(),
+            wider_refused: self.wider_refused.clone(),
+        })
+    }
+
     fn record(&self, outstanding: KeySearchQuestion) -> KeySearchRecord {
         KeySearchRecord {
             request_fingerprint: self.fingerprint.clone(),
             card_permitted: self.card_permitted,
+            stated_card_never: self.stated_card_never,
             own_limits: self.own_limits.clone(),
             first_refused: self.first_refused.clone(),
             wider_refused: self.wider_refused.clone(),
@@ -470,7 +583,7 @@ impl Progress {
     }
 
     fn pending_change(&self, approval: ApprovalIssuer) -> Option<KeySearchChange> {
-        let question = self.outstanding.as_ref()?.clone();
+        let question = self.outstanding.as_deref()?.clone();
         if !self.is_final() {
             return None;
         }
@@ -489,7 +602,7 @@ impl Pass {
         Self {
             search: None,
             decision_id: crate::account_selection::new_id("acd"),
-            phase: Phase::Propose {
+            phase: Arc::new(Phase::Propose {
                 output: Arc::default(),
                 admission_body: Arc::default(),
                 standing: None,
@@ -505,23 +618,23 @@ impl Pass {
                 choice_probe: false,
                 choice_inputs: None,
                 approval_retry: None,
-            },
+            }),
         }
     }
 
-    pub(super) fn with_search(mut self, search: Allocation) -> Self {
+    pub(super) fn with_search(mut self, search: Arc<Allocation>) -> Self {
         if let Phase::Propose {
             probe,
             key_search_probe,
             needs_live_terms,
             ..
-        } = &mut self.phase
+        } = Arc::make_mut(&mut self.phase)
         {
             *probe = true;
             *key_search_probe = true;
             *needs_live_terms = true;
         }
-        self.search = Some(Arc::new(search));
+        self.search = Some(search);
         self
     }
 
@@ -531,7 +644,7 @@ impl Pass {
 
     pub(crate) fn is_key_search_probe(&self) -> bool {
         matches!(
-            self.phase,
+            self.phase.as_ref(),
             Phase::Propose {
                 key_search_probe: true,
                 ..
@@ -576,12 +689,18 @@ impl Budget {
         allocation: Option<&Allocation>,
         caller: &Caller,
         connected: bool,
+        stated_card_never: bool,
     ) -> Option<Progress> {
         if !connected || !proposal.requires_verdict {
             return None;
         }
         let endpoint = self.1.verdict_endpoint(caller.spend_check_wait).0.ok()?;
-        Progress::linked_first(proposal, &endpoint, allocation?.source()?.clone())
+        Progress::linked_first(
+            proposal,
+            &endpoint,
+            allocation?.source()?.clone(),
+            stated_card_never,
+        )
     }
 
     pub(in crate::routing_v1) fn for_linked(
@@ -678,6 +797,29 @@ impl Budget {
         let mut state = self.0.lock().unwrap();
         state.search_questions.remove(original);
         state.search_choices.remove(original);
+    }
+
+    pub(super) async fn finish_refused_search(
+        &self,
+        store: &SqliteRouteStateStore,
+        turn: &Arc<OwnedMutexGuard<()>>,
+        original: &Key,
+        mut progress: Progress,
+        echo: Option<super::choice_attempt::Echo<'_>>,
+    ) -> RouteStateResult<()> {
+        if let Some(change) = progress.finish_refused() {
+            write(
+                store,
+                turn,
+                original.clone(),
+                change,
+                crate::now_ms() as i64,
+            )
+            .await?;
+        } else if progress.finished_refused {
+            self.remember_search(original, &progress, echo);
+        }
+        Ok(())
     }
 
     pub(super) async fn cancel_key_search(
@@ -804,35 +946,45 @@ impl Budget {
     pub(super) async fn return_closed_search(
         &self,
         store: &SqliteRouteStateStore,
+        turn: &Arc<OwnedMutexGuard<()>>,
         original: &Key,
         previous: Option<super::transport::Endpoint>,
-    ) {
+    ) -> RouteStateResult<bool> {
         let Some(records) = crate::account_state::published_spending_records(store) else {
-            return;
+            return Ok(false);
         };
-        let (Some(row), Some(KeySearchLoad::OutstandingOrClosed(entry))) = (
-            records.key_search_return(original),
-            records.key_search(original),
-        ) else {
-            return;
+        let Some(KeySearchLoad::OutstandingOrClosed(entry)) = records.key_search(original) else {
+            return Ok(false);
         };
-        if self.0.lock().unwrap().search_returns.get(original) == Some(&entry.revision) {
-            return;
+        if entry.record.outcome
+            == (KeySearchOutcome::AccountSelectionUnavailable {
+                excluded_hold_id: None,
+            })
+        {
+            return Ok(true);
         }
-        if self
+        let Some(row) = records.key_search_return(original) else {
+            return Ok(false);
+        };
+        if !self
             .return_excluded_search_hold(&row.issuer, &row.hold_id, previous)
             .await
         {
-            // This reply acknowledges the return, not financial settlement.
-            // The durable exclusion is what permits a retry after a restart.
-            let mut state = self.0.lock().unwrap();
-            if state.search_returns.len() >= super::MAX_REFUSED {
-                state.search_returns.clear();
-            }
-            state
-                .search_returns
-                .insert(original.clone(), entry.revision);
+            return Ok(false);
         }
+        // After restart the issuer may answer false to another release of the
+        // same hold. Record the acknowledgement before asking on new terms.
+        write(
+            store,
+            turn,
+            original.clone(),
+            KeySearchChange::ConfirmReturn {
+                expected: entry.revision,
+            },
+            crate::now_ms() as i64,
+        )
+        .await?;
+        Ok(true)
     }
 }
 
@@ -868,17 +1020,27 @@ pub(super) async fn save_send(
     endpoint: &super::transport::Endpoint,
     ask: &VerdictAsk,
     carried_choice: bool,
+    unit_rates: Option<super::estimate::TokenRates>,
 ) -> Result<(), &'static str> {
-    let question = capture(ask, carried_choice).map_err(|_| "unrecordable_key_search_question")?;
+    let mut question =
+        capture(ask, carried_choice, unit_rates).map_err(|_| "unrecordable_key_search_question")?;
     let change = {
         let progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
             return Err("key_search_issuer_changed");
         }
+        if let Some(sent) = progress
+            .repeated_question()
+            .filter(|sent| sent.body == question.body)
+        {
+            // A repeat may recover an allowance based on the old rates, not
+            // the rates the catalog happens to have when the answer returns.
+            question.asked_rate_bits = sent.asked_rate_bits;
+        }
         progress.change(question.clone())
     };
     let Some(change) = change else {
-        progress.lock().unwrap().outstanding = Some(question);
+        progress.lock().unwrap().outstanding = Some(Arc::new(question));
         return Ok(());
     };
     let Ok(KeySearchWrite::Saved(revision)) = write(
@@ -894,7 +1056,7 @@ pub(super) async fn save_send(
     };
     let mut progress = progress.lock().unwrap();
     progress.revision = Some(revision);
-    progress.outstanding = Some(question);
+    progress.outstanding = Some(Arc::new(question));
     Ok(())
 }
 
@@ -934,7 +1096,14 @@ pub(super) fn limit_refusal<'a>(
 pub(super) fn capture(
     ask: &VerdictAsk,
     carried_choice: bool,
+    unit_rates: Option<super::estimate::TokenRates>,
 ) -> RouteStateResult<KeySearchQuestion> {
+    let asked_rate_bits = match ask {
+        VerdictAsk::Priced(body) if body.est_covers == Some(super::EstCovers::Run) => {
+            unit_rates.map(|rates| [rates.input.to_bits(), rates.output.to_bits()])
+        }
+        _ => None,
+    };
     let body = match ask {
         VerdictAsk::Priced(body) => serde_json::to_value(body),
         VerdictAsk::Unpriced(body) => serde_json::to_value(body),
@@ -949,6 +1118,7 @@ pub(super) fn capture(
         body: serde_json::from_value(body)
             .map_err(|error| RouteStateStoreError::other(error.to_string()))?,
         carried_choice,
+        asked_rate_bits,
     })
 }
 

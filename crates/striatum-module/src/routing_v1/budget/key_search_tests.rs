@@ -81,6 +81,7 @@ fn question(credential_id: &str) -> KeySearchQuestion {
             run_id: Some("fixture-run".into()),
         },
         carried_choice: true,
+        asked_rate_bits: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn create() -> KeySearchChange {
         chosen_tier: None,
         request_fingerprint: "request-fingerprint".into(),
         card_permitted: true,
+        stated_card_never: false,
         own_limits: BTreeMap::from([("key-a".into(), 2_000)]),
         first_refused: Some(own_limit()),
         wider_refused: None,
@@ -173,6 +175,7 @@ pub(crate) async fn writer_witness() {
     let advance = KeySearchChange::Advance {
         expected: initial,
         own_limits: entry.record.own_limits.clone(),
+        first_refused: entry.record.first_refused.clone(),
         wider_refused: None,
         outstanding: final_question.clone(),
     };
@@ -346,7 +349,7 @@ fn key_search_captures_both_wire_forms_without_the_choice() {
         .with_card(CardPolicy::Never);
     for unpriced in [false, true] {
         let ask = transport::as_sent(&request, unpriced);
-        let saved = key_search::capture(&ask, true).unwrap();
+        let saved = key_search::capture(&ask, true, None).unwrap();
         assert_eq!(key_search::restore(&saved).unwrap(), ask);
         assert_eq!(saved.body.est_cost_nanos, (!unpriced).then_some(42));
         assert!(saved.carried_choice);

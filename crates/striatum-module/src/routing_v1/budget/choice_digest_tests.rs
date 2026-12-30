@@ -2,6 +2,7 @@ use super::*;
 use crate::fusiform_catalog::PlaneCatalog;
 use crate::routing_v1::budget::{proposal_input_tokens, ServedRun};
 use serde_json::json;
+use std::sync::Arc;
 use striatum_core::{billing::BillingRate, ModelFact};
 
 const IDENTITY: Identity<'static> = Identity {
@@ -219,7 +220,7 @@ fn an_unpriced_choice_still_binds_the_actual_route_and_payer() {
 
 fn priced() -> Proposal {
     let mut proposal = proposal();
-    proposal.fact = Some(serde_json::from_value::<ModelFact>(json!({
+    proposal.fact = Some(Arc::new(serde_json::from_value::<ModelFact>(json!({
         "providerID":"fixture-api", "modelID":"SampleModel",
         "scores":{"elo":1000, "eq":60, "speed":60}, "confidence":"curated",
         "maxOutputTokens":1,
@@ -234,15 +235,12 @@ fn priced() -> Proposal {
                 "rate.output.mode.spot":{"state":"priced","rate":0.00004}
             }
         }
-    })).unwrap());
+    })).unwrap()));
     proposal
 }
 
 fn set_rate(proposal: &mut Proposal, rate: &str, value: f64) {
-    proposal
-        .fact
-        .as_mut()
-        .unwrap()
+    Arc::make_mut(proposal.fact.as_mut().unwrap())
         .billing_plane
         .as_mut()
         .unwrap()
@@ -273,7 +271,8 @@ fn flex_and_spot_bind_chosen_and_standard_rates_at_the_same_rounded_amount() {
         let mut changed = proposal.clone();
         set_rate(&mut changed, &format!("rate.input.mode.{unrelated}"), 4.0);
         assert_eq!(original, digest(&changed));
-        changed.fact.as_mut().unwrap().notes = Some("unrelated catalog annotation".into());
+        Arc::make_mut(changed.fact.as_mut().unwrap()).notes =
+            Some("unrelated catalog annotation".into());
         assert_eq!(original, digest(&changed));
     }
 }

@@ -131,7 +131,7 @@ impl Proposal {
         profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Quote, &str> {
-        let fact = self.fact.as_ref();
+        let fact = self.fact.as_deref();
         let (output, output_rule) = output_reserve(fact, profiles);
         if let Some(step) = self.credit_step {
             let rates = step
@@ -224,7 +224,7 @@ impl Proposal {
     }
 
     fn standard_rates(&self) -> StandardRates {
-        let fact = self.fact.as_ref();
+        let fact = self.fact.as_deref();
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
         let rate = |key: &str| plane_rate(plane?, key, None, self.input_tokens as f64);
         let input_rate = rate("rate.input");

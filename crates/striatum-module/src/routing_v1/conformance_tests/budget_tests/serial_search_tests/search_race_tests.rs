@@ -207,7 +207,7 @@ async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() 
     let restored = Provider::register(
         &harness,
         strict_owner(),
-        vec![Some(json!({"released":true}))],
+        vec![Some(json!({"released":true})), Some(json!({"decision":"allow", "hold_id":"fixture-return-confirmed-hold", "hold_expires_at_ms":EXPIRES}))],
     )
     .await;
     assert_eq!(
@@ -216,8 +216,15 @@ async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() 
     );
     assert_eq!(*restored.calls.lock().unwrap(), [returns]);
     assert_eq!(*restored.call_targets.lock().unwrap(), [BUDGET_MODULE]);
-    assert_eq!(record(&harness, ID), Some(closed));
-    assert_eq!(search_writes(&trace), 2);
+    let returned = record(&harness, ID).unwrap();
+    assert_ne!(returned.revision, closed.revision);
+    assert_eq!(
+        returned.record.outcome,
+        KeySearchOutcome::AccountSelectionUnavailable {
+            excluded_hold_id: None
+        }
+    );
+    assert_eq!(search_writes(&trace), 3);
     no_admission(&fresh, ID);
     harness
         .store()
@@ -230,4 +237,14 @@ async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() 
             Ok(())
         })
         .unwrap();
+    let (ty, granted) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{granted}");
+    assert_eq!(granted["result"]["account"]["credential_id"], B);
+    assert_eq!(
+        granted["result"]["budget_hold"]["hold_id"],
+        "fixture-return-confirmed-hold"
+    );
+    let calls = restored.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    verify_question(&calls[1]["params"], ID, B);
 }

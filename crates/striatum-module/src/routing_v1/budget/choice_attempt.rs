@@ -15,7 +15,7 @@ impl Pass {
         Self {
             search: None,
             decision_id: crate::account_selection::new_id("acd"),
-            phase: Phase::Propose {
+            phase: Arc::new(Phase::Propose {
                 output: Arc::default(),
                 admission_body: Arc::default(),
                 standing: None,
@@ -31,12 +31,12 @@ impl Pass {
                 choice_probe: true,
                 choice_inputs: Some(ProbeInputs::default()),
                 approval_retry: None,
-            },
+            }),
         }
     }
 
     fn choice_inputs(&self) -> Option<&ProbeInputs> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose { choice_inputs, .. } => choice_inputs.as_ref(),
             _ => None,
         }
@@ -44,7 +44,7 @@ impl Pass {
 
     pub(super) fn for_dispatch(&self) -> Self {
         let mut pass = Self::choice_probe();
-        let Phase::Propose { choice_inputs, .. } = &mut pass.phase else {
+        let Phase::Propose { choice_inputs, .. } = Arc::make_mut(&mut pass.phase) else {
             unreachable!()
         };
         *choice_inputs = self.choice_inputs().map(|inputs| ProbeInputs {
@@ -90,7 +90,7 @@ impl Pass {
 
     pub(crate) fn is_choice_probe(&self) -> bool {
         matches!(
-            self.phase,
+            self.phase.as_ref(),
             Phase::Propose {
                 choice_probe: true,
                 ..
@@ -99,11 +99,11 @@ impl Pass {
     }
 
     pub(crate) fn has_proposal(&self) -> bool {
-        matches!(&self.phase, Phase::Propose { output, .. } if output.lock().unwrap().is_some())
+        matches!(self.phase.as_ref(), Phase::Propose { output, .. } if output.lock().unwrap().is_some())
     }
 
     pub(super) fn take_proposal(&self) -> Option<Proposal> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose { output, .. } => output.lock().unwrap().take(),
             _ => None,
         }

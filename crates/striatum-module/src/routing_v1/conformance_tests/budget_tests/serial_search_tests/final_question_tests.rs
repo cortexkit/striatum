@@ -219,12 +219,12 @@ async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
     let (fresh, _) = reopen(&harness).await;
     let harness = fresh.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
-    let mut later = different_limit(B, 333);
-    later["limit"]["resets_at_ms"] = json!(now + 120_000);
+    let mut fresh_allow = allow();
+    fresh_allow["hold_id"] = json!("fixture-after-reset-hold");
     let owner = Provider::register(
         &harness,
         strict_owner(),
-        vec![Some(second), Some(later.clone())],
+        vec![Some(second), Some(fresh_allow)],
     )
     .await;
     let (ty, unchanged) = runner.call("route.account_for", &params).await;
@@ -235,11 +235,17 @@ async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
     let (_, conflict) = runner.call("route.account_for", &changed_card).await;
     assert_eq!(conflict["code"], "admission_conflict", "{conflict}");
     let _later = crate::InjectedClock::set(now + 60_001);
-    let (ty, expired) = runner.call("route.account_for", &params).await;
-    assert_eq!(ty, FrameType::Error, "{expired}");
-    assert_eq!(expired["detail"]["limit"], later["limit"]);
-    assert!(expired["detail"].get("keys_exhausted").is_none());
-    assert_eq!(*owner.calls.lock().unwrap(), vec![sent.clone(), sent]);
+    let (ty, resumed) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{resumed}");
+    assert_eq!(resumed["result"]["account"]["credential_id"], A);
+    assert_eq!(
+        resumed["result"]["budget_hold"]["hold_id"],
+        "fixture-after-reset-hold"
+    );
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], sent);
+    verify_question(&calls[1]["params"], ID, A);
 }
 
 #[tokio::test]
@@ -612,6 +618,9 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
                 );
                 Reply::Now(json!({"released":true}))
             })));
+            let mut fresh_allow = allow();
+            fresh_allow["hold_id"] = json!("fixture-after-reprice-hold");
+            replies.push(Reply::Now(fresh_allow));
         }
         let owner = Provider::script(&harness, strict_owner(), replies).await;
         let (ty, answer) = runner.call("route.account_for", &params).await;
@@ -619,10 +628,14 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
             assert_eq!(ty, FrameType::Error, "{answer}");
             assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
             no_admission(&fresh, ID);
+            let (ty, resumed) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Response, "{resumed}");
+            assert_eq!(resumed["result"]["account"]["credential_id"], C);
             assert_eq!(
-                runner.call("route.account_for", &params).await,
-                (ty, answer)
+                resumed["result"]["budget_hold"]["hold_id"],
+                "fixture-after-reprice-hold"
             );
+            verify_question(&owner.calls.lock().unwrap()[2]["params"], ID, C);
         } else {
             assert_eq!(ty, FrameType::Response, "{answer}");
             assert_eq!(
@@ -633,7 +646,11 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
         }
         assert_eq!(
             owner.calls.lock().unwrap().len(),
-            if allow_b && !increase_rate { 1 } else { 2 }
+            match (allow_b, increase_rate) {
+                (true, false) => 1,
+                (true, true) => 3,
+                (false, _) => 2,
+            }
         );
     }
 }

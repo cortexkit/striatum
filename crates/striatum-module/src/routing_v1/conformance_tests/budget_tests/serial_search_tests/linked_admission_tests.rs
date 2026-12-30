@@ -277,6 +277,98 @@ async fn linked_source_refusals_precede_candidate_checks() {
 }
 
 #[tokio::test]
+async fn restricted_sources_do_not_gain_paid_keys_when_a_linked_request_is_retried() {
+    for kind in ["project", "panel-spare", "covered-only"] {
+        let (subject, runner) = computer_pair().await;
+        let harness = subject.harness();
+        let mut source = source_request(&subject).await;
+        let mut decision = harness
+            .store()
+            .bound_decision(source["decision_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let id = format!("fixture-restricted-{kind}");
+        decision.binding.decision_id.clone_from(&id);
+        decision.binding.allowed_account_class =
+            striatum_core::accounts::AllowedAccountClass::NotPayPerToken;
+        decision.facts.service_tier = None;
+        decision.facts.project_nonpayable = kind != "covered-only";
+        decision.facts.panel_spare_nonpayable = kind == "panel-spare";
+        if kind == "project" {
+            decision.binding.project_id = Some("fixture-nonpaying-project".into());
+        }
+        if kind == "covered-only" {
+            decision.facts.cost_restriction = Some(striatum_store::CostRestriction::NothingExtra);
+        }
+        harness
+            .store()
+            .v1_record_selection(&striatum_store::SelectionWrite {
+                ledger: &striatum_core::DecisionInput {
+                    decision_id: Some(id.clone()),
+                    decision_kind: "single".into(),
+                    consumer: Some(decision.binding.consumer.clone()),
+                    target_agent: decision.binding.consumer.clone(),
+                    requirements_json: "{}".into(),
+                    score_json: "{}".into(),
+                    rejected_json: "[]".into(),
+                    ..Default::default()
+                },
+                selected_harness: Some(&decision.binding.runner_module),
+                provider_identity: None,
+                binding: &decision.binding,
+                facts: &decision.facts,
+                answer_json: "{}",
+            })
+            .unwrap();
+        source["decision_id"] = json!(id);
+        harness.replace_settings(|config| {
+            config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(true);
+        });
+        {
+            let shared = harness.credentials();
+            let mut credentials = shared.lock().unwrap();
+            let mut rows = credentials.listed_credentials().to_vec();
+            rows.iter_mut()
+                .find(|row| row.id == A)
+                .unwrap()
+                .charge_basis = cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded;
+            credentials.apply_listing(
+                &ScopedCredentialListing {
+                    view: "fixture-covered-source".into(),
+                    credentials: rows,
+                    ..Default::default()
+                },
+                crate::now_ms(),
+            );
+        }
+        let owner = Provider::script(&harness, strict_owner(), vec![]).await;
+        let grant = answer(runner.call("route.account_for", &source).await);
+        assert_eq!(grant["account"]["credential_id"], A, "{kind}: {grant}");
+        assert!(grant.get("budget_hold").is_none(), "{kind}: {grant}");
+        start(&runner, SOURCE).await;
+        let params = linked(&source, ALTERNATE, json!([A]));
+        let (ty, refused) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{kind}: {refused}");
+        assert!(owner.calls.lock().unwrap().is_empty(), "{kind}");
+
+        let (fresh, runner) = reopen(&harness).await;
+        let harness = fresh.harness();
+        set_linked_rates(&fresh);
+        harness.replace_settings(|config| {
+            config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(false);
+        });
+        let restored = Provider::script(&harness, strict_owner(), vec![]).await;
+        assert_eq!(
+            runner.call("route.account_for", &params).await,
+            (ty, refused),
+            "{kind}"
+        );
+        assert!(restored.calls.lock().unwrap().is_empty(), "{kind}");
+        no_admission(&fresh, ALTERNATE);
+    }
+}
+
+#[tokio::test]
 async fn linked_legacy_owner_gets_one_question_and_no_card() {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
@@ -300,11 +392,12 @@ async fn linked_legacy_owner_gets_one_question_and_no_card() {
     assert_eq!(calls[1]["params"]["credential_id"], B);
     assert_eq!(calls[1]["params"]["card"], "never");
     assert!(calls[1]["params"].get("strict_placement").is_none());
-    assert!(record(&harness, ALTERNATE).is_none());
+    let saved = record(&harness, ALTERNATE).expect("the first linked question must be durable");
+    assert_eq!(saved.record.outstanding.body.credential_id, B);
 }
 
 #[tokio::test]
-async fn unanswered_first_linked_question_repeats_without_source_only_until_restart() {
+async fn unanswered_first_linked_question_survives_restart_after_the_source_ends() {
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(
@@ -337,14 +430,21 @@ async fn unanswered_first_linked_question_repeats_without_source_only_until_rest
     let calls = owner.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1], calls[2]);
-    assert!(record(&harness, ALTERNATE).is_none());
+    let saved = record(&harness, ALTERNATE).expect("the first linked question must be durable");
+    assert_eq!(saved.record.outstanding.body.credential_id, B);
 
     let (fresh, runner) = reopen(&harness).await;
+    let restored =
+        Provider::register(&fresh.harness(), strict_owner(), vec![Some(own_limit(B))]).await;
     let stopped = runner.call("route.account_for", &params).await;
     assert_eq!(stopped.0, FrameType::Error, "{}", stopped.1);
-    assert_eq!(stopped.1["code"], "invalid_request", "{}", stopped.1);
-    assert_eq!(stopped.1["detail"]["field"], "other_key.admission_id");
-    assert!(record(&fresh.harness(), ALTERNATE).is_none());
+    assert_eq!(stopped.1["code"], "no_other_key", "{}", stopped.1);
+    assert!(stopped.1["detail"].get("keys_exhausted").is_none());
+    assert_eq!(
+        restored.calls.lock().unwrap().as_slice(),
+        [calls[1].clone()]
+    );
+    no_admission(&fresh, ALTERNATE);
 }
 
 #[tokio::test]
@@ -548,21 +648,31 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
     let harness = fresh.harness();
     harness.credentials().lock().unwrap().spending_tracker =
         crate::routing_v1::budget::Budget::restore(harness.store()).unwrap();
-    let restored =
-        Provider::register(&harness, strict_owner(), vec![Some(alternate_allow())]).await;
+    let restored = Provider::register(
+        &harness,
+        strict_owner(),
+        vec![Some(alternate_allow()), Some(json!({"released":true}))],
+    )
+    .await;
     let runner = bind_reader(
         &harness,
         fixture::RUNNER_ONE,
         &[WAIT, "account-final-on-resume/v1"],
     )
     .await;
-    let grant = answer(runner.call("route.account_for", &params).await);
-    assert_eq!(grant["account"]["credential_id"], "credential-3");
+    let (ty, stopped) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{stopped}");
+    assert_eq!(stopped["code"], "no_other_key", "{stopped}");
+    assert!(stopped["detail"].get("keys_exhausted").is_none());
+    no_admission(&fresh, ALTERNATE);
+    wait_for_release_dispatch(&restored.received, &restored.calls).await;
     assert_eq!(
         restored.calls.lock().unwrap().as_slice(),
-        [calls[2].clone()]
+        [
+            calls[2].clone(),
+            json!({"method":"budget.release","params":{"hold_id":"fixture-alternate-hold"}})
+        ]
     );
-    assert!(record(&harness, ALTERNATE).is_none());
 }
 
 #[tokio::test]

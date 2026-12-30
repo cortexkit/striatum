@@ -25,10 +25,6 @@ pub(super) fn bind_source(
     let allocation = pass.and_then(Pass::search_allocation).ok_or_else(|| {
         super::account_unavailable("Routing cannot check spending for the alternate key.")
     })?;
-    if allocation.source().is_some() {
-        // The outstanding question has already bound the running admission.
-        return Ok(());
-    }
     let link = request.other_key.as_ref().expect("validated other_key");
     let original = authority.admission_key(&link.admission_id);
     let principal = authority.principal.clone();
@@ -49,6 +45,15 @@ pub(super) fn bind_source(
         AdmissionError::Store(error) => super::store_unavailable(error),
         _ => unreachable!("source lookup does not allocate or refuse"),
     })?;
+    if let Some(saved) = allocation.source() {
+        // A saved ask binds its terms, not permission to keep spending after
+        // the source ends or changes. Exact recorded grants replay before here.
+        if !matches!(&source, Source::Valid(current) if current == saved) {
+            allocation.reject_source();
+            return Err(key_search::no_other_key(false));
+        }
+        return allocation.closed_refusal().map_or(Ok(()), Err);
+    }
     match source {
         Source::Valid(source) => allocation.bind_source(source),
         Source::Missing => return Err(key_search::no_other_key(false)),

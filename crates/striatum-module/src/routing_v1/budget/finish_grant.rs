@@ -36,7 +36,16 @@ pub(super) struct Grant<'a> {
 }
 
 impl Budget {
-    pub(super) async fn finish_grant<R: AllocationReply + Send>(
+    #[inline(never)]
+    pub(super) fn finish_grant<'a, R: AllocationReply + Send + 'a>(
+        &'a self,
+        grant: Grant<'a>,
+        allocate: impl Fn(&RequestSettings, Pass) -> R + Sync + Send + 'a,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Attempt<R>> + 'a>> {
+        Box::pin(self.finish_grant_inner(grant, allocate))
+    }
+
+    async fn finish_grant_inner<R: AllocationReply + Send>(
         &self,
         grant: Grant<'_>,
         allocate: impl Fn(&RequestSettings, Pass) -> R + Sync + Send,
@@ -144,7 +153,7 @@ impl Budget {
         let mut pass = Pass {
             search: search.clone().map(Arc::new),
             decision_id: proposal.decision_id.clone(),
-            phase: Phase::Commit {
+            phase: Arc::new(Phase::Commit {
                 proposal,
                 choice: None,
                 hold: hold.clone(),
@@ -163,7 +172,7 @@ impl Budget {
                 run: live_run.clone(),
                 paid_credits: Arc::default(),
                 changed: changed.clone(),
-            },
+            }),
         };
         let (answer, replayed) = if search.is_some() {
             let current = settings.replaced();
@@ -181,7 +190,7 @@ impl Budget {
                     endpoint.as_ref(),
                     &request,
                 ));
-                if let Phase::Commit { choice, .. } = &mut pass.phase {
+                if let Phase::Commit { choice, .. } = Arc::make_mut(&mut pass.phase) {
                     *choice = Some(proof.clone());
                 }
                 let answer = allocate(current, pass.clone());
@@ -306,7 +315,7 @@ impl Budget {
                 self.release_refusal(&original, caller, None)
             }));
         }
-        if let Some(search) = search.filter(|_| !answer.placed(continuation)) {
+        if let Some(search) = search.as_ref().filter(|_| !answer.placed(continuation)) {
             if search.writer_failed.load(Ordering::Relaxed) {
                 // The writer did not commit this grant. Keep its question and
                 // hold available for the same eligibility check on a retry.
@@ -316,7 +325,7 @@ impl Budget {
                 let unused = hold
                     .as_ref()
                     .filter(|_| releasable)
-                    .map(|hold| (hold, approved_terms));
+                    .map(|hold| (hold, Some(approved_terms)));
                 if let Err(error) = self
                     .close_search(store, turn, &original, expected, unused)
                     .await
@@ -335,8 +344,15 @@ impl Budget {
                         .try_save_resolution(store, turn, resolution.resolution)
                         .await;
                 }
-                self.return_closed_search(store, &original, endpoint).await;
-                return Attempt::Answered(R::refused(key_search::cannot_grant()));
+                settle_unused!(Box::pin(
+                    self.return_closed_search(store, turn, &original, endpoint)
+                ));
+                let refusal = if search.source_ineligible() {
+                    key_search::no_other_key(false)
+                } else {
+                    key_search::cannot_grant()
+                };
+                return Attempt::Answered(R::refused(refusal));
             }
         }
         if has_answer && (echo.is_none() || answer.placed(continuation)) {
@@ -388,6 +404,9 @@ impl Budget {
                     hold,
                     Some(approved_terms)
                 ));
+            }
+            if search.is_some() {
+                self.forget_search(&original);
             }
             // A changed placement needs its own verdict. The runner decides
             // whether to try again after this admission failed.
