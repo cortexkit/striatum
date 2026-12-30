@@ -74,6 +74,32 @@ pub(super) fn inspect_state(path: &str) -> RouteStateResult<Option<pair::Binding
     pair::inspect_state(path, set_aside::open_to_judge)
 }
 
+/// If the journal has no rollback header, check that SQLite can read the schema
+/// before giving it a connection that can modify the files. A real rollback
+/// journal may be needed to read the schema, so leave that case to SQLite.
+pub(super) fn check_before_rollback(path: &str) -> RouteStateResult<()> {
+    let file = Path::new(path);
+    if !file.exists()
+        || !set_aside::beside(file, "-journal").exists()
+        || stray_journal::has_rollback_header(file).map_err(err)?
+    {
+        return Ok(());
+    }
+    let read = open_offline(file).and_then(|conn| version(&conn, ROUTE_STATE_NAMESPACE));
+    match read {
+        Err(error) if cortexkit_store::sqlite_error_is_damaged(&error) => {
+            Err(err(error).within(path))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl History {
+    pub(super) fn suppress_startup_checkpoint(&self) {
+        super::store_open::suppress_writer_checkpoint(&self.writer);
+    }
+}
+
 fn has_split_layout(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='history_layout')", [], |row| row.get(0))
 }

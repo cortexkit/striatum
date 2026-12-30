@@ -45,11 +45,22 @@ impl ClockWatch {
         Self(Arc::new(Mutex::new(watched)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn start(store: &SqliteRouteStateStore, now_ms: i64) -> Self {
+        Self::restore(Self::read_at_start(store, now_ms), now_ms)
+    }
+
     /// What was recorded in the last hour doesn't count. The clock may have been
     /// wrong for that long already, and routing was only restarted since.
-    pub(crate) fn start(store: &SqliteRouteStateStore, now_ms: i64) -> Self {
-        let before = now_ms.saturating_sub(STEADY.as_millis() as i64);
-        match store.newest_recorded_at(before) {
+    pub(crate) fn read_at_start(
+        store: &SqliteRouteStateStore,
+        now_ms: i64,
+    ) -> striatum_core::RouteStateResult<Option<i64>> {
+        store.newest_recorded_at(now_ms.saturating_sub(STEADY.as_millis() as i64))
+    }
+
+    pub(crate) fn restore(read: striatum_core::RouteStateResult<Option<i64>>, now_ms: i64) -> Self {
+        match read {
             Ok(newest) => Self::new(newest, now_ms),
             Err(error) => {
                 tracing::warn!(%error, "the newest recorded time could not be read; old data is deleted after an hour");

@@ -650,6 +650,14 @@ impl ConnectionStore {
             Backend::Projection(_) => 0,
         }
     }
+
+    pub(super) fn suppress_startup_checkpoint(&self) {
+        match &self.backend {
+            Backend::Live(store) => crate::store_open::suppress_writer_checkpoint(store),
+            #[cfg(any(test, feature = "test-support"))]
+            Backend::Projection(_) => {}
+        }
+    }
 }
 
 impl SqliteRouteStateStore {

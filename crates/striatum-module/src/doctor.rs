@@ -208,8 +208,8 @@ fn not_read_findings(
     Ok(())
 }
 
-/// Routing's health sends a person here when the store is damaged. Then routing
-/// usually still runs, and the store can't be checked before it is stopped.
+/// A running writer can prevent an integrity check. Routing releases its own
+/// lease for damage found at startup, but not for faults found while serving.
 fn check_while_stopped(finding: Finding) -> Finding {
     finding
         .with_detail(

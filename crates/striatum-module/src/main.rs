@@ -452,10 +452,14 @@ where
             })?
         }
     };
-    let Some(loaded) = wait.until_storage_works(None, load).await? else {
-        return Ok(());
+    let loaded = match wait.until_storage_works(None, load).await {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Ok(()),
+        Err(ModuleError::StartupStateDamaged(failure)) => return wait.damaged(failure).await,
+        Err(error) => return Err(error),
     };
-    let store = &*store.insert(loaded);
+    let store_slot = store;
+    let store = &*store_slot.insert(loaded);
     let (wake, publisher, bus_slot) = preferences_changed::channel();
     let mut settings = if daemon_has_config_gate {
         Some(managed_settings::Session::start(
@@ -481,9 +485,20 @@ where
     // cold disk, so frames are answered during this step too.
     logging::startup_phase("background startup entered");
     let restore = || background::restore(store);
-    let Some(restored) = wait.until_storage_works(settings.as_ref(), restore).await? else {
-        store.stop_recorded_demand_reads();
-        return Ok(());
+    let restored = match wait.until_storage_works(settings.as_ref(), restore).await {
+        Ok(Some(restored)) => restored,
+        Ok(None) => {
+            store.stop_recorded_demand_reads();
+            return Ok(());
+        }
+        Err(ModuleError::StartupStateDamaged(failure)) => {
+            drop(settings.take());
+            let damaged = store_slot.take().expect("startup holds the open store");
+            damaged.close_damaged_startup();
+            drop(damaged);
+            return wait.damaged(failure).await;
+        }
+        Err(error) => return Err(error),
     };
     let start = background::start(
         config,
@@ -611,11 +626,22 @@ fn load_saved_state(
     // backs route.select's facts and runtime snapshot.
     let store = engram_catalog::open_route_state_store(descriptor)?;
     logging::startup_phase("route state store and backup catalog opened");
-    // A failed load does not stop the module: the account writer stays up, and
-    // each account request or Tick loads again.
+    // Apart from damage, the account writer stays up across failed loads and
+    // retries on each account request or maintenance tick.
     match account_state::initialize(store.as_ref()) {
         // A large load frees all the rows it read.
         Ok(()) => memory_trim::schedule(),
+        Err(error)
+            if striatum_store::StorageFault::sqlite_reported_damage(
+                error.kind,
+                error.cause.as_deref(),
+            ) =>
+        {
+            store.close_damaged_startup();
+            return Err(ModuleError::StartupStateDamaged(
+                storage_answers::StoreFailure::from(error).within("load account state"),
+            ));
+        }
         Err(error) => tracing::error!(
             %error,
             "account state did not load; account requests retry the load"
@@ -631,7 +657,16 @@ fn load_saved_state(
     // selection, so a restart does not select with no quota reading until the
     // first live quota update lands. Read first and lock after: health checks
     // are answered from this cache while the snapshot is read.
-    let restored = restore_quota_cache(store.as_ref());
+    let quota_read =
+        match storage_answers::check_startup_read(store.quota_snapshot(), "restore quota snapshot")
+        {
+            Ok(read) => read,
+            Err(failure) => {
+                store.close_damaged_startup();
+                return Err(failure.at_startup());
+            }
+        };
+    let restored = quota_cache::restore_quota_cache_from(quota_read);
     if let Ok(mut cache) = quota_cache.lock() {
         *cache = restored;
     }
@@ -1189,6 +1224,7 @@ fn declared_provenance() -> Option<ManifestProvenance> {
 enum ModuleError {
     Message(String),
     Store(storage_answers::StoreFailure),
+    StartupStateDamaged(storage_answers::StoreFailure),
     Json(serde_json::Error),
 }
 
@@ -1196,7 +1232,7 @@ impl fmt::Display for ModuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message(m) => write!(f, "{m}"),
-            Self::Store(failure) => write!(f, "{failure}"),
+            Self::Store(failure) | Self::StartupStateDamaged(failure) => write!(f, "{failure}"),
             Self::Json(e) => write!(f, "json: {e}"),
         }
     }

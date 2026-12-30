@@ -225,11 +225,19 @@ fn complete(roster: &Value) -> bool {
             .all(|key| listing[key].as_array().is_none_or(Vec::is_empty))
 }
 
+#[cfg(test)]
 pub(crate) fn restore_credential_listing(
     store: &striatum_store::SqliteRouteStateStore,
     credentials: &mut crate::BrocaCredentials,
 ) {
-    let row = match store.account_vault_roster() {
+    restore_credential_listing_from(store.account_vault_roster(), credentials);
+}
+
+pub(crate) fn restore_credential_listing_from(
+    read: striatum_core::RouteStateResult<Option<striatum_store::PersistedVaultRoster>>,
+    credentials: &mut crate::BrocaCredentials,
+) {
+    let row = match read {
         Ok(Some(row)) => row,
         Ok(None) => return,
         Err(error) => {

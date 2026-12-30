@@ -55,6 +55,11 @@ fn undoes_a_creation(database: &Path) -> io::Result<bool> {
     Ok(start.starts_with(&MAGIC) && start.get(PAGES_BEFORE) == Some(&[0; 4]))
 }
 
+pub(super) fn has_rollback_header(database: &Path) -> io::Result<bool> {
+    let start = first_bytes(&beside(database, "-journal"), MAGIC.len() as u64)?;
+    Ok(start.starts_with(&MAGIC))
+}
+
 fn has_more_than_the_owner(database: &Path) -> rusqlite::Result<bool> {
     // This connection doesn't look at the journal or the log.
     open_offline(database)?.query_row(

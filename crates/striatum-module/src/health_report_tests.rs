@@ -231,7 +231,7 @@ async fn health_check(
         &Arc::new(Mutex::new(crate::CatalogReachHealth::new(600_000))),
         credentials,
         quota,
-        not_ready,
+        not_ready.map(crate::route_transport::NotReady::Starting),
         problems,
     )
     .await

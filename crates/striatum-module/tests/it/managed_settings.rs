@@ -55,11 +55,16 @@ impl Rig {
         Self::launch(scratch, cap, &binary, startup).await
     }
 
-    async fn launch(
+    async fn launch(scratch: ScratchDir, cap: bool, binary: &Path, startup: StartupTrace) -> Self {
+        Self::launch_at(scratch, cap, binary, startup, Path::new("")).await
+    }
+
+    async fn launch_at(
         scratch: ScratchDir,
         cap: bool,
         binary: &Path,
         mut startup: StartupTrace,
+        data_dir: &Path,
     ) -> Self {
         let root = scratch.path();
         let xdg = root.join("conf");
@@ -77,7 +82,8 @@ impl Rig {
         } else {
             vec![]
         };
-        let (child, peer, hello) = launch_with_ack(root, command, capabilities, &mut startup).await;
+        let (child, peer, hello) =
+            launch_with_ack(&root.join(data_dir), command, capabilities, &mut startup).await;
         Self {
             peer,
             child,
@@ -220,6 +226,7 @@ impl Rig {
     }
 }
 
+mod damaged_store_startup_tests;
 mod release_upgrade_tests;
 
 pub(super) const KEY: [u8; 32] = [7; 32];

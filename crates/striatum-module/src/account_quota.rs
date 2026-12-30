@@ -663,7 +663,9 @@ pub struct VaultRoster {
 
 pub(crate) mod bindings;
 mod listing;
-pub(crate) use listing::{condition_json, restore_credential_listing};
+#[cfg(test)]
+pub(crate) use listing::restore_credential_listing;
+pub(crate) use listing::{condition_json, restore_credential_listing_from};
 
 /// Vault account ids are the join key. Ambiguous ids across adapters are not
 /// selectable: choosing the first would silently bind the wrong credential.
@@ -1757,8 +1759,28 @@ pub fn rows_to_persist(
 /// completeness rows and the last roster. A row that no longer parses is
 /// skipped and logged; it never blocks the others.
 pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState {
+    restore_account_state_inner(store, false).expect("late reads fall back on any store error")
+}
+
+pub(crate) fn restore_startup_account_state(
+    store: &SqliteRouteStateStore,
+) -> Result<AccountQuotaState, crate::storage_answers::StoreFailure> {
+    restore_account_state_inner(store, true)
+}
+
+fn restore_account_state_inner(
+    store: &SqliteRouteStateStore,
+    detect_damage: bool,
+) -> Result<AccountQuotaState, crate::storage_answers::StoreFailure> {
+    use crate::storage_answers::check_startup_read;
+
     let mut state = AccountQuotaState::default();
-    match store.account_quota_readings() {
+    let readings = store.account_quota_readings();
+    match if detect_damage {
+        check_startup_read(readings, "restore account quota readings")?
+    } else {
+        readings
+    } {
         Ok(rows) => {
             for row in rows {
                 match serde_json::from_str::<Value>(&row.entry_json) {
@@ -1786,7 +1808,12 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
         }
         Err(error) => tracing::warn!(error = %error, "account quota readings unreadable"),
     }
-    match store.account_quota_completeness() {
+    let completeness = store.account_quota_completeness();
+    match if detect_damage {
+        check_startup_read(completeness, "restore account quota completeness")?
+    } else {
+        completeness
+    } {
         Ok(rows) => {
             for row in rows {
                 state.readings.completeness.insert(
@@ -1801,7 +1828,12 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
         }
         Err(error) => tracing::warn!(error = %error, "account quota completeness unreadable"),
     }
-    match store.account_vault_roster() {
+    let roster = store.account_vault_roster();
+    match if detect_damage {
+        check_startup_read(roster, "restore saved roster")?
+    } else {
+        roster
+    } {
         Ok(Some(row)) => {
             state.identity_aliases = reconcile::restore_aliases(&row);
             match serde_json::from_str::<VaultRoster>(&row.roster_json) {
@@ -1817,7 +1849,7 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
         Err(error) => tracing::warn!(error = %error, "persisted vault roster unreadable"),
     }
     state.publish_stable_readings(None, None, true, now_ms());
-    state
+    Ok(state)
 }
 
 /// Classify a failed vault listing. Only an answer from the vault is a refusal;

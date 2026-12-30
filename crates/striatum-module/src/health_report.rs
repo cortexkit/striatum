@@ -40,6 +40,7 @@ pub(crate) struct Concern {
 pub(crate) struct Health {
     notes: Vec<String>,
     concerns: Vec<(Area, &'static str, Option<Cause>)>,
+    failing: bool,
 }
 
 impl Health {
@@ -50,6 +51,11 @@ impl Health {
 
     pub(crate) fn add(&mut self, concern: Concern) {
         self.add_with_additional_causes(concern, []);
+    }
+
+    pub(crate) fn fail(&mut self, concern: Concern) {
+        self.add(concern);
+        self.failing = true;
     }
 
     pub(crate) fn add_with_additional_causes(
@@ -76,6 +82,9 @@ impl Health {
         // Notes keep insertion order; the summary and causes use priority order.
         self.concerns.sort_by_key(|(area, _, _)| *area);
         let (status, summary) = match self.concerns.first() {
+            Some((_, summary, _)) if self.failing => {
+                (HealthStatus::Failing, Some((*summary).into()))
+            }
             Some((_, summary, _)) => (HealthStatus::Degraded, Some((*summary).into())),
             None => (HealthStatus::Ok, None),
         };
