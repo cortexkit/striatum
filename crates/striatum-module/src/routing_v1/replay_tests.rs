@@ -309,8 +309,8 @@ pub(super) fn assert_or_record_with_fingerprint(
         }
         apply_report_outcome_difference(&mut expected);
         apply_fence_lifetime_difference(&mut expected);
-        project_additive_shape_members(&mut observed);
-        project_additive_shape_members(&mut expected);
+        project_additive_shape_members(&mut observed, true);
+        project_additive_shape_members(&mut expected, false);
         if file == "availability" {
             apply_availability_difference(&mut expected, false);
         }
@@ -639,9 +639,11 @@ fn apply_report_outcome_difference(value: &mut Value) {
 
 /// Compare the golden response members; dedicated read tests check the new
 /// immutable snapshot and additive public status/discovery members.
-fn project_additive_shape_members(value: &mut Value) {
+fn project_additive_shape_members(value: &mut Value, live: bool) {
     match value {
-        Value::Array(values) => values.iter_mut().for_each(project_additive_shape_members),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| project_additive_shape_members(value, live)),
         Value::Object(object) => {
             remove_additive_pricing_members(object);
             native_state::project_empty_newer_tables(object);
@@ -750,6 +752,11 @@ fn project_additive_shape_members(value: &mut Value) {
                     .get_mut("reply")
                     .and_then(|reply| reply.get_mut("result"))
                 {
+                    if live {
+                        super::describe::project_account_for_other_key_for_history(
+                            result["capabilities"].as_array_mut().unwrap(),
+                        );
+                    }
                     for (field, added) in [
                         (
                             "capabilities",
@@ -858,7 +865,9 @@ fn project_additive_shape_members(value: &mut Value) {
                     result.remove("reset_at_ms");
                 }
             }
-            object.values_mut().for_each(project_additive_shape_members);
+            object
+                .values_mut()
+                .for_each(|value| project_additive_shape_members(value, live));
         }
         _ => {}
     }
@@ -929,7 +938,7 @@ fn additive_engine_projection_preserves_report_effects_and_existing_describe_mem
         }}},
         "unrelated":{"engine_reported":0}
     });
-    project_additive_shape_members(&mut observed);
+    project_additive_shape_members(&mut observed, false);
     assert_eq!(
         observed,
         json!({
@@ -952,7 +961,7 @@ fn additive_resume_projection_preserves_continuation_and_serving_identity() {
         "ops":[],"requirement_fields":[],
         "account":{"account_id":"current-account","credential_id":"current-credential"}
     }}});
-    project_additive_shape_members(&mut observed);
+    project_additive_shape_members(&mut observed, false);
     assert_eq!(
         observed,
         json!({"method":"role.describe","reply":{"result":{
@@ -974,7 +983,7 @@ fn additive_signed_out_projection_keeps_legacy_capabilities_and_sign_in_evidence
         }}},
         "continuation":evidence
     });
-    project_additive_shape_members(&mut observed);
+    project_additive_shape_members(&mut observed, false);
     assert_eq!(
         observed["describe"]["reply"]["result"]["capabilities"],
         json!(["account_continue"])
@@ -995,7 +1004,7 @@ fn additive_billing_projection_preserves_legacy_capabilities_and_request_evidenc
         }}},
         "continuation":evidence
     });
-    project_additive_shape_members(&mut observed);
+    project_additive_shape_members(&mut observed, false);
     assert_eq!(
         observed["describe"]["reply"]["result"]["capabilities"],
         json!(["account_continue", "account_continue_billing_example"])
