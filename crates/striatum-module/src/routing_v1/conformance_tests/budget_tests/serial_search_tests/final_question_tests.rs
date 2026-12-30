@@ -436,6 +436,74 @@ async fn cancellation_removes_an_unanswered_search_but_waits_on_an_open_card() {
 }
 
 #[tokio::test]
+async fn restarted_card_can_only_be_repeated_or_withdrawn_at_its_issuer() {
+    let (subject, runner) = computer_pair().await;
+    let trace = writer_entry_trace::Trace::default();
+    let _trace = trace.install();
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        strict_owner(),
+        vec![Some(own_limit(A)), Some(own_limit(B)), Some(pending())],
+    )
+    .await;
+    let params = request(ID);
+    let (ty, reply) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["detail"]["card_id"], "fixture-final-card");
+    let calls = owner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    verify_question(&calls[0]["params"], ID, A);
+    verify_question(&calls[1]["params"], ID, B);
+    final_ask(&calls[2]["params"], A);
+    assert_eq!(*owner.call_targets.lock().unwrap(), [BUDGET_MODULE; 3]);
+    let saved = record(&harness, ID).unwrap();
+    assert_eq!(saved.record.issuer, BUDGET_MODULE);
+    // The alternate and final sends each write once. Saving the pending issuer
+    // after its reply is the third write.
+    assert_eq!(search_writes(&trace), 3);
+
+    let (fresh, runner) = reopen(&harness).await;
+    let harness = fresh.harness();
+    let mut listing = strict_owner();
+    listing[0]["module_id"] = json!("fixture-unrelated-issuer");
+    let unrelated = Provider::script(&harness, listing, vec![]).await;
+    let (ty, retry) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{retry}");
+    assert_eq!(retry["code"], "account_selection_unavailable");
+    let release = json!({"admission_id":ID});
+    let (ty, reply) = runner.call("route.account_release", &release).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply["result"]["release"]["released"], false);
+    assert!(unrelated.calls.lock().unwrap().is_empty());
+    assert_eq!(record(&harness, ID), Some(saved));
+    assert_eq!(search_writes(&trace), 3);
+
+    let restored = Provider::register(
+        &harness,
+        strict_owner(),
+        vec![Some(pending()), Some(json!({"withdrawn":true}))],
+    )
+    .await;
+    let (ty, reply) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["detail"]["card_id"], "fixture-final-card");
+    let (ty, reply) = runner.call("route.account_release", &release).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply["result"]["release"]["released"], true);
+    assert_eq!(
+        *restored.calls.lock().unwrap(),
+        [
+            calls[2].clone(),
+            json!({"method":"budget.withdraw", "params":{"request_id":ID}}),
+        ]
+    );
+    assert_eq!(*restored.call_targets.lock().unwrap(), [BUDGET_MODULE; 2]);
+    assert!(record(&harness, ID).is_none());
+    no_admission(&fresh, ID);
+}
+
+#[tokio::test]
 async fn restart_before_the_same_key_pending_save_still_asks_strictly() {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();

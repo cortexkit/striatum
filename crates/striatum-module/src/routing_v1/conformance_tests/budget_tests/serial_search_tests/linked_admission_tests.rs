@@ -548,3 +548,135 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
     );
     assert!(record(&harness, ALTERNATE).is_none());
 }
+
+#[tokio::test]
+async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge() {
+    for off_pin in [false, true] {
+        let (subject, runner) = computer_pair().await;
+        if off_pin {
+            set_key_roster(&subject, true).await;
+        }
+        let harness = subject.harness();
+        let source = source_request(&subject).await;
+        let expected = if off_pin { "credential-3" } else { B };
+        let witness = harness.clone();
+        let mut replies = if off_pin {
+            vec![Reply::Now(allow()), Reply::Now(own_limit(B))]
+        } else {
+            vec![Reply::Now(own_limit(A))]
+        };
+        replies.push(Reply::Apply(Box::new(move |call| {
+            verify_question(&call["params"], ALTERNATE, expected);
+            let saved = record(&witness, ALTERNATE).expect("the grant question is durable");
+            assert_eq!(
+                serde_json::to_value(&saved.record.outstanding.body).unwrap(),
+                call["params"]
+            );
+            Reply::Now(alternate_allow())
+        })));
+        replies.push(Reply::StrictRepeat {
+            previous: Some(replies.len() - 1),
+            covered: alternate_allow(),
+        });
+        let owner = Provider::script_tracking_bindings(&harness, strict_owner(), replies).await;
+        let (params, baseline) = if off_pin {
+            answer(runner.call("route.account_for", &source).await);
+            start(&runner, SOURCE).await;
+            (
+                linked(&source, ALTERNATE, json!([A])),
+                Some(current(&harness)),
+            )
+        } else {
+            let mut params = source;
+            params["admission_id"] = json!(ALTERNATE);
+            (params, None)
+        };
+        harness
+            .store()
+            .with_writer_for_test(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_test_grant BEFORE INSERT ON account_admission
+             BEGIN SELECT RAISE(ABORT, 'fixture interrupted grant'); END;",
+                )
+            })
+            .unwrap();
+        let (ty, failed) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{failed}");
+        assert_eq!(failed["code"], "account_selection_unavailable", "{failed}");
+        no_admission(&subject, ALTERNATE);
+        let outstanding = record(&harness, ALTERNATE).unwrap();
+        assert_eq!(outstanding.record.outcome, KeySearchOutcome::Outstanding);
+
+        let (fresh, runner) = reopen(&harness).await;
+        set_key_roster(&fresh, off_pin).await;
+        set_linked_rates(&fresh);
+        let fresh_harness = fresh.harness();
+        fresh_harness
+            .store()
+            .with_writer_for_test(|conn| conn.execute_batch("DROP TRIGGER reject_test_grant;"))
+            .unwrap();
+        assert_eq!(record(&fresh_harness, ALTERNATE), Some(outstanding));
+        let connection = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .connection_file_path
+            .clone();
+        {
+            let shared = fresh_harness.credentials();
+            let mut credentials = shared.lock().unwrap();
+            credentials.connection_file_path = connection;
+            credentials
+                .spending_tracker
+                .replace_catalog(&strict_owner(), &owner.consumer);
+        }
+        let trace = writer_entry_trace::Trace::default();
+        let _trace = trace.install();
+        let committed = answer(runner.call("route.account_for", &params).await);
+        assert_eq!(committed["account"]["credential_id"], expected);
+        assert_eq!(
+            committed["budget_hold"]["hold_id"],
+            "fixture-alternate-hold"
+        );
+        assert!(record(&fresh_harness, ALTERNATE).is_none());
+        assert_eq!(search_writes(&trace), 1);
+        let calls = owner.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), if off_pin { 4 } else { 3 });
+        assert_eq!(calls[calls.len() - 2], calls[calls.len() - 1]);
+
+        let (after, runner) = reopen(&fresh_harness).await;
+        let after = after.harness();
+        assert_eq!(
+            answer(runner.call("route.account_for", &params).await),
+            committed
+        );
+        assert!(record(&after, ALTERNATE).is_none());
+        assert_eq!(*owner.calls.lock().unwrap(), calls);
+        let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+        after
+            .store()
+            .account_read(|tx| {
+                let row = tx.admission(&principal, ALTERNATE)?.unwrap();
+                assert_eq!(row.credential_id, expected);
+                assert!(row.charged);
+                let demand = tx.demand(&row.provider, &row.account_id, None)?;
+                assert_eq!(demand.len(), 1);
+                assert_eq!(demand[0].request_bytes, row.request_bytes);
+                let other = if off_pin { "account-2" } else { "account-1" };
+                assert!(tx.demand(&row.provider, other, None)?.is_empty());
+                let pin = tx
+                    .affinity(&principal, &row.conversation_hash, &row.provider)?
+                    .unwrap();
+                if let Some((id, key, _)) = &baseline {
+                    assert_eq!((&pin.pin_id, &pin.credential_id), (id, key));
+                } else {
+                    assert_eq!(
+                        (&pin.pin_id, &pin.credential_id),
+                        (&row.pin_id, &row.credential_id)
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
