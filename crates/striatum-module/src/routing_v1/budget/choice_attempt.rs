@@ -19,6 +19,7 @@ impl Pass {
                 admission_body: Arc::default(),
                 standing: None,
                 paid_credits: Arc::default(),
+                credit_at_ms: crate::now_ms(),
                 run: Arc::default(),
                 inheritance: None,
                 changed_owner: None,

@@ -141,6 +141,11 @@ pub(super) fn choice(
     ] {
         frame(&mut hash, &[u8::from(flag)]);
     }
+    // Keep previous non-extra choices comparable. An extra is a distinct
+    // source of payment even if the Tracker sees the same numerical amount.
+    if proposal.paid_extra {
+        text(&mut hash, "plan-extra");
+    }
     number(&mut hash, proposal.input_tokens);
 
     text(

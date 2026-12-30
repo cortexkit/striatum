@@ -65,6 +65,12 @@ struct StandardRates {
     warn: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CreditStep {
+    pub(super) at_ms: u64,
+    pub(super) rates: Option<(f64, f64)>,
+}
+
 impl Proposal {
     fn price_multiplier(&self, now_ms: u64) -> f64 {
         self.time_windows
@@ -74,7 +80,9 @@ impl Proposal {
 
     /// The selection quotes a task, not the next model call's token counts.
     pub(super) fn whole_run_estimate(&self, now_ms: u64) -> Option<Estimate> {
-        if !matches!(self.chosen_tier.as_deref(), None | Some("standard")) {
+        if self.credit_step.is_some()
+            || !matches!(self.chosen_tier.as_deref(), None | Some("standard"))
+        {
             return None;
         }
         Some(Estimate {
@@ -119,12 +127,38 @@ impl Proposal {
         profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Quote, &str> {
+        let fact = self.fact.as_ref();
+        let (output, output_rule) = output_reserve(fact, profiles);
+        if let Some(step) = self.credit_step {
+            let rates = step
+                .rates
+                .map(|(input, output)| TokenRates { input, output });
+            if rates.is_none() {
+                warn_unpriced_rates();
+            }
+            return Ok(Quote {
+                estimate: Estimate {
+                    rule: if rates.is_some() {
+                        "credit_list_rate"
+                    } else {
+                        "unpriced"
+                    },
+                    nanos: rates.map(|rates| {
+                        let cost = rates.input * self.input_tokens as f64 + rates.output * output;
+                        nanos(cost * self.price_multiplier(step.at_ms) / 1_000_000.0)
+                    }),
+                },
+                chosen: rates,
+                reserved: rates,
+                output_tokens: Some(output),
+                task_usd: None,
+            });
+        }
         let multiplier = self.price_multiplier(now_ms);
         let tier = self
             .chosen_tier
             .as_deref()
             .filter(|tier| *tier != "standard");
-        let fact = self.fact.as_ref();
         let published = |tier| {
             let fact = fact.filter(|fact| fact.billing_plane.is_some())?;
             resolve_price_rates(
@@ -156,25 +190,8 @@ impl Proposal {
             }
             None => None,
         };
-        let (output, rule) = match fact.and_then(|fact| profiles?.typical_output(fact)) {
-            Some(output) => (output, "catalog_rate_with_task_profile"),
-            None => {
-                let maximum = fact.and_then(|fact| {
-                    fact.max_output_tokens.filter(|maximum| {
-                        *maximum != 0
-                            && !fact
-                                .context_window
-                                .is_some_and(|window| *maximum >= window as u64)
-                    })
-                });
-                let reserve = maximum
-                    .unwrap_or(BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS)
-                    .min(PACKAGE_OUTPUT_RESERVE_TOKENS);
-                (reserve as f64, "catalog_rate_with_output_reserve")
-            }
-        };
         let (chosen, reserved, rule) = if let Some((chosen, reserved)) = tier_rates {
-            (Some(chosen), Some(reserved), rule)
+            (Some(chosen), Some(reserved), output_rule)
         } else {
             let standard = self.standard_rates();
             if standard.warn {
@@ -182,7 +199,7 @@ impl Proposal {
             }
             let rule = match (standard.rates, standard.fallback) {
                 (Some(_), true) => "fallback_catalog_rate",
-                (Some(_), false) => rule,
+                (Some(_), false) => output_rule,
                 (None, _) => "unpriced",
             };
             (standard.rates, standard.rates, rule)
@@ -234,6 +251,27 @@ impl Proposal {
             warn: input_rate.is_none() && output_rate.is_none(),
         }
     }
+}
+
+fn output_reserve(
+    fact: Option<&ModelFact>,
+    profiles: Option<&ProfileSnapshot>,
+) -> (f64, &'static str) {
+    if let Some(output) = fact.and_then(|fact| profiles?.typical_output(fact)) {
+        return (output, "catalog_rate_with_task_profile");
+    }
+    let maximum = fact.and_then(|fact| {
+        fact.max_output_tokens.filter(|maximum| {
+            *maximum != 0
+                && !fact
+                    .context_window
+                    .is_some_and(|window| *maximum >= window as u64)
+        })
+    });
+    let reserve = maximum
+        .unwrap_or(BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS)
+        .min(PACKAGE_OUTPUT_RESERVE_TOKENS);
+    (reserve as f64, "catalog_rate_with_output_reserve")
 }
 
 impl Budget {

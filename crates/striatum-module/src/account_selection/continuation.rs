@@ -1464,6 +1464,9 @@ pub(crate) fn continue_account_with_call(
                     if let Some(limits) = recorded_limits(&result).map_err(|error| RouteStateStoreError::other(error.to_string()))? {
                         offer = offer.with_limits(limits);
                     }
+                    if result[crate::routing_v1::budget::PAID_CREDITS] == true {
+                        offer = offer.with_paid_credits();
+                    }
                     Ok(ContinueAnswer::Offer(offer))
                 }
                 OpReply::Error {code,detail,..} => {

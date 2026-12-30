@@ -1,7 +1,7 @@
 use super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
 use super::*;
 use crate::fusiform_catalog::PlaneCatalog;
-use crate::routing_v1::budget::{Attempt, Budget, Question, Surface};
+use crate::routing_v1::budget::{Attempt, Budget, PriceInputs, Question, Surface};
 use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::service_tier::ServiceTier;
@@ -136,8 +136,8 @@ async fn synthetic_admit(
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
                     "service_tier_chosen":tier,
                 });
-                pass.check(&result, "same-input", None, select_task_usd, (&fact.provider_id, &fact.model_id, None), 1024, false, |_| false, || {
-                    (Some(fact.clone()), Default::default(), Some(&catalog))
+                pass.check(&result, "same-input", None, select_task_usd, (&fact.provider_id, &fact.model_id, None), 1024, false, |_| false, |_| {
+                    PriceInputs { fact: Some(fact.clone()), catalog: Some(&catalog), ..Default::default() }
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
                 Ok(json!({"budget_hold":pass.hold()}))

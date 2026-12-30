@@ -176,6 +176,58 @@ async fn earliest_billing_wait_ignores_empty_blocked_and_unoffered_keys() {
 }
 
 #[tokio::test]
+async fn an_empty_metered_key_cannot_continue_on_a_paid_plan_extra() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, _) = setup_billing(true, false, false).await;
+    let harness = subject.harness();
+    subject.configure_catalog(&catalog(&[FIRST])).await.unwrap();
+    let runner = strict_runner(&subject).await;
+    let modules = running_owner();
+    let tracker = Provider::register(
+        &harness,
+        modules.clone(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let connection = {
+        let shared = harness.credentials();
+        let credentials = shared.lock().unwrap();
+        (
+            credentials.spending_tracker.clone(),
+            credentials.connection_file_path.clone(),
+        )
+    };
+    let question = start(&runner, request(RUN), RUN).await;
+    assert_eq!(question["exhausted"]["credential_id"], FIRST);
+
+    let mut listing = catalog(&[FIRST, "account-1"]);
+    let plan = listing.accounts.last_mut().unwrap();
+    plan.method = "oauth".into();
+    plan.credential_id = "credential-1".into();
+    subject.configure_catalog(&listing).await.unwrap();
+    spend_kit_tests::restore_connection(&harness, Some(connection.clone()));
+    credit_conversation_tests::readings(100.0);
+    pool_hold(answer(ask(&runner, &question).await), None);
+    marker(&harness, &question, true);
+    assert_eq!(tracker.calls.lock().unwrap().len(), 1);
+
+    let replacement = catalog(&[WAITING]).accounts.remove(0);
+    listing.accounts.push(replacement);
+    subject.configure_catalog(&listing).await.unwrap();
+    spend_kit_tests::restore_connection(&harness, Some(connection));
+    let mut again = question;
+    again["selection_id"] = json!("fixture-billing-metered-replacement");
+    let offered = answer(ask(&runner, &again).await);
+    assert_eq!(offered["kind"], "offer", "{offered}");
+    assert_eq!(offered["credential_id"], WAITING, "{offered}");
+    assert!(offered.get("paid_credits").is_none(), "{offered}");
+    let calls = tracker.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1]["params"]["credential_id"], WAITING, "{calls:?}");
+    assert_eq!(calls[1]["params"]["hold_id"], HOLD, "{calls:?}");
+}
+
+#[tokio::test]
 async fn all_replacements_under_credential_refusal_blocks_have_no_wake_time() {
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, runner) = setup_billing(true, false, true).await;

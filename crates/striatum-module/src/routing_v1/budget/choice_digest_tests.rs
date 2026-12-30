@@ -56,6 +56,8 @@ fn proposal() -> Proposal {
         inherited: None,
         on_credit: false,
         uses_paid_credits: false,
+        paid_extra: false,
+        credit_step: None,
     }
 }
 

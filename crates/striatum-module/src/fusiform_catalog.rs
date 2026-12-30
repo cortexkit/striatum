@@ -39,6 +39,7 @@ pub(crate) mod allocation_tests;
 #[cfg(test)]
 pub(crate) mod combined_mode_band_tests;
 mod consumer;
+pub(crate) mod credit_billing;
 mod decode;
 #[cfg(test)]
 mod document_budget_tests;

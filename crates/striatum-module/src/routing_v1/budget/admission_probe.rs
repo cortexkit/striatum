@@ -159,6 +159,7 @@ impl Budget {
                     .filter(|_| echo.is_none() && !continuation && kept_generation.is_none())
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
+                credit_at_ms: now,
                 run: Arc::default(),
                 inheritance: on_pin.then(|| InheritanceProbe {
                     original: (*original).clone(),

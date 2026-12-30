@@ -34,7 +34,6 @@ pub(super) struct Check {
     context_changed: AtomicBool,
     refresh: AtomicBool,
     replay: AtomicBool,
-    pub(super) paid_credits: AtomicBool,
 }
 
 struct Window {
@@ -85,7 +84,6 @@ impl Check {
             context_changed: AtomicBool::new(false),
             refresh: AtomicBool::new(false),
             replay: AtomicBool::new(false),
-            paid_credits: AtomicBool::new(false),
         }
     }
 
@@ -115,20 +113,34 @@ impl Check {
             return None;
         }
         let tier = proposal.chosen_tier.as_deref();
-        if normalized_tier(tier) == "standard"
+        let now = crate::now_ms();
+        let credit_step = proposal.credit_step.map(|_| estimate::CreditStep {
+            at_ms: now,
+            rates: fact.as_ref().and_then(|fact| {
+                classes.credentials.paid_extra_rates(
+                    fact,
+                    proposal.route.method.as_deref()?,
+                    tier,
+                    proposal.input_tokens,
+                    now,
+                )
+            }),
+        });
+        if credit_step.is_none()
+            && normalized_tier(tier) == "standard"
             && fact.as_ref().is_some_and(estimate::is_explicitly_free)
         {
             return None;
         }
-        if let (Some(tier), Some(fact)) = (tier, &mut fact) {
+        if let (None, Some(tier), Some(fact)) = (credit_step, tier, &mut fact) {
             estimate::attach_mode_rates(fact, catalog, tier);
         }
         let proposal = Proposal {
             fact,
             time_windows,
+            credit_step,
             ..proposal.clone()
         };
-        let now = crate::now_ms();
         let quote = if self.whole_run {
             proposal.whole_run_quote(now)?
         } else {
@@ -159,9 +171,24 @@ impl Check {
             return None;
         }
         let from_ms = i64::try_from(now).ok()?;
+        let credit_boundary = (|| {
+            proposal.credit_step?;
+            let credentials = &classes.credentials;
+            crate::fusiform_catalog::credit_billing::next_boundary(
+                &credentials.credit_billing,
+                &credentials.catalog_route_key(proposal.fact.as_ref()?),
+                proposal.route.method.as_deref()?,
+                from_ms,
+            )
+        })();
         Some(Window {
             from_ms,
-            until_ms: proposal.time_windows.next_boundary(from_ms),
+            until_ms: proposal
+                .time_windows
+                .next_boundary(from_ms)
+                .into_iter()
+                .chain(credit_boundary)
+                .min(),
         })
     }
 
