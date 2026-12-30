@@ -204,7 +204,7 @@ async fn media_requirements_failed_route_is_outside_top_and_settings_pin() {
             });
             assert_eq!(
                 refuse(&route, &params, "pin_unavailable", None).await["detail"],
-                json!({"pin":"media-vendor/top","reason":"not_available"})
+                json!({"pin":"media-vendor/top","reason":"not_available","unmet":["format"]})
             );
         },
     )
