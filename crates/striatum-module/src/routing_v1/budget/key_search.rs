@@ -47,7 +47,7 @@ pub(in crate::routing_v1) fn enabled(_credentials: &crate::SharedBrocaCredential
     #[cfg(test)]
     return _credentials.lock().unwrap().spending_key_search;
     #[cfg(not(test))]
-    false
+    true
 }
 
 pub(in crate::routing_v1) fn no_other_key(exhausted: bool) -> Refusal {

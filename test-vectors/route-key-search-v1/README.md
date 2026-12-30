@@ -14,7 +14,7 @@ Verify the packet from this directory with `sha256sum --check SHA256SUMS`.
 
 | Reader | Result |
 | --- | --- |
-| Runner | Missing — independent replay not yet recorded |
-| Spending Tracker | Missing — independent replay not yet recorded |
+| Runner | Model Runner 0.4.300 and its private wait reader c41eec78, 30 December, all 48 replies read safely; neither asks for another key yet |
+| Spending Tracker | 0.1.0, 0.1.4 and 6f766c33 (0.1.5), 30 December, no difference |
 
-Capturing these frames through Routing is not a reader replay. Neither production activation nor the `account_for_other_key` declaration is enabled by this packet.
+The independent reader results above are separate from recording the frames through Routing.

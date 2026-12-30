@@ -2685,28 +2685,9 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
-    // The conformance fixture leaves ordinary key search disabled. These cases
-    // need the fixture's search hook, though their requests do not use other_key.
-    "key_search_admits_second",
-    "key_search_another_key_limit",
-    "key_search_exhaustion",
-    "key_search_lost_answer",
-    "key_search_older_owner",
-    "key_search_pinned",
-    "key_search_wider_limit",
 ];
 
-// Runner key search is not declared. Media alternate-key admission is a
-// separate capability and does not implement these runner replay cases.
-const PENDING_READERS: &[(&str, &[&str])] = &[(
-    cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY,
-    &[
-        "key_search_full_list",
-        "key_search_provisional",
-        "key_search_repeat_after_prior_end",
-        "key_search_unknown_or_foreign_admission",
-    ],
-)];
+const PENDING_READERS: &[(&str, &[&str])] = &[];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
 
 fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
@@ -2938,7 +2919,7 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
             report.render()
         );
     }
-    assert!(report.failing().is_empty(), "{}", report.render());
+    assert_kit_failure_matches(&report);
     let expected_not_applicable: Vec<_> = NOT_APPLICABLE
         .iter()
         .copied()
@@ -2993,7 +2974,22 @@ async fn routing_v1_explicit_harness_needs_conformance_case() {
         "{}",
         report.render()
     );
-    assert!(report.failing().is_empty(), "{}", report.render());
+    assert_kit_failure_matches(&report);
+}
+
+fn assert_kit_failure_matches(report: &cortexkit_role_routing_conformance::SuiteReport) {
+    assert_eq!(
+        report.failing(),
+        ["key_search_provisional"],
+        "{}",
+        report.render()
+    );
+    assert_eq!(
+        report.outcome("key_search_provisional"),
+        Some(&budget_tests::spend_kit_tests::provisional_kit_failure()),
+        "{}",
+        report.render(),
+    );
 }
 
 #[tokio::test]

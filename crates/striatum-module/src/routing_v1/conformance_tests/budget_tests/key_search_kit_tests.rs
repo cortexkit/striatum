@@ -159,14 +159,10 @@ pub(in crate::routing_v1) async fn configure_key_search(
 }
 
 #[tokio::test]
-async fn published_key_search_outcomes_match_candidate_capabilities() {
-    assert!(!crate::routing_v1::describe::CAPABILITIES.contains(&ACCOUNT_FOR_OTHER_KEY));
+async fn published_key_search_outcomes_match_served_capabilities() {
+    assert!(crate::routing_v1::describe::CAPABILITIES.contains(&ACCOUNT_FOR_OTHER_KEY));
     let subject = KitSubject::for_suite("key-search-kit");
-    let report = crate::routing_v1::describe::with_candidate_capabilities(
-        &[ACCOUNT_FOR_OTHER_KEY],
-        run_suite(&subject),
-    )
-    .await;
+    let report = run_suite(&subject).await;
     for name in [
         "key_search_admits_second",
         "key_search_exhaustion",

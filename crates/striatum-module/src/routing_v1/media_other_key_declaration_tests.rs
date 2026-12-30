@@ -31,7 +31,7 @@ async fn declared_media_other_key_serves_voice_and_media_samples() {
         1,
     );
     assert!(describe.serves(SELECT_MEDIA));
-    assert!(!describe.serves(ACCOUNT_FOR_OTHER_KEY));
+    assert!(describe.serves(ACCOUNT_FOR_OTHER_KEY));
 
     let a = original(&h, &route).await;
     h.set_credentials(media_credentials(vec![key(FIRST), key(SECOND)]));
