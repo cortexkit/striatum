@@ -205,7 +205,7 @@ pub(super) struct Progress {
     wider_refused: Option<KeySearchRefusal>,
     own_limits: BTreeMap<String, u64>,
     pub(super) revision: Option<SearchRevision>,
-    pub(super) outstanding: Option<KeySearchQuestion>,
+    outstanding: Option<Arc<KeySearchQuestion>>,
     final_key: Option<String>,
     closed: bool,
     return_needed: bool,
@@ -288,7 +288,7 @@ impl Progress {
             wider_refused: record.wider_refused.clone(),
             own_limits: record.own_limits.clone(),
             revision: Some(entry.revision),
-            outstanding: Some(record.outstanding.clone()),
+            outstanding: Some(Arc::new(record.outstanding.clone())),
             final_key: record
                 .outstanding
                 .body
@@ -473,7 +473,7 @@ impl Progress {
     }
 
     pub(super) fn repeated_question(&self) -> Option<&KeySearchQuestion> {
-        self.outstanding.as_ref().filter(|_| self.repeating)
+        self.outstanding.as_deref().filter(|_| self.repeating)
     }
 
     pub(super) fn has_open_question(&self) -> bool {
@@ -498,7 +498,7 @@ impl Progress {
         let allocation = proof.allocation(None, Some(&proposal.credential_id));
         let _ = allocate(
             settings,
-            Pass::key_search_probe().with_search(allocation.clone()),
+            Pass::key_search_probe().with_search(Arc::new(allocation.clone())),
         );
         allocation.exhausted.load(Ordering::Relaxed)
     }
@@ -516,7 +516,7 @@ impl Progress {
         let allocation = self.allocation(None, Some(&proposal.credential_id));
         let _ = allocate(
             settings,
-            Pass::key_search_probe().with_search(allocation.clone()),
+            Pass::key_search_probe().with_search(Arc::new(allocation.clone())),
         );
         self.finish(caller, Some(&allocation))
     }
@@ -583,7 +583,7 @@ impl Progress {
     }
 
     fn pending_change(&self, approval: ApprovalIssuer) -> Option<KeySearchChange> {
-        let question = self.outstanding.as_ref()?.clone();
+        let question = self.outstanding.as_deref()?.clone();
         if !self.is_final() {
             return None;
         }
@@ -602,7 +602,7 @@ impl Pass {
         Self {
             search: None,
             decision_id: crate::account_selection::new_id("acd"),
-            phase: Phase::Propose {
+            phase: Arc::new(Phase::Propose {
                 output: Arc::default(),
                 admission_body: Arc::default(),
                 standing: None,
@@ -618,23 +618,23 @@ impl Pass {
                 choice_probe: false,
                 choice_inputs: None,
                 approval_retry: None,
-            },
+            }),
         }
     }
 
-    pub(super) fn with_search(mut self, search: Allocation) -> Self {
+    pub(super) fn with_search(mut self, search: Arc<Allocation>) -> Self {
         if let Phase::Propose {
             probe,
             key_search_probe,
             needs_live_terms,
             ..
-        } = &mut self.phase
+        } = Arc::make_mut(&mut self.phase)
         {
             *probe = true;
             *key_search_probe = true;
             *needs_live_terms = true;
         }
-        self.search = Some(Arc::new(search));
+        self.search = Some(search);
         self
     }
 
@@ -644,7 +644,7 @@ impl Pass {
 
     pub(crate) fn is_key_search_probe(&self) -> bool {
         matches!(
-            self.phase,
+            self.phase.as_ref(),
             Phase::Propose {
                 key_search_probe: true,
                 ..
@@ -1040,7 +1040,7 @@ pub(super) async fn save_send(
         progress.change(question.clone())
     };
     let Some(change) = change else {
-        progress.lock().unwrap().outstanding = Some(question);
+        progress.lock().unwrap().outstanding = Some(Arc::new(question));
         return Ok(());
     };
     let Ok(KeySearchWrite::Saved(revision)) = write(
@@ -1056,7 +1056,7 @@ pub(super) async fn save_send(
     };
     let mut progress = progress.lock().unwrap();
     progress.revision = Some(revision);
-    progress.outstanding = Some(question);
+    progress.outstanding = Some(Arc::new(question));
     Ok(())
 }
 

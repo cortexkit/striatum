@@ -36,7 +36,16 @@ pub(super) struct Grant<'a> {
 }
 
 impl Budget {
-    pub(super) async fn finish_grant<R: AllocationReply + Send>(
+    #[inline(never)]
+    pub(super) fn finish_grant<'a, R: AllocationReply + Send + 'a>(
+        &'a self,
+        grant: Grant<'a>,
+        allocate: impl Fn(&RequestSettings, Pass) -> R + Sync + Send + 'a,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Attempt<R>> + 'a>> {
+        Box::pin(self.finish_grant_inner(grant, allocate))
+    }
+
+    async fn finish_grant_inner<R: AllocationReply + Send>(
         &self,
         grant: Grant<'_>,
         allocate: impl Fn(&RequestSettings, Pass) -> R + Sync + Send,
@@ -144,7 +153,7 @@ impl Budget {
         let mut pass = Pass {
             search: search.clone().map(Arc::new),
             decision_id: proposal.decision_id.clone(),
-            phase: Phase::Commit {
+            phase: Arc::new(Phase::Commit {
                 proposal,
                 choice: None,
                 hold: hold.clone(),
@@ -163,7 +172,7 @@ impl Budget {
                 run: live_run.clone(),
                 paid_credits: Arc::default(),
                 changed: changed.clone(),
-            },
+            }),
         };
         let (answer, replayed) = if search.is_some() {
             let current = settings.replaced();
@@ -181,7 +190,7 @@ impl Budget {
                     endpoint.as_ref(),
                     &request,
                 ));
-                if let Phase::Commit { choice, .. } = &mut pass.phase {
+                if let Phase::Commit { choice, .. } = Arc::make_mut(&mut pass.phase) {
                     *choice = Some(proof.clone());
                 }
                 let answer = allocate(current, pass.clone());

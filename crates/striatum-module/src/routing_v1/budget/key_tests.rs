@@ -99,7 +99,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
     let pass = Pass {
         search: None,
         decision_id: "fixture-decision".into(),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::clone(&output),
             admission_body: Arc::default(),
             standing: None,
@@ -115,7 +115,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             key_search_probe: false,
             choice_inputs: None,
             approval_retry: None,
-        },
+        }),
     };
     let result = json!({
         "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"oauth"},
@@ -161,7 +161,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
     let pass = Pass {
         search: None,
         decision_id: "fixture-decision".into(),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::clone(&output),
             admission_body: Arc::default(),
             standing: None,
@@ -177,7 +177,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             choice_probe: false,
             choice_inputs: None,
             approval_retry: None,
-        },
+        }),
     };
     let result = json!({
         "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"oauth"},
@@ -210,7 +210,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
     let commit = Pass {
         search: None,
         decision_id: pass.decision_id,
-        phase: Phase::Commit {
+        phase: Arc::new(Phase::Commit {
             proposal,
             choice: None,
             hold: None,
@@ -223,7 +223,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             run: Arc::default(),
             paid_credits: Arc::default(),
             changed: Arc::default(),
-        },
+        }),
     };
     commit.note_paid_credits(true);
     assert!(commit
@@ -247,7 +247,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     let pass = Pass {
         search: None,
         decision_id: "fixture-decision".into(),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::clone(&output),
             admission_body: Arc::default(),
             standing: None,
@@ -263,7 +263,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             key_search_probe: false,
             choice_inputs: None,
             approval_retry: None,
-        },
+        }),
     };
     let mut result = json!({
         "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"apikey"},
@@ -288,7 +288,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     let commit = Pass {
         search: None,
         decision_id: pass.decision_id,
-        phase: Phase::Commit {
+        phase: Arc::new(Phase::Commit {
             proposal,
             choice: None,
             hold: None,
@@ -304,7 +304,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             run: Arc::default(),
             paid_credits: Arc::default(),
             changed: Arc::default(),
-        },
+        }),
     };
     let check = |result: &serde_json::Value| {
         commit.check(
@@ -352,7 +352,7 @@ fn credit_proposal(method: &str) -> Proposal {
     let propose = Pass {
         search: None,
         decision_id: "fixture-decision".into(),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::clone(&output),
             admission_body: Arc::default(),
             standing: None,
@@ -368,7 +368,7 @@ fn credit_proposal(method: &str) -> Proposal {
             choice_probe: false,
             choice_inputs: None,
             approval_retry: None,
-        },
+        }),
     };
     propose.note_paid_credits(true);
     let asks = check_unpriced(&propose, method);
@@ -397,7 +397,7 @@ fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
         let commit = Pass {
             search: None,
             decision_id: "fixture-decision".into(),
-            phase: Phase::Commit {
+            phase: Arc::new(Phase::Commit {
                 proposal: credit_proposal(asked),
                 choice: None,
                 hold: None,
@@ -410,7 +410,7 @@ fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
                 run: Arc::default(),
                 paid_credits: Arc::default(),
                 changed: Arc::default(),
-            },
+            }),
         };
         commit.note_paid_credits(true);
         let admitted = check_unpriced(&commit, now).is_ok();
@@ -452,7 +452,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
     let probe = Pass {
         search: None,
         decision_id: "fixture-decision".into(),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::clone(&output),
             admission_body: Arc::default(),
             standing: None,
@@ -468,7 +468,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             choice_probe: false,
             choice_inputs: None,
             approval_retry: None,
-        },
+        }),
     };
     let result = json!({
         "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"apikey"},
@@ -491,7 +491,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
     let commit = Pass {
         search: None,
         decision_id: probe.decision_id,
-        phase: Phase::Commit {
+        phase: Arc::new(Phase::Commit {
             proposal: output.lock().unwrap().take().unwrap(),
             choice: None,
             hold: None,
@@ -507,7 +507,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             run: Arc::default(),
             paid_credits: Arc::default(),
             changed: Arc::default(),
-        },
+        }),
     };
     assert!(check(&commit).is_ok());
     commit.note_paid_credits(true);

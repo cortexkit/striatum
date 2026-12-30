@@ -305,7 +305,9 @@ impl State {
 #[derive(Clone, Debug)]
 pub(crate) struct Pass {
     decision_id: String,
-    phase: Phase,
+    // The allocator passes this through several layers by value. Keep the
+    // quote and commit checks on the heap rather than in every stack frame.
+    phase: Arc<Phase>,
     // Keep search restrictions off the stack of every allocation pass.
     search: Option<Arc<key_search::Allocation>>,
 }
@@ -372,7 +374,7 @@ struct Proposal {
     select_id: Option<String>,
     /// What the selection's answer said one task costs.
     select_task_usd: Option<f64>,
-    fact: Option<ModelFact>,
+    fact: Option<Arc<ModelFact>>,
     /// Read from the same snapshot as the quote. A later publication cannot
     /// make a fallback estimate from an earlier snapshot safe to compare.
     login_prices_loaded: bool,
@@ -470,7 +472,7 @@ pub(crate) enum Attempt<R> {
     /// `verdict` back to [`Budget::admit`].
     SettingsChanged {
         settings: RequestSettings,
-        verdict: Reached,
+        verdict: Box<Reached>,
     },
 }
 
@@ -819,7 +821,7 @@ fn try_plans<R: AllocationReply>(
     let reply = allocate(Pass {
         search: None,
         decision_id: crate::account_selection::new_id("acd"),
-        phase: Phase::Propose {
+        phase: Arc::new(Phase::Propose {
             output: Arc::default(),
             admission_body: Arc::new(OnceLock::new()),
             standing: None,
@@ -835,7 +837,7 @@ fn try_plans<R: AllocationReply>(
             choice_probe: false,
             choice_inputs: None,
             approval_retry: Some(retry.clone()),
-        },
+        }),
     });
     if !reply.is_error() {
         retry.grant_check(None).committed();
@@ -955,7 +957,7 @@ pub(super) fn hold_in(reply: &Value) -> serde_json::Result<Option<BudgetHold>> {
 
 impl Pass {
     fn grant_resolution(&self) -> Option<&approval_resolution::GrantResolution> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Commit {
                 approval_resolution,
                 ..
@@ -972,7 +974,7 @@ impl Pass {
             // Queue order decides whether the paid allow still names a usable
             // hold. In particular a release committed earlier in this batch
             // must leave the approval unresolved.
-            let Phase::Commit { hold_check, .. } = &self.phase else {
+            let Phase::Commit { hold_check, .. } = self.phase.as_ref() else {
                 unreachable!()
             };
             resolution.write(tx, hold_check.as_ref())?;
@@ -1001,7 +1003,7 @@ impl Pass {
 
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
         if let Phase::Propose { paid_credits, .. } | Phase::Commit { paid_credits, .. } =
-            &self.phase
+            self.phase.as_ref()
         {
             paid_credits.store(uses_paid_credits, Ordering::Relaxed);
         }
@@ -1010,7 +1012,7 @@ impl Pass {
     /// The Spending Tracker refused to pay credit for this request.
     pub(crate) fn plans_only(&self) -> bool {
         matches!(
-            self.phase,
+            self.phase.as_ref(),
             Phase::Propose {
                 plans_only: true,
                 ..
@@ -1020,7 +1022,7 @@ impl Pass {
 
     /// The run that the answered question was about.
     pub(crate) fn asked_run(&self) -> Option<&ServedRun> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Commit { proposal, .. } => proposal.run.as_ref(),
             _ => None,
         }
@@ -1032,7 +1034,7 @@ impl Pass {
         let Phase::Propose {
             inheritance: Some(probe),
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         else {
             return false;
         };
@@ -1044,7 +1046,7 @@ impl Pass {
     }
 
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
-        if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = &self.phase {
+        if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = self.phase.as_ref() {
             *run.lock().unwrap() = served;
         }
     }
@@ -1061,7 +1063,7 @@ impl Pass {
             inheritance: Some(probe),
             changed_owner,
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         else {
             return;
         };
@@ -1116,7 +1118,7 @@ impl Pass {
             inheritance,
             choice_probe,
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         else {
             return None;
         };
@@ -1131,7 +1133,7 @@ impl Pass {
     }
 
     pub(crate) fn rolled_back(&self) -> bool {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose {
                 output,
                 key_search_probe,
@@ -1160,7 +1162,7 @@ impl Pass {
             standing,
             needs_live_terms,
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         else {
             return None;
         };
@@ -1185,14 +1187,14 @@ impl Pass {
     }
 
     pub(crate) fn estimate(&self) -> Option<Estimate> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Commit { estimate, .. } => Some(*estimate),
             _ => None,
         }
     }
 
     pub(crate) fn hold(&self) -> Option<&BudgetHold> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Commit { hold, .. } => hold.as_ref(),
             _ => None,
         }
@@ -1205,7 +1207,7 @@ impl Pass {
         if let Phase::Commit {
             hold_check: Some(check),
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         {
             check.run(tx)?;
         }
@@ -1216,7 +1218,7 @@ impl Pass {
         if let Phase::Commit {
             hold_check: Some(check),
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         {
             check.reset();
         }
@@ -1225,7 +1227,7 @@ impl Pass {
     /// Whether the admission placed [`Self::hold`] itself.
     pub(crate) fn places_hold(&self) -> bool {
         matches!(
-            self.phase,
+            self.phase.as_ref(),
             Phase::Commit {
                 places_hold: true,
                 ..
@@ -1234,21 +1236,21 @@ impl Pass {
     }
 
     pub(crate) fn continuation_answer(&self) -> Option<ContinueAnswer> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Continue(answer, ..) => Some(answer.clone()),
             _ => None,
         }
     }
 
     pub(crate) fn card_issuer(&self) -> Option<&str> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Continue(_, owner, _) => owner.as_deref(),
             _ => None,
         }
     }
 
     pub(crate) fn pending_save(&self) -> Option<approvals::PendingSave> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Continue(_, _, pending) => pending.clone(),
             _ => None,
         }
@@ -1259,7 +1261,7 @@ impl Pass {
             approval_retry: Some(retry),
             run,
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         else {
             return None;
         };
@@ -1272,7 +1274,7 @@ impl Pass {
     }
 
     pub(crate) fn retry_approval_for(&self, run: &str) -> Option<Refusal> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose {
                 approval_retry: Some(retry),
                 ..
@@ -1285,7 +1287,7 @@ impl Pass {
         &self,
         tx: &mut crate::account_state::AccountCommand<'_>,
     ) -> Result<(), AdmissionError> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose {
                 approval_retry: Some(retry),
                 run,
@@ -1326,7 +1328,7 @@ impl Pass {
             return Ok(());
         }
         if nonpayable {
-            match self.phase {
+            match self.phase.as_ref() {
                 Phase::Commit { .. } => return Err(AdmissionError::Budget),
                 _ if !self.is_choice_probe() => return Ok(()),
                 _ => {}
@@ -1338,7 +1340,7 @@ impl Pass {
         let chosen_tier = result["service_tier_chosen"].as_str();
         let method = account["method"].as_str();
         let metered = may_pay_by_use(method);
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Propose {
                 output,
                 admission_body,
@@ -1409,7 +1411,7 @@ impl Pass {
                     admission_body: admission_body.get().cloned(),
                     select_id: select_id.map(str::to_owned),
                     select_task_usd,
-                    fact,
+                    fact: fact.map(Arc::new),
                     login_prices_loaded: catalog.is_some_and(PlaneCatalog::is_loaded),
                     input_tokens,
                     time_windows,
@@ -1793,7 +1795,7 @@ impl Budget {
     pub(crate) fn admit<'a, R: AllocationReply + Send + 'a>(
         &'a self,
         question: Question<'a>,
-        reached: Option<Reached>,
+        reached: Option<Box<Reached>>,
         allocate_current: impl Fn(&RequestSettings, Pass) -> R + Sync + 'a,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Attempt<R>> + 'a>> {
         // The large future's construction slot must not stay on its caller's
@@ -1804,7 +1806,7 @@ impl Budget {
     async fn admit_inner<R: AllocationReply + Send>(
         &self,
         question: Question<'_>,
-        reached: Option<Reached>,
+        reached: Option<Box<Reached>>,
         allocate_current: impl Fn(&RequestSettings, Pass) -> R + Sync,
     ) -> Attempt<R> {
         let Question {
@@ -1903,12 +1905,12 @@ impl Budget {
             .map_or(card, key_search::Progress::card_policy);
         let continue_search = |progress, settings: &RequestSettings| Attempt::SettingsChanged {
             settings: settings.replaced().unwrap_or_else(|| settings.clone()),
-            verdict: Reached {
+            verdict: Box::new(Reached {
                 original: original.clone(),
                 turn: turn.clone(),
                 allowed: None,
                 search: Some(progress),
-            },
+            }),
         };
         let search_allocation = search
             .as_ref()
@@ -1919,7 +1921,8 @@ impl Budget {
                 }
                 allocation
             })
-            .or_else(|| linked.then(key_search::Allocation::linked));
+            .or_else(|| linked.then(key_search::Allocation::linked))
+            .map(Arc::new);
         let live_settings = echo.and_then(|_| settings.replaced());
         let settings = live_settings.as_ref().unwrap_or(settings);
         let allocate = |pass: Pass| {
@@ -1987,24 +1990,25 @@ impl Budget {
             dispatch_probe,
             free_retry,
             approval_retry,
-        } = match Box::pin(self.probe_admission(
-            store,
-            &turn,
-            &original,
-            caller,
-            selection,
-            continuation,
-            billing,
-            connected,
-            on_pin,
-            kept_scope,
-            search.is_some() || linked,
-            &mut allowed,
-            echo,
-            now,
-            &allocate,
-        ))
-        .await
+        } = match self
+            .probe_admission(
+                store,
+                &turn,
+                &original,
+                caller,
+                selection,
+                continuation,
+                billing,
+                connected,
+                on_pin,
+                kept_scope,
+                search.is_some() || linked,
+                &mut allowed,
+                echo,
+                now,
+                &allocate,
+            )
+            .await
         {
             Ok(probed) => probed,
             Err(answer) => {
@@ -2024,7 +2028,7 @@ impl Budget {
                     )));
                 }
                 if let Some((progress, allocation)) =
-                    search.as_ref().zip(search_allocation.as_ref())
+                    search.as_ref().zip(search_allocation.as_deref())
                 {
                     if key_search::closed_matches(allocation) {
                         settle_unused!(Box::pin(
@@ -2081,7 +2085,7 @@ impl Budget {
         if linked && search.is_none() {
             search = self.linked_progress(
                 &proposal,
-                search_allocation.as_ref(),
+                search_allocation.as_deref(),
                 caller,
                 connected,
                 stated_card_never,
@@ -2106,8 +2110,9 @@ impl Budget {
                         card,
                         stated_card_never,
                     ) {
-                        let alternatives = Pass::key_search_probe()
-                            .with_search(progress.allocation(Some(&proposal.credential_id), None));
+                        let alternatives = Pass::key_search_probe().with_search(Arc::new(
+                            progress.allocation(Some(&proposal.credential_id), None),
+                        ));
                         let _ = allocate_current(settings, alternatives.clone());
                         if alternatives
                             .take_proposal()
@@ -2148,7 +2153,7 @@ impl Budget {
                 // placement, not a new free one.
                 return Attempt::Answered(R::refused(echo.retry()));
             }
-            if let Phase::Propose { probe, .. } = &mut pass.phase {
+            if let Phase::Propose { probe, .. } = Arc::make_mut(&mut pass.phase) {
                 *probe = false;
             }
             let reply = allocate(pass);
@@ -4022,7 +4027,7 @@ impl Budget {
                             let current = settings.replaced();
                             let _ = allocate_current(
                                 current.as_ref().unwrap_or(settings),
-                                Pass::key_search_probe().with_search(proof.clone()),
+                                Pass::key_search_probe().with_search(Arc::new(proof.clone())),
                             );
                             proof.exhausted.load(Ordering::Relaxed)
                         })
@@ -4087,11 +4092,11 @@ impl Budget {
                     let answer = allocate(Pass {
                         search: None,
                         decision_id: proposal.decision_id.clone(),
-                        phase: Phase::Continue(
+                        phase: Arc::new(Phase::Continue(
                             ContinueAnswer::Hold(hold),
                             pending_owner.clone(),
                             Some(save.clone()),
-                        ),
+                        )),
                     });
                     match verdict_window
                         .save(self.save_card(store, &turn, save))
@@ -4263,7 +4268,7 @@ impl Budget {
                 return Attempt::Answered(allocate(Pass {
                     search: None,
                     decision_id: proposal.decision_id,
-                    phase: Phase::Continue(ContinueAnswer::Hold(hold), issuer, None),
+                    phase: Arc::new(Phase::Continue(ContinueAnswer::Hold(hold), issuer, None)),
                 }));
             }
             // Without a new answer nothing changes: the runner asks again soon,
@@ -4331,12 +4336,12 @@ impl Budget {
                 self.withdraw_question(store, &turn, &original).await;
                 return Attempt::SettingsChanged {
                     settings,
-                    verdict: Reached {
+                    verdict: Box::new(Reached {
                         search: None,
                         original,
                         turn,
                         allowed: None,
-                    },
+                    }),
                 };
             }
             // A run in progress stays on an account that charges credit, for its
@@ -4496,12 +4501,12 @@ impl Budget {
             }
             return Attempt::SettingsChanged {
                 settings,
-                verdict: Reached {
+                verdict: Box::new(Reached {
                     search: None,
                     original,
                     turn,
                     allowed,
-                },
+                }),
             };
         }
         let search_grant = search.as_ref().filter(|_| has_answer).map(|search| {
@@ -4510,71 +4515,69 @@ impl Budget {
                 .allocation(None, Some(&proposal.credential_id))
                 .for_commit(&progress, &request, unpriced)
         });
-        Box::pin(
-            self.finish_grant(
-                finish_grant::Grant {
-                    store,
-                    settings,
-                    search: search_grant,
-                    choice: echo.filter(|_| saved_request.is_none()).map(|echo| {
-                        choice_commit::Request {
-                            echo,
-                            credentials,
-                            generation: accepted_generation,
-                            omitted: unpriced,
+        self.finish_grant(
+            finish_grant::Grant {
+                store,
+                settings,
+                search: search_grant,
+                choice: echo.filter(|_| saved_request.is_none()).map(|echo| {
+                    choice_commit::Request {
+                        echo,
+                        credentials,
+                        generation: accepted_generation,
+                        omitted: unpriced,
+                    }
+                }),
+                turn: &turn,
+                original: original.clone(),
+                caller,
+                continuation,
+                endpoint,
+                price_check: extension_replay
+                    .map(|prior| prior.estimate)
+                    .or_else(|| (billing && has_answer).then_some(quoted_estimate))
+                    .map(|estimate| price_check::Check::extension(estimate.nanos))
+                    .or_else(|| {
+                        if !allowed {
+                            return None;
                         }
+                        if !unpriced && estimate.rule != estimate::UNPRICED_MINIMUM_RULE {
+                            return Some(price_check::Check::priced(&proposal, &request));
+                        }
+                        // The Tracker allowed a question that had no price,
+                        // even if it sent the minimum amount instead. Compare
+                        // the grant with what was known when the question was
+                        // asked: a price or payer that became known since then
+                        // was never approved. A replayed card or a renewal is
+                        // different. It repeats an earlier question on purpose,
+                        // and its yes stands even if a price is known by now.
+                        (!renews && replay.is_none() && request.hold_id.is_none())
+                            .then(price_check::Check::unpriced)
                     }),
-                    turn: &turn,
-                    original: original.clone(),
-                    caller,
-                    continuation,
-                    endpoint,
-                    price_check: extension_replay
-                        .map(|prior| prior.estimate)
-                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
-                        .map(|estimate| price_check::Check::extension(estimate.nanos))
-                        .or_else(|| {
-                            if !allowed {
-                                return None;
-                            }
-                            if !unpriced && estimate.rule != estimate::UNPRICED_MINIMUM_RULE {
-                                return Some(price_check::Check::priced(&proposal, &request));
-                            }
-                            // The Tracker allowed a question that had no price,
-                            // even if it sent the minimum amount instead. Compare
-                            // the grant with what was known when the question was
-                            // asked: a price or payer that became known since then
-                            // was never approved. A replayed card or a renewal is
-                            // different. It repeats an earlier question on purpose,
-                            // and its yes stands even if a price is known by now.
-                            (!renews && replay.is_none() && request.hold_id.is_none())
-                                .then(price_check::Check::unpriced)
-                        }),
-                    proposal,
-                    request,
-                    hold,
-                    returned_hold_id,
-                    estimate,
-                    run_hold,
-                    existing_hold,
-                    saved_owner: saved_owner.as_deref(),
-                    card_owner: card_owner.as_deref(),
-                    has_answer,
-                    releasable,
-                    resolution,
-                    paid_binding,
-                    run_key: run_key.clone(),
-                    watched_run,
-                    moving: moving.is_some(),
-                    kept_scope,
-                    recovery_run,
-                    recovery_flight,
-                    watch: watch.as_ref(),
-                    approved_terms,
-                    unavailable: observation.unavailable,
-                },
-                &allocate_current,
-            ),
+                proposal,
+                request,
+                hold,
+                returned_hold_id,
+                estimate,
+                run_hold,
+                existing_hold,
+                saved_owner: saved_owner.as_deref(),
+                card_owner: card_owner.as_deref(),
+                has_answer,
+                releasable,
+                resolution,
+                paid_binding,
+                run_key: run_key.clone(),
+                watched_run,
+                moving: moving.is_some(),
+                kept_scope,
+                recovery_run,
+                recovery_flight,
+                watch: watch.as_ref(),
+                approved_terms,
+                unavailable: observation.unavailable,
+            },
+            &allocate_current,
         )
         .await
     }
@@ -4618,14 +4621,14 @@ impl Budget {
             allocate(Pass {
                 search: None,
                 decision_id,
-                phase: Phase::Continue(
+                phase: Arc::new(Phase::Continue(
                     ContinueAnswer::Refuse(ContinueRefusal::new(
                         refusal.code.as_str(),
                         json!(refusal.detail),
                     )),
                     None,
                     None,
-                ),
+                )),
             })
         } else {
             R::refused(causes::accounts::attach(
@@ -4689,7 +4692,7 @@ impl Budget {
         Attempt::Answered(allocate(Pass {
             search: None,
             decision_id: proposal.decision_id,
-            phase: Phase::Continue(ContinueAnswer::Hold(hold), None, None),
+            phase: Arc::new(Phase::Continue(ContinueAnswer::Hold(hold), None, None)),
         }))
     }
 

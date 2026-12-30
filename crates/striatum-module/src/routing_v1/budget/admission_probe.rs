@@ -17,7 +17,46 @@ pub(super) struct Probed {
 
 impl Budget {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn probe_admission<R: AllocationReply + Send>(
+    #[inline(never)]
+    pub(super) fn probe_admission<'a, R: AllocationReply + Send + 'a>(
+        &'a self,
+        store: &'a striatum_store::SqliteRouteStateStore,
+        turn: &'a Arc<tokio::sync::OwnedMutexGuard<()>>,
+        original: &'a Key,
+        caller: &'a Caller,
+        selection: Option<&'a str>,
+        continuation: bool,
+        billing: bool,
+        connected: bool,
+        on_pin: bool,
+        kept_scope: Option<KeptScope<'a>>,
+        searching: bool,
+        allowed: &'a mut Option<Box<Allowed>>,
+        echo: Option<choice_attempt::Echo<'a>>,
+        now: u64,
+        allocate: impl Fn(Pass) -> R + Sync + 'a,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Probed, R>> + 'a>> {
+        Box::pin(self.probe_admission_inner(
+            store,
+            turn,
+            original,
+            caller,
+            selection,
+            continuation,
+            billing,
+            connected,
+            on_pin,
+            kept_scope,
+            searching,
+            allowed,
+            echo,
+            now,
+            allocate,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_admission_inner<R: AllocationReply + Send>(
         &self,
         store: &striatum_store::SqliteRouteStateStore,
         turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -160,7 +199,7 @@ impl Budget {
                     || crate::account_selection::new_id("acd"),
                     |proposal| proposal.decision_id.clone(),
                 ),
-            phase: Phase::Propose {
+            phase: Arc::new(Phase::Propose {
                 output: candidate.clone(),
                 admission_body: Arc::new(OnceLock::new()),
                 standing: previous
@@ -184,9 +223,9 @@ impl Budget {
                 choice_probe: echo.is_some(),
                 choice_inputs: echo.map(|_| choice_attempt::ProbeInputs::default()),
                 approval_retry: echo.is_none().then(|| approval_retry.clone()),
-            },
+            }),
         };
-        let inheritance = match &pass.phase {
+        let inheritance = match pass.phase.as_ref() {
             Phase::Propose { inheritance, .. } => {
                 inheritance.as_ref().map(|probe| probe.found.clone())
             }

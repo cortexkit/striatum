@@ -426,15 +426,8 @@ pub(super) async fn account_for_with_budget(
     let mut current = deps.under(deps.settings.clone());
     let mut reached = None;
     loop {
-        let attempt = Box::pin(account_for_under(
-            &params,
-            caller,
-            &current,
-            decision,
-            reached.take(),
-            choice,
-        ))
-        .await;
+        let attempt =
+            account_for_under(&params, caller, &current, decision, reached.take(), choice).await;
         match attempt {
             Attempt::Answered(answer) => return answer,
             Attempt::SettingsChanged { settings, verdict } => {
@@ -582,12 +575,28 @@ pub(crate) fn early_shape_is_valid(params: &Value) -> bool {
 
 /// One attempt under the settings of `deps`. `reached` is the spending answer
 /// of an attempt under settings that were replaced meanwhile.
-async fn account_for_under(
+#[inline(never)]
+fn account_for_under<'a>(
+    params: &'a Value,
+    caller: &'a Caller,
+    deps: &'a Deps<'_>,
+    decision: &'a RequestDecision,
+    reached: Option<Box<Reached>>,
+    choice: Option<&'a Value>,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Attempt<Result<Value, Refusal>>> + 'a>> {
+    // Build the future in a separate frame so the temporary stack copy is
+    // gone by the time polling enters the allocator.
+    Box::pin(account_for_under_inner(
+        params, caller, deps, decision, reached, choice,
+    ))
+}
+
+async fn account_for_under_inner(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
     decision: &RequestDecision,
-    reached: Option<Reached>,
+    reached: Option<Box<Reached>>,
     choice: Option<&Value>,
 ) -> Attempt<Result<Value, Refusal>> {
     let authority = account_caller(caller, deps).ok();
@@ -707,7 +716,7 @@ async fn account_for_under(
                 .await;
         }
     }
-    if reached.as_ref().is_some_and(Reached::searching_keys) {
+    if reached.as_deref().is_some_and(Reached::searching_keys) {
         // A different key needs its own spending check even if the Spending Tracker
         // disappears between the first refusal and the next allocation pass.
         return Attempt::Answered(Err(super::budget::key_search::unavailable(caller)));
@@ -715,7 +724,7 @@ async fn account_for_under(
     if let (Some((budget, _)), Some(reached)) = (&budget, reached) {
         // The new settings refuse this caller before any spending question, so
         // nothing uses the answer that it already has.
-        if let Err(refusal) = budget.abandon(deps.store, reached, caller).await {
+        if let Err(refusal) = budget.abandon(deps.store, *reached, caller).await {
             return Attempt::Answered(Err(refusal));
         }
     }
@@ -807,6 +816,7 @@ fn limits_selection<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(super) fn account_for_pass(
     params: &Value,
     caller: &Caller,
@@ -890,6 +900,7 @@ fn validate_fork_shape(params: &Value) -> Result<(), Refusal> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn account_for_inner(
     params: &Value,
     caller: &Caller,

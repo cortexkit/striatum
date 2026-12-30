@@ -136,7 +136,7 @@ impl Check {
             estimate::attach_mode_rates(fact, catalog, tier);
         }
         let proposal = Proposal {
-            fact,
+            fact: fact.map(Arc::new),
             time_windows,
             credit_step,
             ..proposal.clone()
@@ -247,7 +247,7 @@ impl Check {
 
 impl Pass {
     pub(super) fn choice_commit(&self) -> Option<&Check> {
-        match &self.phase {
+        match self.phase.as_ref() {
             Phase::Commit { choice, .. } => choice.as_deref(),
             _ => None,
         }
@@ -262,7 +262,7 @@ impl Pass {
             proposal,
             choice: Some(choice),
             ..
-        } = &self.phase
+        } = self.phase.as_ref()
         {
             choice.prepare(proposal, classes);
             #[cfg(test)]

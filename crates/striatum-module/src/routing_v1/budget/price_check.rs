@@ -136,7 +136,7 @@ impl Check {
             );
         }
         let repriced = Proposal {
-            fact,
+            fact: fact.map(std::sync::Arc::new),
             time_windows,
             input_tokens: live.input_tokens,
             select_task_usd: live.select_task_usd,
