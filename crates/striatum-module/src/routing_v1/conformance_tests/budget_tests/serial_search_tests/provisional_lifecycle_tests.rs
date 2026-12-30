@@ -471,6 +471,149 @@ async fn provisional_lapse_commits_before_tracker_return_and_late_start_cannot_r
 }
 
 #[tokio::test]
+async fn runner_crash_after_hold_return_and_lapse_settle_only_the_alternate_hold() {
+    use subc_client_rs::CallOptions;
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    const ALTERNATE_ISSUER: &str = "fixture-alternate-issuer";
+    let (subject, runner) = computer_pair().await;
+    let harness = subject.harness();
+    let source = source_request(&subject).await;
+    let original = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
+    answer(runner.call("route.account_for", &source).await);
+    start(&runner, SOURCE).await;
+    let a = admission(&harness, SOURCE);
+
+    let mut listing = strict_owner();
+    listing[0]["module_id"] = json!(ALTERNATE_ISSUER);
+    // Keep Tracker's settlement state separate from either caller's receipt.
+    let settled = Arc::new(Mutex::new(BTreeSet::new()));
+    let settlements = settled.clone();
+    let owner = Provider::script_tracking_bindings(
+        &harness,
+        listing.clone(),
+        vec![
+            Reply::Apply(Box::new(|call| {
+                verify_question(&call["params"], ALTERNATE, B);
+                Reply::Now(alternate_allow())
+            })),
+            Reply::Repeat(Arc::new(move |call, _| {
+                assert_eq!(
+                    call,
+                    &json!({"method":"budget.release", "params":{"hold_id":ALTERNATE_HOLD}})
+                );
+                let first = settlements
+                    .lock()
+                    .unwrap()
+                    .insert((ALTERNATE, B, ALTERNATE_ISSUER));
+                Reply::Now(json!({"released":first}))
+            })),
+        ],
+    )
+    .await;
+    let linked = linked(&source, ALTERNATE, json!([A]));
+    let reads = harness
+        .store()
+        .trace_admission_group_reads_for_test()
+        .unwrap();
+    reads.take();
+    let grant = answer(runner.call("route.account_for", &linked).await);
+    let (ordinary, _) = reads.take();
+    assert!(
+        ordinary.is_empty(),
+        "linked admission read SQL: {ordinary:?}"
+    );
+    assert_eq!(grant["account"]["credential_id"], B);
+    let b = admission(&harness, ALTERNATE);
+    let hold = budget::stored_hold(&b.reply_json).unwrap().unwrap();
+    assert_eq!(
+        (hold.owner(), hold.hold_id.as_str()),
+        (ALTERNATE_ISSUER, ALTERNATE_HOLD)
+    );
+    assert_eq!(demand(&harness, &b), [b.request_bytes]);
+
+    // The runner returns its hold directly to Tracker, then crashes before it
+    // can release the admission. Routing still sees a charged reservation.
+    let options = CallOptions::default()
+        .with_consumer_capability("open-spend-limit/v1")
+        .unwrap();
+    let tracker = owner
+        .consumer
+        .open_route(
+            RouteTarget::ManagementSurface {
+                module_id: ALTERNATE_ISSUER.into(),
+            },
+            BindIdentity::new(DEFAULT_MODULE_ID, "spending-limit"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let wire = serde_json::to_vec(
+        &json!({"method":"budget.release", "params":{"hold_id":ALTERNATE_HOLD}}),
+    )
+    .unwrap();
+    let (_cancel, returned) = owner
+        .consumer
+        .request_cancellable_with_reply(&tracker, wire, false, options);
+    let returned = returned.await.unwrap().into_body();
+    assert!(
+        cortexkit_role_budget::decode_release_reply(&returned)
+            .unwrap()
+            .released
+    );
+    assert_eq!(admission(&harness, ALTERNATE), b);
+    assert_eq!(demand(&harness, &b), [b.request_bytes]);
+    assert_eq!(
+        *settled.lock().unwrap(),
+        BTreeSet::from([(ALTERNATE, B, ALTERNATE_ISSUER)])
+    );
+
+    let (fresh, runner) = reopen(&harness).await;
+    let fresh = fresh.harness();
+    fresh.credentials().lock().unwrap().connection_file_path = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .connection_file_path
+        .clone();
+    let budget = Budget::for_connection(&fresh.credentials()).unwrap();
+    budget.replace_catalog(&listing, &owner.consumer);
+    let late = b.admission_valid_until + 1;
+    let _clock = InjectedClock::set(late as u64);
+    let lapsed = crate::account_writer::tick_with_lapsed_grants(fresh.store(), late).unwrap();
+    assert_eq!(lapsed.len(), 1);
+    let released = assert_released(&fresh);
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+    budget
+        .return_lapsed(fresh.store(), lapsed.into_iter().next().unwrap())
+        .await;
+    assert_eq!(
+        *settled.lock().unwrap(),
+        BTreeSet::from([(ALTERNATE, B, ALTERNATE_ISSUER)])
+    );
+
+    // A delayed and duplicate admission release cannot resettle either hold.
+    for _ in 0..2 {
+        assert_eq!(release(&runner, ALTERNATE).await["released"], false);
+    }
+    assert!(
+        crate::account_writer::tick_with_lapsed_grants(fresh.store(), late + 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(assert_released(&fresh), released);
+    assert_eq!(admission(&fresh, SOURCE), a);
+    assert_eq!(demand(&fresh, &a), [a.request_bytes]);
+    assert_current(&fresh, &a);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1], calls[2]);
+    assert_eq!(*owner.call_targets.lock().unwrap(), [ALTERNATE_ISSUER; 3]);
+    assert_eq!(original.calls.lock().unwrap().len(), 1);
+    assert_eq!(*original.call_targets.lock().unwrap(), [BUDGET_MODULE]);
+}
+
+#[tokio::test]
 async fn release_while_linked_question_is_open_leaves_the_later_grant_reserved() {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();

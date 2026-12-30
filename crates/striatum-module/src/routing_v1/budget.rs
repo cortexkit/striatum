@@ -1662,6 +1662,16 @@ impl Budget {
         self.1.owner_for_test()
     }
 
+    #[cfg(test)]
+    pub(super) fn flight_users_for_test(&self, original: &Key) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .flights
+            .get(original)
+            .map_or(0, Weak::strong_count)
+    }
+
     fn flight(&self, original: &Key) -> Arc<Flight> {
         let mut state = self.0.lock().unwrap();
         state.flights.retain(|_, flight| flight.strong_count() != 0);

@@ -3,6 +3,7 @@ use striatum_store::{writer_entry_trace, KeySearchEntry, KeySearchLoad, KeySearc
 
 mod final_question_tests;
 pub(in crate::routing_v1) mod linked_admission_tests;
+mod search_race_tests;
 
 const A: &str = "credential-1";
 const B: &str = "credential-2";
@@ -11,7 +12,7 @@ const WAIT: &str = "spend-check-wait/v1";
 const EXHAUSTED: &str = "spend-keys-exhausted/v1";
 
 impl KitSubject {
-    fn enable_ordinary_key_search(&self) {
+    pub(in crate::routing_v1) fn enable_ordinary_key_search(&self) {
         let harness = self.harness();
         // Production restores the writer snapshot at startup, before a search
         // can be repeated. The fixture otherwise initializes it lazily.
