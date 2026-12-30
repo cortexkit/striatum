@@ -158,6 +158,7 @@ pub(super) struct Observation {
     pub(super) learning: Learning,
     pub(super) superseded_before_send: bool,
     pub(super) unavailable: Option<Cow<'static, str>>,
+    pub(super) damage_causes: Option<Value>,
     pub(super) approval: Option<super::approvals::PendingSave>,
     pub(super) resolved_approval: bool,
     pub(super) approval_stamp: Option<super::approval_resolution::Stamp>,
@@ -223,6 +224,7 @@ struct Refused {
     reason: Cow<'static, str>,
     /// The Spending Tracker objected to the estimate, or to its absence.
     estimate: bool,
+    damage_causes: Option<Value>,
 }
 
 impl Refused {
@@ -230,6 +232,7 @@ impl Refused {
         Self {
             reason: reason.into(),
             estimate: false,
+            damage_causes: None,
         }
     }
 
@@ -240,6 +243,7 @@ impl Refused {
         Self {
             estimate: code == MALFORMED
                 && detail.is_some_and(|detail| detail["field"] == "est_cost_nanos"),
+            damage_causes: super::tracker_damage::causes(&code, detail),
             reason: code.into(),
         }
     }
@@ -368,9 +372,9 @@ impl Endpoint {
         unchanged: bool,
         observation: &mut Observation,
         hooks: VerdictHooks<'_>,
-    ) -> Result<VerdictReply, Cow<'static, str>> {
+    ) -> Result<VerdictReply, Refused> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
-            return Err("owner_cannot_read_run_estimate".into());
+            return Err(Refused::new("owner_cannot_read_run_estimate"));
         }
         if unchanged {
             // The card of an extension or a strict placement answers the exact
@@ -380,9 +384,9 @@ impl Endpoint {
                 .await
                 .map_err(|refused| {
                     if hooks.check_choice.is_some() && refused.estimate {
-                        CHOICE_CHANGED.into()
+                        Refused::new(CHOICE_CHANGED)
                     } else {
-                        refused.reason
+                        refused
                     }
                 });
         }
@@ -400,7 +404,7 @@ impl Endpoint {
                 .ask(transport, request, *unpriced, deadline, observation, hooks)
                 .await;
         }
-        answer.map_err(|refused| refused.reason)
+        answer
     }
 
     async fn ask(
@@ -879,7 +883,7 @@ impl Transport {
             ..Observation::default()
         };
         let answered = match &endpoint {
-            Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
+            Ok(_) if deadline <= Instant::now() => Err(Refused::new("timed_out")),
             Ok(endpoint) => timeout_at(
                 deadline,
                 endpoint.verdict(
@@ -893,10 +897,10 @@ impl Transport {
                 ),
             )
             .await
-            .unwrap_or_else(|_| Err("timed_out".into())),
+            .unwrap_or_else(|_| Err(Refused::new("timed_out"))),
             Err(reason) => {
                 *unpriced = false;
-                Err((*reason).into())
+                Err(Refused::new(*reason))
             }
         };
         // A media approval reply is unexpected for a model request; track Ask only to close its card.
@@ -906,11 +910,11 @@ impl Transport {
                     verdict: Verdict::Ask { .. },
                     ..
                 },
-            ) => (Err("unreadable_answer".into()), Some(ask)),
+            ) => (Err(Refused::new("unreadable_answer")), Some(ask)),
             Ok(VerdictReply {
                 verdict: Verdict::Declined { .. },
                 ..
-            }) => (Err("unreadable_answer".into()), None),
+            }) => (Err(Refused::new("unreadable_answer")), None),
             answer => (answer, None),
         };
         let mut state = self.0.lock().unwrap();
@@ -927,7 +931,11 @@ impl Transport {
                 }
                 (endpoint.ok(), Some(verdict), observation)
             }
-            Err(reason) => {
+            Err(Refused {
+                reason,
+                damage_causes,
+                ..
+            }) => {
                 if reason != CHOICE_CHANGED
                     && endpoint
                         .as_ref()
@@ -949,6 +957,7 @@ impl Transport {
                     self.queue_unsettled_warm_up(&mut state);
                 }
                 observation.unavailable = Some(reason);
+                observation.damage_causes = damage_causes;
                 (
                     endpoint.ok().filter(|_| unexpected_card.is_some()),
                     unexpected_card,

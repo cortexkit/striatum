@@ -95,6 +95,17 @@ the owner's `result` envelope and fixed example hold and card IDs. The source
 | `budget-owner-v1.2/zero-estimate.reply.json` | `70f3761848ed8994179ca54f2edf8da4f3a384de42319f34de73f81ed22d1fa7` |
 | `budget-owner-v1.2/release.reply.json` | `71fd7dfdcf172dba981a5902fa06a8674c1eea6ce6fec8f07d09d89110edf3af` |
 
+`store-damaged-v1/` and `store-damaged-v1.1/` copy the Spending Tracker's
+`request-refused.json` bodies byte for byte from the corresponding directories
+in its supplied `shared-astrocyte-readers/` export. The first body has no detail;
+the second adds the database damage cause. Each file matched its source
+directory's `SHA256SUMS` entry.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `store-damaged-v1/request-refused.json` | `698ba74992063ee328364103b0e330d8133238708e2721b9d6d134187b1108c0` |
+| `store-damaged-v1.1/request-refused.json` | `3339e981dca36661ee9987bee16e714014231ff3c9ebd37250190f16b6728c06` |
+
 ## Daemon catalog state during an accepting drain
 
 `catalog-state-v1/` contains four byte-for-byte daemon replies from Subconscious

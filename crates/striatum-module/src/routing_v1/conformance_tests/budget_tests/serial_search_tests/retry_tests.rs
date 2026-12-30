@@ -1,4 +1,5 @@
 use super::super::budget_request_vectors_tests::linked_run_request;
+use super::super::tracker_damage_tests::{recorded_detail, tracker_modules, DAMAGED_WITH_CAUSE};
 use super::*;
 
 const C: &str = "credential-3";
@@ -38,6 +39,49 @@ async fn restarted_unanswered_search_cannot_grant_without_tracker() {
         assert_eq!(ty, FrameType::Error, "offline={offline}: {answer}");
     }
     assert_eq!(record(&harness, ID), Some(saved));
+}
+
+#[tokio::test]
+async fn damaged_tracker_leaves_the_saved_key_question_open() {
+    let (subject, _) = final_question_tests::computer_pair().await;
+    final_question_tests::set_key_roster(&subject, true).await;
+    let harness = subject.harness();
+    let runner = bind_reader(
+        &harness,
+        fixture::RUNNER_ONE,
+        &[WAIT, FINAL_ON_RESUME, "causes/v1"],
+    )
+    .await;
+    let owner = Provider::script_tracking_bindings(
+        &harness,
+        tracker_modules(true),
+        vec![
+            Reply::Now(own_limit(A)),
+            Reply::RefuseWire(DAMAGED_WITH_CAUSE),
+            Reply::RefuseWire(DAMAGED_WITH_CAUSE),
+        ],
+    )
+    .await;
+    let params = request(ID);
+    for (count, removed) in [(2, false), (3, true)] {
+        if removed {
+            // Routing still has to resolve the old question before it can ask
+            // for a third key, even though the second key has been removed.
+            withdraw_credential(&subject, B);
+        }
+        let (ty, answer) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{answer}");
+        assert_eq!(answer["code"], "spend_check_unavailable", "{answer}");
+        assert_eq!(answer["detail"], recorded_detail());
+        no_admission(&subject, ID);
+        let saved = record(&harness, ID).unwrap();
+        assert_eq!(saved.record.outcome, KeySearchOutcome::Outstanding);
+        assert_eq!(saved.record.outstanding.body.credential_id, B);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), count, "{calls:?}");
+        verify_question(&calls[1]["params"], ID, B);
+        assert_eq!(calls[count - 1], calls[1]);
+    }
 }
 
 fn new_allow() -> Value {

@@ -707,7 +707,7 @@ pub(crate) fn refusal_body(refusal: Refusal) -> ErrorBody {
     ErrorBody {
         code: refusal.code.as_str().to_owned(),
         message: refusal.message,
-        detail: (refusal.code != RefusalCode::SpendCheckUnavailable)
+        detail: (refusal.code != RefusalCode::SpendCheckUnavailable || !refusal.detail.is_empty())
             .then_some(Value::Object(refusal.detail)),
     }
 }

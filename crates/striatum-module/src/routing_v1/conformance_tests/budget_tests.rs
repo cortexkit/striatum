@@ -37,6 +37,7 @@ mod settings_change_tests;
 mod silent_tracker_tests;
 pub(super) mod spend_kit_tests;
 mod time_window_tests;
+mod tracker_damage_tests;
 mod transport_tests;
 mod unpriced_tests;
 mod unused_grant_tests;

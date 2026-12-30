@@ -40,6 +40,7 @@ mod release_order_tests;
 #[cfg(test)]
 mod spending_records_tests;
 mod superseded;
+mod tracker_damage;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,7 @@ use self::moves::{
 };
 use self::pending_cards::{PendingCard, PendingCards};
 use self::release::{ApprovedTerms, Releases};
+use self::tracker_damage::spend_check_unavailable;
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
@@ -115,18 +117,12 @@ impl AllocationReply for Result<Value, Refusal> {
 
 impl AllocationReply for OpReply {
     fn refused(refusal: Refusal) -> Self {
-        if refusal.code == RefusalCode::SpendCheckUnavailable {
-            return Self::Error {
-                code: refusal.code.as_str().to_owned(),
-                message: refusal.message,
-                detail: None,
-            };
+        let body = super::refusal_body(refusal);
+        Self::Error {
+            code: body.code,
+            message: body.message,
+            detail: body.detail,
         }
-        Self::typed(
-            refusal.code.as_str(),
-            refusal.message,
-            json!(refusal.detail),
-        )
     }
 
     fn is_error(&self) -> bool {
@@ -695,13 +691,6 @@ impl From<Change> for Refusal {
         };
         Self::new(RefusalCode::parse("account_selection_unavailable"), message)
     }
-}
-
-pub(crate) fn spend_check_unavailable() -> Refusal {
-    Refusal::new(
-        RefusalCode::SpendCheckUnavailable,
-        "Routing could not check the spending limit. Retry the same account request.",
-    )
 }
 
 fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
@@ -3355,8 +3344,14 @@ impl Budget {
             }
             return Attempt::Answered(R::refused(refusal));
         }
+        let damage_causes = observation.damage_causes.take();
+        let with_damage =
+            |refusal| tracker_damage::with_causes(refusal, caller, damage_causes.as_ref());
         if after_search_refusal && reply.is_none() {
-            return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+            return Attempt::Answered(R::refused(key_search::unavailable_with_causes(
+                caller,
+                damage_causes.as_ref(),
+            )));
         }
         if observation.requires_tracker_update() {
             return self.wait_for_update(
@@ -3370,7 +3365,7 @@ impl Budget {
         // A reply about a resolved card is not permission to proceed without a verdict.
         if observation.resolved_approval {
             return Attempt::Answered(R::refused(unavailable(&|| {
-                self.release_refusal(&original, caller, None)
+                with_damage(self.release_refusal(&original, caller, None))
             })));
         }
         if pending.is_none() {
@@ -3717,10 +3712,13 @@ impl Budget {
                 ));
             }
             if search.is_some() {
-                return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+                return Attempt::Answered(R::refused(key_search::unavailable_with_causes(
+                    caller,
+                    damage_causes.as_ref(),
+                )));
             }
             return Attempt::Answered(R::refused(unavailable(&|| {
-                self.approval_owner_changed(&original, caller)
+                with_damage(self.approval_owner_changed(&original, caller))
             })));
         }
         if caller.spend_check_wait && (readable || reply.is_some()) {
@@ -3762,7 +3760,7 @@ impl Budget {
                 );
             }
             let refusal = if caller.spend_check_wait {
-                spend_check_unavailable()
+                spend_check_unavailable(caller, damage_causes.as_ref())
             } else {
                 Refusal::new(
                     RefusalCode::AccountSelectionUnavailable,
@@ -3986,7 +3984,10 @@ impl Budget {
         if (linked || after_search_refusal || (search.is_some() && stale_allow))
             && verdict.is_none()
         {
-            return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+            return Attempt::Answered(R::refused(key_search::unavailable_with_causes(
+                caller,
+                damage_causes.as_ref(),
+            )));
         }
         if final_search_question && !failed_refusal_save && !change {
             if let (Some(search), Some(Verdict::Refuse { .. })) = (&search, &verdict) {
@@ -4277,10 +4278,10 @@ impl Budget {
                         state.remember_standing(original, standing);
                     }
                 }
-                return Attempt::Answered(R::refused(
+                return Attempt::Answered(R::refused(with_damage(
                     prior_refusal
                         .unwrap_or_else(|| spending_owner_changed(caller.spend_check_wait)),
-                ));
+                )));
             }
             if continuation {
                 let mut state = self.0.lock().unwrap();
@@ -4370,7 +4371,7 @@ impl Budget {
                             .endpoint()
                             .is_ok_and(|current| current.module() != owner)
                         {
-                            spending_owner_changed(caller.spend_check_wait)
+                            with_damage(spending_owner_changed(caller.spend_check_wait))
                         } else {
                             refusal(&limit, caller)
                         };
@@ -4445,10 +4446,14 @@ impl Budget {
             return Attempt::Answered(R::refused(answer));
         }
         if change {
-            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
+            return Attempt::Answered(R::refused(with_damage(spending_owner_changed(
+                caller.spend_check_wait,
+            ))));
         }
         if !has_answer && self.approval_blocks(store, &original, watched_run, None) {
-            return Attempt::Answered(R::refused(self.release_refusal(&original, caller, None)));
+            return Attempt::Answered(R::refused(with_damage(
+                self.release_refusal(&original, caller, None),
+            )));
         }
         if !has_answer
             && watched_run.is_some_and(|run| {
@@ -4460,7 +4465,9 @@ impl Budget {
                     .is_some_and(|binding| binding.row.hold_id.is_none())
             })
         {
-            return Attempt::Answered(R::refused(self.approval_owner_changed(&original, caller)));
+            return Attempt::Answered(R::refused(with_damage(
+                self.approval_owner_changed(&original, caller),
+            )));
         }
         if !has_answer
             && caller.spend_check_wait
@@ -4493,7 +4500,10 @@ impl Budget {
                     kept_watch.as_ref(),
                 );
             }
-            return Attempt::Answered(R::refused(spend_check_unavailable()));
+            return Attempt::Answered(R::refused(spend_check_unavailable(
+                caller,
+                damage_causes.as_ref(),
+            )));
         }
         let allowed = matches!(&verdict, Some(Verdict::Allow { .. }));
         let returned_hold_id = match &verdict {

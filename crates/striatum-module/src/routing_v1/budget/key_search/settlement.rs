@@ -116,6 +116,8 @@ impl Budget {
         .await;
         let mut progress = progress.into_inner().unwrap();
         observation.wait_for_final_save(deadline).await;
+        let causes = observation.damage_causes.take();
+        let waiting = || unavailable_with_causes(caller, causes.as_ref());
         if let Some(pending) = observation.approval.as_ref() {
             if progress.is_final() {
                 let _ = self

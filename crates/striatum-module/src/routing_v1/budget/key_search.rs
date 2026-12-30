@@ -802,8 +802,15 @@ impl Pass {
 }
 
 pub(in crate::routing_v1) fn unavailable(caller: &Caller) -> Refusal {
+    unavailable_with_causes(caller, None)
+}
+
+pub(super) fn unavailable_with_causes(
+    caller: &Caller,
+    causes: Option<&serde_json::Value>,
+) -> Refusal {
     if caller.spend_check_wait && caller.account_final_on_resume {
-        super::spend_check_unavailable()
+        super::spend_check_unavailable(caller, causes)
     } else {
         Refusal::new(
             RefusalCode::AccountSelectionUnavailable,
