@@ -613,6 +613,12 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    fn requires_covered_allowance(&self) -> bool {
+        // A no-charge spare uses the same allowance evidence as covered-only
+        // work without changing the caller's saved cost rule for the pin.
+        self.cost_restriction.is_some() || self.decision.panel_spare_nonpayable()
+    }
+
     pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
         self.hold_wait_max_s = Some(seconds);
     }
@@ -2186,7 +2192,8 @@ fn prepare_roster_for_payment(
     payment: RosterPayment<'_>,
     capture: impl FnOnce(PreparedRouteClass),
 ) -> Result<PreparedRoster, OpReply> {
-    let payment = if parsed.cost_restriction.is_some() {
+    let needs_allowance = parsed.requires_covered_allowance();
+    let payment = if needs_allowance {
         RosterPayment::NothingExtra
     } else {
         payment
@@ -2198,7 +2205,7 @@ fn prepare_roster_for_payment(
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
-            if project_nonpayable && parsed.cost_restriction.is_none() {
+            if project_nonpayable && !needs_allowance {
                 if let Some(fact) = classes.fact_for(&provider, &parsed.model) {
                     let route = classes.request_class(fact, priced, true);
                     if route.rows.is_empty()
@@ -2233,7 +2240,7 @@ fn prepare_roster_for_payment(
         roster.skip_route_fenced(&route_fenced);
     }
     let bound_tier = BoundTier::prepare(parsed, ctx, &provider)?;
-    if project_nonpayable && parsed.cost_restriction.is_none() {
+    if project_nonpayable && !needs_allowance {
         if let Some(refusal) = ctx.classes.as_ref().and_then(|classes| {
             project_credit_roster_refusal(
                 classes,
@@ -2273,7 +2280,7 @@ fn prepare_roster_for_payment(
                 })
             })
         };
-        let covered = if parsed.cost_restriction.is_some()
+        let covered = if needs_allowance
             && classes
                 .credentials
                 .listed_credentials()
@@ -3251,7 +3258,7 @@ fn evaluate_admission(
     if let Some(refusal) = params.keyless_refusal() {
         return Ok(Evaluation::Reply(refusal));
     }
-    let restricted = params.cost_restriction.is_some();
+    let restricted = params.requires_covered_allowance();
     let current_rule = affinity_row
         .as_ref()
         .map(|row| cost::pin_rule(&row.pin_id))

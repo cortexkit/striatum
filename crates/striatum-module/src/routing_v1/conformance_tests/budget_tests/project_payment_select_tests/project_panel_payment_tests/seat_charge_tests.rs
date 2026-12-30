@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_claustrum_client::ScopedCredentialListing;
+use cortexkit_claustrum_client::{ChargeBasis, ScopedCredentialListing};
 use striatum_core::billing::BillingRate;
 
 fn panel_pair(covered: bool) -> Arc<Harness> {
@@ -48,6 +48,10 @@ fn panel_pair(covered: bool) -> Arc<Harness> {
         .unwrap();
 
     let mut rows = credentials.listed_credentials().to_vec();
+    rows.iter_mut()
+        .find(|row| row.id == "apikey:test")
+        .unwrap()
+        .charge_basis = ChargeBasis::MeteredApi;
     let mut plan = rows
         .iter()
         .find(|row| row.id == "oauth:test")
