@@ -663,6 +663,7 @@ fn project_credit_reply(
     unread: bool,
     reset: Option<i64>,
     now: i64,
+    panel_spare: bool,
 ) -> OpReply {
     checking("bought_credit_withheld");
     let until = reset.map(|reset| project_credit_retry(reset, now));
@@ -670,7 +671,11 @@ fn project_credit_reply(
     if let Some(until) = until {
         detail["reset_at_ms"] = json!(until);
     }
-    let message = if unread {
+    let message = if panel_spare && unread {
+        "Usage Limits has no confirmed reading of the key's included balance. The spare seat cannot use bought credit."
+    } else if panel_spare {
+        "Bought credit would pay for the next request, but the spare seat cannot use it."
+    } else if unread {
         "Usage Limits has no confirmed reading of the key's included balance. This project's routing decision does not permit bought credit."
     } else {
         "Bought credit would pay for the next request, but this project's routing decision does not permit it."
@@ -681,6 +686,7 @@ fn project_credit_reply(
 pub(super) fn project_credit_refusal<'a>(
     logins: impl IntoIterator<Item = (&'a str, &'a str, BoughtCredit)>,
     now: i64,
+    panel_spare: bool,
 ) -> OpReply {
     let mut unread = true;
     let mut reset = None;
@@ -693,7 +699,7 @@ pub(super) fn project_credit_refusal<'a>(
             bought_credit_exclusion(account, credential, credit)
         })
         .collect::<Vec<_>>();
-    project_credit_reply(&exclusions, unread, reset, now)
+    project_credit_reply(&exclusions, unread, reset, now, panel_spare)
 }
 
 pub(super) fn project_credit_roster_refusal(
@@ -721,7 +727,8 @@ pub(super) fn project_credit_roster_refusal(
                 .map(|credit| (account, row.id.as_str(), credit))
         })
         .collect::<Option<_>>()?;
-    (!offered.is_empty()).then(|| project_credit_refusal(offered, now))
+    (!offered.is_empty())
+        .then(|| project_credit_refusal(offered, now, params.decision.panel_spare_nonpayable()))
 }
 
 /// The contract code for an empty eligible roster with class-aware routing.
@@ -1191,7 +1198,13 @@ pub(super) fn empty_roster_refusal_scoped(
             .filter_map(|credit| credit.plan_pays_again_at)
             .min();
         if project_nonpayable {
-            return Some(project_credit_reply(&exclusions, unread, again, now));
+            return Some(project_credit_reply(
+                &exclusions,
+                unread,
+                again,
+                now,
+                params.is_some_and(|params| params.decision.panel_spare_nonpayable()),
+            ));
         }
         let sentence = crate::routing_v1::withheld_credit_sentence(provider, unread);
         let mut refusal = match again {

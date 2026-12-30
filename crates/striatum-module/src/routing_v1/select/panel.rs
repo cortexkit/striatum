@@ -2,6 +2,7 @@
 //! to pay. The panel supplies the provider rule and tracks how many seats in
 //! each phase may use a payable account.
 
+pub(in crate::routing_v1) use super::run::Payment;
 use super::*;
 use cortexkit_role_routing::select::ProjectSettings;
 
@@ -10,8 +11,11 @@ pub(in crate::routing_v1) enum PaymentCheck<'a> {
     #[default]
     Ordinary,
     Baseline,
+    WithoutCharge,
     Restricted {
         denied: Option<&'a str>,
+        can_pay: bool,
+        same_zero_rate_route: bool,
     },
 }
 
@@ -24,9 +28,13 @@ impl PaymentCheck<'_> {
         matches!(self, Self::Restricted { .. })
     }
 
-    pub(super) fn answer(self, wire: Value, payable: bool) -> Answer {
+    pub(super) fn spare(self) -> bool {
+        matches!(self, Self::WithoutCharge)
+    }
+
+    pub(super) fn answer(self, wire: Value, payment: Payment) -> Answer {
         if self.tracked() {
-            Answer::Panel { wire, payable }
+            Answer::Panel { wire, payment }
         } else {
             Answer::Wire(wire)
         }
@@ -34,7 +42,7 @@ impl PaymentCheck<'_> {
 
     fn charge_denied(self) -> Refusal {
         let denied = match self {
-            Self::Restricted { denied } => denied,
+            Self::Restricted { denied, .. } => denied,
             _ => None,
         };
         project::charge_denied(None, denied)
@@ -43,27 +51,81 @@ impl PaymentCheck<'_> {
 
 pub(super) fn seat_payment(
     run: Run<'_, '_>,
-    payment: run::Payment,
+    route: RouteId<&str>,
+    payment: Payment,
     keyless: bool,
     follows_account_choice: bool,
     accounts_enabled: bool,
-) -> Result<bool, Refusal> {
+) -> Result<Payment, Refusal> {
     use run::Payment;
 
-    if !run.panel_payment.restricted() {
-        return Ok(payment == Payment::Payable);
+    if run.panel_payment.spare() {
+        return if payment == Payment::Nonpayable {
+            Ok(payment)
+        } else {
+            Err(Refusal::pin_unavailable(
+                &route.legacy_route_key(),
+                PinUnavailableReason::parse("costs_extra"),
+                None,
+            ))
+        };
     }
+
+    let PaymentCheck::Restricted {
+        can_pay,
+        same_zero_rate_route,
+        ..
+    } = run.panel_payment
+    else {
+        return Ok(payment);
+    };
     match payment {
-        Payment::Payable | Payment::ZeroRateKey if !run.limits_payment() => return Ok(true),
+        Payment::Payable if can_pay && !run.limits_payment() => return Ok(payment),
+        Payment::ZeroRateKey if same_zero_rate_route && !run.limits_payment() => {
+            return Ok(payment)
+        }
         Payment::Payable | Payment::ZeroRateKey => return Err(run.panel_payment.charge_denied()),
         Payment::Unknown if !run.limits_payment() => return Err(run.panel_payment.charge_denied()),
         _ => {}
     }
     if keyless || (accounts_enabled && follows_account_choice) {
-        Ok(false)
+        Ok(Payment::Nonpayable)
     } else {
         Err(run.panel_payment.charge_denied())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_spare_allowance(
+    run: Run<'_, '_>,
+    fact: &ModelFact,
+    priced_per_token: bool,
+    classes: Option<&account_selection::ClassContext>,
+    live: &config_overrides::LiveConfig,
+    operator: &config_overrides::LiveConfig,
+    deps: &Deps<'_>,
+    now: f64,
+) -> Result<(), Refusal> {
+    // A login that could serve under the plan is not enough: this spare may
+    // take the slot only if the plan pays for its very next request.
+    let context = account_selection::Ctx {
+        store: deps.store,
+        accounts: crate::ACCOUNT_QUOTA.get(),
+        flags: live.account_flags(),
+        policy: operator.allocator_policy_ref(&fact.provider_id),
+        now_ms: classes.map_or(now as i64, |classes| classes.now_ms),
+        classes: classes.cloned(),
+    };
+    let private = run.evaluation().map(|view| view.accounts.state());
+    account_selection::admission::preflight_without_extra_cost(
+        &context,
+        fact,
+        priced_per_token,
+        private.as_ref(),
+    )
+    .map_err(|block| {
+        restricted_cost::account_refusal(&block, Some(&fact.route_id().legacy_route_key()), now)
+    })
 }
 
 pub(in crate::routing_v1) struct SeatPolicy<'a> {
@@ -71,7 +133,7 @@ pub(in crate::routing_v1) struct SeatPolicy<'a> {
     pub status: Option<ProjectSettings>,
     pub providers: project::Providers<'a>,
     pub payment: PaymentCheck<'a>,
-    pub can_pay: bool,
+    pub can_use_a_key: bool,
     pub echo_cost: bool,
     pub package_tokens: Option<u64>,
     pub probes: Option<&'a super::super::decision_probes::Unpublished<'a>>,
@@ -86,7 +148,7 @@ pub(in crate::routing_v1) async fn pick(
     shared: &RequestInputs,
     policy: SeatPolicy<'_>,
     preview: Option<(&Evaluation<'_>, &ProfileLookup)>,
-) -> Result<(Value, bool), Refusal> {
+) -> Result<(Value, Payment), Refusal> {
     if !policy.providers.permits(pin.capacity().provider()) {
         return Err(project::denied(None, Some(pin.capacity().provider())));
     }
@@ -119,7 +181,8 @@ pub(in crate::routing_v1) async fn pick(
     run.panel_payment = policy.payment;
     run.panel_probes = policy.probes;
     if policy.payment.tracked() {
-        run.nonpayable = (policy.payment.restricted() && !policy.can_pay)
+        run.nonpayable = policy.payment.spare()
+            || (policy.payment.restricted() && !policy.can_use_a_key)
             || !project::panel_seat_can_pay(&inputs, &shared.operator_config, pin);
     }
     // Keep the unfiltered context for explaining a rejected payment limit:
@@ -188,8 +251,8 @@ pub(in crate::routing_v1) async fn pick(
         }
     }
     match result? {
-        Answer::Panel { wire, payable } => Ok((wire, payable)),
-        Answer::Wire(wire) => Ok((wire, false)),
+        Answer::Panel { wire, payment } => Ok((wire, payment)),
+        Answer::Wire(wire) => Ok((wire, Payment::Unknown)),
         Answer::Compared(_) => unreachable!("only a seat evaluation or live choice is returned"),
     }
 }

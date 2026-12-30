@@ -307,7 +307,7 @@ pub(super) struct EvaluatedSeat {
     /// The scorer's rank within the seat's phase; absent for a random extra draw.
     pub rank: Option<usize>,
     pub catalog_choice: Option<super::efforts::Choice>,
-    payable: bool,
+    payment: select::panel::Payment,
 }
 
 /// What a dry-run panel would seat, with the scorer's admission evidence.
@@ -864,7 +864,7 @@ async fn try_seat(
     echo_cost: bool,
 ) -> Result<SeatAdmission<Seat>, Refusal> {
     let phase = seat_phase(slot, top);
-    let mut policy = eligibility.seat(phase.clone(), plan_full);
+    let mut policy = eligibility.seat(&member.route_id, phase.clone(), plan_full);
     policy.echo_cost = echo_cost;
     policy.package_tokens = request.package_tokens;
     let attempted = seat_select(request, member)?;
@@ -884,15 +884,15 @@ async fn try_seat(
         )
         .await?
         .map(|seat| {
-            eligibility.spent(phase, seat.payable);
+            eligibility.spent(phase, seat.payment);
             Seat::Evaluated(seat)
         }),
         None => admit_seat(
             attempted, request, member, slot, top, caller, deps, shared, policy,
         )
         .await?
-        .map(|(seat, payable)| {
-            eligibility.spent(phase, payable);
+        .map(|(seat, payment)| {
+            eligibility.spent(phase, payment);
             Seat::Live(seat)
         }),
     })
@@ -909,8 +909,8 @@ async fn admit_seat(
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
     policy: select::panel::SeatPolicy<'_>,
-) -> Result<SeatAdmission<(PanelSeat, bool)>, Refusal> {
-    let (answer, payable) = match select::panel::pick(
+) -> Result<SeatAdmission<(PanelSeat, select::panel::Payment)>, Refusal> {
+    let (answer, payment) = match select::panel::pick(
         &select,
         crate::work_model_pin::pin_parts(&route),
         caller,
@@ -921,9 +921,9 @@ async fn admit_seat(
     )
     .await
     {
-        Ok((answer, payable)) => (
+        Ok((answer, payment)) => (
             serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
-            payable,
+            payment,
         ),
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -938,7 +938,7 @@ async fn admit_seat(
         .as_ref()
         .and_then(|t| t.get(slot as usize))
         .copied();
-    Ok(SeatAdmission::Seated((seat, payable)))
+    Ok(SeatAdmission::Seated((seat, payment)))
 }
 
 /// `admit_seat` for a dry run: the same pinned select request, checked by
@@ -980,7 +980,7 @@ async fn evaluate_seat(
     .await;
     dry.accounts
         .after_evaluation(deps.settings.path(), true, slot as usize + 1);
-    let (answer, payable) = match evaluated {
+    let (answer, payment) = match evaluated {
         Ok(answer) => answer,
         Err(refusal) => {
             return seat_rejection(&route, &refusal)
@@ -998,7 +998,7 @@ async fn evaluate_seat(
         family: member.family.clone(),
         rank,
         catalog_choice: catalog_choice.cloned(),
-        payable,
+        payment,
     }))
 }
 
@@ -2617,7 +2617,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
-            policy.seat(PanelPhase::Top, false),
+            policy.seat(&member.route_id, PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
@@ -2634,7 +2634,7 @@ mod in_memory_tests {
             &dry,
             &shared,
             None,
-            policy.seat(PanelPhase::Top, false),
+            policy.seat(&member.route_id, PanelPhase::Top, false),
         )
         .await
         .unwrap() else {

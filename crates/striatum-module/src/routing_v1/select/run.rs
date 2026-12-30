@@ -177,7 +177,7 @@ pub(super) struct Compared {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Payment {
+pub(in crate::routing_v1) enum Payment {
     Nonpayable,
     Payable,
     ZeroRateKey,
@@ -186,7 +186,7 @@ pub(super) enum Payment {
 
 pub(super) enum Answer {
     Wire(Value),
-    Panel { wire: Value, payable: bool },
+    Panel { wire: Value, payment: Payment },
     Compared(Compared),
 }
 

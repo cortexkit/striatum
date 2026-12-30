@@ -130,13 +130,13 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Payment<'a> {
     Ordinary,
     Baseline,
     Restricted {
         remaining: [usize; 2],
         denied: [Option<&'a str>; 2],
+        zero_rate_routes: [HashSet<RouteId>; 2],
     },
 }
 
@@ -176,9 +176,14 @@ impl<'a> PassPolicy<'a> {
         }
         let mut remaining = [0; 2];
         let mut denied = [None; 2];
+        let mut zero_rate_routes: [HashSet<RouteId>; 2] = Default::default();
         for seat in baseline {
             let index = phase_index(seat.phase.clone());
-            remaining[index] += usize::from(seat.payable);
+            remaining[index] += usize::from(seat.payment == select_panel::Payment::Payable);
+            if seat.payment == select_panel::Payment::ZeroRateKey {
+                zero_rate_routes[index]
+                    .insert(crate::work_model_pin::pin_parts(&seat.answer.route).to_owned_id());
+            }
             let provider = seat.answer.route.provider.as_str();
             if !providers.permits(provider) {
                 denied[index].get_or_insert(provider);
@@ -187,23 +192,45 @@ impl<'a> PassPolicy<'a> {
         Self {
             scope,
             providers,
-            payment: Payment::Restricted { remaining, denied },
+            payment: Payment::Restricted {
+                remaining,
+                denied,
+                zero_rate_routes,
+            },
             probes: None,
         }
     }
 
-    pub(super) fn seat(&self, phase: PanelPhase, plan_full: bool) -> select_panel::SeatPolicy<'_> {
+    pub(super) fn seat(
+        &self,
+        route: &RouteId,
+        phase: PanelPhase,
+        plan_full: bool,
+    ) -> select_panel::SeatPolicy<'_> {
         use select_panel::PaymentCheck;
-        let (payment, can_pay) = match self.payment {
+        let (payment, can_use_a_key) = match &self.payment {
+            Payment::Ordinary | Payment::Baseline if plan_full => {
+                (PaymentCheck::WithoutCharge, false)
+            }
             Payment::Ordinary => (PaymentCheck::Ordinary, true),
             Payment::Baseline => (PaymentCheck::Baseline, true),
-            Payment::Restricted { remaining, denied } => {
+            Payment::Restricted {
+                remaining,
+                denied,
+                zero_rate_routes,
+            } => {
                 let index = phase_index(phase);
+                let can_pay = remaining[index] != 0 && !plan_full;
+                // A zero-rate key only preserves an existing choice. It never
+                // gives another route that phase's authority to charge.
+                let same_zero_rate_route = !plan_full && zero_rate_routes[index].contains(route);
                 (
                     PaymentCheck::Restricted {
                         denied: denied[index],
+                        can_pay,
+                        same_zero_rate_route,
                     },
-                    remaining[index] != 0 && !plan_full,
+                    can_pay || same_zero_rate_route,
                 )
             }
         };
@@ -214,19 +241,19 @@ impl<'a> PassPolicy<'a> {
             echo_cost: true,
             package_tokens: None,
             payment,
-            can_pay,
+            can_use_a_key,
             probes: self.probes,
         }
     }
 
-    pub(super) fn spent(&mut self, phase: PanelPhase, payable: bool) {
+    pub(super) fn spent(&mut self, phase: PanelPhase, payment: select_panel::Payment) {
         if let Payment::Restricted { remaining, .. } = &mut self.payment {
-            remaining[phase_index(phase)] -= usize::from(payable);
+            remaining[phase_index(phase)] -= usize::from(payment == select_panel::Payment::Payable);
         }
     }
 
     pub(super) fn denied_baseline_seat(&self, phase: PanelPhase) -> bool {
-        matches!(self.payment, Payment::Restricted { denied, .. } if denied[phase_index(phase)].is_some())
+        matches!(&self.payment, Payment::Restricted { denied, .. } if denied[phase_index(phase)].is_some())
     }
 }
 

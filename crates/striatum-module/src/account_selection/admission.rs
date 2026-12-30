@@ -3276,6 +3276,7 @@ fn evaluate_admission(
                 &params.model,
                 &parent.credential_id,
                 now,
+                params.decision.panel_spare_nonpayable(),
             )
         }) {
             return Ok(Evaluation::Reply(refusal));
@@ -3343,6 +3344,7 @@ fn evaluate_admission(
                 &params.model,
                 &pin.credential_id,
                 now,
+                params.decision.panel_spare_nonpayable(),
             )
         }) {
             return Ok(Evaluation::Reply(refusal));

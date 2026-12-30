@@ -49,9 +49,15 @@ pub struct DecisionFacts {
     /// say at each account request. Absent, and so false, in older rows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub respects_keep_free: bool,
-    /// The selection did not authorize a payable account for delegated work.
+    /// The selection did not authorize a payable account: either the project's
+    /// delegated-provider rule limited payment, or a busy plan seat needed a
+    /// no-charge spare.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub project_nonpayable: bool,
+    /// A busy plan, not project settings, limited what the spare may charge.
+    /// Enforcement still uses `project_nonpayable`, including on older readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub panel_spare_nonpayable: bool,
     /// The longest wait, in seconds, that the selection allowed for an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_wait_max_s: Option<u64>,
@@ -281,6 +287,7 @@ fn facts_of_older_decision(
             cost_restriction: None,
             respects_keep_free: false,
             project_nonpayable: false,
+            panel_spare_nonpayable: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),
             task: None,
@@ -369,6 +376,7 @@ fn ledger_facts(
                         .map_err(unreadable)?,
                     respects_keep_free: false,
                     project_nonpayable: requirements[PROJECT_NONPAYABLE_MEMBER] == true,
+                    panel_spare_nonpayable: false,
                     hold_wait_max_s: requirements["hold_wait_max_s"].as_u64(),
                     estimated_task_usd: answer.and_then(estimated_task_usd),
                     task,

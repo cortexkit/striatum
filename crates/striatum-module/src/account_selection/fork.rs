@@ -51,6 +51,7 @@ pub(super) fn project_login_refusal(
     model: &str,
     credential: &str,
     now: i64,
+    panel_spare: bool,
 ) -> Option<OpReply> {
     let classes = classes?;
     let fact = classes.fact_for(provider, model)?;
@@ -72,9 +73,13 @@ pub(super) fn project_login_refusal(
             Vec::new(),
         ));
     }
-    classes
-        .payable_bought_credit(row, fact)
-        .map(|credit| project_credit_refusal([(classes.account_id(row), credential, credit)], now))
+    classes.payable_bought_credit(row, fact).map(|credit| {
+        project_credit_refusal(
+            [(classes.account_id(row), credential, credit)],
+            now,
+            panel_spare,
+        )
+    })
 }
 
 /// `None` when the renewed run has ended since `parsed` was judged to extend it.

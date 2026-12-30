@@ -54,6 +54,7 @@ fn facts() -> DecisionFacts {
         cost_restriction: None,
         respects_keep_free: false,
         project_nonpayable: false,
+        panel_spare_nonpayable: false,
         hold_wait_max_s: Some(120),
         estimated_task_usd: Some(0.25),
         task: Some(TaskAttribution {
@@ -140,6 +141,7 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
                 cost_restriction: None,
                 respects_keep_free: false,
                 project_nonpayable: false,
+                panel_spare_nonpayable: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
                 task: None,
@@ -303,6 +305,7 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
             cost_restriction: None,
             respects_keep_free: false,
             project_nonpayable: false,
+            panel_spare_nonpayable: false,
             hold_wait_max_s: None,
             estimated_task_usd: Some(0.25),
             task: None,
