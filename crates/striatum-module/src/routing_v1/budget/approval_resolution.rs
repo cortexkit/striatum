@@ -118,6 +118,8 @@ pub(crate) fn load_card_replays(tx: &AccountTx<'_>) -> RouteStateResult<Approval
 }
 
 pub(super) fn backfill(store: &SqliteRouteStateStore, state: &mut State) -> RouteStateResult<()> {
+    // Restore owns this state outright, before wrapping it in Budget's mutex.
+    // It can wait for the account writer without holding the Budget lock.
     let mut missing = BTreeSet::new();
     for row in store.account_read(|tx| tx.continuation_card_history())? {
         if row.started {

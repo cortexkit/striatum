@@ -6,9 +6,13 @@ use tokio::{sync::OwnedMutexGuard, task::JoinHandle};
 
 use crate::account_state::AccountCommand;
 
-/// Enqueue on an already initialized writer without waiting for its lock or
-/// commit. Retain the per-admission mutex guard until the result has been
-/// applied, even if the request that awaits the handle is dropped.
+#[cfg(test)]
+mod tests;
+
+/// Enqueue on an already initialized writer. Sending to its unbounded channel
+/// does not wait for the writer, which may need the Budget state lock held by
+/// the caller. Drop that lock before awaiting the returned handle. The job
+/// retains the per-admission guard until settlement even if its caller drops it.
 #[allow(dead_code)]
 pub(super) fn queue<T: Send + 'static>(
     store: &SqliteRouteStateStore,
