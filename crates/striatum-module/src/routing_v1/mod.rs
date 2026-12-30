@@ -71,6 +71,7 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+mod personal_model;
 #[cfg(test)]
 pub(crate) mod pin_search_trace;
 mod pinnable_models;

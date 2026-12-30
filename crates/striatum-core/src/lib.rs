@@ -29,6 +29,7 @@ mod model_identity_eligibility_tests;
 pub mod model_router;
 pub mod package_ceiling;
 pub mod panel;
+pub mod personal_models;
 pub mod price_rates;
 pub mod provider_model_spec;
 pub mod quota;

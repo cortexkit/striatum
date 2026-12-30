@@ -44,6 +44,7 @@ mod entity_rules;
 #[cfg(test)]
 mod managed_settings_tests;
 pub(crate) mod model_limits;
+pub(crate) mod personal_models;
 mod settings_schema;
 pub(crate) mod settings_shape;
 pub(crate) use dormant_models::MissingChoice;
@@ -717,6 +718,7 @@ fn parse_config_with_paths(
     settings_shape::validate(&value)?;
     let mut config: RoutingConfigFile =
         serde_json::from_str(&json).map_err(|error| format!("invalid routing config: {error}"))?;
+    personal_models::validate(&config.personal_models)?;
     config.model_limits.validate()?;
     let section = &mut config.model_routing;
     let mut ignored = Vec::new();
@@ -1257,6 +1259,22 @@ impl LiveConfig {
         })
     }
 
+    /// Only call after verifying the app and profile associated with the request.
+    #[allow(dead_code, reason = "the personal request handler is not wired yet")]
+    pub(crate) fn personal_model_orders(
+        &self,
+        verified_harness: personal_models::PersonalModelHarness,
+        verified_profile_id: &str,
+        project_id: Option<&str>,
+    ) -> personal_models::PersonalOrders<'_> {
+        personal_models::lookup(
+            &self.config.personal_models,
+            verified_harness,
+            verified_profile_id,
+            project_id,
+        )
+    }
+
     /// The operator's pin for `consumer` within `project_id`, if any.
     pub fn project_pin(&self, project_id: &str, consumer: &str) -> Option<&str> {
         self.config
@@ -1711,6 +1729,9 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Model token limits")]
     model_limits: model_limits::ModelLimits,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    personal_models: Vec<personal_models::PersonalModelProfile>,
     /// Routing and account settings by provider ID.
     #[serde(default)]
     #[schemars(title = "Providers")]
@@ -1791,6 +1812,7 @@ impl Default for RoutingConfigFile {
             concurrency: Default::default(),
             model_routing: Default::default(),
             model_limits: Default::default(),
+            personal_models: Vec::new(),
             providers: Default::default(),
             consumers: Default::default(),
             delegated_providers: None,

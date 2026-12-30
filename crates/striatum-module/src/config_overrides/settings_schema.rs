@@ -37,6 +37,7 @@ pub(super) fn render() -> String {
     apply_fleet_settings(&mut schema);
     schema["$defs"] = json!(defs);
     strip_unenforced_keywords(&mut schema);
+    super::personal_models::declare_schema(&mut schema);
     serde_json::to_string_pretty(&schema).unwrap() + "\n"
 }
 
