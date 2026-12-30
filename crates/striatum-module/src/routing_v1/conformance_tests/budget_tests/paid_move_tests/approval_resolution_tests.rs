@@ -592,8 +592,15 @@ async fn upgrade_120_echo_asks_the_issuer_despite_a_historical_card() {
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
     assert_eq!(reply.1["result"]["kind"], "offer", "{}", reply.1);
     assert_eq!(runner.call("route.account_for", &next).await, reply);
-    let (_, restarted) = reopen(&fresh, false).await;
+    let (fresh, _) = reopen(&fresh, false).await;
+    let restarted = upgrade_choice_reader(&fresh).await;
     assert_eq!(restarted.call("route.account_for", &next).await, reply);
+}
+
+async fn upgrade_choice_reader(subject: &KitSubject) -> Route {
+    let mut capabilities = super::super::first_wait_tests::DECLARATIONS.to_vec();
+    capabilities.push("causes/v1");
+    bind_reader(&subject.harness(), fixture::RUNNER_ONE, &capabilities).await
 }
 
 #[tokio::test]
@@ -623,7 +630,7 @@ async fn echo_with_historical_card(
 
     let (fresh, _, original, saved) = upgrade_with_historical_card().await;
     set_input_rate(&fresh, 2.0);
-    let runner = super::super::first_wait_tests::opted_in(&fresh).await;
+    let runner = upgrade_choice_reader(&fresh).await;
     let rows = approvals(&fresh);
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].resolved && rows[0].spending_request_id.is_none());
@@ -643,7 +650,15 @@ async fn echo_with_historical_card(
     let reply = runner.call("route.account_for", &next).await;
     let asked = calls(&owner);
     assert!(asked.len() > 1, "echo never reached its issuer: {reply:?}");
-    assert_eq!(asked[0], asked[1]);
+    let question = |mut call: Value| {
+        // The allocation probe creates a new diagnostic ID for the same spending question.
+        call["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_id");
+        call
+    };
+    assert_eq!(question(asked[0].clone()), question(asked[1].clone()));
     assert_eq!(runner.call("route.account_for", &original).await, saved);
     (fresh, runner, next, reply, asked.len())
 }
