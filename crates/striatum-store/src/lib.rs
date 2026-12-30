@@ -172,6 +172,7 @@ pub use account_selection::attached_renewal_owner;
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;
+pub use account_selection::{is_runner_provisional_pin, RUNNER_PROVISIONAL_PIN_PREFIX};
 pub use account_selection::{
     keyed_exception_reads, note_keyed_exception, AccountAdmissionRow, AccountAffinityRow,
     AccountDecisionRecord, AccountDemandRow, AccountEligibilityFact, AccountExclusionRow,

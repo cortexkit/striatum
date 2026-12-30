@@ -2,6 +2,7 @@ use super::*;
 use striatum_store::{writer_entry_trace, KeySearchEntry, KeySearchLoad, KeySearchOutcome};
 
 mod final_question_tests;
+pub(in crate::routing_v1) mod linked_admission_tests;
 
 const A: &str = "credential-1";
 const B: &str = "credential-2";

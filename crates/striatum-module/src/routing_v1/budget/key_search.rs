@@ -43,11 +43,22 @@ pub(super) fn saved_request(
     }
 }
 
-pub(super) fn enabled(_credentials: &crate::SharedBrocaCredentials) -> bool {
+pub(in crate::routing_v1) fn enabled(_credentials: &crate::SharedBrocaCredentials) -> bool {
     #[cfg(test)]
     return _credentials.lock().unwrap().spending_key_search;
     #[cfg(not(test))]
     false
+}
+
+pub(in crate::routing_v1) fn no_other_key(exhausted: bool) -> Refusal {
+    super::super::accounts::no_other_key(
+        "Routing found no eligible alternate key for this run".into(),
+        exhausted,
+    )
+}
+
+fn exhausted(allocation: Option<&Allocation>) -> bool {
+    allocation.is_some_and(|allocation| allocation.exhausted.load(Ordering::Relaxed))
 }
 
 fn fingerprint(body: &str) -> String {
@@ -66,6 +77,7 @@ pub(crate) struct Allocation {
     pub(crate) writer_failed: Arc<AtomicBool>,
     matched_body: Arc<AtomicBool>,
     fingerprint: String,
+    linked: Option<Arc<std::sync::OnceLock<striatum_store::KeySearchSource>>>,
     stop: Option<Refusal>,
     commit: Option<Commit>,
 }
@@ -78,6 +90,45 @@ struct Commit {
 }
 
 impl Allocation {
+    pub(super) fn linked() -> Self {
+        Self {
+            chosen_tier: None,
+            first: None,
+            only: None,
+            excluded: BTreeSet::new(),
+            own_limits: BTreeMap::new(),
+            exhausted: Arc::default(),
+            writer_failed: Arc::default(),
+            matched_body: Arc::default(),
+            fingerprint: String::new(),
+            linked: Some(Arc::default()),
+            stop: None,
+            commit: None,
+        }
+    }
+
+    pub(crate) fn source(&self) -> Option<&striatum_store::KeySearchSource> {
+        self.linked.as_ref()?.get()
+    }
+
+    pub(crate) fn is_first_linked(&self) -> bool {
+        self.linked.is_some() && self.fingerprint.is_empty()
+    }
+
+    pub(in crate::routing_v1) fn bind_source(&self, source: striatum_store::KeySearchSource) {
+        if let Some(linked) = &self.linked {
+            let _ = linked.set(source);
+        }
+    }
+
+    pub(crate) fn excluded_keys(&self) -> BTreeSet<String> {
+        let mut excluded = self.excluded.clone();
+        if let Some(source) = self.source() {
+            excluded.extend(source.limited_keys.iter().cloned());
+        }
+        excluded
+    }
+
     pub(super) fn for_commit(
         mut self,
         revision: Option<SearchRevision>,
@@ -116,7 +167,7 @@ impl Allocation {
     }
 
     pub(super) fn check_body(&self, body: &str) -> Option<Refusal> {
-        if self.fingerprint != fingerprint(body) {
+        if !self.fingerprint.is_empty() && self.fingerprint != fingerprint(body) {
             return Some(super::admission_conflict());
         }
         self.matched_body.store(true, Ordering::Relaxed);
@@ -132,6 +183,8 @@ pub(super) struct Progress {
     card_permitted: bool,
     issuer: String,
     chosen_tier: Option<String>,
+    source: Option<striatum_store::KeySearchSource>,
+    strict: bool,
     first_refused: Option<KeySearchRefusal>,
     last_refused: Option<KeySearchRefusal>,
     wider_refused: Option<KeySearchRefusal>,
@@ -155,6 +208,8 @@ impl Progress {
             card_permitted: card.is_none(),
             issuer: issuer.to_owned(),
             chosen_tier: proposal.chosen_tier.clone(),
+            source: None,
+            strict: true,
             first_refused: None,
             last_refused: None,
             wider_refused: None,
@@ -168,6 +223,25 @@ impl Progress {
         })
     }
 
+    pub(super) fn linked_first(
+        proposal: &Proposal,
+        endpoint: &super::transport::Endpoint,
+        source: striatum_store::KeySearchSource,
+    ) -> Option<Self> {
+        let mut progress = Self::first(proposal, endpoint.module(), Some(CardPolicy::Never))?;
+        progress.source = Some(source);
+        progress.strict = endpoint.accepts_strict_placement();
+        Some(progress)
+    }
+
+    pub(super) fn is_linked(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(super) fn strict(&self) -> bool {
+        self.strict
+    }
+
     pub(super) fn loaded(entry: KeySearchEntry, now: u64) -> Self {
         let record = &entry.record;
         Self {
@@ -175,6 +249,8 @@ impl Progress {
             card_permitted: record.card_permitted,
             issuer: record.issuer.clone(),
             chosen_tier: record.chosen_tier.clone(),
+            source: record.source.clone(),
+            strict: true,
             first_refused: record.first_refused.clone(),
             last_refused: None,
             wider_refused: record.wider_refused.clone(),
@@ -209,6 +285,10 @@ impl Progress {
             writer_failed: Arc::default(),
             matched_body: Arc::default(),
             fingerprint: self.fingerprint.clone(),
+            linked: self
+                .source
+                .clone()
+                .map(|source| Arc::new(std::sync::OnceLock::from(source))),
             stop: None,
             commit: None,
         }
@@ -225,7 +305,7 @@ impl Progress {
     }
 
     pub(super) fn endpoint_matches(&self, endpoint: &super::transport::Endpoint) -> bool {
-        self.issuer == endpoint.module() && endpoint.accepts_strict_placement()
+        self.issuer == endpoint.module() && (!self.strict || endpoint.accepts_strict_placement())
     }
 
     pub(super) fn refused(
@@ -262,6 +342,9 @@ impl Progress {
         allocation: Option<&Allocation>,
     ) -> R {
         let expired = self.has_expired_limit();
+        if self.is_linked() && self.wider_refused.is_none() && !expired {
+            return R::refused(no_other_key(exhausted(allocation)));
+        }
         let refused = self
             .wider_refused
             .as_ref()
@@ -277,7 +360,8 @@ impl Progress {
             return R::refused(unavailable(caller));
         };
         let mut refusal = super::refusal(&SpendLimitReached::new(limit), caller);
-        if self.wider_refused.is_none()
+        if !self.is_linked()
+            && self.wider_refused.is_none()
             && !expired
             && allocation.is_some_and(|allocation| allocation.exhausted.load(Ordering::Relaxed))
             && caller.reads_spend_keys_exhausted
@@ -342,6 +426,23 @@ impl Progress {
         allocation.exhausted.load(Ordering::Relaxed)
     }
 
+    pub(super) fn finish_legacy<R: AllocationReply>(
+        &self,
+        caller: &Caller,
+        proposal: &Proposal,
+        settings: &super::RequestSettings,
+        allocate: &impl Fn(&super::RequestSettings, Pass) -> R,
+    ) -> R {
+        // A legacy owner gets one question. This probe checks whether every
+        // matching key is listed or own-limited; it cannot send or reserve.
+        let allocation = self.allocation(None, Some(&proposal.credential_id));
+        let _ = allocate(
+            settings,
+            Pass::key_search_probe().with_search(allocation.clone()),
+        );
+        self.finish(caller, Some(&allocation))
+    }
+
     pub(super) fn after_refusal(&self) -> bool {
         self.first_refused.is_some() || self.wider_refused.is_some()
     }
@@ -376,7 +477,7 @@ impl Progress {
             wider_refused: self.wider_refused.clone(),
             issuer: self.issuer.clone(),
             chosen_tier: self.chosen_tier.clone(),
-            source: None,
+            source: self.source.clone(),
             outstanding,
             outcome: KeySearchOutcome::Outstanding,
         }
@@ -482,6 +583,30 @@ pub(super) fn closed_matches(allocation: &Allocation) -> bool {
 }
 
 impl Budget {
+    pub(super) fn linked_progress(
+        &self,
+        proposal: &Proposal,
+        allocation: Option<&Allocation>,
+        caller: &Caller,
+        connected: bool,
+    ) -> Option<Progress> {
+        if !connected || !proposal.requires_verdict {
+            return None;
+        }
+        let endpoint = self.1.verdict_endpoint(caller.spend_check_wait).0.ok()?;
+        Progress::linked_first(proposal, &endpoint, allocation?.source()?.clone())
+    }
+
+    pub(in crate::routing_v1) fn for_linked(
+        credentials: &crate::SharedBrocaCredentials,
+    ) -> Option<(Self, bool)> {
+        let credentials = credentials.lock().ok()?;
+        Some((
+            credentials.spending_tracker.clone(),
+            credentials.connection_file_path.is_some(),
+        ))
+    }
+
     pub(super) async fn save_search_card(
         &self,
         store: &SqliteRouteStateStore,

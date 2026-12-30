@@ -923,20 +923,28 @@ fn apply_bound_observation(
     match parsed.kind.as_str() {
         "admission_started" => {
             let run = parsed.run_id.as_deref();
-            let (started, late) =
-                if super::media_admission::has_provisional_pin(&admission.reply_json) {
-                    let started = match success_admission {
-                        Some(grant) => super::media_admission::start_grant(tx, grant, run)?,
-                        None => false,
-                    };
-                    (started, false)
+            let (started, late) = if super::other_key::runner_pin(&admission.reply_json).is_some() {
+                if matches!(admission.state.as_str(), "reserved" | "expired") {
+                    match tx.admission_for_success(principal, id)? {
+                        Some(grant) => super::other_key::start_runner_grant(tx, &grant, run)?,
+                        None => (false, false),
+                    }
                 } else {
-                    let late = now >= admission.admission_valid_until;
-                    (
-                        tx.mark_admission_started(principal, id, run, now, late)?,
-                        late,
-                    )
+                    (false, false)
+                }
+            } else if super::media_admission::has_provisional_pin(&admission.reply_json) {
+                let started = match success_admission {
+                    Some(grant) => super::media_admission::start_grant(tx, grant, run)?,
+                    None => false,
                 };
+                (started, false)
+            } else {
+                let late = now >= admission.admission_valid_until;
+                (
+                    tx.mark_admission_started(principal, id, run, now, late)?,
+                    late,
+                )
+            };
             if started {
                 effects.push(json!({ "effect": "admission_started", "late": late }));
             } else {
@@ -1648,7 +1656,8 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                 return Ok(OpReply::Result(result));
             };
             use super::media_admission::{has_provisional_pin, provisional_lease_end};
-            let provisional = has_provisional_pin(&row.reply_json);
+            let runner_provisional = super::other_key::runner_pin(&row.reply_json).is_some();
+            let provisional = runner_provisional || has_provisional_pin(&row.reply_json);
             let now = if provisional { tx.now_ms() } else { now };
             let attached = striatum_store::attached_renewal_owner(&row.reply_json).is_some();
             let released =
@@ -1686,7 +1695,9 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                 }
             });
             if released {
-                let end = if row.last_observed_at.is_none() {
+                let end = if runner_provisional {
+                    End::RunnerReleased
+                } else if row.last_observed_at.is_none() {
                     unused_end(&row)
                 } else {
                     used_end(&row)

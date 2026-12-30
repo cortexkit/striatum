@@ -308,6 +308,8 @@ pub(super) fn rows() -> AdmissionGroupRows {
                 input_size_class: (i < 14_665).then_some(1),
                 model_decision_id: (i < 12_597).then(|| text('z', i % 10_671, 16)),
                 rowid: i as i64 + 1,
+                decision_context: None,
+                normalized_request: None,
             });
         }
     }

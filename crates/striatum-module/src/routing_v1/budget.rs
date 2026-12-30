@@ -33,6 +33,7 @@ mod recovered_holds;
 #[cfg(test)]
 mod recovered_holds_tests;
 mod release;
+pub(crate) use release::LapsedGrant;
 #[cfg(test)]
 mod release_order_tests;
 #[cfg(test)]
@@ -831,6 +832,8 @@ pub(crate) enum End {
         placed: Option<BudgetHold>,
         named: Option<BudgetHold>,
     },
+    /// The runner returns an unused linked grant's hold before releasing its admission.
+    RunnerReleased,
     /// There is no such admission. Its request may still wait for a verdict.
     Unknown,
 }
@@ -841,7 +844,7 @@ impl End {
     fn named(&self) -> Option<&BudgetHold> {
         match self {
             Self::Used { named } | Self::Unused { named, .. } => named.as_ref(),
-            Self::Unknown => None,
+            Self::Unknown | Self::RunnerReleased => None,
         }
     }
 
@@ -1322,10 +1325,15 @@ impl Pass {
                 let (provider, model, requested_model) = route_terms;
                 let explicitly_free = normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free);
-                if let Some(retry) = approval_retry
-                    .as_ref()
-                    .filter(|retry| retry.offline && !choice_probe)
-                {
+                if let Some(retry) = approval_retry.as_ref().filter(|retry| {
+                    retry.offline
+                        && !choice_probe
+                        && self
+                            .search
+                            .as_ref()
+                            .and_then(key_search::Allocation::source)
+                            .is_none()
+                }) {
                     retry
                         .paid
                         .store(pays && !explicitly_free, Ordering::Relaxed);
@@ -1827,6 +1835,12 @@ impl Budget {
             ),
         };
         let search_enabled = surface == Surface::RoutingV1 && key_search::enabled(credentials);
+        let linked = search_enabled && params.get("other_key").is_some();
+        let card = if linked {
+            Some(CardPolicy::Never)
+        } else {
+            card
+        };
         if search_enabled && !restarted {
             search = match key_search::read(store, &original) {
                 Ok(entry) => entry
@@ -1847,13 +1861,16 @@ impl Budget {
                 search: Some(progress),
             },
         };
-        let search_allocation = search.as_ref().map(|progress| {
-            let mut allocation = progress.allocation(None, progress.only());
-            if !advancing {
-                progress.validate(&mut allocation, card);
-            }
-            allocation
-        });
+        let search_allocation = search
+            .as_ref()
+            .map(|progress| {
+                let mut allocation = progress.allocation(None, progress.only());
+                if !advancing {
+                    progress.validate(&mut allocation, card);
+                }
+                allocation
+            })
+            .or_else(|| linked.then(key_search::Allocation::linked));
         let live_settings = echo.and_then(|_| settings.replaced());
         let settings = live_settings.as_ref().unwrap_or(settings);
         let allocate = |pass: Pass| {
@@ -1932,7 +1949,7 @@ impl Budget {
             connected,
             on_pin,
             kept_scope,
-            search.is_some(),
+            search.is_some() || linked,
             &mut allowed,
             echo,
             now,
@@ -1942,6 +1959,21 @@ impl Budget {
         {
             Ok(probed) => probed,
             Err(answer) => {
+                if linked
+                    && search.is_none()
+                    && answer.is_error()
+                    && search_allocation.as_ref().is_some_and(|allocation| {
+                        allocation.source().is_some() && key_search::matched(allocation)
+                    })
+                {
+                    return Attempt::Answered(R::refused(key_search::no_other_key(
+                        search_allocation.as_ref().is_some_and(|allocation| {
+                            allocation
+                                .exhausted
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                        }),
+                    )));
+                }
                 if let Some((progress, allocation)) =
                     search.as_ref().zip(search_allocation.as_ref())
                 {
@@ -1962,6 +1994,12 @@ impl Budget {
                 return Attempt::Answered(answer);
             }
         };
+        if linked && search.is_none() {
+            search = self.linked_progress(&proposal, search_allocation.as_ref(), caller, connected);
+            if search.is_none() {
+                return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+            }
+        }
         if search.is_none()
             && search_enabled
             && !on_pin
@@ -2448,7 +2486,7 @@ impl Budget {
         if let Ok(owner) = &endpoint {
             let wait = if allowed.is_some() {
                 None
-            } else if caller.spend_check_wait && owner.inconsistent_limits() {
+            } else if !linked && caller.spend_check_wait && owner.inconsistent_limits() {
                 // After a lost reply only the owner can tell whether a repeat
                 // would reuse another login's reservation. A limits-aware
                 // owner must also know how to compare the original terms.
@@ -3778,7 +3816,9 @@ impl Budget {
         let (verdict, mut card_expires_at_ms) = reply.map_or((None, None), |reply| {
             (Some(reply.verdict), reply.card_expires_at_ms)
         });
-        if (after_search_refusal || (search.is_some() && stale_allow)) && verdict.is_none() {
+        if (linked || after_search_refusal || (search.is_some() && stale_allow))
+            && verdict.is_none()
+        {
             return Attempt::Answered(R::refused(key_search::unavailable(caller)));
         }
         if !final_search_question && !failed_refusal_save && !change {
@@ -3802,6 +3842,14 @@ impl Budget {
                 drop(progress);
                 self.clear_search_choice(&original);
                 let progress = search.lock().unwrap().clone().next();
+                if linked && !progress.strict() {
+                    return Attempt::Answered(progress.finish_legacy(
+                        caller,
+                        &proposal,
+                        settings,
+                        &allocate_current,
+                    ));
+                }
                 return continue_search(progress, settings);
             }
         }

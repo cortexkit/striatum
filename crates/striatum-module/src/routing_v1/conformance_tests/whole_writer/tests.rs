@@ -829,6 +829,7 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         crate::routing_v1::engines_tests::other_key_lifecycle::writer_witness().await;
         crate::routing_v1::budget::key_search_tests::writer_witness().await;
         super::budget_tests::serial_search_tests::writer_witness().await;
+        super::budget_tests::serial_search_tests::linked_admission_tests::writer_witness().await;
         // A sequential repeat finds the public answer before reaching the
         // writer. Race it against an identical grant while the channel opens
         // so the repeat discovers the grant inside the writer command.

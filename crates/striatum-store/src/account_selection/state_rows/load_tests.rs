@@ -115,7 +115,7 @@ fn both_load_statements_use_their_indexes_with_and_without_statistics() {
         let conn = Connection::open(scratch.path().join("store.db")).unwrap();
         for scope in ["input_size_class, model_decision_id", "NULL, NULL"] {
             assert_eq!(
-                open_plan_problem(&plan(&conn, &open_admissions_sql(scope))),
+                open_plan_problem(&plan(&conn, &open_admissions_sql(scope, NORMALIZED_REQUEST_SQL))),
                 None,
                 "open admissions with {statistics}"
             );
@@ -146,14 +146,14 @@ fn both_load_statements_return_what_a_table_scan_returns() {
     store
         .with_reader_for_test(|conn| {
             let scope = "input_size_class, model_decision_id";
-            let open = raw_rows(conn, &open_admissions_sql(scope));
+            let open = raw_rows(conn, &open_admissions_sql(scope, NORMALIZED_REQUEST_SQL));
             assert_eq!(open.len(), 250);
             assert_eq!(
                 open,
                 raw_rows(
                     conn,
                     &format!(
-                        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, NULL \
+                        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, NULL, NULL, NULL \
                          FROM account_admission NOT INDEXED \
                          WHERE state IN ('reserved', 'started', 'expired') ORDER BY rowid"
                     )

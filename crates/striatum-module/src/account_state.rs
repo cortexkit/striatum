@@ -921,6 +921,17 @@ impl AccountCommand<'_> {
         self.state.as_deref().map(|state| &state.admissions)
     }
 
+    #[cfg(test)]
+    pub(crate) fn latest_indexed_admission(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+    ) -> Option<String> {
+        self.admission_state()?
+            .latest_admission_id(principal, hash, provider)
+    }
+
     pub(crate) fn now_ms(&self) -> i64 {
         self.now_ms
     }
@@ -1011,6 +1022,17 @@ impl AccountCommand<'_> {
             self.visit_account(&row.row.provider, &row.row.account_id);
         }
         Ok(row)
+    }
+
+    pub(crate) fn search_terms(
+        &self,
+        principal: &str,
+        id: &str,
+    ) -> Option<&crate::account_selection::other_key::OpenTerms> {
+        self.admission_state()?
+            .open_admission(principal, id)?
+            .search_terms
+            .as_deref()
     }
 
     /// Resolve a fork's current parent binding without changing the original
@@ -1137,6 +1159,8 @@ impl AccountCommand<'_> {
                 input_size_class: open.input_size_class,
                 model_decision_id: open.model_decision_id.clone(),
                 rowid: open.rowid,
+                decision_context: None,
+                normalized_request: None,
             }));
         }
         self.sql.admission_success_by_key(principal, id)
@@ -1408,6 +1432,20 @@ impl AccountCommand<'_> {
 impl AccountCommand<'_> {
     fn admissions(&mut self) -> Option<&mut AdmissionState> {
         self.state.as_deref_mut().map(|state| &mut state.admissions)
+    }
+
+    pub(crate) fn set_search_terms(
+        &mut self,
+        principal: &str,
+        id: &str,
+        terms: crate::account_selection::other_key::OpenTerms,
+    ) {
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::set_search_terms");
+        if let Some(state) = self.admissions() {
+            state.set_search_terms(principal, id, terms);
+        }
     }
 
     /// Mirror router-attested run-only evidence separately from reports that require binding.
@@ -2380,6 +2418,33 @@ impl AccountCommand<'_> {
             state.inflight.expire_lapsed(now_ms);
         }
         self.sql.sync_fence_rechecks(now_ms)
+    }
+
+    pub(crate) fn lapse_runner_grants(
+        &mut self,
+        now: i64,
+    ) -> RouteStateResult<Vec<crate::routing_v1::budget::LapsedGrant>> {
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::lapse_runner_grants");
+        let Some(state) = self.admission_state() else {
+            return Ok(Vec::new());
+        };
+        let unused = state.expired_runner_grants(now);
+        let mut returns = Vec::new();
+        for row in unused {
+            if self.mark_admission_released(&row.principal, &row.admission_id, now)? {
+                if let Some(hold) =
+                    crate::routing_v1::budget::placed_hold(&row.request_mode, &row.reply_json)
+                {
+                    returns.push(crate::routing_v1::budget::LapsedGrant {
+                        key: (row.principal, row.admission_id),
+                        hold,
+                    });
+                }
+            }
+        }
+        Ok(returns)
     }
     #[cfg(test)]
     pub(crate) fn prune_account_admissions(

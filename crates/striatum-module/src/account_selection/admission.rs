@@ -613,6 +613,10 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    pub(super) fn search_source(&self) -> Option<&striatum_store::KeySearchSource> {
+        self.budget.as_ref()?.search_allocation()?.source()
+    }
+
     pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
         self.hold_wait_max_s = Some(seconds);
     }
@@ -1148,7 +1152,13 @@ pub(crate) fn account_for_parsed(
         classes.probe_owner = parsed.model_decision_id.clone();
     }
     let ctx = &ctx;
-    let request_fingerprint = fingerprint(&parsed);
+    let mut request_fingerprint = fingerprint(&parsed);
+    if let Some(source) = parsed.search_source() {
+        request_fingerprint = format!(
+            "other_key:{}:{request_fingerprint}",
+            serde_json::json!([source.admission_id, source.limited_keys])
+        );
+    }
     parsed.use_catalog_spelling(ctx.classes.as_ref());
     // A caller can retry with the old spelling after its credential has
     // refreshed. Keep its original fingerprint for exact replays.
@@ -1156,6 +1166,9 @@ pub(crate) fn account_for_parsed(
     // credential. Each pair names routing's seat key for that sign-in.
     if let Some(classes) = &ctx.classes {
         resolve_candidate_accounts(&mut parsed, classes);
+    }
+    if let Some(source) = parsed.search_source().cloned() {
+        super::other_key::constrain(&mut parsed, &source);
     }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
@@ -1569,8 +1582,9 @@ fn prepare_and_admit(
         // request or fingerprint. A replacement keeps the originally asked tier.
         parsed.service_tier = Some(
             search
-                .chosen_tier
-                .as_deref()
+                .source()
+                .map(|source| source.tier.as_str())
+                .or(search.chosen_tier.as_deref())
                 .and_then(ServiceTier::parse)
                 .unwrap_or(ServiceTier::Standard),
         );
@@ -1703,8 +1717,9 @@ fn prepare_and_admit(
     let mut spending_keys = None;
     if let Some(search) = search {
         let wanted = search
-            .chosen_tier
-            .as_deref()
+            .source()
+            .map(|source| source.tier.as_str())
+            .or(search.chosen_tier.as_deref())
             .and_then(ServiceTier::parse)
             .unwrap_or(ServiceTier::Standard);
         let candidates = ctx
@@ -1716,8 +1731,13 @@ fn prepare_and_admit(
                     &parsed,
                     classes,
                     &roster,
-                    search.first.as_deref(),
-                    &search.excluded,
+                    search.first.as_deref().or_else(|| {
+                        search
+                            .source()
+                            .filter(|_| search.is_first_linked())
+                            .map(|source| source.baseline.credential_id.as_str())
+                    }),
+                    &search.excluded_keys(),
                 )
             });
         let Some(mut candidates) = candidates else {
@@ -1728,7 +1748,13 @@ fn prepare_and_admit(
             ));
         };
         search.exhausted.store(
-            candidates.exhausted(&[], &search.own_limits, ctx.now_ms.max(0) as u64),
+            candidates.exhausted(
+                search
+                    .source()
+                    .map_or(&[], |source| source.limited_keys.as_slice()),
+                &search.own_limits,
+                ctx.now_ms.max(0) as u64,
+            ),
             std::sync::atomic::Ordering::Relaxed,
         );
         if let Some(only) = &search.only {
@@ -2169,6 +2195,14 @@ pub(crate) fn run_after_roster_hook(admission_id: &str) {
 pub(super) fn decision_class(
     parsed: &AccountForParams,
 ) -> Result<striatum_core::accounts::AllowedAccountClass, OpReply> {
+    if let Some(source) = parsed.search_source() {
+        return serde_json::from_str(&source.payment_class).map_err(|_| {
+            OpReply::error(
+                "account_selection_unavailable",
+                "Routing cannot read the original account's payment class.",
+            )
+        });
+    }
     match parsed.decision.get().map_err(store_error)? {
         Some(decision) => Ok(decision.allowed_account_class()),
         None if parsed.model_decision_id.is_none() => {
@@ -3030,6 +3064,11 @@ pub(super) fn serve_with_details(
         None,
     )? {
         Evaluation::Reply(reply) => Ok(reply),
+        Evaluation::NoOtherKey if params.search_source().is_some() => Ok(OpReply::typed(
+            "no_other_key",
+            "Routing found no eligible alternate key for this run",
+            Value::Null,
+        )),
         Evaluation::NoOtherKey => unreachable!("ordinary admission has its own refusals"),
     }
 }
@@ -3683,6 +3722,7 @@ fn evaluate_admission(
         roster: probe_roster,
         affinity: affinity_row
             .as_ref()
+            .filter(|_| params.search_source().is_none())
             .map(|row| conversation_affinity(row, now)),
         fences,
         principal_exclusions: load_exclusions(&*tx, principal, &params.admission_id)?,
@@ -3727,8 +3767,8 @@ fn evaluate_admission(
             },
         )
     });
-    let provisional = search_conversation.is_some();
-    let baseline = if provisional {
+    let provisional = search_conversation.is_some() || params.search_source().is_some();
+    let baseline = if search_conversation.is_some() {
         tx.affinity(principal, &hash, provider)?
     } else {
         None
@@ -4411,6 +4451,7 @@ fn evaluate_admission(
             context["spend_estimate"]["cost_nanos"] = json!(nanos);
         }
     }
+    let mut search_terms = None;
     if let (Some(input), Outcome::Admit(admitted)) = (&params.continuation_input, &decision.outcome)
     {
         let mut input = input.clone();
@@ -4419,6 +4460,7 @@ fn evaluate_admission(
             .as_ref()
             .map_or("oauth", |classes| classes.method(&admitted.credential_id))
             .into();
+        search_terms = input.search_terms();
         context["continuation_input"] = json!(input);
     }
     if let Some(credential) = &params.warm_credential {
@@ -4488,6 +4530,9 @@ fn evaluate_admission(
                 provisional,
                 &media_renewal,
             )?;
+            if let Some(terms) = search_terms {
+                tx.set_search_terms(principal, &params.admission_id, terms);
+            }
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
             if let (Some(count), OpReply::Result(_)) = (&taken, &reply) {

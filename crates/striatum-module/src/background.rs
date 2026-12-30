@@ -228,7 +228,12 @@ pub(super) async fn start(
     loops.spawn("routing preferences publisher", publisher.run());
     loops.spawn(
         "account maintenance",
-        account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD, clock.clone()),
+        account_tick_loop(
+            Arc::clone(store),
+            ACCOUNT_TICK_PERIOD,
+            clock.clone(),
+            Some(Arc::clone(&broca_credentials)),
+        ),
     );
     loops.spawn(
         "WAL checkpoints",
@@ -377,7 +382,12 @@ fn account_ticks(period: std::time::Duration) -> tokio::time::Interval {
     ticks
 }
 
-async fn account_tick_loop(store: SharedStore, period: std::time::Duration, clock: ClockWatch) {
+async fn account_tick_loop(
+    store: SharedStore,
+    period: std::time::Duration,
+    clock: ClockWatch,
+    credentials: Option<crate::SharedBrocaCredentials>,
+) {
     let mut ticks = account_ticks(period);
     let failures = RepeatedFailures::default();
     let mut bypasses = 0;
@@ -407,21 +417,29 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration, cloc
             // timers; blocking that worker would freeze every socket read and timer
             // in the routing runtime until the writer answered. Wait on the blocking
             // pool instead.
-            let store = Arc::clone(&store);
+            let tick_store = Arc::clone(&store);
             let outcome = crate::stage_timing::spawn_job_blocking(move || {
                 // If it fails again, the store has noted that.
-                let _ = store.retry_failed_write();
+                let _ = tick_store.retry_failed_write();
                 let now = crate::now_ms() as i64;
                 if correct {
-                    crate::account_writer::pull_back_future_times(&store, now)?;
+                    crate::account_writer::pull_back_future_times(&tick_store, now)?;
                 }
-                crate::account_writer::tick(&store, now)
+                crate::account_writer::tick_with_lapsed_grants(&tick_store, now)
             })
             .await;
             match outcome {
-                Ok(Ok(())) => {
+                Ok(Ok(lapsed)) => {
                     corrected = set_back;
                     failures.worked("account maintenance");
+                    if let Some(budget) = credentials
+                        .as_ref()
+                        .and_then(crate::routing_v1::budget::Budget::for_connection)
+                    {
+                        for grant in lapsed {
+                            budget.return_lapsed(&store, grant).await;
+                        }
+                    }
                 }
                 Ok(Err(error)) => {
                     if failures.is_new("account maintenance", &error) {
@@ -767,6 +785,7 @@ mod tests {
                     store,
                     std::time::Duration::from_millis(20),
                     ClockWatch::new(None, crate::now_ms() as i64),
+                    None,
                 ))
             },
         );

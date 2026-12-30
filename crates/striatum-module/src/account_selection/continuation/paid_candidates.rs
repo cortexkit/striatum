@@ -299,7 +299,20 @@ impl SearchCandidates {
         for row in rows {
             let id = row.id.as_str();
             let account = classes.account_id(row);
-            if (params.requested_account.is_some() && Some(id) != first_key)
+            let outside_pin = params.requested_account.as_ref().is_some_and(|pin| {
+                if params.search_source().is_some() {
+                    pin.account_id
+                        .as_deref()
+                        .is_some_and(|asked| asked != account)
+                        || pin
+                            .credential_id
+                            .as_deref()
+                            .is_some_and(|asked| asked != id)
+                } else {
+                    Some(id) != first_key
+                }
+            });
+            if outside_pin
                 || !params.offers_pair(account, id)
                 || bound.is_some_and(|bound| {
                     (!tier.is_standard() || !bound.logins.is_empty())
@@ -354,7 +367,7 @@ impl SearchCandidates {
         let paid = built
             .roster
             .as_ref()
-            .filter(|_| params.may_search_spending_keys())
+            .filter(|_| params.may_search_spending_keys() || params.search_source().is_some())
             .map_or_else(PaidCandidates::default, |roster| {
                 PaidCandidates::collect(classes, fact, roster, excluded, |row| {
                     row.state == "active" && proof.contains(&row.id)

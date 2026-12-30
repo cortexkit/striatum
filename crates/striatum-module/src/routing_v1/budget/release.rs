@@ -15,6 +15,11 @@ use super::{
     Caller, End, Key, Proposal, Reached, Refusal, State, VerdictRequest,
 };
 
+pub(crate) struct LapsedGrant {
+    pub(crate) key: Key,
+    pub(crate) hold: BudgetHold,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Releases {
     queued: HashSet<Key>,
@@ -175,6 +180,17 @@ impl State {
 }
 
 impl Budget {
+    pub(crate) async fn return_lapsed(&self, store: &SqliteRouteStateStore, lapsed: LapsedGrant) {
+        self.end_run(
+            store,
+            lapsed.key,
+            End::Unused {
+                named: Some(lapsed.hold.clone()),
+                placed: Some(lapsed.hold),
+            },
+        )
+        .await;
+    }
     /// No runner is left to release the hold of an admission that ended unused,
     /// perhaps because the answer that named the hold got lost, and an open hold
     /// counts as spent when it expires.
@@ -192,6 +208,20 @@ impl Budget {
         // An unknown admission may be granted while cancellation waits here.
         // In that case the grant owns the hold until its own end.
         let turn = Arc::new(self.flight(&original).lock_owned().await);
+        let runner_released = matches!(end, End::RunnerReleased)
+            || (matches!(end, End::Unknown)
+                && crate::account_state::open_preflight_admission(
+                    store,
+                    &original.0,
+                    &original.1,
+                    crate::now_ms() as i64,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    row.started_at.is_none()
+                        && crate::account_selection::other_key::is_runner_grant(&row.reply_json)
+                }));
         let (cards, hold, recovered_from, superseded) = {
             let mut state = self.0.lock().unwrap();
             let superseded = if matches!(end, End::Unknown) {
@@ -258,7 +288,10 @@ impl Budget {
                 state.forget_standing(&admission);
                 cards.extend(state.pending_cards.take(&admission));
             }
-            let hold = if matches!(end, End::Unknown) {
+            let hold = if runner_released {
+                state.holds.remove(&original);
+                None
+            } else if matches!(end, End::Unknown) {
                 None
             } else if matches!(end, End::Unused { .. }) {
                 let ended = state.holds.remove(&original);
@@ -359,7 +392,7 @@ impl Budget {
                 }
             };
         }
-        for old in superseded {
+        for old in superseded.into_iter().filter(|_| !runner_released) {
             returned |= self
                 .release_run_hold(store, &turn, &original.0, Some(old.endpoint), &old.hold)
                 .await;

@@ -20,7 +20,7 @@ fn different_limit(key: &str, nanos: u64) -> Value {
     reply
 }
 
-async fn reopen(harness: &Harness) -> (KitSubject, Route) {
+pub(super) async fn reopen(harness: &Harness) -> (KitSubject, Route) {
     let reopened = spend_kit_tests::reopen_checkpoint(harness, "final-question-reopen");
     let (fresh, runner) = setup_with_harness(reopened.clone(), true, false).await;
     set_key_roster(&fresh, false).await;
@@ -29,13 +29,13 @@ async fn reopen(harness: &Harness) -> (KitSubject, Route) {
     (fresh, runner)
 }
 
-async fn computer_pair() -> (KitSubject, Route) {
+pub(super) async fn computer_pair() -> (KitSubject, Route) {
     let (subject, runner) = setup(true, false).await;
     set_key_roster(&subject, false).await;
     (subject, runner)
 }
 
-async fn set_key_roster(subject: &KitSubject, extra: bool) {
+pub(super) async fn set_key_roster(subject: &KitSubject, extra: bool) {
     let mut catalog = fixture::continue_catalog();
     catalog
         .accounts

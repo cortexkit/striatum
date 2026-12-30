@@ -3,8 +3,8 @@ use super::{
     STALE_VAULT_ACCOUNT,
 };
 use crate::account_selection::{
-    rfc3339, rfc3339_millis, wire, CommandContext, OpReply, RosterBuild, ADMISSION_VALID_MS,
-    AFFINITY_IDLE_MS, AFFINITY_TOUCH_MS, LEASE_MS,
+    other_key::ProvisionalPin, rfc3339, rfc3339_millis, wire, CommandContext, OpReply, RosterBuild,
+    ADMISSION_VALID_MS, AFFINITY_IDLE_MS, AFFINITY_TOUCH_MS, LEASE_MS,
 };
 use crate::routing_v1::accounts::AdmissionError;
 use serde_json::{json, Value};
@@ -132,7 +132,15 @@ pub(super) fn check_admission(
                 .into());
             }
             (
-                cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule)),
+                if params.search_source().is_some() {
+                    format!(
+                        "{}{}",
+                        striatum_store::RUNNER_PROVISIONAL_PIN_PREFIX,
+                        super::new_id("pin")
+                    )
+                } else {
+                    cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule))
+                },
                 tx.next_pin_generation(principal, hash, provider)?,
                 if provisional {
                     lease_valid_until
@@ -294,7 +302,9 @@ pub(super) fn commit_admission(
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
                 pin_mode: pin_mode.to_owned(),
-                previous_pin_id: if provisional {
+                previous_pin_id: if let Some(source) = params.search_source() {
+                    Some(source.baseline.id.clone())
+                } else if provisional {
                     affinity_row.map(|row| row.pin_id.clone())
                 } else {
                     previous.as_ref().map(|pin| pin.pin_id.clone())
@@ -367,23 +377,32 @@ pub(super) fn commit_admission(
         committed_at: now,
         admission_valid_until,
         lease_valid_until,
-        reply_json: media_admission::stored_reply(
-            &reply,
-            params,
-            provider,
-            admission,
-            provisional.then(|| {
-                media_admission::ProvisionalPin::new(
-                    affinity_row,
-                    params.affinity_model(),
-                    decision.explanation.policy_version,
-                )
-            }),
-            media_renewal
-                .owner
-                .as_deref()
-                .filter(|_| media_renewal.attached),
-        ),
+        reply_json: if let Some(source) = params.search_source() {
+            crate::account_selection::other_key::store_runner_pin(
+                &reply,
+                source,
+                params.affinity_model(),
+                decision.explanation.policy_version,
+            )
+        } else {
+            media_admission::stored_reply(
+                &reply,
+                params,
+                provider,
+                admission,
+                provisional.then(|| {
+                    ProvisionalPin::new(
+                        affinity_row,
+                        params.affinity_model(),
+                        decision.explanation.policy_version,
+                    )
+                }),
+                media_renewal
+                    .owner
+                    .as_deref()
+                    .filter(|_| media_renewal.attached),
+            )
+        },
         replay_cost_fact: params
             .cost_restriction
             .as_ref()

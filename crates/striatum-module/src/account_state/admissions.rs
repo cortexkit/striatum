@@ -205,6 +205,7 @@ pub(crate) struct OpenAdmission {
     pub(crate) input_size_class: Option<u32>,
     pub(crate) model_decision_id: Option<String>,
     pub(crate) rowid: i64,
+    pub(crate) search_terms: Option<Arc<crate::account_selection::other_key::OpenTerms>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,6 +409,7 @@ pub(crate) struct AdmissionState {
     latest_on_current_pin: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
     /// Each grant issues a unique pin. Keep only the open grant's admission key.
     open_grant_by_pin: ShardedMap<String, RowKey>,
+    runner_grants: Arc<BTreeSet<RowKey>>,
     media_jobs_by_pin: ShardedMap<String, Arc<BTreeSet<RowKey>>>,
     renewals_by_owner: ShardedMap<RowKey, Arc<BTreeSet<String>>>,
     renewal_expiries: Arc<BTreeSet<(i64, RowKey)>>,
@@ -515,6 +517,11 @@ impl AdmissionState {
         }
         for row in open {
             let open = OpenAdmission {
+                search_terms: crate::account_selection::other_key::OpenTerms::load(
+                    row.decision_context.as_deref(),
+                    row.normalized_request.as_deref(),
+                )
+                .map(Arc::new),
                 input_size_class: row.input_size_class,
                 model_decision_id: row.model_decision_id,
                 rowid: row.rowid,
@@ -650,6 +657,12 @@ impl AdmissionState {
                             request_bytes: scanned.request_bytes,
                         },
                     );
+            }
+            if !scanned.started
+                && !on_current
+                && striatum_store::is_runner_provisional_pin(&row.pin_id)
+            {
+                continue;
             }
             match conversations.entry(conversation) {
                 Entry::Occupied(mut entry) => {
@@ -909,6 +922,9 @@ impl AdmissionState {
     }
 
     fn index_open_grant(&mut self, row: &compact_rows::Admission) {
+        if crate::account_selection::other_key::is_runner_grant(&row.reply_json) {
+            Arc::make_mut(&mut self.runner_grants).insert(key(&row.principal, &row.admission_id));
+        }
         if crate::account_selection::media_admission::has_provisional_pin(&row.reply_json) {
             self.open_grant_by_pin
                 .insert(row.pin_id.clone(), key(&row.principal, &row.admission_id));
@@ -916,9 +932,25 @@ impl AdmissionState {
     }
 
     fn unindex_open_grant(&mut self, row: &compact_rows::Admission, id: &RowKey) {
+        if self.runner_grants.contains(id) {
+            Arc::make_mut(&mut self.runner_grants).remove(id);
+        }
         if self.open_grant_by_pin.get(&row.pin_id) == Some(id) {
             self.open_grant_by_pin.remove(&row.pin_id);
         }
+    }
+
+    pub(super) fn expired_runner_grants(&self, now: i64) -> Vec<AccountAdmissionRow> {
+        self.runner_grants
+            .iter()
+            .filter_map(|id| {
+                let row = &self.open.get(id)?.row;
+                (row.started_at.is_none()
+                    && row.last_observed_at.is_none()
+                    && row.admission_valid_until <= now)
+                    .then(|| compact_rows::expand_admission(row))
+            })
+            .collect()
     }
 
     fn index_open_media_and_pin(&mut self, row: &compact_rows::Admission) {
@@ -1014,17 +1046,23 @@ impl AdmissionState {
         Some(row)
     }
 
-    pub(crate) fn insert_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
-        let attached = striatum_store::attached_renewal_owner(&row.reply_json).is_some();
+    fn index_latest_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
         let conversation = conversation(&row.principal, &row.conversation_hash, &row.provider);
+        let on_current = self.affinity.get(&conversation).is_some_and(|pin| {
+            pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
+        });
+        if striatum_store::attached_renewal_owner(&row.reply_json).is_some()
+            || (row.started_at.is_none()
+                && !on_current
+                && striatum_store::is_runner_provisional_pin(&row.pin_id))
+        {
+            return;
+        }
         let newer = |old: &Arc<compact_rows::Latest>| {
             (row.committed_at, rowid) > (old.committed_at, old.rowid)
         };
-        let update_global = !attached && self.latest.get(&conversation).is_none_or(newer);
-        let update_current = !attached
-            && self.affinity.get(&conversation).is_some_and(|pin| {
-                pin.pin_id == row.pin_id && pin.pin_generation == row.pin_generation
-            })
+        let update_global = self.latest.get(&conversation).is_none_or(newer);
+        let update_current = on_current
             && self
                 .latest_on_current_pin
                 .get(&conversation)
@@ -1038,6 +1076,10 @@ impl AdmissionState {
                 self.latest_on_current_pin.insert(conversation, candidate);
             }
         }
+    }
+
+    pub(crate) fn insert_admission(&mut self, row: &AccountAdmissionRow, rowid: i64) {
+        self.index_latest_admission(row, rowid);
         if row.charged && row.state != "released" {
             self.set_demand(
                 &row.provider,
@@ -1066,6 +1108,7 @@ impl AdmissionState {
         );
         if matches!(row.state.as_str(), "reserved" | "started" | "expired") {
             let open = OpenAdmission {
+                search_terms: None,
                 row: compact_rows::admission(row.clone()),
                 input_size_class: None,
                 model_decision_id: None,
@@ -1077,6 +1120,17 @@ impl AdmissionState {
             }
             self.open
                 .insert(key(&row.principal, &row.admission_id), Arc::new(open));
+        }
+    }
+
+    pub(super) fn set_search_terms(
+        &mut self,
+        principal: &str,
+        id: &str,
+        terms: crate::account_selection::other_key::OpenTerms,
+    ) {
+        if let Some(open) = self.open.get_mut(&key(principal, id)) {
+            Arc::make_mut(open).search_terms = Some(Arc::new(terms));
         }
     }
 
@@ -1166,6 +1220,9 @@ impl AdmissionState {
             _ => {}
         }
         if !was_started && row.started_at.is_some() {
+            if striatum_store::is_runner_provisional_pin(&row.pin_id) {
+                self.index_latest_admission(&compact_rows::expand_admission(&row), rowid);
+            }
             self.add_pin_started(
                 &Contribution {
                     principal: &row.principal,
@@ -2256,6 +2313,21 @@ impl AdmissionState {
         let holds = (latest.state == "reserved" && latest.admission_valid_until > now)
             || (latest.state == "started" && latest.lease_valid_until > now);
         holds.then(|| latest.account_id.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_admission_id(
+        &self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+    ) -> Option<String> {
+        Some(
+            self.latest
+                .get(&conversation(principal, hash, provider))?
+                .admission_id
+                .to_string(),
+        )
     }
 
     pub(crate) fn media_parent_used_account(
