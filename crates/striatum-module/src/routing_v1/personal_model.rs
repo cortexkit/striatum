@@ -41,11 +41,9 @@ pub(crate) fn answer(
         return Err(invalid());
     }
     let request = Request::decode(&envelope.params).map_err(|_| invalid())?;
-    let harness = match request.harness() {
-        "opencode2" => Some(PersonalModelHarness::Opencode2),
-        "pi" => Some(PersonalModelHarness::Pi),
-        _ => None,
-    };
+    // Settings define the app names. An app they don't know has no saved orders.
+    let harness: Option<PersonalModelHarness> =
+        serde_json::from_value(Value::from(request.harness())).ok();
     let settings = live_config(config_path);
     let orders = harness
         .map(|harness| settings.personal_model_orders(harness, request.profile(), stamped_project))
