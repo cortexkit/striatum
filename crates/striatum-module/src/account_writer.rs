@@ -393,6 +393,24 @@ pub(crate) fn prune_account_admissions(
     })
 }
 
+pub(crate) fn prune_spending_holds(
+    store: &SqliteRouteStateStore,
+    table: striatum_store::SpendingRetention,
+    now_ms: i64,
+    limit: usize,
+) -> RouteStateResult<usize> {
+    #[cfg(test)]
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::prune_spending_holds");
+    let keys = store.plan_spending_retention(table, now_ms, limit)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    execute(store, AccountCommandKind::Maintenance, move |tx| {
+        tx.prune_spending_holds(table, now_ms, &keys)
+    })
+}
+
 pub(crate) fn prune_account_pins(
     store: &SqliteRouteStateStore,
     before: i64,

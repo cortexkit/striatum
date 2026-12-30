@@ -492,6 +492,36 @@ impl AccountCommand<'_> {
 // the published snapshot, so queue order decides what each command sees.
 #[allow(dead_code)]
 impl AccountCommand<'_> {
+    pub(crate) fn prune_spending_holds(
+        &mut self,
+        table: striatum_store::SpendingRetention,
+        now_ms: i64,
+        keys: &[i64],
+    ) -> RouteStateResult<usize> {
+        self.with_spending_records(|records, tx| records.prune_holds(tx, table, now_ms, keys))
+    }
+
+    pub(super) fn prune_card_replays(
+        &mut self,
+        keys: Vec<ApprovalIssuerKey>,
+    ) -> RouteStateResult<()> {
+        if !keys.is_empty() {
+            self.with_spending_records(|records, tx| {
+                for key in keys {
+                    if records
+                        .approvals()
+                        .get(&key)
+                        .is_some_and(|row| row.resolved)
+                    {
+                        records.resolve_approval_issuer(tx, &key, false)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn spending_records(&self) -> RouteStateResult<Cow<'_, SpendingRecords>> {
         match self.state.as_ref() {
             Some(state) => Ok(Cow::Borrowed(&state.spending_records)),

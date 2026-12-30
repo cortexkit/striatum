@@ -85,23 +85,32 @@ impl ApprovalReplays {
         *self.count.entry(key).or_default() += 1;
     }
 
-    pub(crate) fn prune(&mut self, deleted: &[striatum_store::PrunedContinuation]) {
+    pub(crate) fn prune(
+        &mut self,
+        deleted: &[striatum_store::PrunedContinuation],
+    ) -> Vec<ApprovalIssuerKey> {
+        let mut last_replays = Vec::new();
         for row in deleted {
             if let Some(card) = self
                 .selections
                 .remove(&(row.principal.clone(), row.selection_id.clone()))
             {
-                self.remove_card(&card);
+                if self.remove_card(&card) {
+                    last_replays.push(card);
+                }
             }
         }
+        last_replays
     }
 
-    fn remove_card(&mut self, card: &ApprovalIssuerKey) {
+    fn remove_card(&mut self, card: &ApprovalIssuerKey) -> bool {
         let count = self.count.get_mut(card).expect("each replay counts once");
         *count -= 1;
         if *count == 0 {
             self.count.remove(card);
+            return true;
         }
+        false
     }
 }
 
@@ -117,14 +126,18 @@ pub(crate) fn load_card_replays(tx: &AccountTx<'_>) -> RouteStateResult<Approval
     Ok(replays)
 }
 
-pub(super) fn backfill(store: &SqliteRouteStateStore, state: &mut State) -> RouteStateResult<()> {
+pub(super) fn backfill(
+    store: &SqliteRouteStateStore,
+    state: &mut State,
+    spending_records: &striatum_store::SpendingRecords,
+) -> RouteStateResult<()> {
     let mut missing = BTreeSet::new();
     for row in store.account_read(|tx| tx.continuation_card_history())? {
         if row.started {
             let Some(key) = replay_key(&row)? else {
                 continue;
             };
-            let records = state.spending_records.approvals();
+            let records = spending_records.approvals();
             if !records.contains_key(&key)
                 && !records.values().any(|row| {
                     row.resolved && CardIdentity::from(&row.key) == CardIdentity::from(&key)
@@ -467,7 +480,9 @@ impl Budget {
                 .verdict
                 .as_ref()
                 .and_then(|verdict| verdict.hold.as_ref())
-                .is_some_and(|hold| state.release_excluded(&resolution.identity.issuer, hold))
+                .is_some_and(|hold| {
+                    state.release_excluded(store, &resolution.identity.issuer, hold)
+                })
             {
                 return Ok(());
             }

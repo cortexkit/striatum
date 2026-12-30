@@ -145,7 +145,7 @@ impl Budget {
         // The returned hold belongs to the run. Prevent unused cleanup from
         // excluding it while the writer decides whether to adopt it.
         let pin = match hold {
-            Some(hold) => match self.pin_extension(hold.owner(), &hold.hold_id) {
+            Some(hold) => match self.pin_extension(store, hold.owner(), &hold.hold_id) {
                 Some(pin) => Some(Arc::new(pin)),
                 None => return Ok(RecoveryWrite::Conflict),
             },

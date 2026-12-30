@@ -741,8 +741,11 @@ impl Budget {
         let arrival = Arc::new(());
         let (row, new_card) = {
             let mut state = self.0.lock().unwrap();
-            if state.spending_records.approvals().values().any(|known| {
-                known.resolved && super::CardIdentity::from(&known.key) == (&row.key).into()
+            let records = crate::account_state::published_spending_records(store);
+            if records.as_ref().is_some_and(|records| {
+                records.approvals().values().any(|known| {
+                    known.resolved && super::CardIdentity::from(&known.key) == (&row.key).into()
+                })
             }) || crate::account_state::published_card_resolution(store, &(&row.key).into())
             {
                 return Err(());
@@ -754,8 +757,7 @@ impl Budget {
                 .by_principal
                 .get(&row.key.principal)
                 .is_some_and(|rows| rows.values().any(|binding| known(&binding.row)))
-                && !crate::account_state::published_spending_records(store)
-                    .is_some_and(|records| records.approvals().values().any(known));
+                && !records.is_some_and(|records| records.approvals().values().any(known));
             let binding = state.approvals.insert(row, false);
             binding.observe_request(request_id);
             binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);

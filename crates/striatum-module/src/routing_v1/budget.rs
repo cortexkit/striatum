@@ -164,9 +164,6 @@ struct State {
     /// Runs whose hold a reassignment is looking for right now.
     moving: EndWatches,
     continuation_pending: HashMap<Key, Standing>,
-    // A replayed pause identifies its issuer, not the terms of a fresh
-    // spending request. Never use these entries to approve or withdraw.
-    spending_records: striatum_store::SpendingRecords,
     approvals: approvals::Approvals,
     kept_questions: KeptQuestions,
     releases: Releases,
@@ -1442,14 +1439,13 @@ impl Budget {
     ) -> Result<Self, striatum_core::RouteStateStoreError> {
         let spend =
             model_spend::ModelSpend::restored(store.model_spend_state()?, Arc::clone(store));
-        let mut state = State {
-            spending_records: store.account_read(|tx| tx.load_spending_records())?,
-            ..State::default()
-        };
-        for row in state.spending_records.approvals().values() {
+        let spending_records = store.account_read(|tx| tx.load_spending_records())?;
+        crate::account_state::initialize(store)?;
+        let mut state = State::default();
+        for row in spending_records.approvals().values() {
             state.approvals.restore(row.clone());
         }
-        approval_resolution::backfill(store, &mut state)?;
+        approval_resolution::backfill(store, &mut state, &spending_records)?;
         Ok(Self(
             Arc::new(Mutex::new(state)),
             transport::Transport::with_model_spend(spend),
@@ -1473,7 +1469,6 @@ impl Budget {
         (connected || {
             let state = budget.0.lock().unwrap();
             state.approvals.any()
-                || !state.spending_records.recovered().is_empty()
                 || !state.unsaved_holds.is_empty()
                 || crate::account_state::published_spending_records(store)
                     .is_some_and(|records| !records.recovered().is_empty())
@@ -2297,8 +2292,14 @@ impl Budget {
                     .approvals
                     .other_issuer(&original, run_key.as_ref(), owner)
                 || state.has_other_owner(&original, now, caller.spend_check_wait, differs)
+                || crate::account_state::published_run_has_other_hold_issuer(
+                    store, &original, owner,
+                )
                 || run_key.as_ref().is_some_and(|run| {
                     state.has_other_owner(run, now, caller.spend_check_wait, differs)
+                        || crate::account_state::published_run_has_other_hold_issuer(
+                            store, run, owner,
+                        )
                 })
         };
         if endpoint.as_ref().is_ok_and(|owner| {
@@ -2793,7 +2794,7 @@ impl Budget {
             };
             let lookup_paid = repeated_lookup.and_then(|prior| prior.paid.as_ref());
             let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &question.hold_id) {
-                let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
+                let Some(pin) = self.pin_extension(store, endpoint.module(), hold) else {
                     return Attempt::Answered(R::refused(unavailable(&|| {
                         self.release_refusal(&original, caller, None)
                     })));
@@ -3163,7 +3164,7 @@ impl Budget {
                 #[cfg(test)]
                 self.1.before_final_send();
                 let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &request.hold_id) {
-                    let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
+                    let Some(pin) = self.pin_extension(store, endpoint.module(), hold) else {
                         return Attempt::Answered(R::refused(unavailable(&|| {
                             self.release_refusal(&original, caller, None)
                         })));
@@ -3348,7 +3349,7 @@ impl Budget {
                     // This is the run's hold even if its grant is refused.
                     // Keep a release queued after acceptance from excluding it
                     // before the writer can record the grant or binding.
-                    let Some(pin) = self.pin_extension(hold.owner(), &hold.hold_id) else {
+                    let Some(pin) = self.pin_extension(store, hold.owner(), &hold.hold_id) else {
                         return hold_rejected(moves::HoldRejected::Excluded);
                     };
                     run_hold_pin = Some(Arc::new(pin));

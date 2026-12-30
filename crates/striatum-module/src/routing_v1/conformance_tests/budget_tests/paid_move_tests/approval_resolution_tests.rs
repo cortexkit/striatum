@@ -218,6 +218,9 @@ async fn paid_fork_allow_excluded_in_writer_does_not_resolve_or_allocate() {
                         hold_id: HOLD.into(),
                         principal: work.clone(),
                         request_id: id.into(),
+                        admission_id: id.into(),
+                        written_at_ms: 1,
+                        retain_until_ms: 1_800_001,
                     })?;
                     Ok(())
                 },

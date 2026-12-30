@@ -65,6 +65,9 @@ fn spending_records_upgrade_real_120_and_survive_reopen() {
         hold_id: "already-released".into(),
         principal: older.key.principal.clone(),
         request_id: "initial-request".into(),
+        admission_id: "initial-admission".into(),
+        written_at_ms: 1,
+        retain_until_ms: 1_800_001,
     };
     let writer_older = older.clone();
     let writer_newer = newer.clone();

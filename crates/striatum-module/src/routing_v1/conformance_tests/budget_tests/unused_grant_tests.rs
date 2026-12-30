@@ -96,6 +96,48 @@ async fn an_admission_that_ends_unstarted_gives_its_hold_back_once() {
 }
 
 #[tokio::test]
+async fn retention_keeps_a_release_exclusion_while_the_committed_request_can_replay() {
+    use crate::retention::{run_retention_pass, PassBudget, RetentionWindows};
+
+    // Keep the hold valid at placement without depending on the wall clock.
+    let start = crate::now_ms();
+    let _clock = crate::InjectedClock::set(start);
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::script(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Reply::Now(
+                json!({"decision":"allow", "hold_id":HOLD, "hold_expires_at_ms":start + 60_000}),
+            ),
+            Reply::Now(json!({"released":true})),
+        ],
+    )
+    .await;
+    let id = "fixture-retained-release";
+    let saved = granted(&runner, &request(id)).await;
+    observe(&runner, false, "run_finished", id, "retention-end").await;
+    assert_eq!(excluded_holds(&subject), [HOLD]);
+    let h = subject.harness();
+    let store = h.store();
+    let budget = PassBudget {
+        pause: Duration::ZERO,
+        ..PassBudget::default()
+    };
+    let windows = RetentionWindows::default();
+    run_retention_pass(store, &windows, start as i64 + 31 * 60_000, &budget);
+    assert_eq!(excluded_holds(&subject), [HOLD]);
+    assert_eq!(granted(&runner, &request(id)).await, saved);
+    assert_eq!(releases(&owner), [released(HOLD)]);
+    run_retention_pass(store, &windows, start as i64 + 31 * 86_400_000, &budget);
+    assert!(
+        excluded_holds(&subject).is_empty(),
+        "the last replay was pruned"
+    );
+    crate::account_state::assert_published_equals_fresh_load(store, "release exclusion retention");
+}
+
+#[tokio::test]
 async fn the_hold_of_a_started_run_is_left_to_its_runner() {
     for caller_bearing in [false, true] {
         let (subject, runner) = setup(true, true).await;

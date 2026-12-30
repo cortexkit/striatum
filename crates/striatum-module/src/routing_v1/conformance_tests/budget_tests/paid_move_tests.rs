@@ -16,6 +16,7 @@ mod generation_tests;
 mod issuer_tests;
 mod recovered_hold_tests;
 mod scoped_move_tests;
+mod spending_retention_tests;
 mod strict_placement_tests;
 mod superseded_lookup_tests;
 mod unsettled_replay_tests;

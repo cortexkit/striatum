@@ -5,6 +5,10 @@ use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
 use crate::{err, AccountTx, RouteStateResult, STATE_DIVERGED};
 
+#[path = "spending_retention.rs"]
+mod retention;
+pub use retention::SpendingRetention;
+
 /// Recorded principal and public admission ID, including session scope in
 /// the principal. Neither component is an allocator-internal storage key.
 pub type SpendingRunKey = (String, String);
@@ -15,6 +19,9 @@ pub struct ReleaseExclusion {
     pub hold_id: String,
     pub principal: String,
     pub request_id: String,
+    pub admission_id: String,
+    pub written_at_ms: i64,
+    pub retain_until_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +78,7 @@ impl ReleaseExclusion {
                 &self.hold_id,
                 &self.principal,
                 &self.request_id,
+                &self.admission_id,
             ],
             &[],
         )
@@ -132,7 +140,8 @@ impl AccountTx<'_> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT issuer, hold_id, principal, request_id FROM spending_release_exclusion",
+                "SELECT issuer, hold_id, principal, request_id, admission_id, written_at_ms,
+                        retain_until_ms FROM spending_release_exclusion",
             )
             .map_err(err)?;
         for row in stmt
@@ -142,6 +151,9 @@ impl AccountTx<'_> {
                     hold_id: row.get(1)?,
                     principal: row.get(2)?,
                     request_id: row.get(3)?,
+                    admission_id: row.get(4)?,
+                    written_at_ms: row.get(5)?,
+                    retain_until_ms: row.get(6)?,
                 })
             })
             .map_err(err)?
@@ -263,9 +275,18 @@ impl SpendingRecords {
             return Ok(false);
         }
         expect_changed(tx.conn.execute(
-            "INSERT INTO spending_release_exclusion (issuer, hold_id, principal, request_id)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (issuer, hold_id) DO NOTHING",
-            params![row.issuer, row.hold_id, row.principal, row.request_id],
+            "INSERT INTO spending_release_exclusion
+             (issuer, hold_id, principal, request_id, admission_id, written_at_ms, retain_until_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (issuer, hold_id) DO NOTHING",
+            params![
+                row.issuer,
+                row.hold_id,
+                row.principal,
+                row.request_id,
+                row.admission_id,
+                row.written_at_ms,
+                row.retain_until_ms
+            ],
         ))?;
         Arc::make_mut(&mut self.exclusions).insert(key, row.clone());
         Ok(true)
