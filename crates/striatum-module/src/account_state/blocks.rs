@@ -394,6 +394,19 @@ impl Published<'_> {
         state.run_on_pin(principal, provider, &conversation, pin, *now_ms)
     }
 
+    pub(crate) fn live_admission_on_older_pin(
+        &self,
+        current: &striatum_store::AccountAffinityRow,
+        pin: (&str, u64),
+    ) -> Option<striatum_store::AccountAdmissionRow> {
+        let Self::State { state, now_ms } = self else {
+            return None;
+        };
+        state
+            .admissions
+            .live_admission_on_older_pin(current, pin, *now_ms)
+    }
+
     /// The login that a fork of this admission follows, before the writer reads
     /// it again and decides: see [`AccountCommand::fork_parent`]. A closed
     /// parent isn't in memory and takes the same keyed lookups as there.

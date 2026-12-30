@@ -819,6 +819,15 @@ impl AccountCommand<'_> {
         state.run_on_pin(principal, provider, &conversation, pin, now)
     }
 
+    pub(crate) fn live_admission_on_older_pin(
+        &self,
+        current: &AccountAffinityRow,
+        pin: (&str, u64),
+    ) -> Option<AccountAdmissionRow> {
+        self.admission_state()?
+            .live_admission_on_older_pin(current, pin, self.now_ms)
+    }
+
     /// The admission that the newest live run of a conversation on `account`
     /// was admitted with. A run that an earlier `continue` moved has a
     /// reservation there; its own admission is the one it started with.
