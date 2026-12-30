@@ -6,11 +6,58 @@ use crate::account_selection::{
     rfc3339, rfc3339_millis, wire, CommandContext, OpReply, RosterBuild, ADMISSION_VALID_MS,
     AFFINITY_IDLE_MS, AFFINITY_TOUCH_MS, LEASE_MS,
 };
-use crate::routing_v1::accounts::AdmissionError;
+use crate::routing_v1::{accounts::AdmissionError, budget};
 use serde_json::{json, Value};
 use striatum_core::accounts::{AffinityOutcome, CallerKind, Decision};
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
 use striatum_store::{AccountAdmissionRow, AccountAffinityRow, AccountPinRow};
+
+fn spending(params: &AccountForParams) -> Option<&budget::Pass> {
+    params
+        .budget
+        .as_ref()
+        .filter(|_| params.cost_restriction.is_none() && !params.decision.project_nonpayable())
+}
+
+pub(super) enum ServingRun<'a> {
+    Asked(&'a budget::ServedRun),
+    Admission(String),
+}
+
+impl ServingRun<'_> {
+    pub(super) fn key(&self) -> &str {
+        match self {
+            Self::Asked(run) => &run.key,
+            Self::Admission(key) => key,
+        }
+    }
+}
+
+pub(super) fn serving_run<'a>(
+    tx: &crate::account_state::AccountCommand<'_>,
+    params: &'a AccountForParams,
+    principal: &str,
+    hash: &str,
+    provider: &str,
+    pin: &AccountAffinityRow,
+    attached_run: Option<&str>,
+) -> RouteStateResult<Option<ServingRun<'a>>> {
+    // Approval can pause a run for hours. If that run is still open, neither
+    // its billing exclusions nor its hold belong to a newer run on this pin.
+    if let Some(run) = spending(params)
+        .and_then(budget::Pass::asked_run)
+        .filter(|run| attached_run.is_none_or(|owner| owner == run.key))
+    {
+        if tx.open_admission(principal, &run.key)?.is_some() {
+            return Ok(Some(ServingRun::Asked(run)));
+        }
+    }
+    Ok(attached_run
+        .map(str::to_owned)
+        .or_else(|| tx.live_run_on_pin(principal, hash, provider, &pin.account_id))
+        .or_else(|| params.renewed_run.running().map(str::to_owned))
+        .map(ServingRun::Admission))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_admission(
@@ -46,34 +93,17 @@ pub(super) fn check_admission(
             return Err(RouteStateStoreError::other(STALE_VAULT_ACCOUNT).into());
         }
     }
-    if let Some(budget) = params
-        .budget
-        .as_ref()
-        .filter(|_| params.cost_restriction.is_none() && !params.decision.project_nonpayable())
-    {
+    if let Some(budget) = spending(params) {
         budget.note_paid_credits(admission.uses_paid_credits);
         if let Some(pin) = affinity_row.filter(|_| params.mode != RequestMode::Admit) {
             let attached_run = media_renewal
                 .owner
                 .as_deref()
                 .filter(|_| params.media.is_none());
-            // Waiting for approval can pause a run for hours. While that run
-            // is open, keep its hold on it rather than on a later run on this pin.
-            let asked = match budget.asked_run() {
-                Some(run)
-                    if attached_run.is_none_or(|owner| owner == run.key)
-                        && tx.open_admission(principal, &run.key)?.is_some() =>
-                {
-                    Some(run.clone())
-                }
-                _ => None,
-            };
-            let served = asked.or_else(|| {
-                attached_run
-                    .map(str::to_owned)
-                    .or_else(|| tx.live_run_on_pin(principal, hash, provider, &pin.account_id))
-                    .or_else(|| params.renewed_run.running().map(str::to_owned))
-                    .map(|key| crate::routing_v1::budget::ServedRun {
+            let served = serving_run(tx, params, principal, hash, provider, pin, attached_run)?
+                .map(|run| match run {
+                    ServingRun::Asked(run) => run.clone(),
+                    ServingRun::Admission(key) => budget::ServedRun {
                         admission_id: crate::routing_v1::accounts::sent_admission_id(
                             principal,
                             key.clone(),
@@ -81,8 +111,8 @@ pub(super) fn check_admission(
                         key,
                         stays: pin.credential_id == admission.credential_id
                             && pin.account_id == admission.account_id,
-                    })
-            });
+                    },
+                });
             if let Some(run) = &served {
                 budget.note_saved_hold(
                     tx,

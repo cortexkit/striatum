@@ -188,7 +188,7 @@ async fn every_fixed_model_uses_its_own_coverage_and_never_falls_back() {
                     (
                         SubscriptionIncluded,
                         (NOW - 3_600_000, 20, Some(RESET)),
-                        Some(("quota_exhausted", None)),
+                        Some(("backoff", Some(NOW + 60_000))),
                     ),
                 ] {
                     listing(&harness, basis);

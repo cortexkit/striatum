@@ -21,6 +21,8 @@ pub(super) fn displaced(
         return Ok(None);
     };
     let rule = cost::pin_rule(id)?;
+    // Compare with current affinity only. Without the intervening pin history,
+    // a matching rule cannot distinguish a round trip from an ordinary move.
     if rule == cost::pin_rule(&current.pin_id)?
         || params
             .cost_restriction

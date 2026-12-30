@@ -148,7 +148,7 @@ async fn covered_handlers_keep_the_longer_of_quota_and_provider_backoff() {
             let _at = crate::InjectedClock::set(at);
             let id = format!("two-blocks-{at}");
             let replies = covered_replies(&caller, &runner, &selection, &plan, &id).await;
-            assert_usage_retry(&replies, at);
+            assert_usage_retry(&replies, at, 3);
         }
         for replies in before_window {
             assert_eq!(return_times(&replies), [Some(WINDOW); 3], "{replies:?}");
@@ -157,7 +157,7 @@ async fn covered_handlers_keep_the_longer_of_quota_and_provider_backoff() {
     .await;
 }
 
-fn assert_usage_retry(replies: &[(FrameType, Value); 3], now: u64) {
+fn assert_usage_retry(replies: &[(FrameType, Value); 3], now: u64, delay_s: u64) {
     let [select, admit, panel] = replies;
     assert_eq!(select.0, FrameType::Error, "{replies:?}");
     assert_eq!(admit.0, FrameType::Error, "{replies:?}");
@@ -166,16 +166,65 @@ fn assert_usage_retry(replies: &[(FrameType, Value); 3], now: u64) {
         admit.1["code"], "account_selection_unavailable",
         "{replies:?}"
     );
-    assert_eq!(admit.1["detail"]["retry_after_s"], 3, "{replies:?}");
+    assert_eq!(admit.1["detail"]["retry_after_s"], delay_s, "{replies:?}");
     assert_eq!(
         return_times(replies),
-        [Some(now + 3_000), None, Some(now + 3_000)],
+        [
+            Some(now + delay_s * 1_000),
+            None,
+            Some(now + delay_s * 1_000)
+        ],
         "{replies:?}"
     );
 }
 
 #[tokio::test]
-async fn covered_handlers_request_a_short_retry_for_missing_or_old_usage() {
+async fn loaded_usage_without_a_reading_for_the_covered_provider_backs_off() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, selection, plan) = one_plan();
+        key_readings(
+            &harness,
+            "fixture-other-provider",
+            &[("fixture-other-login", NOW, 20, Some(RESET))],
+        );
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let replies = covered_replies(
+            &caller,
+            &runner,
+            &selection,
+            &plan,
+            "usage-provider-missing",
+        )
+        .await;
+        assert_usage_retry(&replies, NOW, 60);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn covered_handlers_back_off_after_usage_poll_failure() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, selection, plan) = one_plan();
+        crate::ACCOUNT_QUOTA
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_insula_error = Some("fixture usage poll failed".into());
+        let caller = harness.bind(reserved("example-consumer"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let replies =
+            covered_replies(&caller, &runner, &selection, &plan, "usage-reader-failed").await;
+        assert_usage_retry(&replies, NOW, 60);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn covered_handlers_retry_quickly_only_before_loading_or_just_after_staleness() {
     let _clock = crate::InjectedClock::set(NOW);
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
         let (before, selection, plan) = one_plan();
@@ -189,13 +238,21 @@ async fn covered_handlers_request_a_short_retry_for_missing_or_old_usage() {
             &[(&plan, NOW - 3_600_000, 20, Some(RESET))],
         );
         let old = covered_replies(&caller, &runner, &selection, &plan, "old-usage").await;
+        key_readings(
+            &harness,
+            PROVIDER,
+            &[(&plan, NOW - 5 * 60_000, 20, Some(RESET))],
+        );
+        let just_aged =
+            covered_replies(&caller, &runner, &selection, &plan, "just-stale-usage").await;
         harness.set_quota_cache_for_test(crate::QuotaCache {
             source: crate::quota_cache::QuotaSource::for_test(Some(false)),
             ..Default::default()
         });
         let absent = covered_replies(&caller, &runner, &selection, &plan, "source-absent").await;
-        assert_usage_retry(&missing, NOW);
-        assert_usage_retry(&old, NOW);
+        assert_usage_retry(&missing, NOW, 3);
+        assert_usage_retry(&old, NOW, 60);
+        assert_usage_retry(&just_aged, NOW, 3);
         assert_eq!(
             absent[1].1["detail"]["reason"], "none_without_extra_cost",
             "{absent:?}"

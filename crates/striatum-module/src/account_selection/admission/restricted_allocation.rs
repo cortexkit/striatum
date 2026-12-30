@@ -119,12 +119,8 @@ impl Logins {
                         .map(|row| {
                             let mut allowance = classes
                                 .nothing_extra_allowance_with(row, fact, pool, inputs, &standing);
-                            if allowance.state == AllowanceState::Unknown
-                                && !classes.quota_module_absent
-                            {
-                                allowance.state = AllowanceState::AwaitingReading {
-                                    retry_at_ms: classes.now_ms.saturating_add(3_000),
-                                };
+                            if let Some(retry_at_ms) = allowance.reading_retry_at_ms {
+                                allowance.state = AllowanceState::AwaitingReading { retry_at_ms };
                             }
                             (
                                 row.id.clone(),

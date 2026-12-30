@@ -15,14 +15,12 @@ pub(super) fn for_reassignment(
     let Some(pin) = pin.filter(|_| params.mode == RequestMode::Reassign) else {
         return Ok(BTreeSet::new());
     };
-    // Use the same live run as reassignment spending, including one that
-    // now runs on a reservation created by a continuation.
-    let Some(admission) = tx.live_run_on_pin(principal, conversation, provider, &pin.account_id)
+    let Some(owner) = grant::serving_run(tx, params, principal, conversation, provider, pin, None)?
     else {
         return Ok(BTreeSet::new());
     };
     let Some(run) = tx
-        .open_admission(principal, &admission)?
+        .open_admission(principal, owner.key())?
         .and_then(|row| row.run_id)
     else {
         return Ok(BTreeSet::new());

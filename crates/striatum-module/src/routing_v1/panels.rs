@@ -864,7 +864,7 @@ async fn try_seat(
     echo_cost: bool,
 ) -> Result<SeatAdmission<Seat>, Refusal> {
     let phase = seat_phase(slot, top);
-    let mut policy = eligibility.seat(&member.route_id, phase.clone(), plan_full);
+    let mut policy = eligibility.seat(phase.clone(), plan_full);
     policy.echo_cost = echo_cost;
     policy.package_tokens = request.package_tokens;
     let attempted = seat_select(request, member)?;
@@ -2617,7 +2617,7 @@ mod in_memory_tests {
             &caller,
             &deps,
             &shared,
-            policy.seat(&member.route_id, PanelPhase::Top, false),
+            policy.seat(PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
@@ -2634,7 +2634,7 @@ mod in_memory_tests {
             &dry,
             &shared,
             None,
-            policy.seat(&member.route_id, PanelPhase::Top, false),
+            policy.seat(PanelPhase::Top, false),
         )
         .await
         .unwrap() else {
