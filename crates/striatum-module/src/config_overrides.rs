@@ -1523,6 +1523,15 @@ mod live_snapshot_tests {
             !changes.has_changed().unwrap(),
             "same snapshot on the next poll"
         );
+
+        write(
+            r#"{"consumers":{"example.worker":{"service_tier":"fast"}},"personal_models":[{"harness":"pi","profile_id":"daily","choices":[{"consumer":"magic-context.dream","order":[{"model":"example/small"}]}]}]}"#,
+        );
+        poll().await;
+        assert!(
+            changes.has_changed().unwrap(),
+            "nightly work held for want of a model asks again"
+        );
         task.abort();
     }
 
