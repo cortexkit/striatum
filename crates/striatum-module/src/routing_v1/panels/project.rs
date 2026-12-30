@@ -144,6 +144,7 @@ pub(super) struct PassPolicy<'a> {
     pub scope: &'a Scope,
     pub providers: providers::Providers<'a>,
     payment: Payment<'a>,
+    pub(super) probes: Option<&'a super::super::decision_probes::Unpublished<'a>>,
 }
 
 impl<'a> PassPolicy<'a> {
@@ -152,6 +153,7 @@ impl<'a> PassPolicy<'a> {
             scope,
             providers: Default::default(),
             payment: Payment::Ordinary,
+            probes: None,
         }
     }
 
@@ -160,6 +162,7 @@ impl<'a> PassPolicy<'a> {
             scope,
             providers: Default::default(),
             payment: Payment::Baseline,
+            probes: None,
         }
     }
 
@@ -185,6 +188,7 @@ impl<'a> PassPolicy<'a> {
             scope,
             providers,
             payment: Payment::Restricted { remaining, denied },
+            probes: None,
         }
     }
 
@@ -211,6 +215,7 @@ impl<'a> PassPolicy<'a> {
             package_tokens: None,
             payment,
             can_pay,
+            probes: self.probes,
         }
     }
 

@@ -19,6 +19,7 @@ pub(super) struct Run<'a, 'view> {
     pub(super) pins: Pins,
     pub(super) named_payment: Option<(&'a RouteId, Basis)>,
     pub(super) panel_payment: super::panel::PaymentCheck<'a>,
+    pub(super) panel_probes: Option<&'a super::super::decision_probes::Unpublished<'a>>,
     account_snapshot: Option<&'a std::sync::Arc<crate::account_state::AccountState>>,
 }
 
@@ -32,6 +33,7 @@ impl<'a, 'view> Run<'a, 'view> {
             pins: Pins::Normal,
             named_payment: None,
             panel_payment: Default::default(),
+            panel_probes: None,
             account_snapshot: None,
         }
     }
@@ -45,6 +47,7 @@ impl<'a, 'view> Run<'a, 'view> {
             pins: Pins::Normal,
             named_payment: None,
             panel_payment: Default::default(),
+            panel_probes: None,
             account_snapshot: Some(&view.accounts.initial),
         }
     }
@@ -61,6 +64,7 @@ impl<'a, 'view> Run<'a, 'view> {
             pins: Pins::Normal,
             named_payment: None,
             panel_payment: Default::default(),
+            panel_probes: None,
             account_snapshot: Some(accounts),
         }
     }

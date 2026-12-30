@@ -59,6 +59,7 @@ pub(crate) mod spending_choice;
 mod storage_fault_tests;
 #[cfg(test)]
 pub(crate) use describe::inherit_capabilities;
+mod decision_probes;
 mod engines;
 #[cfg(test)]
 mod engines_tests;

@@ -86,7 +86,7 @@ pub(super) async fn select_panel(
     let providers = scope.providers();
     let baseline;
     let evaluated;
-    let pass_policy;
+    let mut pass_policy;
     if request.estimate == Some(true) || !providers.unrestricted() {
         let accounts =
             crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
@@ -200,6 +200,8 @@ pub(super) async fn select_panel(
         answer.cost = request.cost.map(|cost| cost.as_str().to_owned());
         return serde_json::to_value(answer).map_err(store_refusal);
     }
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    pass_policy.probes = Some(&unpublished);
     let seated = seat_panel(&request, policy, caller, deps, None, &shared, pass_policy)
         .await
         .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
@@ -239,6 +241,7 @@ pub(super) async fn select_panel(
             super::now_ms() as i64,
         )
         .map_err(store_refusal)?;
+    unpublished.publish(None);
     serde_json::to_value(state.answer).map_err(store_refusal)
 }
 
@@ -1073,7 +1076,7 @@ async fn replace(
             .collect(),
     };
     let baseline;
-    let policy = if providers.unrestricted() {
+    let mut policy = if providers.unrestricted() {
         PassPolicy::ordinary(&scope)
     } else {
         let accounts =
@@ -1140,19 +1143,32 @@ async fn replace(
         }
         PassPolicy::restricted(&scope, providers, baseline())
     };
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    policy.probes = Some(&unpublished);
     let answer = match replacement
         .pick(caller, deps, None, &shared, policy)
         .await?
     {
         Ok(Seat::Live(seat)) => {
+            let previous = state
+                .answer
+                .seats
+                .iter()
+                .find(|old| old.slot == slot)
+                .map(|old| old.answer.decision_id.clone());
             state.history.insert(seat.answer.route.route_key());
             state.served_history.insert(seat.answer.route.pin());
             state.answer.seats.retain(|s| s.slot != slot);
             state.answer.seats.push(seat.clone());
             state.answer.seats.sort_by_key(|s| s.slot);
-            deps.store
-                .v1_update_panel(id, &serde_json::to_string(&state).map_err(store_refusal)?)
-                .map_err(store_refusal)?;
+            super::decision_probes::replace_panel(
+                deps.store,
+                id,
+                serde_json::to_string(&state).map_err(store_refusal)?,
+                previous.as_deref(),
+            )
+            .map_err(store_refusal)?;
+            unpublished.publish(None);
             PanelReplacement::seated(id, seat)
         }
         Ok(Seat::Evaluated(_)) => unreachable!("a live replacement returns a decision"),

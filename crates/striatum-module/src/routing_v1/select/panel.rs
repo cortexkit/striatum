@@ -74,6 +74,7 @@ pub(in crate::routing_v1) struct SeatPolicy<'a> {
     pub can_pay: bool,
     pub echo_cost: bool,
     pub package_tokens: Option<u64>,
+    pub probes: Option<&'a super::super::decision_probes::Unpublished<'a>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -116,6 +117,7 @@ pub(in crate::routing_v1) async fn pick(
     let mut run = start();
     run.providers = policy.providers;
     run.panel_payment = policy.payment;
+    run.panel_probes = policy.probes;
     if policy.payment.tracked() {
         run.nonpayable = (policy.payment.restricted() && !policy.can_pay)
             || !project::panel_seat_can_pay(&inputs, &shared.operator_config, pin);

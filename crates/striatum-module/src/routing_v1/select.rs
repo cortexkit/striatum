@@ -2141,6 +2141,10 @@ async fn select_at_tier_attempt(
     } else {
         None
     };
+    let unpublished = super::decision_probes::Unpublished::new(deps.store);
+    if probe_identity.is_some() {
+        unpublished.earned(decision_id.clone());
+    }
     let service_tier = chosen_tier;
     let now_ms = now_ms();
     let expires_at_ms = now_ms + DECISION_TTL_MS;
@@ -2358,6 +2362,7 @@ async fn select_at_tier_attempt(
         },
     )
     .map_err(store_refusal)?;
+    unpublished.publish(run.panel_probes);
     Ok(SelectionAttempt::Selected(
         run.panel_payment.answer(value, panel_payable),
     ))
