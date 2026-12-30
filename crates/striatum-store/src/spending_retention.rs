@@ -48,7 +48,12 @@ impl SpendingRetention {
                       AND a.reservation_id = c.allocator_id
                 )",
             ),
-            Self::RecoveredHolds => ("", ""),
+            // Both the planner and the writer must preserve an outstanding
+            // return, even if admission history was pruned first.
+            Self::RecoveredHolds => (
+                "AND (s.return_until_ms IS NULL OR s.return_until_ms <= ?1)",
+                "",
+            ),
         };
         // Spending keys use the public admission ID and the recorded session
         // principal. Allocator rows use the owner and a session-scoped ID.

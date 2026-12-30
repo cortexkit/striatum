@@ -53,7 +53,7 @@ pub(super) async fn sees(owner: &Provider, count: usize) {
     .unwrap();
 }
 
-fn assert_recovered(subject: &KitSubject) {
+fn assert_recovered(subject: &KitSubject, return_until_ms: Option<i64>) {
     assert_eq!(
         records(subject),
         [RecoveredRunHold {
@@ -61,6 +61,7 @@ fn assert_recovered(subject: &KitSubject) {
             issuer: BUDGET_MODULE.into(),
             hold_id: Some(HOLD.into()),
             inherited: false,
+            return_until_ms,
         }]
     );
 }
@@ -122,7 +123,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
                 );
                 found.send(allow()).unwrap();
                 sees(&a, 3).await;
-                assert_recovered(&subject);
+                assert_recovered(&subject, None);
                 assert_eq!(calls(&a)[2]["params"]["hold_id"], HOLD);
                 deny.send(refuse()).unwrap();
             });
@@ -134,7 +135,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
             let params = again(form, &params, 1);
             assert_issuer(route.call("route.account_for", &params).await, wait);
             assert!(calls(&b).is_empty());
-            assert_recovered(&fresh);
+            assert_recovered(&fresh, None);
 
             let (fresh, route) = reopen(&fresh, wait).await;
             let a = owner(
@@ -149,7 +150,7 @@ async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_re
             assert_eq!(asked.len(), 2, "{asked:?}");
             looks_for_hold(&asked[0]);
             assert_eq!(asked[1]["params"]["hold_id"], HOLD);
-            assert_recovered(&fresh);
+            assert_recovered(&fresh, None);
         }
     }
 }
@@ -205,7 +206,7 @@ async fn failed_first_recovery_save_blocks_in_process_but_not_after_a_crash() {
             )
             .await;
             granted(&runner, Reassign, &params).await;
-            assert_recovered(&subject);
+            assert_recovered(&subject, None);
             assert_eq!(calls(&a).last().unwrap()["params"]["hold_id"], HOLD);
         }
     }
@@ -240,7 +241,7 @@ async fn a_paid_allow_leaves_its_hold_with_the_run_when_the_grant_write_fails() 
             .unwrap();
         let (ty, body) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{body}");
-        assert_recovered(&subject);
+        assert_recovered(&subject, Some(EXPIRES as i64));
         no_admission(&subject, "fixture-moved");
         let asked = calls(&a);
         assert_eq!(asked.len(), if renew { 2 } else { 3 }, "{asked:?}");
@@ -292,7 +293,7 @@ async fn changed_proposal_does_not_lose_the_hold_named_by_a_paid_allow() {
             .account_read(|tx| tx.admission(&principal(), "fixture-moved"))
             .unwrap()
             .is_none());
-        assert_recovered(&subject);
+        assert_recovered(&subject, Some(EXPIRES as i64));
     }
 }
 
@@ -376,6 +377,7 @@ async fn ending_an_unused_admission_does_not_release_a_hold_known_only_from_a_re
                 issuer: BUDGET_MODULE.into(),
                 hold_id: Some(HOLD.into()),
                 inherited: true,
+                return_until_ms: None,
             })
         },
     )
@@ -389,4 +391,58 @@ async fn ending_an_unused_admission_does_not_release_a_hold_known_only_from_a_re
     assert_eq!(answer["result"]["release"]["released"], true, "{answer}");
     assert!(calls(&a).is_empty());
     assert_eq!(records(&fresh), records(&subject));
+}
+
+#[tokio::test]
+async fn an_unused_renewal_does_not_pass_its_own_hold_to_another_providers_run() {
+    const OTHER: &str = "fixture-other-provider";
+    let (subject, runner) = setup(true, true).await;
+    let mut catalog = fixture::continue_catalog();
+    let metered = catalog
+        .models
+        .iter_mut()
+        .find(|model| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap();
+    metered.priced_per_token = true;
+    let mut other = metered.clone();
+    other.provider = OTHER.into();
+    catalog.runners[0].route_keys.push(other.route_key());
+    catalog.models.push(other);
+    catalog.accounts.truncate(1);
+    catalog.accounts[0].method = "apikey".into();
+    let mut other = catalog.accounts[0].clone();
+    other.account_id = "fixture-other-account".into();
+    other.credential_id = "fixture-other-credential".into();
+    other.provider = OTHER.into();
+    other.serves = vec![OTHER.into()];
+    catalog.accounts.push(other);
+    subject.configure_catalog(&catalog).await.unwrap();
+    let owner = tracker(
+        &subject,
+        [no_hold(), no_hold(), allow(), has_released()]
+            .map(Reply::Now)
+            .into(),
+    )
+    .await;
+    let active = started(&runner).await;
+    assert!(active.get("budget_hold").is_none(), "{active}");
+    let id = "fixture-other-pin";
+    let mut params = request(id);
+    params["provider"] = json!(OTHER);
+    params["conversation_key"] = json!(RUN);
+    let pin = granted(&runner, Reassign, &params).await;
+    assert_eq!(pin["account"]["credential_id"], "fixture-other-credential");
+    finish(&runner, id, "fixture-other-pin-finished").await;
+
+    let renewal = "fixture-own-hold-renewal";
+    let mut params = under_pin(renewal, "renew", &pin);
+    params["provider"] = json!(OTHER);
+    let answer = granted(&runner, Reassign, &params).await;
+    assert_eq!(answer["budget_hold"]["hold_id"], HOLD);
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(asked[2]["params"]["request_id"], renewal);
+    finish(&runner, renewal, "fixture-other-renewal-unused").await;
+    assert_eq!(releases(&owner), 1);
+    assert!(records(&subject).is_empty());
 }

@@ -61,6 +61,7 @@ impl World {
                     issuer: "fixture-tracker".into(),
                     hold_id: None,
                     inherited: false,
+                    return_until_ms: None,
                 })?;
                 Ok(())
             })?;

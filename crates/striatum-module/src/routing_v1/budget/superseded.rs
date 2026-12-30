@@ -13,6 +13,7 @@ pub(super) struct Hold {
     run: Key,
     pub(super) endpoint: transport::Endpoint,
     pub(super) hold: BudgetHold,
+    requires_return_duty: bool,
 }
 
 /// A hold found too late to use is still the run's. Keep its old endpoint for
@@ -33,7 +34,13 @@ impl Holds {
         self.0.iter().any(|old| same_hold(&old.hold, hold))
     }
 
-    pub(super) fn remember(&mut self, run: &Key, endpoint: &transport::Endpoint, hold: BudgetHold) {
+    pub(super) fn remember(
+        &mut self,
+        run: &Key,
+        endpoint: &transport::Endpoint,
+        hold: BudgetHold,
+        requires_return_duty: bool,
+    ) {
         let now = crate::now_ms();
         self.0.retain(|old| {
             old.hold.expires_at_ms > now && !(old.run == *run && same_hold(&old.hold, &hold))
@@ -46,11 +53,12 @@ impl Holds {
                 run: run.clone(),
                 endpoint: endpoint.clone(),
                 hold,
+                requires_return_duty,
             });
         }
     }
 
-    pub(super) fn take(&mut self, run: &Key, end: &End) -> Vec<Hold> {
+    pub(super) fn take(&mut self, run: &Key, end: &End, owed: Option<&BudgetHold>) -> Vec<Hold> {
         let now = crate::now_ms();
         let mut ended = Vec::new();
         let mut live = VecDeque::new();
@@ -60,6 +68,11 @@ impl Holds {
             }
             if old.run != *run {
                 live.push_back(old);
+                continue;
+            }
+            // Once a grant names the paid placement or an offer uses it, a
+            // cached issuer endpoint cannot justify returning that hold unused.
+            if old.requires_return_duty && !owed.is_some_and(|owed| same_hold(owed, &old.hold)) {
                 continue;
             }
             let runner_knows_hold = end.named().is_some_and(|named| same_hold(named, &old.hold));
@@ -135,7 +148,7 @@ impl Budget {
                     {
                         known.run_owned = true;
                     } else {
-                        state.superseded_holds.remember(run, endpoint, hold);
+                        state.superseded_holds.remember(run, endpoint, hold, false);
                     }
                 }
             }

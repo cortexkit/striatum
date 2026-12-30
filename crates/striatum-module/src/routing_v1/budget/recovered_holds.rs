@@ -8,8 +8,26 @@ use tokio::sync::OwnedMutexGuard;
 use crate::account_state::{self, RecoveryWrite};
 
 use super::{
-    moves::HoldRejected, record_writer, same_hold, transport, Budget, EndWatch, Key, State,
+    moves::HoldRejected, record_writer, same_hold, transport, Budget, End, EndWatch, Key, State,
 };
+
+pub(super) fn return_due(
+    store: &SqliteRouteStateStore,
+    run: &Key,
+    end: &End,
+) -> Option<BudgetHold> {
+    if matches!(end, End::Unknown) {
+        return None;
+    }
+    let records = account_state::published_spending_records(store)?;
+    let row = records.recovered().get(run)?;
+    let expiry = row
+        .return_until_ms
+        .and_then(|expiry| u64::try_from(expiry).ok())
+        .filter(|expiry| *expiry > crate::now_ms())?;
+    let hold = BudgetHold::new(row.hold_id.as_ref()?, expiry).with_owner(&row.issuer);
+    (!end.named().is_some_and(|named| same_hold(named, &hold))).then_some(hold)
+}
 
 /// A paid answer not yet recorded in either a grant or a recovered-hold row.
 /// The attempt owns the strong reference through a settings restart. If that
@@ -60,7 +78,7 @@ impl State {
             let paid = self.paid_recoveries.remove(run).unwrap();
             if retain_at_end {
                 self.superseded_holds
-                    .remember(run, &paid.endpoint, paid.hold);
+                    .remember(run, &paid.endpoint, paid.hold, true);
             }
         }
     }
@@ -203,7 +221,7 @@ impl Budget {
                             &command_hold,
                         );
                     }
-                    tx.save_first_run_hold(&command_key, &command_hold)
+                    tx.save_first_run_hold(&command_key, &command_hold, None)
                 },
                 move |result| {
                     if let Ok(outcome) = result {

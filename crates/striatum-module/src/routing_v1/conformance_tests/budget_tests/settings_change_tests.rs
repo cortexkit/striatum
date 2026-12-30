@@ -178,6 +178,64 @@ async fn new_settings_that_choose_another_login_end_the_admission() {
 }
 
 #[tokio::test]
+async fn a_reoffered_unused_hold_retries_its_lost_return() {
+    let (subject, runner) = setup(true, false).await;
+    let order = |config: &mut Value, accounts: [&str; 2]| {
+        config["providers"][PROVIDER]["accounts"] = json!({"strategy":"ordered", "order":accounts});
+    };
+    let harness = subject.harness();
+    harness.edit_config(|config| order(config, ["account-1", "account-2"]));
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let fresh = "fixture-fresh-after-return";
+    let owner = Provider::script(
+        &harness,
+        running_owner(),
+        vec![
+            Reply::Wait(waiting),
+            Reply::Refuse(subc_protocol::error_codes::ROUTE_BUSY),
+            Reply::Now(allow()),
+            Reply::Now(json!({"released":true})),
+            Reply::Now(json!({"decision":"allow","hold_id":fresh,"hold_expires_at_ms":EXPIRES})),
+        ],
+    )
+    .await;
+    let id = "fixture-retry-lost-return";
+    let params = request(id);
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        harness.replace_settings(|config| order(config, ["account-2", "account-1"]));
+        verdict.send(allow()).unwrap();
+    });
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    no_admission(&subject, id);
+    let returned = json!({"method":"budget.release","params":{"hold_id":HOLD}});
+    let calls = || owner.calls.lock().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let wake = owner.received.notified();
+            if calls().len() >= 2 {
+                break;
+            }
+            wake.await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls().get(1), Some(&returned), "initial cleanup");
+
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    no_admission(&subject, id);
+    assert_eq!(calls()[2]["params"]["request_id"], id);
+    assert_eq!(calls().get(3), Some(&returned), "cleanup on reoffer");
+
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], fresh);
+    assert_eq!(calls().len(), 5);
+}
+
+#[tokio::test]
 async fn an_admission_without_a_hold_asks_again_under_the_new_settings() {
     let (subject, runner) = setup(true, true).await;
     subject
