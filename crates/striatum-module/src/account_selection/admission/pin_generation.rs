@@ -32,26 +32,26 @@ pub(super) fn wait(
 
 /// A pin identifies one cost rule for its entire life. Keep the allocator's
 /// binding, but give it a new pin so reports on the old one cannot affect it.
-pub(super) fn roll(
+pub(super) fn rolled_affinity(
     changed_rule_pin: Option<&AccountAffinityRow>,
-    decision: &mut Decision,
-) -> RouteStateResult<()> {
-    let (Some(pin), Outcome::Admit(grant)) = (changed_rule_pin, &mut decision.outcome) else {
-        return Ok(());
+    affinity: &AffinityOutcome,
+) -> RouteStateResult<Option<AffinityOutcome>> {
+    let Some(pin) = changed_rule_pin else {
+        return Ok(None);
     };
     let AffinityOutcome::Retained {
         pin_id,
         pin_generation,
-    } = &grant.affinity
+    } = affinity
     else {
-        return Ok(());
+        return Ok(None);
     };
     if *pin_id != pin.pin_id || *pin_generation != pin.pin_generation {
         return Err(RouteStateStoreError::other(
             "allocator retained a different pin than the conversation's current pin",
         ));
     }
-    grant.affinity = AffinityOutcome::New {
+    Ok(Some(AffinityOutcome::New {
         previous: Some(PreviousPin {
             pin_id: pin.pin_id.clone(),
             pin_generation: pin.pin_generation,
@@ -59,6 +59,5 @@ pub(super) fn roll(
             credential_id: pin.credential_id.clone(),
         }),
         pin_generation: pin.pin_generation + 1,
-    };
-    Ok(())
+    }))
 }

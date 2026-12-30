@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use cortexkit_role_budget::{Verdict, VerdictReply};
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
 use striatum_store::{
-    AccountCommandKind, ApprovalIssuer, ApprovalIssuerKey, SqliteRouteStateStore,
+    AccountCommandKind, ApprovalIndex, ApprovalIssuer, ApprovalIssuerKey, SqliteRouteStateStore,
 };
 use tokio::sync::OwnedMutexGuard;
 
@@ -23,7 +23,10 @@ mod approval_alias_tests;
 #[derive(Debug, Default)]
 pub(super) struct Approvals {
     by_principal: HashMap<String, BTreeMap<ApprovalIssuerKey, Binding>>,
+    index: ApprovalIndex,
     watches: HashMap<(String, String, String), (String, Weak<AtomicBool>)>,
+    #[cfg(test)]
+    examined: std::cell::Cell<usize>,
 }
 
 #[derive(Debug)]
@@ -83,23 +86,30 @@ impl Approvals {
                 self.invalidate(&key);
             }
         }
+        let index = &mut self.index;
         let binding = self
             .by_principal
             .entry(row.key.principal.clone())
             .or_default()
             .entry(row.key.clone())
-            .or_insert_with(|| Binding {
-                row: row.clone(),
-                saved,
-                expires_at_ms: None,
-                received: Weak::new(),
-                cleanup_attempted: false,
-                verified: None,
-                observed_request_ids: BTreeSet::new(),
+            .or_insert_with(|| {
+                index.insert(&row);
+                Binding {
+                    row: row.clone(),
+                    saved,
+                    expires_at_ms: None,
+                    received: Weak::new(),
+                    cleanup_attempted: false,
+                    verified: None,
+                    observed_request_ids: BTreeSet::new(),
+                }
             });
-        if binding.row.spending_request_id.is_none() && row.spending_request_id.is_some() {
-            binding.row.spending_request_id = row.spending_request_id;
-            binding.saved = saved;
+        if binding.row.spending_request_id.is_none() {
+            if let Some(request) = row.spending_request_id {
+                index.attach_request(&row.key, &request);
+                binding.row.spending_request_id = Some(request);
+                binding.saved = saved;
+            }
         }
         binding
     }
@@ -109,17 +119,12 @@ impl Approvals {
         work: &'a Key,
         run: Option<&'a Key>,
     ) -> impl Iterator<Item = &'a Binding> {
-        self.by_principal
-            .get(&work.0)
-            .into_iter()
-            .flat_map(|rows| rows.values())
-            .filter(move |binding| {
-                let row = &binding.row;
-                let covers = |id: &str| {
-                    row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
-                };
-                covers(&work.1) || run.is_some_and(|run| covers(&run.1))
-            })
+        let rows = self.by_principal.get(&work.0);
+        self.index.work(work, run).map(move |key| {
+            #[cfg(test)]
+            self.examined.set(self.examined.get() + 1);
+            &rows.expect("indexed approvals belong to the asking principal")[key]
+        })
     }
 
     pub(super) fn any_choice_question(
@@ -198,33 +203,20 @@ impl Approvals {
         issuer: &str,
         request: &str,
     ) -> Option<String> {
-        let rows = self.by_principal.get(principal)?;
-        let mut cards = rows
-            .values()
-            .filter(|binding| {
-                binding.row.key.issuer == issuer
-                    && binding.row.spending_request_id.as_deref() == Some(request)
-            })
-            .map(|binding| &binding.row.key.card_id);
+        let mut cards = self.request_cards(principal, issuer, request);
         let first = cards.next()?;
-        cards.all(|card| card == first).then(|| first.clone())
+        cards.all(|card| card == first).then(|| first.to_owned())
     }
 
     pub(super) fn request_cards<'a>(
         &'a self,
         principal: &str,
-        issuer: &'a str,
-        request: &'a str,
-    ) -> impl Iterator<Item = &'a str> {
-        self.by_principal
-            .get(principal)
-            .into_iter()
-            .flat_map(|rows| rows.values())
-            .filter_map(move |binding| {
-                let row = &binding.row;
-                (row.key.issuer == issuer && row.spending_request_id.as_deref() == Some(request))
-                    .then_some(row.key.card_id.as_str())
-            })
+        issuer: &str,
+        request: &str,
+    ) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.index
+            .request(issuer, principal, request)
+            .map(|key| key.card_id.as_str())
     }
 
     pub(super) fn resolved(&mut self, card: &super::CardIdentity) {
@@ -240,7 +232,15 @@ impl Approvals {
                 }
             });
         if let Some(rows) = self.by_principal.get_mut(&card.principal) {
-            rows.retain(|key, _| key.issuer != card.issuer || key.card_id != card.card);
+            let keys: Vec<_> = self
+                .index
+                .card(&card.issuer, &card.principal, &card.card)
+                .cloned()
+                .collect();
+            for key in keys {
+                let binding = rows.remove(&key).expect("the indexed card is present");
+                self.index.remove(&binding.row);
+            }
         }
     }
 
@@ -463,9 +463,17 @@ impl Retry {
             inherited_hold: self.inherited_hold.clone(),
             rejected: self.rejected.clone(),
             paid_binding: None,
+            hold_reply: HoldReply::Unchanged,
             choice: false,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum HoldReply {
+    Unchanged,
+    Offer { first_placement: bool },
+    Names(super::BudgetHold),
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +488,7 @@ pub(super) struct GrantCheck {
     pub(super) inherited_hold: Arc<Mutex<Option<super::RunHold>>>,
     pub(super) rejected: Arc<AtomicBool>,
     pub(super) paid_binding: Option<super::bound_hold::Paid>,
+    pub(super) hold_reply: HoldReply,
     pub(super) choice: bool,
 }
 
@@ -542,6 +551,26 @@ impl GrantCheck {
                 binding_change = paid
                     .check_on_writer(run, recorded.as_ref(), effective.as_ref())
                     .map_err(|()| refusal())?;
+                if let (HoldReply::Offer { first_placement }, Some(hold)) =
+                    (&self.hold_reply, &paid.hold)
+                {
+                    let owed_until = recorded
+                        .as_ref()
+                        .filter(|binding| binding.matches(hold))
+                        .and_then(|binding| binding.row.return_until_ms);
+                    let expires = i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX);
+                    if *first_placement || owed_until.is_some_and(|old| old < expires) {
+                        // The offer reserves a key but does not tell the runner
+                        // which spending hold to give back if it stays unused.
+                        binding_change = Some(striatum_store::RecoveredRunHold {
+                            run: run.clone(),
+                            issuer: hold.owner().to_owned(),
+                            hold_id: Some(hold.hold_id.clone()),
+                            inherited: false,
+                            return_until_ms: Some(expires),
+                        });
+                    }
+                }
                 if binding_change
                     .as_ref()
                     .is_some_and(|row| current.is_none_or(|owner| owner != row.issuer))
@@ -570,6 +599,7 @@ impl GrantCheck {
                     let mut row = binding.row;
                     row.run = self.work.clone();
                     row.inherited = row.hold_id.is_some();
+                    row.return_until_ms = None;
                     row
                 });
             }
@@ -598,21 +628,21 @@ impl GrantCheck {
         }
         let records = tx.spending_records()?;
         let mut rows = BTreeMap::new();
-        for row in records
-            .approvals()
-            .values()
-            .filter(|row| !row.resolved && row.key.principal == self.work.0)
-        {
-            let covers = |id: &str| {
-                row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
-            };
-            let binds_run = self.run.as_ref().is_some_and(|run| covers(&run.1));
-            if !self.free
-                && (binds_run || covers(&self.work.1))
-                && issuer != Some(row.key.issuer.as_str())
-            {
+        for row in records.approvals_for_work(&self.work, self.run.as_ref()) {
+            #[cfg(test)]
+            state
+                .approvals
+                .examined
+                .set(state.approvals.examined.get() + 1);
+            if row.resolved {
+                continue;
+            }
+            if !self.free && issuer != Some(row.key.issuer.as_str()) {
                 return Err(refusal());
             }
+            let binds_run = self.run.as_ref().is_some_and(|run| {
+                row.key.admission_id == run.1 || row.run_admission_id.as_deref() == Some(&run.1)
+            });
             if binds_run && row.key.admission_id != self.work.1 {
                 let mut row = row.clone();
                 row.key.admission_id.clone_from(&self.work.1);
@@ -626,6 +656,9 @@ impl GrantCheck {
         drop(records);
         if let Some(row) = binding_change {
             tx.set_run_binding(&row)?;
+        }
+        if let (Some(run), HoldReply::Names(hold)) = (&self.run, &self.hold_reply) {
+            tx.clear_run_return_duty(run, hold)?;
         }
         if let Some(row) = inherited_hold {
             tx.insert_recovered_run_hold(&row)?;
@@ -652,6 +685,11 @@ impl GrantCheck {
 }
 
 impl Budget {
+    #[cfg(test)]
+    pub(crate) fn approval_rows_examined_for_test(&self) -> usize {
+        self.0.lock().unwrap().approvals.examined.get()
+    }
+
     pub(super) fn approval_owner_changed(&self, work: &Key, caller: &Caller) -> Refusal {
         self.remembered_limit_refusal(work, caller)
             .unwrap_or_else(|| spending_owner_changed(caller.spend_check_wait))
@@ -701,15 +739,9 @@ impl Budget {
         // A successor's grant can already be published even while its caller
         // is still returning from the writer and has not seen its inherited card.
         crate::account_state::published_spending_records(store).is_some_and(|records| {
-            records.approvals().values().any(|row| {
-                let covers = |id: &str| {
-                    row.key.admission_id == id || row.run_admission_id.as_deref() == Some(id)
-                };
-                !row.resolved
-                    && row.key.principal == work.0
-                    && issuer != Some(row.key.issuer.as_str())
-                    && (covers(&work.1) || run.is_some_and(|run| covers(&run.1)))
-            })
+            records
+                .approvals_for_work(work, run)
+                .any(|row| !row.resolved && issuer != Some(row.key.issuer.as_str()))
         })
     }
 
@@ -741,26 +773,41 @@ impl Budget {
         let arrival = Arc::new(());
         let (row, new_card) = {
             let mut state = self.0.lock().unwrap();
-            if state.spending_records.approvals().values().any(|known| {
-                known.resolved && super::CardIdentity::from(&known.key) == (&row.key).into()
-            }) || crate::account_state::published_card_resolution(store, &(&row.key).into())
-            {
+            let records = crate::account_state::published_spending_records(store);
+            if crate::account_state::published_card_resolution(store, &(&row.key).into()) {
                 return Err(());
             }
-            let known =
-                |old: &ApprovalIssuer| super::CardIdentity::from(&old.key) == (&row.key).into();
-            let new_card = !state
+            let mut known = state
                 .approvals
-                .by_principal
-                .get(&row.key.principal)
-                .is_some_and(|rows| rows.values().any(|binding| known(&binding.row)))
-                && !crate::account_state::published_spending_records(store)
-                    .is_some_and(|records| records.approvals().values().any(known));
+                .index
+                .card(issuer, &row.key.principal, card_id)
+                .next()
+                .is_some();
+            #[cfg(test)]
+            if known {
+                state
+                    .approvals
+                    .examined
+                    .set(state.approvals.examined.get() + 1);
+            }
+            if let Some(records) = records {
+                for old in records.approvals_for_card(issuer, &row.key.principal, card_id) {
+                    #[cfg(test)]
+                    state
+                        .approvals
+                        .examined
+                        .set(state.approvals.examined.get() + 1);
+                    if old.resolved {
+                        return Err(());
+                    }
+                    known = true;
+                }
+            }
             let binding = state.approvals.insert(row, false);
             binding.observe_request(request_id);
             binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);
             binding.received = Arc::downgrade(&arrival);
-            (binding.row.clone(), new_card)
+            (binding.row.clone(), !known)
         };
         Ok(Some(PendingSave {
             row,

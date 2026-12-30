@@ -25,6 +25,7 @@ mod key_tests;
 mod model_spend;
 mod moves;
 mod pending_cards;
+mod price_check;
 mod record_writer;
 mod recovered_holds;
 #[cfg(test)]
@@ -164,9 +165,6 @@ struct State {
     /// Runs whose hold a reassignment is looking for right now.
     moving: EndWatches,
     continuation_pending: HashMap<Key, Standing>,
-    // A replayed pause identifies its issuer, not the terms of a fresh
-    // spending request. Never use these entries to approve or withdraw.
-    spending_records: striatum_store::SpendingRecords,
     approvals: approvals::Approvals,
     kept_questions: KeptQuestions,
     releases: Releases,
@@ -333,7 +331,7 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
-        extension_check: Option<ExtensionCheck>,
+        price_check: Option<price_check::Check>,
         hold_check: Option<release::CommitHoldCheck>,
         approval_check: Option<approvals::GrantCheck>,
         approval_resolution: Option<approval_resolution::GrantResolution>,
@@ -374,13 +372,6 @@ struct Proposal {
     /// A subscription pays this request from bought credit.
     on_credit: bool,
     uses_paid_credits: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ExtensionCheck {
-    now: u64,
-    nanos: Option<u64>,
-    paid_credits: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -959,7 +950,7 @@ impl Pass {
         let paid_credits = match &self.phase {
             Phase::Propose { paid_credits, .. } => paid_credits,
             Phase::Commit {
-                extension_check: Some(check),
+                price_check: Some(check),
                 ..
             } => &check.paid_credits,
             _ => return,
@@ -1343,12 +1334,15 @@ impl Pass {
                 choice,
                 run,
                 changed,
-                extension_check,
+                price_check,
                 ..
             } => {
                 let live = run.lock().unwrap().clone();
                 let old_tier = proposal.chosen_tier.as_deref();
-                let tier_changed = if extension_check.is_some() {
+                let tier_changed = if price_check
+                    .as_ref()
+                    .is_some_and(price_check::Check::is_extension)
+                {
                     normalized_tier(chosen_tier) != normalized_tier(old_tier)
                 } else {
                     chosen_tier != old_tier
@@ -1377,49 +1371,20 @@ impl Pass {
                         || (choice.checks_run_price()
                             && select_task_usd != proposal.select_task_usd))
                         .then(price_moved)
-                } else if let Some(check) = extension_check {
-                    let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
-                    if uses_paid_credits != proposal.uses_paid_credits
-                        || !pays_for_use(method, uses_paid_credits, || {
-                            subscription_covers(credential_id)
-                        })
-                    {
-                        Some(price_moved())
-                    } else {
-                        let (mut fact, time_windows, catalog) = price_inputs();
-                        let (provider, model, requested_model) = route_terms;
-                        if let (Some(tier), Some(fact), Some(catalog)) =
-                            (chosen_tier, &mut fact, catalog)
-                        {
-                            estimate::attach_mode_rates(fact, catalog, tier);
-                        }
-                        let free = normalized_tier(chosen_tier) == "standard"
-                            && fact.as_ref().is_some_and(estimate::is_explicitly_free);
-                        let live = Proposal {
-                            fact,
+                } else if let Some(check) = price_check {
+                    (!check.covers(
+                        proposal,
+                        price_check::Live {
+                            route: route_terms,
+                            method,
+                            tier: chosen_tier,
                             input_tokens,
-                            time_windows,
-                            chosen_tier: chosen_tier.map(str::to_owned),
-                            route: choice_digest::RouteTerms::new(
-                                provider,
-                                model,
-                                requested_model,
-                                method,
-                            ),
-                            ..proposal.clone()
-                        };
-                        (free
-                            || !live
-                                .step_estimate(
-                                    check.now,
-                                    task_profile_refresh::cache()
-                                        .published_snapshot()
-                                        .as_deref(),
-                                    || {},
-                                )
-                                .is_ok_and(|estimate| estimate.nanos == check.nanos))
-                        .then(price_moved)
-                    }
+                            select_task_usd,
+                        },
+                        || subscription_covers(credential_id),
+                        price_inputs,
+                    ))
+                    .then(price_moved)
                 } else {
                     None
                 };
@@ -1442,14 +1407,13 @@ impl Budget {
     ) -> Result<Self, striatum_core::RouteStateStoreError> {
         let spend =
             model_spend::ModelSpend::restored(store.model_spend_state()?, Arc::clone(store));
-        let mut state = State {
-            spending_records: store.account_read(|tx| tx.load_spending_records())?,
-            ..State::default()
-        };
-        for row in state.spending_records.approvals().values() {
+        let spending_records = store.account_read(|tx| tx.load_spending_records())?;
+        crate::account_state::initialize(store)?;
+        let mut state = State::default();
+        for row in spending_records.approvals().values() {
             state.approvals.restore(row.clone());
         }
-        approval_resolution::backfill(store, &mut state)?;
+        approval_resolution::backfill(store, &mut state, &spending_records)?;
         Ok(Self(
             Arc::new(Mutex::new(state)),
             transport::Transport::with_model_spend(spend),
@@ -1473,7 +1437,6 @@ impl Budget {
         (connected || {
             let state = budget.0.lock().unwrap();
             state.approvals.any()
-                || !state.spending_records.recovered().is_empty()
                 || !state.unsaved_holds.is_empty()
                 || crate::account_state::published_spending_records(store)
                     .is_some_and(|records| !records.recovered().is_empty())
@@ -1620,6 +1583,7 @@ impl Budget {
         // An unknown admission may be granted while cancellation waits here.
         // In that case the grant owns the hold until its own end.
         let turn = Arc::new(self.flight(&original).lock_owned().await);
+        let owed = recovered_holds::return_due(store, &original, &end);
         let (cards, hold, recovered_from, superseded) = {
             let mut state = self.0.lock().unwrap();
             let superseded = if matches!(end, End::Unknown) {
@@ -1635,12 +1599,20 @@ impl Budget {
                 {
                     state.holds.remove(&original);
                 }
-                state.superseded_holds.take(&original, &end)
+                state.superseded_holds.take(&original, &end, owed.as_ref())
             };
             let recovered_from = state
                 .holds
                 .get(&original)
                 .and_then(|run| Some((run.recovered_from.clone()?, run.hold.clone())));
+            if owed.as_ref().is_some_and(|owed| {
+                state
+                    .holds
+                    .get(&original)
+                    .is_some_and(|known| same_hold(&known.hold, owed))
+            }) {
+                state.holds.remove(&original);
+            }
             // A pending extension identifies the owner of the run's hold even
             // after its card is no longer useful for withdrawal.
             let pending_extension = state
@@ -1770,11 +1742,22 @@ impl Budget {
             )
         };
         let mut returned = false;
+        if let Some(owed) =
+            owed.filter(|owed| !superseded.iter().any(|old| same_hold(owed, &old.hold)))
+        {
+            let endpoint = recovered_from
+                .as_ref()
+                .filter(|(_, known)| same_hold(known, &owed))
+                .map(|(endpoint, _)| endpoint.clone());
+            returned = self
+                .release_run_hold(store, &turn, &original.0, endpoint, &owed)
+                .await;
+        }
         if let Some((hold, run_owned)) = hold {
             let endpoint = recovered_from
                 .filter(|(_, recovered)| same_hold(recovered, &hold))
                 .map(|(endpoint, _)| endpoint);
-            returned = if run_owned {
+            returned |= if run_owned {
                 self.release_run_hold(store, &turn, &original.0, endpoint, &hold)
                     .await
             } else {
@@ -2297,8 +2280,14 @@ impl Budget {
                     .approvals
                     .other_issuer(&original, run_key.as_ref(), owner)
                 || state.has_other_owner(&original, now, caller.spend_check_wait, differs)
+                || crate::account_state::published_run_has_other_hold_issuer(
+                    store, &original, owner,
+                )
                 || run_key.as_ref().is_some_and(|run| {
                     state.has_other_owner(run, now, caller.spend_check_wait, differs)
+                        || crate::account_state::published_run_has_other_hold_issuer(
+                            store, run, owner,
+                        )
                 })
         };
         if endpoint.as_ref().is_ok_and(|owner| {
@@ -2343,6 +2332,7 @@ impl Budget {
                     own_card.as_ref(),
                     owner.module(),
                     card,
+                    choice_attempt::CardReply::Definitive,
                 ),
                 _ => false,
             };
@@ -2442,6 +2432,7 @@ impl Budget {
                         own_card.as_ref(),
                         issuer,
                         card_id,
+                        choice_attempt::CardReply::Pending,
                     ) {
                         older_card_returned.store(true, Ordering::Relaxed);
                         return Err(());
@@ -2791,7 +2782,7 @@ impl Budget {
             };
             let lookup_paid = repeated_lookup.and_then(|prior| prior.paid.as_ref());
             let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &question.hold_id) {
-                let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
+                let Some(pin) = self.pin_extension(store, endpoint.module(), hold) else {
                     return Attempt::Answered(R::refused(unavailable(&|| {
                         self.release_refusal(&original, caller, None)
                     })));
@@ -3161,7 +3152,7 @@ impl Budget {
                 #[cfg(test)]
                 self.1.before_final_send();
                 let _extension = if let (Ok(endpoint), Some(hold)) = (&endpoint, &request.hold_id) {
-                    let Some(pin) = self.pin_extension(endpoint.module(), hold) else {
+                    let Some(pin) = self.pin_extension(store, endpoint.module(), hold) else {
                         return Attempt::Answered(R::refused(unavailable(&|| {
                             self.release_refusal(&original, caller, None)
                         })));
@@ -3346,7 +3337,7 @@ impl Budget {
                     // This is the run's hold even if its grant is refused.
                     // Keep a release queued after acceptance from excluding it
                     // before the writer can record the grant or binding.
-                    let Some(pin) = self.pin_extension(hold.owner(), &hold.hold_id) else {
+                    let Some(pin) = self.pin_extension(store, hold.owner(), &hold.hold_id) else {
                         return hold_rejected(moves::HoldRejected::Excluded);
                     };
                     run_hold_pin = Some(Arc::new(pin));
@@ -4209,6 +4200,7 @@ impl Budget {
             }
             return Attempt::Answered(R::refused(spend_check_unavailable()));
         }
+        let allowed = matches!(&verdict, Some(Verdict::Allow { .. }));
         let returned_hold_id = match &verdict {
             Some(Verdict::Allow { hold_id, .. }) => hold_id.clone(),
             _ => None,
@@ -4283,19 +4275,21 @@ impl Budget {
                     caller,
                     continuation,
                     endpoint,
+                    price_check: extension_replay
+                        .map(|prior| prior.estimate)
+                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
+                        .map(|estimate| price_check::Check::extension(estimate.nanos))
+                        .or_else(|| {
+                            (allowed
+                                && !unpriced
+                                && estimate.rule != estimate::UNPRICED_MINIMUM_RULE)
+                                .then(|| price_check::Check::priced(&proposal, &request))
+                        }),
                     proposal,
                     request,
                     hold,
                     returned_hold_id,
                     estimate,
-                    extension_check: extension_replay
-                        .map(|prior| prior.estimate)
-                        .or_else(|| (billing && has_answer).then_some(quoted_estimate))
-                        .map(|estimate| ExtensionCheck {
-                            now,
-                            nanos: estimate.nanos,
-                            paid_credits: Arc::default(),
-                        }),
                     run_hold,
                     existing_hold,
                     saved_owner: saved_owner.as_deref(),

@@ -124,6 +124,46 @@ async fn exact_reassign_replay_accepts_the_pre_move_pin() {
 }
 
 #[tokio::test]
+async fn covered_pin_admit_renew_and_fork_replay_after_another_move_and_reopen() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        let (harness, runner, _, mut admit) = reassign_source(true, true).await;
+        admit["mode"] = json!("admit");
+        let replacement = move_to_alternate(&runner, &admit, true).await;
+
+        let mut renew = set(&admit, "mode", "renew");
+        renew["admission_id"] = json!("renew-replacement");
+        renew["expected_pin"] = pin_ref(&replacement);
+        let renewed = ask(&runner, &renew).await;
+        assert_grant(&renewed, ALTERNATE, None, true);
+
+        let mut fork = admission(PROVIDER, "fork-replacement", true);
+        fork["fork_of"] = json!({"admission_id":admit["admission_id"]});
+        let forked = ask(&runner, &fork).await;
+        assert_grant(&forked, ALTERNATE, None, true);
+
+        publish(
+            &harness,
+            &[(ORIGINAL, SubscriptionIncluded, 20, Some(RESET))],
+        );
+        let mut next = set(&admit, "admission_id", "replacement-moved-again");
+        next["expected_pin"] = pin_ref(&replacement);
+        let last = ask(&runner, &next).await;
+        assert_grant(&last, ORIGINAL, None, true);
+        assert!(last["pin"]["generation"].as_u64() > replacement["pin"]["generation"].as_u64());
+
+        let reopened = reopen(&harness);
+        let runner = reopened.bind(reserved(RUNNER), None).await;
+        let grants = durable_grants(&reopened);
+        assert_eq!(ask(&runner, &admit).await, replacement);
+        assert_eq!(ask(&runner, &renew).await, renewed);
+        assert_eq!(ask(&runner, &fork).await, forked);
+        assert_eq!(durable_grants(&reopened), grants);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn ordinary_reassign_with_no_recorded_scope_does_not_prove_unnamed_replay() {
     let _clock = crate::InjectedClock::set(NOW);
     describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {

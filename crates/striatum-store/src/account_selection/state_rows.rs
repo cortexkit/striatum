@@ -20,6 +20,7 @@ pub struct AdmissionReplayRow {
     pub row: AccountAdmissionRow,
     /// The original decision was absent when the probe scope was recorded.
     pub original_without_model_decision: bool,
+    pub original_model_decision_id: Option<String>,
 }
 
 /// The newest admission of one conversation, ordered exactly like
@@ -756,13 +757,14 @@ impl AccountTx<'_> {
         // The size class and model decision are written together. A NULL
         // decision alone cannot prove absence on a row with no recorded scope.
         let proof = format!(
-            ", {}, (input_size_class IS NOT NULL AND model_decision_id IS NULL)",
+            ", {}, (input_size_class IS NOT NULL AND model_decision_id IS NULL), model_decision_id",
             admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id")
         );
         self.read_admission_by_key(principal, admission_id, &proof, |row| {
             Ok(AdmissionReplayRow {
                 row: admission_with_proof(row, ADMISSION_COLUMN_COUNT)?,
                 original_without_model_decision: row.get(ADMISSION_COLUMN_COUNT + 1)?,
+                original_model_decision_id: row.get(ADMISSION_COLUMN_COUNT + 2)?,
             })
         })
     }

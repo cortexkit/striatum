@@ -106,13 +106,18 @@ async fn release_exclusion_order_follows_the_writer_queue_when_a_batch_runs_agai
             let runs = Arc::clone(&runs);
             let row = row.clone();
             let budget = budget.clone();
+            let check_store = store.clone();
             let check = CommitHoldCheck::new(OWNER, Some(HOLD), None, true).unwrap();
             store
                 .enqueue_account_state_command_with_error(
                     AccountCommandKind::Admit,
                     move |tx, state| {
                         runs.fetch_add(1, Ordering::Relaxed);
-                        assert!(budget.0.lock().unwrap().release_excluded(OWNER, HOLD));
+                        assert!(budget.0.lock().unwrap().release_excluded(
+                            &check_store,
+                            OWNER,
+                            HOLD
+                        ));
                         let mut cmd = AccountCommand::new(tx, state);
                         check.run(&cmd)?;
                         cmd.insert_admission(&row)?;
@@ -130,7 +135,12 @@ async fn release_exclusion_order_follows_the_writer_queue_when_a_batch_runs_agai
                     .await
             }
         });
-        while !budget.0.lock().unwrap().release_excluded(OWNER, HOLD) {
+        while !budget
+            .0
+            .lock()
+            .unwrap()
+            .release_excluded(&store, OWNER, HOLD)
+        {
             tokio::task::yield_now().await;
         }
         let grant = first.unwrap_or_else(enqueue_grant);
@@ -200,7 +210,7 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
         .is_none());
     assert!(!excluded(&store), "recovery got the hold first");
     budget.0.lock().unwrap().holds.remove(&run);
-    let extension = budget.pin_extension(OWNER, HOLD).unwrap();
+    let extension = budget.pin_extension(&store, OWNER, HOLD).unwrap();
     assert!(budget
         .exclude_unused(&store, &turn, &admission, "cleanup", None, hold(), None)
         .await
@@ -227,7 +237,12 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
                 .await
         }
     });
-    while !budget.0.lock().unwrap().release_excluded(OWNER, HOLD) {
+    while !budget
+        .0
+        .lock()
+        .unwrap()
+        .release_excluded(&store, OWNER, HOLD)
+    {
         tokio::task::yield_now().await;
     }
     assert!(!excluded(&store), "the mark must precede the commit");
@@ -236,7 +251,7 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
         Err(super::HoldRejected::Excluded)
     ));
     assert!(budget.0.lock().unwrap().holds.get(&run).is_none());
-    assert!(budget.pin_extension(OWNER, HOLD).is_none());
+    assert!(budget.pin_extension(&store, OWNER, HOLD).is_none());
     resume.send(()).unwrap();
     saving.await.unwrap().unwrap().unwrap().await.unwrap();
     blocked.wait().unwrap();
@@ -263,6 +278,9 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
         issuer: OWNER.into(),
         hold_id: id.to_owned(),
         request_id: "release-attempt".into(),
+        admission_id: id.to_owned(),
+        written_at_ms: 1,
+        retain_until_ms: 1_800_001,
     };
     crate::account_writer::execute(&store, AccountCommandKind::Admit, move |cmd| {
         cmd.insert_admission(&inherited)?;
@@ -272,6 +290,7 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
             issuer: OWNER.into(),
             hold_id: Some(HOLD.into()),
             inherited: true,
+            return_until_ms: None,
         })?;
         // A different session's row with the same public ID isn't associated
         // with the open admission above.
@@ -280,6 +299,7 @@ fn release_exclusion_order_honors_a_reloaded_inherited_use_and_scopes_unreadable
             issuer: OWNER.into(),
             hold_id: Some("fixture-not-in-use".into()),
             inherited: true,
+            return_until_ms: None,
         })?;
         Ok(())
     })
@@ -321,6 +341,7 @@ fn release_exclusion_order_matches_the_allocator_key_of_a_scoped_run() {
         issuer: OWNER.into(),
         hold_id: Some(HOLD.into()),
         inherited: true,
+        return_until_ms: None,
     };
     crate::account_writer::execute(&store, AccountCommandKind::Admit, move |cmd| {
         cmd.insert_admission(&admission)?;

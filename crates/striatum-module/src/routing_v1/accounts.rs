@@ -1959,18 +1959,21 @@ pub(crate) fn granted_admission_body(first: &V1Recorded) -> Option<Value> {
     body.is_object().then_some(body)
 }
 
+fn admission_replay_conflict(message: impl Into<String>) -> Refusal {
+    use crate::causes::{accounts, local_cause};
+    accounts::attach(
+        Refusal::new(RefusalCode::AdmissionConflict, message),
+        local_cause(&accounts::ADMISSION_CONFLICT, []),
+    )
+}
+
 /// The first admission's answer when `body_json` is the same body, and
 /// `admission_conflict` when it is not.
 fn standing_answer(first: V1Recorded, body_json: &str) -> Result<Value, Refusal> {
     checking("admission_replay");
     if first.body_json != body_json {
-        use crate::causes::{accounts, local_cause};
-        return Err(accounts::attach(
-            Refusal::new(
-                RefusalCode::AdmissionConflict,
-                "this admission_id was already used with a different body",
-            ),
-            local_cause(&accounts::ADMISSION_CONFLICT, []),
+        return Err(admission_replay_conflict(
+            "this admission_id was already used with a different body",
         ));
     }
     let answer: Value = serde_json::from_str(&first.answer_json).map_err(|error| {
@@ -2040,6 +2043,12 @@ fn replay_admission(
     .map_err(store_unavailable)?
 }
 
+#[derive(Clone, Copy)]
+enum ReplayRule {
+    Known(Option<striatum_store::CostRestriction>),
+    StoredAnswerOnly,
+}
+
 fn replay_rule(
     answer: &Value,
     pin_id: Option<&str>,
@@ -2047,22 +2056,41 @@ fn replay_rule(
     request: &AccountForRequest,
     named_rule: Option<Option<striatum_store::CostRestriction>>,
     plain: bool,
-) -> Result<Option<striatum_store::CostRestriction>, Refusal> {
+) -> Result<ReplayRule, Refusal> {
     use account_selection::admission::cost;
     let rule = if let Some(pin_id) = pin_id {
         cost::replay_rule(pin_id, cost_fact).map_err(store_unavailable)?
-    } else if plain && cost_fact.is_none() && answer.get("cost").is_none() {
-        // The v1 replay row can outlive the allocation. This plain admit
-        // has no request source that could have made the grant restricted.
-        let _: AccountForAnswer =
-            serde::Deserialize::deserialize(answer).map_err(store_unavailable)?;
-        None
     } else {
-        return Err(store_unavailable(
-            striatum_core::RouteStateStoreError::other(
-                "allocation missing from stored admission replay",
-            ),
-        ));
+        let missing_proof = || {
+            admission_replay_conflict(format!(
+                "admission {} has ended and its cost proof was pruned with the allocation",
+                request.admission_id,
+            ))
+        };
+        if request.cost.is_some() || named_rule.flatten().is_some() {
+            return Err(missing_proof());
+        }
+        let stored: AccountForAnswer =
+            serde::Deserialize::deserialize(answer).map_err(store_unavailable)?;
+        // The reserved prefix on covered-only pins did not exist in older
+        // versions. It rules out a legacy answer but cannot prove the rule.
+        if cost_fact.is_some()
+            || answer.get("cost").is_some()
+            || stored
+                .pin
+                .id
+                .starts_with(striatum_store::AccountAdmissionRow::RESTRICTED_PIN_PREFIX)
+        {
+            return Err(missing_proof());
+        }
+        if !plain {
+            // Older retention could leave just the v1 row. Repeat its
+            // matching historical answer without projecting a placement.
+            return Ok(ReplayRule::StoredAnswerOnly);
+        }
+        // Plain admits skip the allocation lookup even when the row still
+        // exists and may have a live continuation to project.
+        None
     };
     if request.cost.is_some() {
         cost::check_decision_rule(rule, Some(striatum_store::CostRestriction::NothingExtra))
@@ -2071,17 +2099,20 @@ fn replay_rule(
     if let Some(named_rule) = named_rule {
         cost::check_decision_rule(rule, named_rule).map_err(store_unavailable)?;
     }
-    Ok(rule)
+    Ok(ReplayRule::Known(rule))
 }
 
 fn replay_admission_tx(
     tx: &crate::account_state::AccountCommand<'_>,
     original: Value,
-    rule: Option<striatum_store::CostRestriction>,
+    rule: ReplayRule,
     request: &AccountForRequest,
     principal: &str,
     id: &str,
 ) -> Result<Value, Refusal> {
+    let ReplayRule::Known(rule) = rule else {
+        return Ok(original);
+    };
     if request.mode().as_str() != "admit" {
         return Ok(original);
     }

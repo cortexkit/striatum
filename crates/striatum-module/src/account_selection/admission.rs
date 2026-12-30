@@ -1472,10 +1472,23 @@ fn prepare_and_admit(
         let affinity = published.conversation_affinity(principal, &provider, |salt| {
             conversation_hash(salt, principal, &parsed.conversation_key)
         });
-        let pin = parsed.verified_pin(affinity.as_ref(), ctx.now_ms)?;
+        let displaced = renewal::displaced(&parsed, affinity.as_ref(), |current, pin| {
+            published.live_admission_on_older_pin(current, pin)
+        })
+        .map_err(store_error)?;
+        let pin = parsed.verified_pin(
+            displaced
+                .as_ref()
+                .and_then(|plan| plan.off_pin.as_ref())
+                .or(affinity.as_ref()),
+            ctx.now_ms,
+        )?;
         let source = CostFact::from_pin(pin).map_err(store_error)?;
         parsed.cost_restriction = parsed.with_derived_cost(source)?;
         parsed.remember_derived_cost();
+        if let Some(plan) = &displaced {
+            parsed.renewed_run = renewal::attached_run(plan);
+        }
     }
     if let Some(refusal) = parsed
         .keyless_refusal()
@@ -1483,7 +1496,7 @@ fn prepare_and_admit(
     {
         return Err(refusal);
     }
-    if parsed.mode == RequestMode::Renew {
+    if parsed.mode == RequestMode::Renew && parsed.renewed_run.running().is_none() {
         parsed.renewed_run = renewal::renewed_run(&parsed, principal, ctx, &provider, &published);
     }
     if let Some(pass) = &parsed.budget {
@@ -3085,10 +3098,7 @@ fn evaluate_admission(
         // Public replay was checked before enqueue; the replay insert decides
         // any race, without reading another row or replaying a pin here.
         None
-    } else if params.admission_id_generated
-        || route_refusal.is_some()
-        || details.public_replay_checked
-    {
+    } else if params.admission_id_generated || details.public_replay_checked {
         tx.open_admission_for_replay(principal, &params.admission_id)?
     } else {
         tx.admission_for_replay(principal, &params.admission_id)?
@@ -3144,24 +3154,35 @@ fn evaluate_admission(
             (Some(salt), hash, affinity)
         }
     };
-    let media_renewal = match media_admission::renewal::plan(
-        tx,
-        params,
-        principal,
-        &hash,
-        provider,
-        affinity_row.as_ref(),
-    )? {
-        Ok(plan) => plan,
-        Err(reply) => return Ok(Evaluation::Reply(reply)),
+    let renewal_plan = if let Some(plan) =
+        renewal::displaced(params, affinity_row.as_ref(), |current, pin| {
+            tx.live_admission_on_older_pin(current, pin)
+        })? {
+        plan
+    } else {
+        match media_admission::renewal::plan(
+            tx,
+            params,
+            principal,
+            &hash,
+            provider,
+            affinity_row.as_ref(),
+        )? {
+            Ok(plan) => plan,
+            Err(reply) => return Ok(Evaluation::Reply(reply)),
+        }
     };
     let mut pinned_params;
-    let params = if media_renewal.off_pin.is_some() {
+    let params = if renewal_plan.off_pin.is_some() {
         pinned_params = params.clone();
-        pinned_params.renewed_run = renewal::RenewedRun::Unknown;
-        media_renewal.constrain(&mut pinned_params);
+        pinned_params.renewed_run = if params.media.is_some() {
+            renewal::RenewedRun::Unknown
+        } else {
+            renewal::attached_run(&renewal_plan)
+        };
+        renewal_plan.constrain(&mut pinned_params);
         if let Err(reply) =
-            media_renewal.check_frozen_tier(&pinned_params, ctx, provider, tx.now_ms())
+            renewal_plan.check_frozen_tier(&pinned_params, ctx, provider, tx.now_ms())
         {
             return Ok(Evaluation::Reply(reply));
         }
@@ -3169,7 +3190,7 @@ fn evaluate_admission(
     } else {
         params
     };
-    let affinity_row = media_renewal.off_pin.clone().or(affinity_row);
+    let affinity_row = renewal_plan.off_pin.clone().or(affinity_row);
     let mut fork_parent = fork::resolve(tx, principal, params, provider)?;
     if params.fork_of.is_some() && fork_parent.is_none() {
         return Ok(Evaluation::Reply(fork_invalid()));
@@ -3311,6 +3332,16 @@ fn evaluate_admission(
             roster
         });
     let roster = paid_roster.as_ref().unwrap_or(roster);
+    let billing_excluded = run_exclusions::for_reassignment(
+        tx,
+        params,
+        principal,
+        &hash,
+        provider,
+        affinity_row.as_ref(),
+    )?;
+    let filtered_roster = run_exclusions::filter(roster, &billing_excluded);
+    let roster = filtered_roster.as_ref().unwrap_or(roster);
     // When the runner named the accounts, avoiding the paused ones here could
     // leave none, and the refusal would no longer say why. They stay in, and
     // the claim of the recovery test below refuses them with the pause's end.
@@ -3830,7 +3861,7 @@ fn evaluate_admission(
             // Nothing new is sent, so a renewal tests no block. Only one that
             // comes after its work gave up its place in a limit on simultaneous
             // runs needs a place again, and it never tries another account.
-            if !media_renewal.attached {
+            if !renewal_plan.attached {
                 gate.check(
                     tx, ctx, params, principal, &hash, provider, &decision, &mut state,
                 );
@@ -4026,6 +4057,7 @@ fn evaluate_admission(
                     provider,
                     &hash,
                     grant_pin,
+                    changed_rule_pin,
                     &decision_id,
                     &decision,
                     admission,
@@ -4033,7 +4065,7 @@ fn evaluate_admission(
                     roster,
                     details.budget_select_id,
                     provisional,
-                    &media_renewal,
+                    &renewal_plan,
                 )?);
                 tx.apply_admission_probe_claim(
                     claim,
@@ -4164,6 +4196,9 @@ fn evaluate_admission(
                 .map(|pin| pin.account_id.as_str()),
             Some(keep_free_percent),
             |_, credential| {
+                if billing_excluded.contains(credential) {
+                    return false;
+                }
                 !state.principal_exclusions.iter().any(|exclusion| {
                     exclusion.principal == principal
                         && exclusion.credential_id == credential
@@ -4393,8 +4428,6 @@ fn evaluate_admission(
             .admission()
             .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::New { .. })),
     };
-    pin_generation::roll(changed_rule_pin, &mut decision)?;
-    let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     if let Outcome::Admit(admission) = &decision.outcome {
         if prospective.is_none() {
             prospective = Some(check_admission(
@@ -4405,6 +4438,7 @@ fn evaluate_admission(
                 provider,
                 &hash,
                 grant_pin,
+                changed_rule_pin,
                 &decision_id,
                 &decision,
                 admission,
@@ -4412,10 +4446,20 @@ fn evaluate_admission(
                 roster,
                 details.budget_select_id,
                 provisional,
-                &media_renewal,
+                &renewal_plan,
             )?);
         }
     }
+    if let Some(rolled) = prospective
+        .as_mut()
+        .and_then(|grant| grant.rolled_affinity.take())
+    {
+        let Outcome::Admit(admission) = &mut decision.outcome else {
+            unreachable!("only an admission can roll its pin");
+        };
+        admission.affinity = rolled;
+    }
+    let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     let mut context = json!({ "roster": roster.context });
     if let Some(estimate) = params.budget.as_ref().and_then(|pass| pass.estimate()) {
         context["spend_estimate"] = json!({"rule":estimate.rule});
@@ -4475,7 +4519,7 @@ fn evaluate_admission(
         Outcome::Admit(admission) => {
             // Check before inserting the reservation, which would make the
             // conversation look like it already held a slot.
-            let taken = if media_renewal.attached { None } else { gate.slot_taken(
+            let taken = if renewal_plan.attached { None } else { gate.slot_taken(
                 tx,
                 ctx,
                 params,
@@ -4498,7 +4542,7 @@ fn evaluate_admission(
                 prospective.expect("the chosen admission was checked"),
                 charged,
                 provisional,
-                &media_renewal,
+                &renewal_plan,
             )?;
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
@@ -4883,3 +4927,4 @@ mod grant;
 mod pin_generation;
 use grant::{check_admission, commit_admission};
 pub(super) mod restricted_allocation;
+mod run_exclusions;

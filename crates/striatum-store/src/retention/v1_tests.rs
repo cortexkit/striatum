@@ -151,6 +151,84 @@ fn reader_planned_v1_replays_leave_the_same_rows_after_each_pass() {
 }
 
 #[test]
+fn session_admission_retention_pairs_rows_without_crossing_sessions() {
+    let scratch = cortexkit_test_support::ScratchDir::new("session-admission-retention");
+    let store = open(&scratch.path().join("store.db"));
+    let owner = "reserved:example-owner";
+    let principal = format!("session-owner:{}", serde_json::to_string(owner).unwrap());
+    let id = "shared-\"request\"";
+    let before = 21 * 86_400_000_i64;
+    let now = before + 60_000;
+    let sessions = [
+        ("session-\"observed\"", "started", 3, Some(now - 1)),
+        ("session-renewed", "started", now, None),
+        ("session-finished", "finished", 3, None),
+        ("session-abandoned", "started", 3, None),
+    ];
+    let keys = sessions.map(|(reference, ..)| {
+        (
+            format!(
+                "session:{}",
+                serde_json::to_string(&(owner, reference)).unwrap()
+            ),
+            serde_json::to_string(&(reference, id)).unwrap(),
+        )
+    });
+    store
+        .store
+        .with_conn(|db| {
+            db.execute(
+                "INSERT INTO account_pin VALUES
+                 ('pin',?1,'conv','provider',1,'model','account','credential','run_frozen',NULL,'dec',1)",
+                [&principal],
+            )?;
+            for ((recorded, allocator_id), (_, state, lease, observed)) in keys.iter().zip(sessions)
+            {
+                db.execute(
+                    "INSERT INTO routing_v1_admission VALUES (?1,?2,'{}','{}',1)",
+                    params![recorded, id],
+                )?;
+                db.execute(
+                    "INSERT INTO account_admission (principal,admission_id,request_fingerprint,
+                 request_mode,decision_id,conversation_hash,provider,model,account_id,
+                 credential_id,pin_id,pin_generation,state,charged,request_bytes,
+                 request_bytes_estimated,committed_at,admission_valid_until,lease_valid_until,
+                  reply_json,started_at,last_observed_at) VALUES
+                 (?1,?2,'req','admit','dec','conv','provider','model','account','credential',
+                   'pin',1,?3,0,0,0,1,2,?4,'{}',2,?5)",
+                    params![principal, allocator_id, state, lease, observed],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(store
+        .plan_account_admissions(before, 1, now)
+        .unwrap()
+        .is_empty());
+    for _ in 0..2 {
+        assert_eq!(store.prune_v1_admissions(before, 1).unwrap(), 1);
+        assert_eq!(store.prune_account_admissions(before, 1, now).unwrap(), 1);
+    }
+    for ((recorded, allocator_id), kept) in keys.iter().zip([true, true, false, false]) {
+        assert_eq!(
+            store.v1_admission(recorded, id).unwrap().is_some(),
+            kept,
+            "{recorded}"
+        );
+        assert_eq!(
+            store
+                .account_read(|tx| tx.admission(&principal, allocator_id))
+                .unwrap()
+                .is_some(),
+            kept,
+            "{allocator_id}"
+        );
+    }
+}
+
+#[test]
 fn writer_v1_replay_rechecks_only_planned_rowids() {
     let scratch = cortexkit_test_support::ScratchDir::new("v1-retention-keyed");
     let store = open(&scratch.path().join("store.db"));

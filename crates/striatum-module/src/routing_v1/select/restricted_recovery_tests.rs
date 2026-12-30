@@ -260,6 +260,102 @@ async fn observe(runner: &Route, admission_id: &str, observation: Value) {
 }
 
 #[tokio::test]
+async fn a_cost_rule_change_and_a_due_probe_use_the_same_pin_as_the_grant() {
+    let _clock = crate::InjectedClock::set(NOW);
+    describe::with_candidate_capabilities(&[COST_NOTHING_EXTRA], async {
+        for (old_covered, backed_off) in
+            [(true, false), (false, false), (false, true), (true, true)]
+        {
+            let (harness, _) = key_fixture("apikey");
+            let plan = credential("apikey", COVERED);
+            key_readings(&harness, PROVIDER, &[(&plan, NOW, 20, Some(RESET))]);
+            let runner = harness.bind(reserved(RUNNER), None).await;
+            let mut first = admission(PROVIDER, "before-rule-change", false);
+            offer_only(&mut first, &[&plan]);
+            if old_covered {
+                first = restricted(&first);
+            }
+            let old = ask(&runner, &first).await;
+            assert_grant(
+                &old,
+                &plan,
+                old_covered.then_some("nothing_extra"),
+                old_covered,
+            );
+            observe(
+                &runner,
+                "before-rule-change",
+                json!({"kind":"admission_started"}),
+            )
+            .await;
+            observe(
+                &runner,
+                "before-rule-change",
+                json!({"kind":"run_finished"}),
+            )
+            .await;
+            let until = NOW + 30_000;
+            if backed_off {
+                let coordination = harness.bind(reserved("prefrontal"), None).await;
+                let route = format!("{PROVIDER}/claude");
+                let (frame, body) = coordination.call("route.record_cooldown", &json!({
+                    "routeKey":route, "capacityKey":route, "credentialId":plan,
+                    "wallClass":"transient", "cooldownUntil":until, "eventId":"login-backoff",
+                })).await;
+                assert_eq!(frame, FrameType::Response, "{body}");
+            }
+            let _later = crate::InjectedClock::set(until + 1);
+            let probe_clock = || {
+                crate::account_state::published(harness.store(), crate::now_ms() as i64)
+                    .unwrap()
+                    .fence_rechecks()
+                    .unwrap()
+                    .into_iter()
+                    .find(|clock| {
+                        clock.kind == "transient_route"
+                            && clock.credential_id.as_deref() == Some(plan.as_str())
+                    })
+            };
+            let before = probe_clock();
+            if backed_off {
+                let clock = before
+                    .as_ref()
+                    .expect("an idle pin's login still has a backoff");
+                assert!(
+                    !clock.quota && clock.next_recheck_at == until as i64,
+                    "{clock:?}"
+                );
+            } else {
+                assert!(before.is_none(), "{before:?}");
+            }
+            let mut next = admission(PROVIDER, "after-rule-change", false);
+            next["conversation_key"] = first["conversation_key"].clone();
+            if !old_covered {
+                next = restricted(&next);
+            }
+            let new = ask(&runner, &next).await;
+            assert_grant(
+                &new,
+                &plan,
+                (!old_covered).then_some("nothing_extra"),
+                !old_covered,
+            );
+            assert_ne!(new["pin"]["id"], old["pin"]["id"], "{old} -> {new}");
+            assert_eq!(
+                new["pin"]["generation"].as_u64().unwrap(),
+                old["pin"]["generation"].as_u64().unwrap() + 1,
+                "{old} -> {new}"
+            );
+            if backed_off {
+                assert_ne!(probe_clock(), before, "the grant must claim the due probe");
+            }
+            assert_eq!(ask(&runner, &next).await, new);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn covered_transient_backoff_keeps_the_ordinary_wait_without_probing() {
     const PAUSE_END: u64 = NOW + 30_000;
     let _clock = crate::InjectedClock::set(NOW);

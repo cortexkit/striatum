@@ -92,6 +92,7 @@ fn seed_binding(subject: &KitSubject, inherited: bool) {
                 issuer: BUDGET_MODULE.into(),
                 hold_id: Some(HOLD.into()),
                 inherited,
+                return_until_ms: None,
             })
         },
     )
@@ -122,7 +123,7 @@ async fn a_wait_from_before_a_binding_change_keeps_its_delay_and_the_new_binding
             striatum_store::AccountCommandKind::Repair,
             |tx| {
                 let expected = tx.run_binding(&(principal(), RUN.into())).unwrap().row;
-                assert!(tx.replace_recovered_run_hold(&expected, Some(H2.into()), false)?);
+                assert!(tx.replace_recovered_run_hold(&expected, Some(H2.into()), false, None)?);
                 Ok(())
             },
         )
@@ -164,7 +165,7 @@ async fn bound_hold_stale_renewal_cannot_refill_a_cleared_binding() {
                 |tx| {
                     let run = (principal(), RUN.into());
                     let expected = tx.run_binding(&run).unwrap().row;
-                    assert!(tx.replace_recovered_run_hold(&expected, None, false)?);
+                    assert!(tx.replace_recovered_run_hold(&expected, None, false, None)?);
                     Ok(())
                 },
             )

@@ -211,6 +211,129 @@ async fn strict_budget_verdicts_across_task_profile_restart() {
 }
 
 #[tokio::test]
+async fn strict_first_question_can_spend_after_loading_empty_history() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let _profiles = ClearProfiles;
+    let (subject, _) = setup_with_rates(true, [Some(5.0), Some(25.0)], &PRICES).await;
+    let harness = subject.harness();
+    let runner = strict_runner(&subject).await;
+    let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
+    let params = request("fixture-empty-history");
+    reset_snapshot_for_test();
+    assert_prices_pending(runner.call("route.account_for", &params).await);
+    assert!(calls(&owner).is_empty());
+
+    assert!(harness
+        .store()
+        .closed_task_usage(NOW as i64)
+        .unwrap()
+        .is_empty());
+    refresh_cache(
+        cache(),
+        harness.store(),
+        &harness.config_path_for_test(),
+        NOW as i64,
+        Some(&harness.credentials()),
+    )
+    .unwrap();
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        calls(&owner)[0]["params"]["est_cost_nanos"],
+        STEP_WITH_RESERVE
+    );
+}
+
+#[tokio::test]
+async fn strict_first_question_can_spend_after_the_history_load_keeps_failing() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let _profiles = ClearProfiles;
+    let (subject, _) = setup_with_rates(true, [Some(5.0), Some(25.0)], &PRICES).await;
+    let harness = subject.harness();
+    let runner = strict_runner(&subject).await;
+    let mut recovered = allow();
+    recovered["hold_id"] = json!("fixture-history-recovered-hold");
+    let owner = Provider::register(
+        &harness,
+        strict_owner(),
+        vec![Some(allow()), Some(recovered)],
+    )
+    .await;
+    owner.wait_for_startup_status().await;
+    seed_closed_history(&harness);
+    let ddl = |sql| {
+        harness
+            .store()
+            .with_writer_for_test(|conn| conn.execute_batch(sql))
+            .unwrap();
+    };
+    ddl("ALTER TABLE model_route_usage RENAME TO unavailable_usage");
+    assert!(harness.store().closed_task_usage(NOW as i64).is_err());
+    reset_snapshot_for_test();
+
+    let id = "fixture-history-unavailable";
+    let params = request(id);
+    let _ = crate::logging::take_operator_warnings();
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    let refresh = tokio::spawn(crate::task_profile_refresh::refresh_loop(
+        cache(),
+        Arc::clone(harness.store()),
+        harness.config_path_for_test(),
+        harness.credentials(),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::logging::take_operator_warnings()
+            .iter()
+            .any(|warning| warning.contains("task profile refresh failed"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first history load failed");
+    assert_prices_pending(runner.call("route.account_for", &params).await);
+    assert!(calls(&owner).is_empty());
+    no_admission(&subject, id);
+
+    tokio::time::pause();
+    tokio::time::sleep_until(began + Duration::from_secs(121)).await;
+    tokio::time::resume();
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        calls(&owner)[0]["params"]["est_cost_nanos"],
+        STEP_WITH_RESERVE
+    );
+
+    ddl("ALTER TABLE unavailable_usage RENAME TO model_route_usage");
+    let fallback = cache().published_snapshot().unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(65)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::ptr_eq(&fallback, &cache().snapshot()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the refresh recovered without a restart");
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-history-recovered"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        calls(&owner)[1]["params"]["est_cost_nanos"],
+        STEP_WITH_HISTORY
+    );
+    refresh.abort();
+    let _ = refresh.await;
+}
+
+#[tokio::test]
 async fn only_a_step_card_comparison_needs_profiles_and_empty_history_is_ready() {
     let _clock = crate::InjectedClock::set(NOW);
     let _profiles = ClearProfiles;

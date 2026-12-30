@@ -6,6 +6,35 @@ use striatum_core::RouteStateResult;
 #[path = "v1_tests.rs"]
 mod tests;
 
+// Match the recorded reply by its primary key. Session allocation keys are
+// (owner, [reference, id]); v1 keys are ([owner, reference], id). Keep the JSON
+// string tokens when moving them between the two keys so escaping is unchanged.
+pub(super) const ALLOCATION_WITHOUT_V1_REPLAY: &str = "NOT EXISTS (
+    SELECT 1 FROM routing_v1_admission v
+    WHERE v.principal = CASE WHEN substr(a.principal,1,14)='session-owner:'
+                              AND json_valid(a.admission_id)
+        THEN 'session:[' || substr(a.principal,15) || ',' || (a.admission_id -> '$[0]') || ']'
+        ELSE a.principal END
+      AND v.admission_id = CASE WHEN substr(a.principal,1,14)='session-owner:'
+                                 AND json_valid(a.admission_id)
+        THEN a.admission_id ->> '$[1]' ELSE a.admission_id END)";
+
+const REPLAY_ALLOCATION_KEY: &str = "
+    a.principal = CASE WHEN substr(v.principal,1,8)='session:'
+                        AND json_valid(substr(v.principal,9))
+        THEN 'session-owner:' || (substr(v.principal,9) -> '$[0]') ELSE v.principal END
+    AND a.admission_id = CASE WHEN substr(v.principal,1,8)='session:'
+                               AND json_valid(substr(v.principal,9))
+        THEN '[' || (substr(v.principal,9) -> '$[1]') || ',' || json_quote(v.admission_id) || ']'
+        ELSE v.admission_id END";
+
+// Retention, not the idle sweep, removes abandoned started rows. An old
+// state label cannot keep both records forever, but a recent observation or
+// renewed deadline still protects the reply to a run that began long ago.
+const REPLAY_ACTIVITY: &str = "MAX(a.committed_at, a.admission_valid_until,
+    a.lease_valid_until, COALESCE(a.started_at,0), COALESCE(a.last_observed_at,0))
+    >= ?1 - 30 * 60 * 1000";
+
 #[derive(Clone, Copy)]
 pub(super) enum Replay {
     Decision,
@@ -37,12 +66,12 @@ impl Replay {
             ),
             Self::Admission => format!(
                 "NOT EXISTS (SELECT 1 FROM account_admission a \
-                   WHERE a.principal = v.principal AND a.admission_id = v.admission_id \
-                     AND a.state IN {LIVE_ADMISSION_STATES}) \
+                   WHERE {REPLAY_ALLOCATION_KEY} \
+                     AND a.state IN {LIVE_ADMISSION_STATES} AND {REPLAY_ACTIVITY}) \
                  AND NOT EXISTS (SELECT 1 FROM account_admission a \
                    WHERE a.model_decision_id = CASE WHEN json_valid(v.body_json) \
                        THEN json_extract(v.body_json, '$.decision_id') END \
-                     AND a.state IN {LIVE_ADMISSION_STATES})"
+                      AND a.state IN {LIVE_ADMISSION_STATES} AND {REPLAY_ACTIVITY})"
             ),
             Self::Report | Self::Delivery => String::from(
                 "NOT EXISTS (SELECT 1 FROM routing_v1_decision d WHERE d.decision_id = v.decision_id)",

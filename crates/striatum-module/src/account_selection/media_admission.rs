@@ -175,7 +175,15 @@ pub(crate) fn has_provisional_pin(reply: &str) -> bool {
 
 pub(crate) fn has_metadata(reply: &str) -> bool {
     reply.contains(MEMBER)
-        && serde_json::from_str::<Value>(reply).is_ok_and(|reply| reply[MEMBER].is_object())
+        && serde_json::from_str::<Value>(reply).is_ok_and(|reply| {
+            reply[MEMBER]
+                .as_object()
+                .is_some_and(|media| !renewal_link_only(media))
+        })
+}
+
+fn renewal_link_only(media: &serde_json::Map<String, Value>) -> bool {
+    media.len() == 1 && media.contains_key("renewal_owner")
 }
 
 /// A grant may start from its reservation or report a start that preceded a
@@ -297,6 +305,13 @@ pub(super) fn stored_reply(
     renewal_owner: Option<&str>,
 ) -> String {
     let Some(mut request) = params.media.clone() else {
+        if let Some(owner) = renewal_owner {
+            // Use the same stored owner link as media renewals so the receipt
+            // is not counted as new work and closes with the admission.
+            let mut reply = reply.clone();
+            reply[MEMBER] = json!({"renewal_owner": owner});
+            return reply.to_string();
+        }
         return reply.to_string();
     };
     let restriction = if params.fork_of.is_some() {
@@ -343,6 +358,9 @@ pub(crate) fn contact_reply(reply: &str) -> RouteStateResult<Option<String>> {
     let Some(media) = reply.get_mut(MEMBER).and_then(Value::as_object_mut) else {
         return Ok(None);
     };
+    if renewal_link_only(media) {
+        return Ok(None);
+    }
     if media.get("contacted_provider").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
@@ -396,7 +414,10 @@ pub(crate) fn original(
         return Ok(Original::Missing);
     };
     let reply: Value = serde_json::from_str(&row.reply_json).map_err(invalid_metadata)?;
-    let Some(media) = reply.get(MEMBER) else {
+    let Some(media) = reply
+        .get(MEMBER)
+        .filter(|media| !media.as_object().is_some_and(renewal_link_only))
+    else {
         // An older reply doesn't establish how much work may already have run
         // or which credentials the caller allowed.
         return Ok(Original::Missing);

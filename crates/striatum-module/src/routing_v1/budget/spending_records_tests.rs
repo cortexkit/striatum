@@ -30,18 +30,17 @@ fn open(scratch: &ScratchDir) -> SharedStore {
 #[test]
 fn budget_spending_records_restore_and_reload_the_writer() {
     let (scratch, store) = fixture();
-    let empty = Budget::restore(&store).unwrap();
+    let loads = crate::account_state::initialize_counted_at(&store, 1).unwrap();
+    Budget::restore(&store).unwrap();
     assert_eq!(
-        empty.0.lock().unwrap().spending_records,
+        crate::account_state::published_spending_records(&store).unwrap(),
         SpendingRecords::default()
     );
-    drop(empty);
-    let loads = crate::account_state::initialize_counted_at(&store, 1).unwrap();
     let before = loads.load(std::sync::atomic::Ordering::Relaxed);
     Connection::open(scratch.path().join("store.db")).unwrap().execute_batch(
-        "INSERT INTO spending_release_exclusion VALUES ('fixture-owner','hold','runner:fixture','request');
+        "INSERT INTO spending_release_exclusion VALUES ('fixture-owner','hold','runner:fixture','request','admission',1,1800001);
          INSERT INTO spending_approval_issuer VALUES ('fixture-owner','runner:fixture','selection','card','request','run-admission',0);
-         INSERT INTO spending_recovered_run_hold VALUES ('runner:fixture','run-admission','fixture-owner',NULL,0);",
+         INSERT INTO spending_recovered_run_hold VALUES ('runner:fixture','run-admission','fixture-owner',NULL,0,NULL);",
     ).unwrap();
     store.reload_account_state_for_test().unwrap();
     assert!(loads.load(std::sync::atomic::Ordering::Relaxed) > before);
@@ -57,8 +56,11 @@ fn budget_spending_records_restore_and_reload_the_writer() {
     assert!(hold.hold_id.is_none());
     drop(store);
     let reopened = open(&scratch);
-    let budget = Budget::restore(&reopened).unwrap();
-    assert_eq!(budget.0.lock().unwrap().spending_records, working);
+    Budget::restore(&reopened).unwrap();
+    assert_eq!(
+        crate::account_state::published_spending_records(&reopened).unwrap(),
+        working
+    );
 }
 
 #[test]
@@ -68,7 +70,7 @@ fn budget_spending_records_restore_rejects_malformed_rows() {
     for (table, sql) in [
         (
             "spending_release_exclusion",
-            "VALUES ('','hold','runner:fixture','request')",
+            "VALUES ('','hold','runner:fixture','request','admission',1,1800001)",
         ),
         (
             "spending_approval_issuer",
@@ -178,6 +180,9 @@ async fn budget_spending_records_keep_the_flight_after_the_waiter_leaves() {
         hold_id: "hold".into(),
         principal: key.0.clone(),
         request_id: "request".into(),
+        admission_id: key.1.clone(),
+        written_at_ms: 1,
+        retain_until_ms: 1_800_001,
     };
     let result = record_writer::queue(
         &store,
@@ -230,6 +235,9 @@ fn budget_spending_records_rollback_leaves_no_exclusion_in_working_state() {
             hold_id: "hold".into(),
             principal: "runner:fixture".into(),
             request_id: "request".into(),
+            admission_id: "admission".into(),
+            written_at_ms: 1,
+            retain_until_ms: 1_800_001,
         })?);
         Err::<(), _>(RouteStateStoreError::other("fixture rollback"))
     });
@@ -239,13 +247,9 @@ fn budget_spending_records_rollback_leaves_no_exclusion_in_working_state() {
     })
     .unwrap();
     assert_eq!(working, SpendingRecords::default());
+    Budget::restore(&store).unwrap();
     assert_eq!(
-        Budget::restore(&store)
-            .unwrap()
-            .0
-            .lock()
-            .unwrap()
-            .spending_records,
+        crate::account_state::published_spending_records(&store).unwrap(),
         working
     );
 }

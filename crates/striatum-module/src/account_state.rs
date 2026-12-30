@@ -349,6 +349,7 @@ fn expand_open_replay(open: &admissions::OpenAdmission) -> AdmissionReplayRow {
         row: compact_rows::expand_admission(&open.row),
         original_without_model_decision: open.input_size_class.is_some()
             && open.model_decision_id.is_none(),
+        original_model_decision_id: open.model_decision_id.as_deref().map(str::to_owned),
     }
 }
 
@@ -817,6 +818,15 @@ impl AccountCommand<'_> {
         let state = self.state.as_deref()?;
         let conversation = hash(state.selection_salt.as_deref()?);
         state.run_on_pin(principal, provider, &conversation, pin, now)
+    }
+
+    pub(crate) fn live_admission_on_older_pin(
+        &self,
+        current: &AccountAffinityRow,
+        pin: (&str, u64),
+    ) -> Option<AccountAdmissionRow> {
+        self.admission_state()?
+            .live_admission_on_older_pin(current, pin, self.now_ms)
     }
 
     /// The admission that the newest live run of a conversation on `account`
@@ -2234,7 +2244,16 @@ impl AccountCommand<'_> {
         if self.state.is_none() {
             return self.sql.use_continuation(decision, now);
         }
-        self.decide(|state| state.use_continuation(decision, now))
+        self.use_continuation_reservation(decision, now)
+    }
+
+    fn use_continuation_reservation(&mut self, decision: &str, now: i64) -> RouteStateResult<()> {
+        let spending = self.continuation_spending_hold(decision, now);
+        self.decide(|state| state.use_continuation(decision, now))?;
+        if let Some((run, hold)) = spending {
+            self.clear_run_return_duty(&run, &hold)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn use_observed_continuation(
@@ -2259,7 +2278,7 @@ impl AccountCommand<'_> {
         else {
             return Ok(false);
         };
-        self.decide(|state| state.use_continuation(&decision, now))?;
+        self.use_continuation_reservation(&decision, now)?;
         Ok(true)
     }
 
@@ -2593,13 +2612,16 @@ impl AccountCommand<'_> {
         deleted: Vec<striatum_store::PrunedContinuation>,
     ) -> RouteStateResult<usize> {
         let sql = self.sql;
-        if let Some(state) = self.state.as_deref_mut() {
+        let last_replays = if let Some(state) = self.state.as_deref_mut() {
             state.inflight.prune_continuations(&deleted);
             state
                 .run_evidence
                 .prune_continuations_with_dormant(&mut state.dormant_run_evidence, &deleted);
-            Arc::make_mut(&mut state.approval_replays).prune(&deleted);
-        }
+            Arc::make_mut(&mut state.approval_replays).prune(&deleted)
+        } else {
+            Vec::new()
+        };
+        self.prune_card_replays(last_replays)?;
         if let Some(state) = self.admissions() {
             for original in state.prune_continuations(&deleted) {
                 MAINTENANCE_READS.fetch_add(1, Ordering::Relaxed);

@@ -811,6 +811,39 @@ impl AdmissionState {
         self.open_by_pin.contains_key(&(pin.to_owned(), generation))
     }
 
+    pub(crate) fn live_admission_on_older_pin(
+        &self,
+        current: &AccountAffinityRow,
+        (id, generation): (&str, u64),
+        now: i64,
+    ) -> Option<AccountAdmissionRow> {
+        if !self.pin_has_open_admissions(id, generation) {
+            return None;
+        }
+        let conversation = ConversationHash::from(&current.conversation_hash);
+        self.open
+            .iter()
+            .map(|(_, open)| open)
+            .filter(|open| {
+                let row = &open.row;
+                row.principal.as_str() == current.principal
+                    && row.provider.as_str() == current.provider
+                    && row.conversation_hash == conversation
+                    && row.pin_id == id
+                    && row.pin_generation == generation
+                    && row.credential_id.as_str() != current.credential_id
+                    && row.request_mode != "renew"
+                    && !crate::account_selection::media_admission::has_metadata(&row.reply_json)
+                    && match row.state.as_str() {
+                        "reserved" => now < row.admission_valid_until,
+                        "started" => now < row.lease_valid_until,
+                        _ => false,
+                    }
+            })
+            .max_by_key(|open| open.rowid)
+            .map(|open| compact_rows::expand_admission(&open.row))
+    }
+
     /// A started row counts toward `pin_has_started` only while it names the
     /// conversation's current pin and generation.
     fn add_pin_started(&mut self, row: &Contribution<'_>, delta: i64) {
