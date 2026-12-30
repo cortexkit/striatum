@@ -275,7 +275,7 @@ async fn mixed_plan_keys_require_current_allowance_and_record_the_rule() {
                 selected(&caller, &ordinary),
             );
             assert_eq!(detail["reason"], "accounts_blocked");
-            assert_eq!(detail["reset_at_ms"], NOW + 3_000, "{detail}");
+            assert_eq!(detail["reset_at_ms"], NOW + 60_000, "{detail}");
             assert!(control.get("cost").is_none());
 
             key_readings(
