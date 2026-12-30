@@ -777,7 +777,7 @@ fn limits_selection<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn account_for_pass(
+pub(super) fn account_for_pass(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,

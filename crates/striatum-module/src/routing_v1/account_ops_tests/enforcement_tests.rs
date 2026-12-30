@@ -161,6 +161,23 @@ fn assert_only_a_refusal_row(harness: &Harness, before: &Rows, admission_id: &st
 }
 
 #[tokio::test]
+async fn key_search_probe_leaves_no_refusal_ledger_row() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    caps(&harness, 1, true);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    fill(&runner, A, "full", 1).await;
+    let body = on(A, "probe-empty");
+    let before = super::super::what_if_tests::rows(&harness);
+    let refusal = runner.key_search_probe(&body).unwrap_err();
+    assert_eq!(refusal.detail["reason"], "concurrency_full");
+    assert_eq!(super::super::what_if_tests::rows(&harness), before);
+
+    assert_concurrency_full(&runner.call("route.account_for", &body).await, NOW + 30_000);
+    assert_only_a_refusal_row(&harness, &before, "probe-empty");
+}
+
+#[tokio::test]
 async fn enforced_cap_moves_new_conversations_to_a_free_sibling_then_refuses_with_one_row() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup("synthetic", false);

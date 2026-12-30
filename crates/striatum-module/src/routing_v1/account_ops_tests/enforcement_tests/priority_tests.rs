@@ -95,6 +95,22 @@ fn waiters(harness: &Harness, now: u64) -> Vec<(ConsumerPriority, u64, Vec<Strin
     waiters
 }
 
+#[tokio::test]
+async fn key_search_probe_leaves_no_concurrency_waiter() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, _) = enforced().await;
+    running(&runner, A, "full").await;
+    let body = on(A, "waiting-probe");
+    let refusal = runner.key_search_probe(&body).unwrap_err();
+    assert_eq!(refusal.detail["reason"], "concurrency_full");
+    assert!(waiters(&harness, NOW).is_empty());
+
+    assert_concurrency_full(&runner.call("route.account_for", &body).await, NOW + 30_000);
+    let after = waiters(&harness, NOW);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].2, [A]);
+}
+
 fn classes_waiting(harness: &Harness, now: u64) -> Vec<ConsumerPriority> {
     waiters(harness, now)
         .into_iter()

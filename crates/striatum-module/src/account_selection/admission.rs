@@ -647,6 +647,21 @@ impl AccountForParams {
         self.fork_of.is_some() || self.extends_running_work()
     }
 
+    pub(super) fn may_not_pay(&self) -> bool {
+        self.cost_restriction.is_some()
+    }
+
+    /// Affinity is a placement preference; only a caller's pin bars a move.
+    #[allow(dead_code)]
+    pub(super) fn may_search_spending_keys(&self) -> bool {
+        self.mode == RequestMode::Admit
+            && !self.keeps_login()
+            && !self.admission_id_generated
+            && self.media.is_none()
+            && self.requested_account.is_none()
+            && !self.may_not_pay()
+    }
+
     /// A renewal, unless its run is known to be over.
     pub(super) fn extends_running_work(&self) -> bool {
         self.mode == RequestMode::Renew
@@ -1060,10 +1075,16 @@ pub(super) fn account_for_with_restriction(
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
+    let search_probe = parsed
+        .budget
+        .as_ref()
+        .is_some_and(|pass| pass.is_key_search_probe());
     let reply = account_for_parsed(parsed, principal, own_ctx(), None, limits, choice);
     let reply = saved_reset::instead_of(
         reply.outcome(),
-        |refusal| choice.is_none() && refusal.code().is_some_and(saved_reset::concerns),
+        |refusal| {
+            !search_probe && choice.is_none() && refusal.code().is_some_and(saved_reset::concerns)
+        },
         || {
             ctx.classes
                 .as_ref()
@@ -1144,6 +1165,10 @@ pub(crate) fn account_for_parsed(
         .budget
         .as_ref()
         .is_some_and(|pass| pass.at_choice_dispatch());
+    let search_probe = parsed
+        .budget
+        .as_ref()
+        .is_some_and(|pass| pass.is_key_search_probe());
     // An admission the published state holds open replays at once. Any other
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
@@ -1251,7 +1276,7 @@ pub(crate) fn account_for_parsed(
                             return reply;
                         }
                     }
-                    match prepared_reset {
+                    match prepared_reset.filter(|_| !search_probe) {
                         Some(prepared) => prepared.reset.attach(
                             refusal,
                             &prepared.params,
@@ -1804,15 +1829,17 @@ fn prepare_and_admit(
             }
             // Expired probes and offers the selection read as released are
             // released before the admission decides.
-            if !writer_params
-                .budget
-                .as_ref()
-                .is_some_and(|pass| pass.is_choice_probe() || pass.is_choice_commit())
-            {
+            if !writer_params.budget.as_ref().is_some_and(|pass| {
+                pass.is_choice_probe() || pass.is_choice_commit() || pass.is_key_search_probe()
+            }) {
                 tx.release_expired(command_ctx.now_ms)?;
                 tx.release_expired_continuations(command_ctx.now_ms)?;
             }
-            details.reset = Some(&reset);
+            let search_probe = writer_params
+                .budget
+                .as_ref()
+                .is_some_and(|pass| pass.is_key_search_probe());
+            details.reset = (!search_probe).then_some(&reset);
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -1841,7 +1868,11 @@ fn prepare_and_admit(
             };
             check_plan_reply(&reply, &writer_params)?;
             if writer_params.budget.as_ref().is_some_and(|pass| {
-                pass.at_choice_dispatch() || (pass.is_choice_probe() && reply.code().is_some())
+                // An empty search is not a request refusal. Roll the command
+                // back too: the capacity gate may have queued a waiter.
+                search_probe
+                    || pass.at_choice_dispatch()
+                    || (pass.is_choice_probe() && reply.code().is_some())
             }) {
                 return Err(crate::routing_v1::accounts::AdmissionError::Preview(
                     echo_requested_decision(
@@ -1904,7 +1935,7 @@ pub(super) fn budget_checked(
     let Some(pass) = &params.budget else {
         return Ok(());
     };
-    let covered_only = params.cost_restriction.is_some();
+    let covered_only = params.may_not_pay();
     let validate_approval = !covered_only && result["reason"]["decision_id"] == pass.decision_id();
     if validate_approval {
         pass.check_exclusion(tx)?;
@@ -2151,7 +2182,7 @@ fn prepare_roster_for_payment(
     payment: RosterPayment<'_>,
     capture: impl FnOnce(PreparedRouteClass),
 ) -> Result<PreparedRoster, OpReply> {
-    let payment = if parsed.cost_restriction.is_some() {
+    let payment = if parsed.may_not_pay() {
         RosterPayment::NothingExtra
     } else {
         payment

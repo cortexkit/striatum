@@ -24,6 +24,7 @@ impl Pass {
                 changed_owner: None,
                 plans_only: false,
                 probe: true,
+                key_search_probe: false,
                 needs_live_terms: true,
                 choice_probe: true,
                 choice_inputs: Some(ProbeInputs::default()),

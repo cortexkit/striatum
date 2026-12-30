@@ -169,6 +169,7 @@ impl Budget {
                 changed_owner,
                 plans_only: false,
                 probe: echo.is_some() || checking_old_question || checking_cleanup,
+                key_search_probe: false,
                 needs_live_terms,
                 choice_probe: echo.is_some(),
                 choice_inputs: echo.map(|_| choice_attempt::ProbeInputs::default()),

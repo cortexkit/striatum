@@ -660,6 +660,35 @@ impl Route {
         super::Caller::for_route(&self.harness.routes, self.channel, self.epoch).unwrap()
     }
 
+    pub(super) fn key_search_probe(
+        &self,
+        params: &Value,
+    ) -> Result<Value, cortexkit_role_routing::errors::Refusal> {
+        let config_path = self.harness.config_path.lock().unwrap().clone();
+        let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
+        let deps = super::Deps {
+            quota_cache: &self.harness.quota_cache,
+            store: &self.harness.store,
+            settings: RequestSettings::read(&config_path),
+            broca_credentials: &credentials,
+        };
+        let caller = self.caller_for_test();
+        super::accounts::account_for_pass(
+            params,
+            &caller,
+            &deps,
+            Some(super::budget::Pass::key_search_probe()),
+            &super::resolved_limits::AccountLimits::new(
+                super::operator_config(&deps),
+                None,
+                &caller,
+            ),
+            None,
+            &Default::default(),
+            None,
+        )
+    }
+
     /// Preview a task under the live settings, capturing accounts and inputs as
     /// `route.what_if` does.
     pub(super) async fn task_preview(

@@ -321,6 +321,7 @@ enum Phase {
         /// Only find out what would be placed now, to compare it with an open
         /// question. Nothing is admitted, not even work that needs no money.
         probe: bool,
+        key_search_probe: bool,
         /// The card of `standing` holds only for the terms it was opened for,
         /// so the allocator has to say what they are now.
         needs_live_terms: bool,
@@ -790,6 +791,7 @@ fn try_plans<R: AllocationReply>(
             changed_owner: None,
             plans_only: true,
             probe: false,
+            key_search_probe: false,
             needs_live_terms: false,
             choice_probe: false,
             choice_inputs: None,
@@ -1065,8 +1067,14 @@ impl Pass {
 
     pub(crate) fn rolled_back(&self) -> bool {
         match &self.phase {
-            Phase::Propose { output, .. } => {
-                output.lock().unwrap().is_some() || self.owner_refusal().is_some()
+            Phase::Propose {
+                output,
+                key_search_probe,
+                ..
+            } => {
+                *key_search_probe
+                    || output.lock().unwrap().is_some()
+                    || self.owner_refusal().is_some()
             }
             Phase::Commit { changed, .. } => changed.lock().unwrap().is_some(),
             Phase::Continue(..) => false,

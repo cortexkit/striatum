@@ -15,6 +15,50 @@ use crate::{account_state, account_writer};
 const PRINCIPAL: &str = "fixture:runner";
 const AT: i64 = 10;
 
+#[test]
+fn classifies_only_readable_limit_refusals_against_the_asked_credential() {
+    use cortexkit_role_budget::decode_verdict_reply_with_approval;
+    use key_search::{limit_refusal, LimitRefusal};
+
+    let limit = json!({"scope":"sign_in", "id":"key-a", "period":"day",
+        "limit_nanos":100, "spent_nanos":100, "resets_at_ms":2000});
+    let decode = |result| {
+        decode_verdict_reply_with_approval(&serde_json::to_vec(&json!({"result":result})).unwrap())
+    };
+    let mut refused = json!({"decision":"refuse", "limit":limit});
+    for reason in [None, Some("limit_reached")] {
+        if let Some(reason) = reason {
+            refused["limit"]["reason"] = json!(reason);
+        }
+        let reply = decode(refused.clone()).unwrap();
+        assert!(matches!(limit_refusal(Some(&reply.verdict), "key-a"),
+            Some(LimitRefusal::Own(limit)) if limit.resets_at_ms == 2000));
+        assert!(matches!(limit_refusal(Some(&reply.verdict), "key-b"),
+            Some(LimitRefusal::Wider(limit)) if limit.id.as_deref() == Some("key-a")));
+    }
+    let mut wider = refused.clone();
+    wider["limit"]["scope"] = json!("project");
+    assert!(matches!(
+        limit_refusal(Some(&decode(wider).unwrap().verdict), "key-a"),
+        Some(LimitRefusal::Wider(_))
+    ));
+
+    for reason in ["totals_unsynced", "future_reason"] {
+        refused["limit"]["reason"] = json!(reason);
+        assert!(limit_refusal(Some(&decode(refused.clone()).unwrap().verdict), "key-a").is_none());
+    }
+    for result in [
+        json!({"decision":"pending", "limit":limit, "card_id":"fixture-card"}),
+        json!({"decision":"wait", "retry_after_ms":20}),
+    ] {
+        assert!(limit_refusal(Some(&decode(result).unwrap().verdict), "key-a").is_none());
+    }
+    let malformed = decode(json!({"decision":"refuse", "limit":{"scope":"sign_in"}}));
+    assert!(malformed.is_err());
+    assert!(limit_refusal(malformed.ok().as_ref().map(|reply| &reply.verdict), "key-a").is_none());
+    assert!(limit_refusal(None, "key-a").is_none());
+}
+
 fn key(id: &str) -> SpendingRunKey {
     (PRINCIPAL.into(), id.into())
 }
