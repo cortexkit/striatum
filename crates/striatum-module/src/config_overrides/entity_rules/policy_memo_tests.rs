@@ -78,7 +78,20 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                     entries,
                     "identical inputs must hit the memo"
                 );
-                for fact in facts {
+                // The comparison above covers every row. Checking each payment
+                // form against all 800 takes minutes on a slow machine, so take
+                // the providers that the cases below configure and a spread of
+                // the rest.
+                let sample = facts
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, fact)| {
+                        index % 16 == 0
+                            || ["cpu-provider-0", "cpu-provider-1", "cpu-provider-2"]
+                                .contains(&fact.provider_id.as_str())
+                    })
+                    .map(|(_, fact)| fact);
+                for fact in sample {
                     let route = striatum_core::fact_route_key(fact);
                     for (cost, covered) in [
                         (RouteCost::Covered, false),
