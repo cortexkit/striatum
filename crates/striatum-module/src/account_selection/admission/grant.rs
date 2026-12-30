@@ -1,6 +1,6 @@
 use super::{
-    budget_checked, cost, media_admission, refresh_adapter_for, AccountForParams, RequestMode,
-    STALE_VAULT_ACCOUNT,
+    budget_checked, cost, media_admission, pin_generation, refresh_adapter_for, AccountForParams,
+    RequestMode, STALE_VAULT_ACCOUNT,
 };
 use crate::account_selection::{
     rfc3339, rfc3339_millis, wire, CommandContext, OpReply, RosterBuild, ADMISSION_VALID_MS,
@@ -21,6 +21,7 @@ pub(super) fn check_admission(
     provider: &str,
     hash: &str,
     affinity_row: Option<&AccountAffinityRow>,
+    changed_rule_pin: Option<&AccountAffinityRow>,
     decision_id: &str,
     decision: &Decision,
     admission: &striatum_core::accounts::Admission,
@@ -104,7 +105,13 @@ pub(super) fn check_admission(
     };
     let lease_valid_until = now + LEASE_MS;
     let admission_valid_until = now + ADMISSION_VALID_MS;
-    let (pin_id, pin_generation, affinity_expires_at) = match &admission.affinity {
+    // The spending check and any recovery claim must describe the pin that
+    // will be committed, even when the allocator kept the previous login.
+    let rolled_affinity = pin_generation::rolled_affinity(changed_rule_pin, &admission.affinity)?;
+    let (pin_id, pin_generation, affinity_expires_at) = match rolled_affinity
+        .as_ref()
+        .unwrap_or(&admission.affinity)
+    {
         AffinityOutcome::Retained {
             pin_id,
             pin_generation,
@@ -218,6 +225,7 @@ pub(super) fn check_admission(
         return Err(error);
     }
     Ok(ProspectiveAdmission {
+        rolled_affinity,
         now,
         reply,
         pin_id,
@@ -230,6 +238,7 @@ pub(super) fn check_admission(
 }
 
 pub(super) struct ProspectiveAdmission {
+    pub(super) rolled_affinity: Option<AffinityOutcome>,
     now: i64,
     reply: Value,
     pin_id: String,
@@ -266,6 +275,7 @@ pub(super) fn commit_admission(
         affinity_expires_at,
         admission_valid_until,
         lease_valid_until,
+        ..
     } = prospective;
     let updated = match &admission.affinity {
         AffinityOutcome::Retained { .. } => {

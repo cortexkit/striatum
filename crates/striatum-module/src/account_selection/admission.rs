@@ -4043,6 +4043,7 @@ fn evaluate_admission(
                     provider,
                     &hash,
                     grant_pin,
+                    changed_rule_pin,
                     &decision_id,
                     &decision,
                     admission,
@@ -4410,8 +4411,6 @@ fn evaluate_admission(
             .admission()
             .is_some_and(|grant| matches!(grant.affinity, AffinityOutcome::New { .. })),
     };
-    pin_generation::roll(changed_rule_pin, &mut decision)?;
-    let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     if let Outcome::Admit(admission) = &decision.outcome {
         if prospective.is_none() {
             prospective = Some(check_admission(
@@ -4422,6 +4421,7 @@ fn evaluate_admission(
                 provider,
                 &hash,
                 grant_pin,
+                changed_rule_pin,
                 &decision_id,
                 &decision,
                 admission,
@@ -4433,6 +4433,16 @@ fn evaluate_admission(
             )?);
         }
     }
+    if let Some(rolled) = prospective
+        .as_mut()
+        .and_then(|grant| grant.rolled_affinity.take())
+    {
+        let Outcome::Admit(admission) = &mut decision.outcome else {
+            unreachable!("only an admission can roll its pin");
+        };
+        admission.affinity = rolled;
+    }
+    let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     let mut context = json!({ "roster": roster.context });
     if let Some(estimate) = params.budget.as_ref().and_then(|pass| pass.estimate()) {
         context["spend_estimate"] = json!({"rule":estimate.rule});
