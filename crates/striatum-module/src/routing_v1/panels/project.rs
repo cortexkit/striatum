@@ -208,6 +208,7 @@ impl<'a> PassPolicy<'a> {
             status: self.scope.status.clone(),
             providers: self.providers,
             echo_cost: true,
+            package_tokens: None,
             payment,
             can_pay,
         }

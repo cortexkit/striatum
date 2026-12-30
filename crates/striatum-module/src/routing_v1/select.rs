@@ -42,9 +42,9 @@ use striatum_store::{
     BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
 };
 
-use super::efforts;
 #[cfg(test)]
 use super::pin_search_trace::{count as count_search, Event as SearchEvent};
+use super::{context_fit, efforts};
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
 use crate::config_policy::RunnerPolicy;
@@ -59,7 +59,6 @@ mod catalog_input;
 mod choose;
 #[cfg(test)]
 mod consumer_pin_tests;
-mod context_fit;
 #[cfg(test)]
 mod declared_samples_tests;
 mod eligible_routes;
@@ -828,6 +827,7 @@ struct SelectionInputs {
     request: SelectRequest,
     // Replacements enforce their original panel's cost without echoing it.
     echo_cost: bool,
+    panel_package_tokens: Option<u64>,
     panel_pin: Option<RouteId>,
     slot_pin: Option<String>,
     /// The consumer's settings pin, for when the request's own pin falls back.
@@ -1304,6 +1304,7 @@ fn prepare_admitted_selection(
     Ok(SelectionInputs {
         request,
         echo_cost: true,
+        panel_package_tokens: None,
         panel_pin: panel_pin.map(|pin| pin.to_owned_id()),
         slot_pin,
         fallback_pin,
@@ -1913,6 +1914,48 @@ async fn select_at_tier_attempt(
             live_config.account_flags().enabled,
         )?;
     }
+    let resolved = (panel_seat || evaluation.is_none()).then(|| {
+        let route = RouteRef {
+            provider: selected.model.provider_id.clone(),
+            model: selected.model.model_id.clone(),
+            variant: selected.prompt_params.variant.clone(),
+        };
+        let (fact, limits) = context_fit::ContextFit::new(
+            live_config.model_limits(),
+            tier_settings.model_limits.as_deref(),
+            priced
+                .classes
+                .as_ref()
+                .map(|class| &class.credentials.billing_catalog),
+            &consumer,
+            caller.attributed_alfonso(),
+        )
+        .for_answer(facts, &inputs.facts, &route);
+        (route, fact, limits)
+    });
+    // Account or tier fallback can change the priced plane between ranking
+    // and seat admission. Check the limits of the actual answer before binding
+    // a probe or recording a decision the caller cannot send.
+    if let Some((_, _, limits)) = resolved.as_ref().filter(|_| panel_seat) {
+        let limits = context_fit::PackageLimits::from_resolved(limits);
+        if !limits.meets_context(requirements.context_window) {
+            return Err(Refusal::new(
+                RefusalCode::parse("panel_context_too_small"),
+                "effective window does not meet requirements.context_window",
+            ));
+        }
+        if let Some(tokens) = inputs.panel_package_tokens {
+            let fit = limits.detail(tokens);
+            if tokens > fit.budget_tokens {
+                let mut refusal = Refusal::new(
+                    RefusalCode::parse("package_too_large"),
+                    "The paying route's context window cannot hold the evidence package.",
+                );
+                refusal.detail.insert("package_fit".into(), json!(fit));
+                return Err(refusal);
+            }
+        }
+    }
     if evaluation.is_some() {
         let mut preview = json!({
             "route": selected.route_id.legacy_route_key(),
@@ -1931,15 +1974,7 @@ async fn select_at_tier_attempt(
             preview["explanation"] = json!(PINNED_KEEP_FREE_EXPLANATION);
         }
         if panel_seat {
-            let route = RouteRef {
-                provider: selected.model.provider_id.clone(),
-                model: selected.model.model_id.clone(),
-                variant: selected.prompt_params.variant.clone(),
-            };
-            let fact = facts
-                .iter()
-                .filter(|fact| fact.provider_id == route.provider && fact.model_id == route.model)
-                .min_by_key(|fact| u8::from(fact.variant != route.variant));
+            let (route, fact, limits) = resolved.expect("panel estimates resolve seat limits");
             let mut runner_ref = RunnerRef::new(runner.module.clone(), route.clone());
             // An estimate can describe the pool but cannot acquire a key or
             // promise a credential. The actual selection owns that reservation.
@@ -1970,9 +2005,8 @@ async fn select_at_tier_attempt(
             let mut selection = cortexkit_role_routing::panel::PanelEstimateSelection::new(
                 route,
                 runner_ref,
-                fact.and_then(|fact| fact.context_window)
-                    .map_or(0, |window| window as u64),
-                fact.and_then(|fact| fact.max_output_tokens).unwrap_or(0),
+                limits.context_tokens.unwrap_or(0),
+                limits.output_tokens,
                 now_ms() + DECISION_TTL_MS,
                 explanation,
             );
@@ -2110,11 +2144,7 @@ async fn select_at_tier_attempt(
     let service_tier = chosen_tier;
     let now_ms = now_ms();
     let expires_at_ms = now_ms + DECISION_TTL_MS;
-    let route = RouteRef {
-        provider: selected.model.provider_id.clone(),
-        model: selected.model.model_id.clone(),
-        variant: selected.prompt_params.variant.clone(),
-    };
+    let (route, fact, limits) = resolved.expect("live selections resolve answer limits");
     let binding = V1Decision {
         decision_id: decision_id.clone(),
         principal: caller.principal.clone(),
@@ -2137,14 +2167,6 @@ async fn select_at_tier_attempt(
         expires_at_ms: expires_at_ms as i64,
     };
 
-    let (fact, limits) = context_fit::ContextFit::new(
-        live_config.model_limits(),
-        tier_settings.model_limits.as_deref(),
-        priced.classes.as_ref(),
-        &consumer,
-        caller,
-    )
-    .for_answer(facts, &inputs.facts, &route);
     let explanation = clamp_sentence(format!(
         "{} on {} for consumer {consumer}, chosen by {}.",
         route.pin(),
@@ -2233,11 +2255,11 @@ async fn select_at_tier_attempt(
         route.clone(),
         runner_ref,
         limits.context_tokens.unwrap_or(0),
-        limits.output_tokens.unwrap_or(0),
+        limits.output_tokens,
         expires_at_ms,
         explanation,
     )
-    .with_limits(limits);
+    .with_limits(limits.into());
     if let Some(tier) = service_tier {
         answer = answer.with_service_tier_chosen(tier);
     }

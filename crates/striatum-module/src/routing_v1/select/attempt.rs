@@ -504,9 +504,12 @@ pub(super) fn prepare(
     let mut context_fit = context_fit::ContextFit::new(
         live_config.model_limits(),
         tier_settings.model_limits.as_deref(),
-        priced.classes.as_ref(),
+        priced
+            .classes
+            .as_ref()
+            .map(|class| &class.credentials.billing_catalog),
         consumer,
-        caller,
+        caller.attributed_alfonso(),
     );
     let reachable = context_fit.reachable(
         &mut facts,

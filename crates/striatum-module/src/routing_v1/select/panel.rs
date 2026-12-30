@@ -73,6 +73,7 @@ pub(in crate::routing_v1) struct SeatPolicy<'a> {
     pub payment: PaymentCheck<'a>,
     pub can_pay: bool,
     pub echo_cost: bool,
+    pub package_tokens: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -105,6 +106,7 @@ pub(in crate::routing_v1) async fn pick(
     )
     .await?;
     inputs.echo_cost = policy.echo_cost;
+    inputs.panel_package_tokens = policy.package_tokens;
     let request = inputs.request.clone();
     let profiles = preview.map_or(&live_profile_lookup as &ProfileLookup, |(_, lookup)| lookup);
     let start = || match view {

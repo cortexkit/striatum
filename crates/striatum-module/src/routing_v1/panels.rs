@@ -12,6 +12,7 @@ use striatum_core::panel::PanelSubject;
 use striatum_core::provider_model_spec::RequestEntry;
 use striatum_core::{panel as scoring, CapacityId, RouteId};
 
+use super::context_fit::{ContextFit, PackageLimits};
 use super::select::readiness::{not_ready, not_ready_instead};
 use super::select::restricted_cost;
 use super::select::{self, project as providers};
@@ -422,6 +423,7 @@ struct Pass {
     seats: Vec<Seat>,
     rejected: Vec<Rejected>,
     diagnostics: super::efforts::Diagnostics,
+    admission_package_blocked: bool,
 }
 
 struct SeatedPanel {
@@ -478,6 +480,7 @@ async fn seat_panel(
             request.package_tokens,
             causes(pass.rejected),
             eligibility.providers.unusable(),
+            pass.admission_package_blocked,
         )
     });
     Ok(SeatedPanel {
@@ -504,6 +507,7 @@ async fn seat_panel_once(
         &[],
         &BTreeSet::new(),
         &[],
+        caller,
         deps,
         dry,
         shared,
@@ -562,7 +566,12 @@ async fn seat_panel_once(
             }
             SeatAdmission::Rejected(candidate) => {
                 if candidate.refillable {
-                    vacancies.push((slot, member, candidate.returns_soon));
+                    vacancies.push((
+                        slot,
+                        member,
+                        candidate.returns_soon,
+                        candidate.cause.reason == "package_too_large",
+                    ));
                 }
                 rejected.push(candidate);
             }
@@ -571,9 +580,11 @@ async fn seat_panel_once(
     // Keep successful original seats before filling holes: a spare must not
     // displace a later seat's family or canonical model. The scorer already
     // dropped spares below the panel class's minimum quality grade and spares
-    // whose context window can't hold the evidence package, so only family
-    // and canonical-model uniqueness are checked here.
-    for (slot, original, full) in vacancies {
+    // whose priced windows can't hold the evidence package. A spare still
+    // checks the limits of the account it will actually use when admitted.
+    let mut admission_package_blocked = false;
+    for (slot, original, full, mut too_large) in vacancies {
+        let mut filled = false;
         let mut plan_full = request.cost.is_none()
             && full
             && catalog.plan_routes.contains(&original.route_id)
@@ -611,6 +622,7 @@ async fn seat_panel_once(
             .await?;
             match admission {
                 SeatAdmission::Seated(seat) => {
+                    filled = true;
                     families.insert(family(member.family.as_deref()));
                     models.extend(
                         canonical_ids
@@ -622,6 +634,7 @@ async fn seat_panel_once(
                     break;
                 }
                 SeatAdmission::Rejected(candidate) => {
+                    too_large |= candidate.cause.reason == "package_too_large";
                     // A busy plan still covers this seat. Try another plan or a
                     // free route, but leave a shortfall rather than charge for it.
                     plan_full |= request.cost.is_none()
@@ -632,6 +645,7 @@ async fn seat_panel_once(
                 }
             }
         }
+        admission_package_blocked |= !filled && too_large;
     }
     seats.sort_by_key(Seat::slot);
     Ok(Pass {
@@ -639,6 +653,7 @@ async fn seat_panel_once(
         seats,
         rejected,
         diagnostics: catalog.diagnostics,
+        admission_package_blocked,
     })
 }
 
@@ -676,18 +691,28 @@ fn panel_shortfall(
     package_tokens: Option<u64>,
     rejected: Vec<PanelRejectedCandidate>,
     unusable: bool,
+    admission_package_blocked: bool,
 ) -> PanelShortfall {
     let scored = scored.filter(|_| !unusable);
-    let code = scored
-        .map(|s| match s.code {
-            scoring::PanelShortfallCode::PackageUnmeetable => ShortfallCode::PackageUnmeetable,
-            scoring::PanelShortfallCode::IqFloorUnmeetable => ShortfallCode::FloorUnmeetable,
-            scoring::PanelShortfallCode::DiversityUnmeetable => ShortfallCode::DiversityUnmeetable,
-            scoring::PanelShortfallCode::SizeReduced => ShortfallCode::SizeReduced,
-        })
-        .unwrap_or(ShortfallCode::SizeReduced);
+    let late_package = admission_package_blocked && !unusable;
+    let code = if late_package {
+        ShortfallCode::PackageUnmeetable
+    } else {
+        scored
+            .map(|s| match s.code {
+                scoring::PanelShortfallCode::PackageUnmeetable => ShortfallCode::PackageUnmeetable,
+                scoring::PanelShortfallCode::IqFloorUnmeetable => ShortfallCode::FloorUnmeetable,
+                scoring::PanelShortfallCode::DiversityUnmeetable => {
+                    ShortfallCode::DiversityUnmeetable
+                }
+                scoring::PanelShortfallCode::SizeReduced => ShortfallCode::SizeReduced,
+            })
+            .unwrap_or(ShortfallCode::SizeReduced)
+    };
     let message = if unusable {
         providers::unusable().message
+    } else if late_package {
+        format!("Final admission seated only {seated} of {required} requested slots: not enough paying routes could hold the evidence package. See candidate budgets.")
     } else if seated == 0
         && !rejected.is_empty()
         && rejected.iter().all(|row| row.reason == providers::REASON)
@@ -762,6 +787,21 @@ fn seat_rejection(
     route: &cortexkit_role_routing::select::RouteRef,
     refusal: &Refusal,
 ) -> Option<Rejected> {
+    let capacity = match refusal.code.as_str() {
+        "package_too_large" => Some((
+            "package_too_large",
+            refusal.detail.get("package_fit").cloned(),
+        )),
+        "panel_context_too_small" => Some(("capability", Some(json!(refusal.message)))),
+        _ => None,
+    };
+    if let Some((reason, detail)) = capacity {
+        let mut cause = PanelRejectedCandidate::new(route.pin(), reason);
+        cause.detail = detail;
+        let mut rejected = Rejected::for_good(cause);
+        rejected.refillable = true;
+        return Some(rejected);
+    }
     if !matches!(
         refusal.code,
         RefusalCode::NoRoute
@@ -823,6 +863,7 @@ async fn try_seat(
     let phase = seat_phase(slot, top);
     let mut policy = eligibility.seat(phase.clone(), plan_full);
     policy.echo_cost = echo_cost;
+    policy.package_tokens = request.package_tokens;
     let attempted = seat_select(request, member)?;
     Ok(match dry {
         Some(dry) => evaluate_seat(
@@ -1146,6 +1187,7 @@ impl Replacement<'_> {
                 self.exclude,
                 self.served_history,
                 &self.standing,
+                caller,
                 deps,
                 dry,
                 &shared,
@@ -1153,6 +1195,7 @@ impl Replacement<'_> {
             )?;
             let mut plan_full = false;
             let mut refill = false;
+            let mut admission_package_blocked = false;
             let members = panel.members.iter().map(std::borrow::Cow::Borrowed);
             let phase = scoring_phase(self.slot, self.top);
             let spares = panel
@@ -1187,9 +1230,13 @@ impl Replacement<'_> {
                 {
                     SeatAdmission::Seated(seat) => return Ok(Ok(seat)),
                     SeatAdmission::Rejected(candidate) => {
+                        admission_package_blocked |= candidate.cause.reason == "package_too_large";
                         refill |= candidate.refillable
                             && (self.request.cost.is_some()
-                                || candidate.cause.reason == providers::REASON);
+                                || matches!(
+                                    candidate.cause.reason.as_str(),
+                                    providers::REASON | "package_too_large" | "capability"
+                                ));
                         plan_full |= self.request.cost.is_none()
                             && candidate.refillable
                             && candidate.returns_soon
@@ -1198,6 +1245,7 @@ impl Replacement<'_> {
                     }
                 }
             }
+            let package_blocked = package_blocked || admission_package_blocked;
             if !package_blocked
                 && !shared.efforts.marks_lifted
                 && marks_give_way(&catalog.diagnostics, &rejected)
@@ -1223,6 +1271,7 @@ impl Replacement<'_> {
                 self.request.package_tokens,
                 causes(rejected),
                 eligibility.providers.unusable(),
+                admission_package_blocked,
             )
             .detail;
             return Ok(Err(answer));
@@ -1289,6 +1338,7 @@ struct CostBlock {
 #[derive(Clone)]
 pub(super) struct Field {
     facts: Vec<striatum_core::ModelFact>,
+    priced_credentials: Option<crate::broca_credentials::BrocaCredentials>,
     snapshot: striatum_core::ModelRouteStateSnapshot,
     rejected: Vec<PanelRejectedCandidate>,
     /// Models, by capacity key, whose logins are only paused or being tested. The
@@ -1487,10 +1537,6 @@ fn field(
             ));
             return false;
         }
-        let window_fits = required.and_then(|r| r.context_window).is_none_or(|min| {
-            fact.context_window
-                .is_some_and(|window| window > 0.0 && window >= min as f64)
-        });
         let modalities_fit =
             required
                 .and_then(|r| r.modalities.as_ref())
@@ -1504,12 +1550,7 @@ fn field(
                         _ => false,
                     })
                 });
-        let cause = if !window_fits {
-            Some((
-                "capability",
-                "catalog window does not meet requirements.context_window",
-            ))
-        } else if !modalities_fit {
+        let cause = if !modalities_fit {
             Some((
                 "capability",
                 "catalog modalities do not meet requirements.modalities",
@@ -1595,19 +1636,6 @@ fn field(
             }
         }
     }
-    // Zero and limits at or above a known context window are placeholders for
-    // unknown output capacity. Preserve the raw limit in the select answer,
-    // but score packages with the same unknown-capacity reserve as budget::quote.
-    for fact in &mut facts {
-        if fact.max_output_tokens.is_some_and(|output| {
-            output == 0
-                || fact.context_window.is_some_and(|window| {
-                    window.is_finite() && window >= 1.0 && output >= window as u64
-                })
-        }) {
-            fact.max_output_tokens = None;
-        }
-    }
     let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
@@ -1632,6 +1660,7 @@ fn field(
         .collect();
     Ok(Field {
         facts,
+        priced_credentials: priced.classes.map(|classes| classes.credentials),
         snapshot,
         rejected,
         pausing,
@@ -1647,6 +1676,7 @@ fn candidates(
     extra_exclude: &[RequestEntry],
     served_history: &BTreeSet<String>,
     standing: &[&PanelSeat],
+    caller: &Caller,
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
@@ -1688,6 +1718,7 @@ fn candidates(
         shared,
         &consumers,
         layers,
+        caller.attributed_alfonso(),
         &policy,
         metered,
         prepared,
@@ -1707,6 +1738,7 @@ fn candidates_with_inputs(
     shared: &super::select::RequestInputs,
     consumers: &super::consumers::Registry,
     layers: &crate::tier_settings::Layers,
+    alfonso: Option<&str>,
     policy: &crate::config_policy::ConsumerPolicy,
     metered: bool,
     prepared: super::select::PricedInputs,
@@ -1749,6 +1781,7 @@ fn candidates_with_inputs(
     };
     let Field {
         mut facts,
+        priced_credentials,
         mut snapshot,
         mut rejected,
         pausing,
@@ -1757,6 +1790,20 @@ fn candidates_with_inputs(
         alias_subscriptions,
         cost_blocks,
     } = Arc::unwrap_or_clone(field);
+    let context_floor = request.requirements.as_ref().and_then(|r| r.context_window);
+    // The field cache can share priced rows, but not the limits of a caller
+    // or a project. Resolve those here, once the effort to serve is known.
+    let check_limits = request.package_tokens.is_some() || context_floor.is_some();
+    let mut fit = ContextFit::new(
+        live.model_limits(),
+        layers.model_limits.as_deref(),
+        priced_credentials
+            .as_ref()
+            .map(|credentials| &credentials.billing_catalog),
+        &request.consumer,
+        alfonso,
+    );
+    let variants = limit_variants(&facts, &mut fit, check_limits);
     let class = class(request)?;
     let panel_policy = crate::panel_policy::class_policy(config.panels(), class);
     let class_consumer = if class == scoring::PanelClass::Lab {
@@ -1877,6 +1924,25 @@ fn candidates_with_inputs(
                         ));
                         return false;
                     }
+                    let limits = if check_limits {
+                        let served =
+                            RouteId::with_capacity(*route.capacity(), choice.variant.as_deref());
+                        let limits = variants.get(served).unwrap_or_else(|| {
+                            PackageLimits::from_resolved(&fit.resolve(fact, fact.context_window))
+                        });
+                        if !limits.meets_context(context_floor) {
+                            let mut cause =
+                                PanelRejectedCandidate::new(route.legacy_route_key(), "capability");
+                            cause.detail = Some(json!(
+                                "effective window does not meet requirements.context_window"
+                            ));
+                            rejected.push(cause);
+                            return false;
+                        }
+                        Some(limits)
+                    } else {
+                        None
+                    };
                     if providers.permits(&fact.provider_id)
                         && choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
@@ -1891,6 +1957,10 @@ fn candidates_with_inputs(
                             .insert(route.to_owned_id());
                     }
                     let route = route.to_owned_id();
+                    if let Some(limits) = limits {
+                        fact.context_window = limits.context.map(|window| window as f64);
+                        fact.max_output_tokens = limits.output;
+                    }
                     choice.apply_scores(fact);
                     catalog.choices.insert(route, choice);
                     true
@@ -1983,20 +2053,21 @@ fn candidates_with_inputs(
             // matching route, but not to the whole capacity.
             soon.insert(PanelSubject::Route(route.to_owned_id()));
         }
-        let fit = request
-            .package_tokens
-            .map(|tokens| package_fit(tokens, fact));
+        let fit = request.package_tokens.map(|_| PackageLimits {
+            context: fact.context_window.map(|window| window as u64),
+            output: fact.max_output_tokens,
+        });
         let reset = striatum_core::model_router::route_wall_until(&snapshot, route)
             .filter(|until| until.is_finite() && *until > 0.0)
             .map(|until| until.ceil() as u64);
         // A no-effort row supplied the capacity spelling itself. Otherwise
         // the first fact for that capacity supplied its evidence.
         if route.variant().is_none() {
-            capacity_evidence.insert(capacity.to_owned_id(), (fit.clone(), reset));
+            capacity_evidence.insert(capacity.to_owned_id(), (fit, reset));
         } else {
             capacity_evidence
                 .entry(capacity.to_owned_id())
-                .or_insert_with(|| (fit.clone(), reset));
+                .or_insert((fit, reset));
         }
         route_evidence.insert(route.to_owned_id(), (fit, reset));
     }
@@ -2122,8 +2193,8 @@ fn candidates_with_inputs(
         };
         if let Some((fit, reset)) = evidence {
             if cause.reason == scoring::PanelCauseReason::PackageTooLarge {
-                if let Some(fit) = fit {
-                    candidate = candidate.with_typed_detail(fit.clone());
+                if let (Some(fit), Some(tokens)) = (fit, request.package_tokens) {
+                    candidate = candidate.with_typed_detail(fit.detail(tokens));
                 }
             }
             if matches!(
@@ -2177,28 +2248,45 @@ fn candidates_with_inputs(
     ))
 }
 
-fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit {
-    use striatum_core::package_ceiling::{
-        seat_package_ceiling, PACKAGE_OUTPUT_RESERVE_TOKENS, SEAT_PROMPT_RESERVE_TOKENS,
-        UNKNOWN_SEAT_OUTPUT_TOKENS,
-    };
-    let output = fact.max_output_tokens.filter(|tokens| *tokens > 0);
-    let window = fact
-        .context_window
-        .filter(|window| window.is_finite() && *window >= 1.0)
-        .map(|window| window as u64);
-    let ceiling = seat_package_ceiling("", window, output);
-    PanelPackageFit::new(
-        tokens,
-        ceiling.tokens as u64,
-        ceiling.context_window,
-        ceiling.context_window_known,
-        output,
-        output
-            .unwrap_or(UNKNOWN_SEAT_OUTPUT_TOKENS)
-            .min(PACKAGE_OUTPUT_RESERVE_TOKENS),
-        SEAT_PROMPT_RESERVE_TOKENS,
-    )
+#[derive(Default)]
+struct VariantLimits {
+    exact: HashMap<RouteId, PackageLimits>,
+    first: HashMap<CapacityId, PackageLimits>,
+}
+
+impl VariantLimits {
+    fn get(&self, route: RouteId<&str>) -> Option<PackageLimits> {
+        self.exact
+            .get(&route as &dyn RouteLookup)
+            .or_else(|| self.first.get(route.capacity() as &dyn CapacityLookup))
+            .copied()
+    }
+}
+
+fn limit_variants(
+    facts: &[striatum_core::ModelFact],
+    fit: &mut ContextFit<'_>,
+    check_limits: bool,
+) -> VariantLimits {
+    // When the catalog lists distinct reasoning variants, a seat may pin a
+    // different variant than the one that supplied its score. Use the pinned
+    // variant's price and limits without scanning the catalog for every seat.
+    if !check_limits || !facts.iter().any(|fact| fact.variant.is_some()) {
+        return VariantLimits::default();
+    }
+    let mut variants = VariantLimits::default();
+    for fact in facts {
+        let route = fact.route_id();
+        let limits = PackageLimits::from_resolved(&fit.resolve(fact, fact.context_window));
+        // A catalog can declare an effort without maintaining a separate row
+        // for it. Select then uses the first priced row for the model.
+        variants
+            .first
+            .entry(route.capacity().to_owned_id())
+            .or_insert(limits);
+        variants.exact.entry(route.to_owned_id()).or_insert(limits);
+    }
+    variants
 }
 
 #[cfg(test)]
@@ -2305,6 +2393,29 @@ mod in_memory_tests {
         facts: &[ModelFact],
         read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
     ) -> (scoring::SelectedPanel, Vec<Rejected>, CatalogSeats) {
+        rank_as(
+            request,
+            served_history,
+            standing,
+            deps,
+            dry,
+            facts,
+            read_canonical_ids,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rank_as(
+        request: &SelectPanelRequest,
+        served_history: &BTreeSet<String>,
+        standing: &[&PanelSeat],
+        deps: &Deps<'_>,
+        dry: &DryRun<'_>,
+        facts: &[ModelFact],
+        read_canonical_ids: impl FnOnce() -> Result<HashMap<RouteId, String>, Refusal>,
+        alfonso: Option<&str>,
+    ) -> (scoring::SelectedPanel, Vec<Rejected>, CatalogSeats) {
         let shared = dry.inputs;
         let consumers = shared.consumers();
         let policy = shared.operator_config.consumer_policy(
@@ -2332,6 +2443,7 @@ mod in_memory_tests {
             shared,
             &consumers,
             &Default::default(),
+            alfonso,
             &policy,
             metered,
             prepared,
@@ -3054,6 +3166,62 @@ mod in_memory_tests {
     }
 
     #[test]
+    fn cached_panel_field_resolves_limits_for_each_alfonso() {
+        let fixture = Fixture::new();
+        fixture.harness.edit_config(|config| {
+            config["model_limits"]["alfonsos"]["first-agent"]["p/team/small"] =
+                json!({"context_tokens":100_000});
+        });
+        let deps = fixture.deps();
+        let facts = [colliding_facts()[1].clone()];
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store)
+            .unwrap()
+            .sharing_answers();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let mut request = request();
+        request.package_tokens = Some(70_000);
+        let history = BTreeSet::new();
+        let (small, rejected, _) = rank_as(
+            &request,
+            &history,
+            &[],
+            &deps,
+            &dry,
+            &facts,
+            || Ok(HashMap::new()),
+            Some("first-agent"),
+        );
+        assert!(small.members.is_empty());
+        assert_eq!(small.policy.largest_package_ceiling, Some(26_000));
+        let small = rejected
+            .iter()
+            .find(|row| row.cause.reason == "package_too_large")
+            .unwrap();
+        assert_eq!(
+            small.cause.typed_detail().unwrap().unwrap().context_window,
+            100_000
+        );
+        let (roomy, _, _) = rank_as(
+            &request,
+            &history,
+            &[],
+            &deps,
+            &dry,
+            &facts,
+            || panic!("the second caller must reuse the priced field"),
+            Some("second-agent"),
+        );
+        assert_eq!(roomy.members.len(), 1);
+        assert_eq!(roomy.members[0].context_window, Some(200_000));
+        assert_eq!(roomy.policy.largest_package_ceiling, Some(76_000));
+    }
+
+    #[test]
     fn history_only_pin_excludes_its_own_reading_of_a_slash_collision() {
         let fixture = Fixture::new();
         let deps = fixture.deps();
@@ -3183,7 +3351,15 @@ mod lock_tests {
         let mut refused = PanelRejectedCandidate::new("example/fourth:xhigh", "auth_required");
         refused.detail =
             Some(json!({"code": "auth_required", "message": "runner requires credentials"}));
-        let shortfall = panel_shortfall(None, 3, 4, Some(46_960), vec![refused.clone()], false);
+        let shortfall = panel_shortfall(
+            None,
+            3,
+            4,
+            Some(46_960),
+            vec![refused.clone()],
+            false,
+            false,
+        );
         assert_eq!(shortfall.code, ShortfallCode::SizeReduced);
         let decoded: PanelShortfall = serde_json::from_value(json!(shortfall)).unwrap();
         let typed = decoded.typed_detail().unwrap().unwrap();
@@ -3192,7 +3368,7 @@ mod lock_tests {
         assert_eq!(detail["package_tokens"], 46_960);
         assert_eq!(detail["causes"], json!([refused]));
         assert!(detail["message"].as_str().unwrap().contains("3 of 4"));
-        let unknown_package = panel_shortfall(None, 0, 4, None, Vec::new(), false);
+        let unknown_package = panel_shortfall(None, 0, 4, None, Vec::new(), false, false);
         assert_eq!(
             unknown_package.detail.unwrap()["package_tokens"],
             Value::Null

@@ -358,6 +358,40 @@ async fn panel_ledger_replaces_full_seats_without_relaxing_floor_family_or_packa
 }
 
 #[tokio::test]
+async fn panel_replacement_reports_effective_limits_when_the_spare_cannot_fit() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    panel_models(&harness, false);
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":2,"by":"iq","extra":0,"floor":80});
+        config["model_limits"]["synthetic/spare"] = json!({"context_tokens":60_000});
+    });
+    let consumer = harness.bind(reserved("class-owner"), None).await;
+    let panel = panel_answer(
+        &consumer,
+        &json!({"class":"audit","consumer":"mason","seed":"fixed","package_tokens":10_000}),
+    )
+    .await;
+    assert_eq!(seated(&panel), ["model", "standing"], "{panel}");
+    let replacement = consumer
+        .call(
+            "route.select_panel",
+            &json!({"replace":{"panel_id":panel["panel_id"],"slot":panel["seats"][0]["slot"]}}),
+        )
+        .await;
+    let answer = response(&replacement);
+    assert_eq!(answer["cause"], "package_unmeetable", "{answer}");
+    let causes = answer["detail"]["causes"].as_array().unwrap();
+    let spare = causes
+        .iter()
+        .find(|cause| cause["model"] == "synthetic/spare")
+        .unwrap();
+    assert_eq!(spare["reason"], "package_too_large", "{answer}");
+    assert_eq!(spare["detail"]["context_window"], 60_000, "{answer}");
+    assert_eq!(spare["detail"]["budget_tokens"], 6_000, "{answer}");
+}
+
+#[tokio::test]
 async fn explicit_panel_replacement_excludes_the_standing_models_weights() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup("synthetic", false);

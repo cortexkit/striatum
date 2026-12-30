@@ -259,7 +259,7 @@ fn package_cause_uses_the_window_of_its_own_capacity() {
 }
 
 #[test]
-fn package_capacity_evidence_prefers_the_ungraded_row_in_either_fact_order() {
+fn package_capacity_evidence_uses_the_served_effort_in_either_fact_order() {
     let fixture = Fixture::new();
     let deps = fixture.deps();
     let [mut effort, mut base] = colliding_facts();
@@ -269,8 +269,11 @@ fn package_capacity_evidence_prefers_the_ungraded_row_in_either_fact_order() {
     base.context_window = Some(50_000.0);
     let mut request = request();
     request.package_tokens = Some(70_000);
-    let evidence = |facts: &[ModelFact]| {
-        let shared = inputs(&deps, facts);
+    let evidence = |facts: &[ModelFact], with_effort: bool| {
+        let mut shared = inputs(&deps, facts);
+        if !with_effort {
+            Arc::make_mut(&mut shared.efforts.models).remove("p/team");
+        }
         let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
         let dry = DryRun {
             accounts: &accounts,
@@ -286,15 +289,17 @@ fn package_capacity_evidence_prefers_the_ungraded_row_in_either_fact_order() {
             .map(|r| r.cause)
             .collect::<Vec<_>>()
     };
-    let base_first = evidence(&[base.clone(), effort.clone()]);
-    let effort_first = evidence(&[effort, base]);
-    assert_eq!(base_first, effort_first);
-    assert_eq!(base_first.len(), 2);
-    for cause in base_first {
-        assert_eq!(cause.model, "p/team");
-        assert_eq!(
-            cause.typed_detail().unwrap().unwrap().context_window,
-            50_000
-        );
+    for (with_effort, expected_window) in [(true, 80_000), (false, 50_000)] {
+        let base_first = evidence(&[base.clone(), effort.clone()], with_effort);
+        let effort_first = evidence(&[effort.clone(), base.clone()], with_effort);
+        assert_eq!(base_first, effort_first);
+        assert_eq!(base_first.len(), 2);
+        for cause in base_first {
+            assert_eq!(cause.model, "p/team");
+            assert_eq!(
+                cause.typed_detail().unwrap().unwrap().context_window,
+                expected_window
+            );
+        }
     }
 }

@@ -79,6 +79,12 @@ pub(crate) struct ResolvedLimits<'a> {
     output_source: LimitSource<'a>,
 }
 
+impl ResolvedLimits<'_> {
+    pub(crate) fn known_output(&self) -> Option<u64> {
+        (self.output_source != LimitSource::Fallback).then_some(self.output_tokens)
+    }
+}
+
 impl From<ResolvedLimits<'_>> for WireLimits {
     fn from(limits: ResolvedLimits<'_>) -> Self {
         let mut wire =
