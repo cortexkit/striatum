@@ -279,12 +279,12 @@ fn cost_refusal_for_unknown_allowance_retries_without_a_provider_reset() {
 
     let refusal = preview(&fixture);
     assert_eq!(refusal.code, "usage_reading_pending");
-    assert_eq!(refusal.reset_at_ms, Some(NOW + 3_000));
+    assert_eq!(refusal.reset_at_ms, Some(NOW + 60_000));
     let detail = refusal_detail(
         grant(&fixture, restricted_params("unknown-allowance")),
         "account_selection_unavailable",
     );
-    assert_eq!(detail["retry_after_s"], 3);
+    assert_eq!(detail["retry_after_s"], 60);
     assert!(detail["reset_at_ms"].is_null());
 }
 
