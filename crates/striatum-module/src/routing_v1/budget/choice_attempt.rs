@@ -341,14 +341,9 @@ impl Budget {
             return true;
         }
         crate::account_state::published_spending_records(store).is_some_and(|records| {
-            records.approvals().values().any(|row| {
-                let covers = |key: &Key| {
-                    row.key.admission_id == key.1 || row.run_admission_id.as_deref() == Some(&key.1)
-                };
-                row.key.principal == work.0
-                    && (covers(work) || run.is_some_and(covers))
-                    && test_row(row, row.spending_request_id.as_deref())
-            })
+            records
+                .approvals_for_work(work, run)
+                .any(|row| test_row(row, row.spending_request_id.as_deref()))
         })
     }
 

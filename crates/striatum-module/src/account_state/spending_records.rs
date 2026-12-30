@@ -398,9 +398,8 @@ impl AccountCommand<'_> {
             .is_some_and(|s| s.resolved_cards.contains(card))
             || self
                 .spending_records()?
-                .approvals()
-                .values()
-                .any(|row| row.resolved && card == &(&row.key).into()))
+                .approvals_for_card(&card.issuer, &card.principal, &card.card)
+                .any(|row| row.resolved))
     }
 
     pub(crate) fn note_resolved_card(&mut self, card: crate::routing_v1::budget::CardIdentity) {

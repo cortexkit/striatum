@@ -139,9 +139,9 @@ pub(super) fn backfill(
             };
             let records = spending_records.approvals();
             if !records.contains_key(&key)
-                && !records.values().any(|row| {
-                    row.resolved && CardIdentity::from(&row.key) == CardIdentity::from(&key)
-                })
+                && !spending_records
+                    .approvals_for_card(&key.issuer, &key.principal, &key.card_id)
+                    .any(|row| row.resolved)
             {
                 missing.insert(key);
             }
@@ -310,17 +310,14 @@ impl Resolution {
             return Ok(false);
         }
         let records = tx.spending_records()?;
-        let matching = records.approvals().values().filter(|row| {
-            !row.resolved
-                && row.key.issuer == self.identity.issuer
-                && row.key.principal == self.identity.principal
-        });
-        let cards = matching
-            .clone()
-            .filter_map(|row| {
-                (row.spending_request_id.as_deref() == Some(self.request.as_str()))
-                    .then_some(row.key.card_id.as_str())
-            })
+        let cards = records
+            .approvals_for_request(
+                &self.identity.issuer,
+                &self.identity.principal,
+                &self.request,
+            )
+            .filter(|row| !row.resolved)
+            .map(|row| row.key.card_id.as_str())
             .chain(state.approvals.request_cards(
                 &self.identity.principal,
                 &self.identity.issuer,
@@ -342,8 +339,13 @@ impl Resolution {
         if !known {
             return Ok(false);
         }
-        let keys: Vec<_> = matching
-            .filter(|row| row.key.card_id == self.identity.card)
+        let keys: Vec<_> = records
+            .approvals_for_card(
+                &self.identity.issuer,
+                &self.identity.principal,
+                &self.identity.card,
+            )
+            .filter(|row| !row.resolved)
             .map(|row| row.key.clone())
             .collect();
         drop(records);
