@@ -131,6 +131,19 @@ async fn granted() -> (Arc<Harness>, Route, Provider, Value, Value) {
 }
 
 async fn granted_with_third(extra: bool) -> (Arc<Harness>, Route, Provider, Value, Value) {
+    granted_with_reply(
+        extra,
+        json!({
+            "decision":"allow", "hold_id":THIRD_HOLD, "hold_expires_at_ms":EXPIRES,
+        }),
+    )
+    .await
+}
+
+async fn granted_with_reply(
+    extra: bool,
+    third: Value,
+) -> (Arc<Harness>, Route, Provider, Value, Value) {
     let (subject, runner) = computer_pair().await;
     if extra {
         set_key_roster(&subject, true).await;
@@ -140,13 +153,7 @@ async fn granted_with_third(extra: bool) -> (Arc<Harness>, Route, Provider, Valu
     let owner = Provider::register(
         &harness,
         strict_owner(),
-        vec![
-            Some(allow()),
-            Some(alternate_allow()),
-            Some(json!({
-                "decision":"allow", "hold_id":THIRD_HOLD, "hold_expires_at_ms":EXPIRES,
-            })),
-        ],
+        vec![Some(allow()), Some(alternate_allow()), Some(third)],
     )
     .await;
     let kept = answer(runner.call("route.account_for", &source).await);
@@ -431,6 +438,44 @@ async fn duplicate_provisional_start_and_release_after_start_do_not_move_or_retu
     assert_eq!(affinity(&harness, &b), promoted);
     assert!(holds(&harness, &b));
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn starting_a_provisional_admission_preserves_a_new_pin_after_key_failure() {
+    let (harness, runner, owner, source, _) = granted_with_reply(true, allow()).await;
+    let first = admission(&harness, SOURCE);
+    let observed = answer(
+        runner
+            .call(
+                "route.account_observe",
+                &json!({
+                    "kind":"credential_refused", "event_id":"fixture-source-key-refused",
+                    "admission_id":SOURCE, "provider_code":"billing_exhausted", "credential_id":A,
+                }),
+            )
+            .await,
+    );
+    assert_eq!(observed["observation"]["bound"], true);
+
+    let mut reassign = source;
+    reassign["admission_id"] = json!(THIRD);
+    reassign["mode"] = json!("reassign");
+    reassign["expected_pin"] = json!({"id": first.pin_id, "generation": first.pin_generation});
+    reassign["candidates"] = json!({"view_digest":"fixture-third-key", "accounts":[
+        {"account_id":"account-3", "credential_id":THIRD_CREDENTIAL},
+    ]});
+    let third = answer(runner.call("route.account_for", &reassign).await);
+    assert_eq!(third["account"]["credential_id"], THIRD_CREDENTIAL);
+    let winner = affinity(&harness, &first);
+    assert_ne!(winner.pin_id, first.pin_id);
+    assert_eq!(third["pin"]["id"], winner.pin_id);
+
+    start(&runner, ALTERNATE).await;
+    let alternate = admission(&harness, ALTERNATE);
+    assert!(alternate.started_at.is_some());
+    assert_eq!(alternate.credential_id, B);
+    assert_eq!(affinity(&harness, &alternate), winner);
+    assert_eq!(owner.calls.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

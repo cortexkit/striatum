@@ -2685,6 +2685,15 @@ const NOT_APPLICABLE: &[&str] = &[
     // Routing advertises select_harness_capabilities, so the kit's case for a
     // router that has not declared the group does not apply.
     "undeclared_select_harness_capabilities_refused",
+    // The conformance fixture leaves ordinary key search disabled. These cases
+    // need the fixture's search hook, though their requests do not use other_key.
+    "key_search_admits_second",
+    "key_search_another_key_limit",
+    "key_search_exhaustion",
+    "key_search_lost_answer",
+    "key_search_older_owner",
+    "key_search_pinned",
+    "key_search_wider_limit",
 ];
 
 // Runner key search is not declared. Media alternate-key admission is a
@@ -2692,17 +2701,10 @@ const NOT_APPLICABLE: &[&str] = &[
 const PENDING_READERS: &[(&str, &[&str])] = &[(
     cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY,
     &[
-        "key_search_admits_second",
-        "key_search_another_key_limit",
-        "key_search_exhaustion",
         "key_search_full_list",
-        "key_search_lost_answer",
-        "key_search_older_owner",
-        "key_search_pinned",
         "key_search_provisional",
         "key_search_repeat_after_prior_end",
         "key_search_unknown_or_foreign_admission",
-        "key_search_wider_limit",
     ],
 )];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];

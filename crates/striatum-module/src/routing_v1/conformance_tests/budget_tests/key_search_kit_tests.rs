@@ -159,7 +159,7 @@ pub(in crate::routing_v1) async fn configure_key_search(
 }
 
 #[tokio::test]
-async fn published_key_search_checks_pass_with_candidate_capabilities() {
+async fn published_key_search_outcomes_match_candidate_capabilities() {
     assert!(!crate::routing_v1::describe::CAPABILITIES.contains(&ACCOUNT_FOR_OTHER_KEY));
     let subject = KitSubject::for_suite("key-search-kit");
     let report = crate::routing_v1::describe::with_candidate_capabilities(
@@ -188,9 +188,6 @@ async fn published_key_search_checks_pass_with_candidate_capabilities() {
         eprintln!("{name}: Passed");
     }
 
-    // The kit treats a same-login renewal as a newer pin. A renewal can keep
-    // the baseline pin, in which case starting the provisional grant moves it
-    // to the alternate key. Only an actual pin replacement blocks promotion.
     let not_passed: Vec<_> = report
         .checks
         .iter()
@@ -201,15 +198,18 @@ async fn published_key_search_checks_pass_with_candidate_capabilities() {
         .collect();
     assert_eq!(
         not_passed,
-        [(
-            "key_search_provisional",
-            &CheckOutcome::Failed {
-                reason: "the provisional grant moved the pin before admission_started".into()
-            },
-        )],
+        [("key_search_provisional", &provisional_kit_failure())],
         "{}",
         report.render()
     );
+}
+
+pub(in crate::routing_v1) fn provisional_kit_failure() -> CheckOutcome {
+    // The kit treats a healthy pin kept by reassign as a replacement. Starting
+    // the provisional grant may replace that pin, but not a genuinely new one.
+    CheckOutcome::Failed {
+        reason: "starting the provisional grant overwrote a newer pin".into(),
+    }
 }
 
 #[tokio::test]
