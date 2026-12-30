@@ -229,6 +229,7 @@ impl Budget {
             // with another return, but the hold still cannot authorize a grant.
             if unused
                 && request.hold_id.is_none()
+                && (hold.expires_at_ms == 0 || hold.expires_at_ms > crate::now_ms())
                 && crate::account_state::published_spending_records(store).is_some_and(|records| {
                     records
                         .exclusions()

@@ -514,6 +514,7 @@ async fn a_legacy_grant_replays_without_releasing_an_excluded_hold_again() {
                 Reply::Now(allow()),
                 Reply::Now(json!({"released":false})),
                 Reply::Now(allow()),
+                Reply::Now(json!({"released":true})),
                 Reply::Now(fresh.clone()),
             ],
         )
@@ -544,6 +545,12 @@ async fn a_legacy_grant_replays_without_releasing_an_excluded_hold_again() {
             committed["result"]["budget_hold"]["hold_id"],
             fresh["hold_id"]
         );
+        let through_commit = owner.calls.lock().unwrap().clone();
+        assert_eq!(through_commit.len(), 6);
+        assert_eq!(
+            through_commit[4],
+            json!({"method":"budget.release","params":{"hold_id":HOLD}})
+        );
         let (ty, replay) = opted.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Response, "{replay}");
         assert_eq!(
@@ -560,9 +567,9 @@ async fn a_legacy_grant_replays_without_releasing_an_excluded_hold_again() {
         assert_eq!(ty, FrameType::Error, "{changed}");
         assert_eq!(changed["code"], "admission_conflict", "{changed}");
         assert_eq!(
-            owner.calls.lock().unwrap().len(),
-            5,
-            "committed replay must not contact the owner"
+            *owner.calls.lock().unwrap(),
+            through_commit,
+            "committed replay and body conflict must not contact the owner"
         );
     }
 }
