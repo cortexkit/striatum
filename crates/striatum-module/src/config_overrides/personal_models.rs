@@ -310,7 +310,6 @@ pub(crate) struct PersonalOrders<'a> {
 }
 
 impl PersonalOrders<'_> {
-    #[allow(dead_code, reason = "the personal request handler is not wired yet")]
     pub(crate) fn as_policy(&self) -> (ApprovedOrders<'_>, Option<ApprovedOrders<'_>>) {
         (
             self.profile.as_policy(),
