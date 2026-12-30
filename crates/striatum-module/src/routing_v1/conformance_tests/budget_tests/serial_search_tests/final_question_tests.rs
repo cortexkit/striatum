@@ -167,7 +167,7 @@ async fn retry_unstored_final_answer(caller_bearing: bool) {
 }
 
 #[tokio::test]
-async fn final_refusal_alone_counts_on_reopen_and_requires_the_exhaustion_capability() {
+async fn replayed_final_refusal_counts_after_the_sweep_and_requires_the_exhaustion_capability() {
     for caller_bearing in [false, true] {
         refuse_after_final_answer(caller_bearing).await;
     }
@@ -213,18 +213,26 @@ async fn refuse_after_final_answer(caller_bearing: bool) {
     let (fresh, _) = reopen(&harness).await;
     let harness = fresh.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
-    let owner = Provider::register(&harness, strict_owner(), vec![Some(last.clone())]).await;
+    let owner = Provider::register(
+        &harness,
+        strict_owner(),
+        vec![Some(last.clone()), Some(own_limit(B))],
+    )
+    .await;
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
     assert_eq!(answer["detail"]["limit"], last["limit"]);
     assert_eq!(answer["detail"]["keys_exhausted"], true);
-    assert_eq!(*owner.calls.lock().unwrap(), vec![sent]);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], sent);
+    verify_question(&calls[1]["params"], ID, B);
     no_admission(&fresh, ID);
 }
 
 #[tokio::test]
-async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
+async fn forbidding_cards_rechecks_keys_in_order_and_reports_the_first_refusal() {
     for caller_bearing in [false, true] {
         refuse_until_reset(caller_bearing).await;
     }
@@ -250,7 +258,7 @@ async fn refuse_until_reset(caller_bearing: bool) {
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["detail"]["limit"], first["limit"]);
     assert_eq!(answer["detail"]["keys_exhausted"], true);
-    let sent = owner.calls.lock().unwrap()[1].clone();
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
     let (fresh, _) = reopen(&harness).await;
     let harness = fresh.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
@@ -259,7 +267,7 @@ async fn refuse_until_reset(caller_bearing: bool) {
     let owner = Provider::register(
         &harness,
         strict_owner(),
-        vec![Some(second), Some(fresh_allow)],
+        vec![Some(first.clone()), Some(second), Some(fresh_allow)],
     )
     .await;
     let (ty, unchanged) = runner.call("route.account_for", &params).await;
@@ -278,9 +286,10 @@ async fn refuse_until_reset(caller_bearing: bool) {
         "fixture-after-reset-hold"
     );
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0], sent);
-    verify_question(&calls[1]["params"], ID, A);
+    assert_eq!(calls.len(), 3);
+    verify_question(&calls[0]["params"], ID, A);
+    verify_question(&calls[1]["params"], ID, B);
+    verify_question(&calls[2]["params"], ID, A);
 }
 
 #[tokio::test]

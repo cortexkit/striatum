@@ -75,7 +75,7 @@ fn exchanges(case: Case, strict: bool) -> (Vec<Exchange>, Vec<Exchange>) {
         (MissingFinal, false) => (vec![Ask::limit(A, false)], vec![Ask::limit(A, false)]),
         (LimitReached, true) => (
             vec![Ask::limit(A, true), Ask::limit(B, true)],
-            vec![Ask::limit(B, true)],
+            vec![Ask::limit(A, true), Ask::limit(B, true)],
         ),
         (LimitReached, false) => (vec![Ask::limit(A, true)], vec![Ask::limit(A, true)]),
         (NoOtherKey, _) => (vec![Ask::limit(B, true)], vec![Ask::limit(B, true)]),
@@ -239,7 +239,7 @@ async fn capture(case: Case, consumer: &[&str], strict: bool, caller_bearing: bo
             let (repeated, next_id) = without_decision(repeated);
             assert_ne!(first_id, next_id);
             assert_eq!(sent, repeated);
-        } else {
+        } else if !(strict && matches!(case, Case::LimitReached)) {
             assert_eq!(
                 sent,
                 repeated,

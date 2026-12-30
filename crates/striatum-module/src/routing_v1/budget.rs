@@ -3991,36 +3991,24 @@ impl Budget {
                 damage_causes.as_ref(),
             )));
         }
-        if final_search_question && !failed_refusal_save && !change {
+        if !failed_refusal_save && !change {
             if let (Some(search), Some(Verdict::Refuse { .. })) = (&search, &verdict) {
                 let mut progress = search.lock().unwrap().clone();
-                if let Some(limit) =
-                    key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id)
+                let own = match key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id)
+                    .map(|limit| progress.refused(&proposal.credential_id, limit))
+                    .transpose()
                 {
-                    if progress.refused(&proposal.credential_id, limit).is_err() {
-                        return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+                    Ok(own) => own,
+                    Err(_) => {
+                        return Attempt::Answered(R::refused(key_search::unavailable(caller)))
                     }
-                }
-                settle_resolution!(Box::pin(
-                    self.finish_refused_search(store, &turn, &original, progress, echo)
-                ));
-            }
-        }
-        if !final_search_question && !failed_refusal_save && !change {
-            if let (Some(search), Some(limit)) = (
-                &search,
-                key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id),
-            ) {
-                let (result, progress) = {
-                    let mut progress = search.lock().unwrap();
-                    (
-                        progress.refused(&proposal.credential_id, limit),
-                        progress.clone(),
-                    )
                 };
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => {
+                if final_search_question && !(own == Some(true) && progress.rechecking_final()) {
+                    settle_resolution!(Box::pin(
+                        self.finish_refused_search(store, &turn, &original, progress, echo)
+                    ));
+                } else if let Some(own) = own {
+                    if !own {
                         return match progress.final_question(card) {
                             Some(final_question) => continue_search(final_question, settings),
                             None => {
@@ -4033,30 +4021,27 @@ impl Budget {
                                 )));
                                 Attempt::Answered(progress.finish(caller, None))
                             }
-                        }
+                        };
                     }
-                    Err(_) => {
-                        return Attempt::Answered(R::refused(key_search::unavailable(caller)))
+                    self.clear_search_choice(&original);
+                    let progress = progress.after_own_refusal();
+                    if linked && !progress.strict() {
+                        settle_resolution!(Box::pin(self.finish_refused_search(
+                            store,
+                            &turn,
+                            &original,
+                            progress.clone(),
+                            echo
+                        )));
+                        return Attempt::Answered(progress.finish_legacy(
+                            caller,
+                            &proposal,
+                            settings,
+                            &allocate_current,
+                        ));
                     }
+                    return continue_search(progress, settings);
                 }
-                self.clear_search_choice(&original);
-                let progress = progress.next();
-                if linked && !progress.strict() {
-                    settle_resolution!(Box::pin(self.finish_refused_search(
-                        store,
-                        &turn,
-                        &original,
-                        progress.clone(),
-                        echo
-                    )));
-                    return Attempt::Answered(progress.finish_legacy(
-                        caller,
-                        &proposal,
-                        settings,
-                        &allocate_current,
-                    ));
-                }
-                return continue_search(progress, settings);
             }
         }
         let single_placement_exhausted = if search_enabled

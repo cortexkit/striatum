@@ -225,6 +225,7 @@ pub(super) struct Progress {
     pub(super) revision: Option<SearchRevision>,
     outstanding: Option<Arc<KeySearchQuestion>>,
     final_key: Option<String>,
+    retry_final: Option<Arc<KeySearchQuestion>>,
     closed: bool,
     return_needed: bool,
     return_expires_at_ms: Option<u64>,
@@ -241,6 +242,7 @@ pub(super) struct Progress {
 pub(super) enum Retry {
     Repeat,
     Finished,
+    Recheck,
     Resume,
     Return,
     ExpiredReturn,
@@ -284,6 +286,7 @@ impl Progress {
             revision: None,
             outstanding: None,
             final_key: None,
+            retry_final: None,
             closed: false,
             return_needed: false,
             return_expires_at_ms: None,
@@ -342,6 +345,7 @@ impl Progress {
                 .card
                 .is_none()
                 .then(|| record.outstanding.body.credential_id.clone()),
+            retry_final: record.retry_final.as_deref().cloned().map(Arc::new),
             closed: matches!(
                 record.outcome,
                 KeySearchOutcome::AccountSelectionUnavailable { .. }
@@ -420,14 +424,10 @@ impl Progress {
         } else if self.closed {
             Retry::Resume
         } else if self.finished_refused {
-            let reset = self.wider_refused.as_ref().map_or_else(
-                || self.own_limits.values().any(|reset| *reset <= now),
-                |wider| wider.limit.resets_at_ms <= now,
-            );
-            if reset && !open_card {
-                Retry::Resume
-            } else {
-                Retry::Finished
+            match &self.wider_refused {
+                Some(wider) if !open_card && wider.limit.resets_at_ms <= now => Retry::Resume,
+                None if !self.is_final() && !open_card => Retry::Recheck,
+                _ => Retry::Finished,
             }
         } else if expired || self.outstanding.is_none() {
             Retry::Resume
@@ -437,14 +437,28 @@ impl Progress {
     }
 
     pub(super) fn prepare_retry(&mut self, now: u64, open_card: bool) {
-        if self.retry(now, open_card) == Retry::Resume {
-            self.resume(now);
+        match self.retry(now, open_card) {
+            Retry::Recheck => {
+                self.resume(now);
+                self.clear_own_limits();
+                self.force_save = true;
+            }
+            Retry::Resume => self.resume(now),
+            _ => {}
         }
+    }
+
+    fn clear_own_limits(&mut self) {
+        self.own_limits.clear();
+        self.first_refused = None;
+        self.last_refused = None;
+        self.expired_when_loaded = false;
     }
 
     fn resume(&mut self, now: u64) {
         self.outstanding = None;
         self.final_key = None;
+        self.retry_final = None;
         self.repeating = false;
         self.closed = false;
         self.return_needed = false;
@@ -531,6 +545,7 @@ impl Progress {
         let refused = self
             .wider_refused
             .as_ref()
+            .or_else(|| self.retry_final.as_ref().and(self.first_refused.as_ref()))
             .or_else(|| {
                 (self.finished_refused && self.is_final())
                     .then_some(self.last_refused.as_ref())
@@ -568,7 +583,7 @@ impl Progress {
     }
 
     pub(super) fn final_question(&self, card: Option<CardPolicy>) -> Option<Self> {
-        if self.is_final() || !self.card_permitted || card.is_some() {
+        if self.is_final() || self.rechecking_final() || !self.card_permitted || card.is_some() {
             return None;
         }
         let target = self
@@ -582,6 +597,17 @@ impl Progress {
 
     pub(super) fn is_final(&self) -> bool {
         self.final_key.is_some()
+    }
+
+    pub(super) fn rechecking_final(&self) -> bool {
+        self.retry_final.is_some()
+    }
+
+    pub(super) fn after_own_refusal(mut self) -> Self {
+        if self.rechecking_final() {
+            self.final_key = None;
+        }
+        self.next()
     }
 
     pub(super) fn only(&self) -> Option<&str> {
@@ -666,11 +692,17 @@ impl Progress {
     }
 
     pub(super) fn after_refusal(&self) -> bool {
-        self.first_refused.is_some() || self.wider_refused.is_some()
+        self.first_refused.is_some()
+            || self.wider_refused.is_some()
+            || self.rechecking_final()
+            || (!self.card_permitted && (self.force_save || self.revision.is_some()))
     }
 
     pub(super) fn next(mut self) -> Self {
-        if let Some(sent) = self.repeated_question() {
+        if let Some(sent) = self
+            .repeated_question()
+            .filter(|_| !self.rechecking_final())
+        {
             let asked_key = sent.body.credential_id.clone();
             self.trim_own_limits(crate::now_ms(), Some(&asked_key));
         }
@@ -686,6 +718,7 @@ impl Progress {
                 first_refused: self.first_refused.clone(),
                 wider_refused: self.wider_refused.clone(),
                 outstanding,
+                retry_final: self.retry_final.as_deref().cloned().map(Box::new),
             },
             None if self.force_save || self.is_linked() => {
                 KeySearchChange::Create(Box::new(self.record(outstanding)))
@@ -703,6 +736,13 @@ impl Progress {
             return None;
         }
         self.finished_refused = true;
+        if let Some(question) = self.retry_final.take() {
+            if self.wider_refused.is_none() {
+                self.final_key = Some(question.body.credential_id.clone());
+                self.outstanding = Some(question);
+                self.last_refused.clone_from(&self.first_refused);
+            }
+        }
         Some(KeySearchChange::FinishRefused {
             expected: self.revision?,
             own_limits: self.own_limits.clone(),
@@ -726,6 +766,7 @@ impl Progress {
             chosen_tier: self.chosen_tier.clone(),
             source: self.source.clone(),
             outstanding,
+            retry_final: self.retry_final.as_deref().cloned().map(Box::new),
             outcome: KeySearchOutcome::Outstanding,
         }
     }
@@ -1207,11 +1248,17 @@ pub(super) async fn save_send(
     let question =
         capture(ask, carried_choice, unit_rates).map_err(|_| "unrecordable_key_search_question")?;
     let (question, change) = {
-        let progress = progress.lock().unwrap();
+        let mut progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
             return Err("key_search_issuer_changed");
         }
         let question = progress.stamp_question(question, crate::now_ms())?;
+        if progress.finished_refused && progress.is_final() && progress.wider_refused.is_none() {
+            // Limits can be raised without notice. Once the final question is
+            // sent again, only refusals in this sweep can exclude other keys.
+            progress.clear_own_limits();
+            progress.retry_final = Some(Arc::new(question.clone()));
+        }
         let change = progress.change(question.clone());
         (question, change)
     };

@@ -124,6 +124,58 @@ fn assert_latest(harness: &Harness, expected: &str) {
 }
 
 #[tokio::test]
+async fn a_raised_own_limit_reopens_a_finished_linked_search() {
+    for caller_bearing in [false, true] {
+        let _clock = crate::InjectedClock::set(crate::now_ms());
+        let (subject, runner) = computer_pair().await;
+        set_key_roster(&subject, true).await;
+        let harness = subject.harness();
+        let source = source_request(&subject).await;
+        let third = "credential-3";
+        let owner = Provider::register(
+            &harness,
+            strict_owner(),
+            vec![
+                Some(allow()),
+                Some(own_limit(B)),
+                Some(own_limit(third)),
+                Some(own_limit(B)),
+                Some(alternate_allow()),
+            ],
+        )
+        .await;
+        assert_eq!(
+            answer(
+                runner
+                    .call(
+                        "route.account_for",
+                        &on_account_surface(source.clone(), caller_bearing),
+                    )
+                    .await,
+            )["account"]["credential_id"],
+            A
+        );
+        let params = linked(&source, ALTERNATE, json!([A]));
+        let (ty, refused) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{refused}");
+        assert_eq!(refused["code"], "no_other_key", "{refused}");
+        assert_eq!(refused["detail"]["keys_exhausted"], true);
+        assert_eq!(
+            record(&harness, ALTERNATE).unwrap().record.outcome,
+            KeySearchOutcome::Refused
+        );
+
+        let grant = answer(runner.call("route.account_for", &params).await);
+        assert_eq!(grant["account"]["credential_id"], third, "{grant}");
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        for (call, key) in calls[1..].iter().zip([B, third, B, third]) {
+            verify_question(&call["params"], ALTERNATE, key);
+        }
+    }
+}
+
+#[tokio::test]
 async fn linked_grant_preserves_source_pin_and_replays_after_source_ends() {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();

@@ -116,6 +116,7 @@ fn create() -> KeySearchChange {
         issuer: "fixture-tracker".into(),
         source: None,
         outstanding: question("key-b"),
+        retry_final: None,
         outcome: KeySearchOutcome::Outstanding,
     }))
 }
@@ -152,7 +153,7 @@ fn key_search_retry_state_table() {
     use std::sync::Arc;
     use striatum_store::{KeySearchEntry, KeySearchPin, KeySearchSource};
     use KeySearchOutcome::{AccountSelectionUnavailable as Closed, Outstanding, Refused};
-    use Retry::{ExpiredReturn, Finished, Repeat, Resume, Return};
+    use Retry::{ExpiredReturn, Finished, Recheck, Repeat, Resume, Return};
 
     let KeySearchChange::Create(base) = create() else {
         unreachable!()
@@ -233,14 +234,21 @@ fn key_search_retry_state_table() {
             );
         }
     }
-    for (own_reset, wide_reset, expected) in [
-        (now, None, Resume),
-        (now + 1, None, Finished),
-        (now, Some(now + 1), Finished),
-        (now + 1, Some(now), Resume),
+    for (own_reset, wide_reset, final_ask, card_open, expected) in [
+        (now, None, false, false, Recheck),
+        (now + 1, None, false, false, Recheck),
+        (now, None, true, false, Finished),
+        (now + 1, None, true, false, Finished),
+        (now + 1, None, true, true, Finished),
+        (now, Some(now + 1), false, false, Finished),
+        (now + 1, Some(now), false, false, Resume),
+        (now + 1, Some(now), true, true, Finished),
     ] {
         let mut record = (*base).clone();
         record.outcome = Refused;
+        if final_ask {
+            record.outstanding.body.card = None;
+        }
         record.own_limits.insert("key-a".into(), own_reset);
         record.wider_refused = wide_reset.map(|reset| {
             let mut refusal = own_limit();
@@ -256,9 +264,9 @@ fn key_search_retry_state_table() {
             now,
         );
         assert_eq!(
-            progress.retry(now, false),
+            progress.retry(now, card_open),
             expected,
-            "own={own_reset}, wider={wide_reset:?}"
+            "own={own_reset}, wider={wide_reset:?}, final={final_ask}, open_card={card_open}"
         );
     }
 }
@@ -277,6 +285,52 @@ fn saved(write: KeySearchWrite) -> SearchRevision {
         panic!("expected a saved search")
     };
     revision
+}
+
+#[tokio::test]
+async fn key_search_writer_discards_unexpired_limits_only_after_refusal() {
+    let (_scratch, store) = spending_records_tests::fixture();
+    account_state::initialize_counted_at(&store, AT).unwrap();
+    let search = key("fixture-retry");
+    let open = saved(write(&store, &search, create()).await);
+    let entry = key_search::read(&store, &search).unwrap().unwrap();
+    assert!(entry.record.own_limits["key-a"] > AT as u64);
+    let reopen = |expected| KeySearchChange::Advance {
+        expected,
+        own_limits: Default::default(),
+        first_refused: None,
+        wider_refused: None,
+        outstanding: entry.record.outstanding.clone(),
+        retry_final: None,
+    };
+    let budget = Budget::default();
+    let turn = Arc::new(budget.flight(&search).lock_owned().await);
+    assert!(
+        key_search::write(&store, &turn, search.clone(), reopen(open), AT)
+            .await
+            .is_err()
+    );
+    drop(turn);
+    assert_eq!(key_search::read(&store, &search).unwrap().unwrap(), entry);
+
+    let finished = saved(
+        write(
+            &store,
+            &search,
+            KeySearchChange::FinishRefused {
+                expected: open,
+                own_limits: entry.record.own_limits.clone(),
+                first_refused: entry.record.first_refused.clone(),
+                wider_refused: None,
+                last_refused: entry.record.first_refused.clone(),
+            },
+        )
+        .await,
+    );
+    write(&store, &search, reopen(finished)).await;
+    let reopened = key_search::read(&store, &search).unwrap().unwrap();
+    assert_eq!(reopened.record.outcome, KeySearchOutcome::Outstanding);
+    assert!(reopened.record.own_limits.is_empty());
 }
 
 async fn write(
@@ -325,6 +379,7 @@ pub(crate) async fn writer_witness() {
         first_refused: entry.record.first_refused.clone(),
         wider_refused: None,
         outstanding: final_question.clone(),
+        retry_final: None,
     };
     let final_revision = saved(write(&store, &search, advance.clone()).await);
     let entry = key_search::read(&store, &search).unwrap().unwrap();

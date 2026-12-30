@@ -35,6 +35,8 @@ pub struct KeySearchRecord {
     pub chosen_tier: Option<String>,
     pub source: Option<KeySearchSource>,
     pub outstanding: KeySearchQuestion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_final: Option<Box<KeySearchQuestion>>,
     pub outcome: KeySearchOutcome,
 }
 
@@ -220,6 +222,11 @@ impl KeySearchRecord {
             && self.source.as_ref().is_none_or(|source| {
                 !self.card_permitted && !source.limited_keys.contains(&body.credential_id)
             })
+            && self.retry_final.as_ref().is_none_or(|final_question| {
+                self.card_permitted
+                    && final_question.body.card.is_none()
+                    && final_question.body.request_id == body.request_id
+            })
     }
 }
 
@@ -311,6 +318,7 @@ pub enum KeySearchChange {
         first_refused: Option<KeySearchRefusal>,
         wider_refused: Option<KeySearchRefusal>,
         outstanding: KeySearchQuestion,
+        retry_final: Option<Box<KeySearchQuestion>>,
     },
     FinishRefused {
         expected: SearchRevision,
@@ -451,10 +459,12 @@ impl SpendingRecords {
                 first_refused,
                 wider_refused,
                 outstanding,
+                retry_final,
                 ..
             } => {
                 if outstanding.body.request_id != record.outstanding.body.request_id
-                    || !keeps_limits(&record.own_limits, own_limits)
+                    || (record.outcome != KeySearchOutcome::Refused
+                        && !keeps_limits(&record.own_limits, own_limits))
                     || matches!(
                         record.outcome,
                         KeySearchOutcome::AccountSelectionUnavailable {
@@ -468,6 +478,7 @@ impl SpendingRecords {
                 record.first_refused.clone_from(first_refused);
                 record.wider_refused.clone_from(wider_refused);
                 record.outstanding.clone_from(outstanding);
+                record.retry_final.clone_from(retry_final);
                 record.last_refused = None;
                 record.return_expires_at_ms = None;
                 record.outcome = KeySearchOutcome::Outstanding;
@@ -488,6 +499,14 @@ impl SpendingRecords {
                 record.first_refused.clone_from(first_refused);
                 record.wider_refused.clone_from(wider_refused);
                 record.last_refused.clone_from(last_refused);
+                // Another retry of an own-limit refusal starts at the same final
+                // question, even though the last question in this sweep was not final.
+                if let Some(question) = record.retry_final.take() {
+                    if wider_refused.is_none() {
+                        record.outstanding = *question;
+                        record.last_refused.clone_from(first_refused);
+                    }
+                }
                 record.outcome = KeySearchOutcome::Refused;
             }
             KeySearchChange::SavePending { approval, .. } => {

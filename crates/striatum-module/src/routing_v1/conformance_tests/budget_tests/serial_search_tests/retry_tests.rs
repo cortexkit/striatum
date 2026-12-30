@@ -237,7 +237,7 @@ fn wider_limit(reset: u64) -> Value {
 }
 
 #[tokio::test]
-async fn a_removed_finished_key_never_reopens_a_settled_question() {
+async fn a_removed_finished_key_is_not_asked_in_the_retry_sweep() {
     for caller_bearing in [false, true] {
         removed_finished_key(caller_bearing).await;
     }
@@ -263,11 +263,12 @@ async fn removed_finished_key(caller_bearing: bool) {
     );
     withdraw_credential(&subject, B);
 
-    let (ty, refused) = runner.call("route.account_for", &params).await;
-    assert_eq!(ty, FrameType::Error, "{refused}");
-    assert_eq!(refused["detail"]["limit"], first["limit"]);
-    assert_eq!(owner.calls.lock().unwrap().len(), 2);
-    no_admission(&subject, ID);
+    let (ty, granted) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{granted}");
+    assert_eq!(granted["result"]["account"]["credential_id"], A);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    verify_question(&calls[2]["params"], ID, A);
 }
 
 #[tokio::test]
@@ -599,7 +600,7 @@ async fn a_paid_refusal_does_not_block_the_now_free_key() {
 }
 
 #[tokio::test]
-async fn a_finished_card_search_asks_the_reset_key_before_repeating_the_final_question() {
+async fn a_finished_card_search_repeats_the_final_question_even_after_the_limit_resets() {
     for caller_bearing in [false, true] {
         ask_reset_key(caller_bearing).await;
     }
@@ -622,11 +623,14 @@ async fn ask_reset_key(caller_bearing: bool) {
     let (ty, refused) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{refused}");
     assert_eq!(refused["code"], "spend_limit_reached", "{refused}");
-    let calls = owner.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 3);
-    verify_question(&calls[0]["params"], ID, A);
-    verify_question(&calls[1]["params"], ID, B);
-    assert!(calls[2]["params"].get("card").is_none());
+    let final_ask = {
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        verify_question(&calls[0]["params"], ID, A);
+        verify_question(&calls[1]["params"], ID, B);
+        assert!(calls[2]["params"].get("card").is_none());
+        calls[2].clone()
+    };
 
     let (fresh, runner) = final_question_tests::reopen(&harness).await;
     let owner = Provider::register(&fresh.harness(), strict_owner(), vec![Some(new_allow())]).await;
@@ -637,7 +641,7 @@ async fn ask_reset_key(caller_bearing: bool) {
     assert_eq!(granted["result"]["budget_hold"]["hold_id"], NEW_HOLD);
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    verify_question(&calls[0]["params"], ID, A);
+    assert_eq!(calls[0], final_ask);
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@ use super::*;
 use striatum_store::{writer_entry_trace, KeySearchEntry, KeySearchLoad, KeySearchOutcome};
 
 mod final_question_tests;
+mod finished_retry_tests;
 pub(in crate::routing_v1) mod linked_admission_tests;
 mod price_recheck_tests;
 mod reader_pairs_tests;
