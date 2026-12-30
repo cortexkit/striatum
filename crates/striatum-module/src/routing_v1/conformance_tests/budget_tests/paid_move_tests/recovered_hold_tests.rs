@@ -390,3 +390,57 @@ async fn ending_an_unused_admission_does_not_release_a_hold_known_only_from_a_re
     assert!(calls(&a).is_empty());
     assert_eq!(records(&fresh), records(&subject));
 }
+
+#[tokio::test]
+async fn an_unused_renewal_does_not_pass_its_own_hold_to_another_providers_run() {
+    const OTHER: &str = "fixture-other-provider";
+    let (subject, runner) = setup(true, true).await;
+    let mut catalog = fixture::continue_catalog();
+    let metered = catalog
+        .models
+        .iter_mut()
+        .find(|model| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap();
+    metered.priced_per_token = true;
+    let mut other = metered.clone();
+    other.provider = OTHER.into();
+    catalog.runners[0].route_keys.push(other.route_key());
+    catalog.models.push(other);
+    catalog.accounts.truncate(1);
+    catalog.accounts[0].method = "apikey".into();
+    let mut other = catalog.accounts[0].clone();
+    other.account_id = "fixture-other-account".into();
+    other.credential_id = "fixture-other-credential".into();
+    other.provider = OTHER.into();
+    other.serves = vec![OTHER.into()];
+    catalog.accounts.push(other);
+    subject.configure_catalog(&catalog).await.unwrap();
+    let owner = tracker(
+        &subject,
+        [no_hold(), no_hold(), allow(), has_released()]
+            .map(Reply::Now)
+            .into(),
+    )
+    .await;
+    let active = started(&runner).await;
+    assert!(active.get("budget_hold").is_none(), "{active}");
+    let id = "fixture-other-pin";
+    let mut params = request(id);
+    params["provider"] = json!(OTHER);
+    params["conversation_key"] = json!(RUN);
+    let pin = granted(&runner, Reassign, &params).await;
+    assert_eq!(pin["account"]["credential_id"], "fixture-other-credential");
+    finish(&runner, id, "fixture-other-pin-finished").await;
+
+    let renewal = "fixture-own-hold-renewal";
+    let mut params = under_pin(renewal, "renew", &pin);
+    params["provider"] = json!(OTHER);
+    let answer = granted(&runner, Reassign, &params).await;
+    assert_eq!(answer["budget_hold"]["hold_id"], HOLD);
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(asked[2]["params"]["request_id"], renewal);
+    finish(&runner, renewal, "fixture-other-renewal-unused").await;
+    assert_eq!(releases(&owner), 1);
+    assert!(records(&subject).is_empty());
+}

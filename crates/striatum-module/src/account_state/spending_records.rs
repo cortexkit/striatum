@@ -84,10 +84,15 @@ fn is_move(row: &OpenAdmission) -> bool {
     matches!(row.row.request_mode.as_str(), "renew" | "reassign")
 }
 
+fn may_share_predecessor_hold(row: &OpenAdmission) -> bool {
+    is_move(row) && budget::placed_hold(&row.row.request_mode, &row.row.reply_json).is_none()
+}
+
 fn precedes(older: &OpenAdmission, newer: &OpenAdmission) -> bool {
     older.rowid < newer.rowid
         && older.row.state.as_str() == "started"
         && older.row.principal == newer.row.principal
+        && older.row.provider == newer.row.provider
         && older.row.conversation_hash == newer.row.conversation_hash
 }
 
@@ -148,7 +153,7 @@ impl AccountState {
             // A move's answer can be the only recorded hold for its previous
             // run. That answer does not identify which older step it moved.
             || self.admissions.open.iter().any(|(_, moved)| {
-                is_move(moved) && precedes(open, moved) && {
+                may_share_predecessor_hold(moved) && precedes(open, moved) && {
                     let moved_key = accounts::recorded_admission_key((
                         moved.row.principal.to_string(), moved.row.admission_id.clone(),
                     ));
@@ -346,7 +351,7 @@ impl AccountCommand<'_> {
         let Some(moved) = state
             .admissions
             .open_admission(principal, id)
-            .filter(|row| is_move(row))
+            .filter(|row| may_share_predecessor_hold(row))
         else {
             return Ok(());
         };
