@@ -130,7 +130,7 @@ fn pi_nightly_uses_the_approved_order_and_dotted_project_override() {
     wire["task"] = json!("magic-context.dream.notes.weekly");
     let order = [name("west", "quick", None)];
     let project = ApprovedOrders {
-        nightly_tasks: [("magic-context.dream.notes.weekly", order.as_slice())].into(),
+        nightly_tasks: [("notes.weekly", order.as_slice())].into(),
         ..Default::default()
     };
     assert_eq!(

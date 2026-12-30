@@ -1,12 +1,10 @@
 //! Decodes an app's personal model inventory without consulting routing state.
 
-// The request entry point will be called by the verified personal-scope handler.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::path::Path;
 
 use serde::de::{
     value::MapAccessDeserializer, DeserializeOwned, IntoDeserializer, MapAccess, Visitor,
@@ -14,6 +12,47 @@ use serde::de::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use striatum_core::personal_models::{self, ApprovedOrders, ChoiceIdentity, Consumer, ModelChoice};
+use subc_protocol::ErrorBody;
+
+use crate::config_overrides::{
+    live_config,
+    personal_models::{Consumer as SettingsConsumer, PersonalModelHarness},
+};
+
+pub(crate) const OP: &str = "route.personal_model";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    method: String,
+    params: Value,
+}
+
+/// Called only after authorizing the owner on the service bind. The inventory
+/// identifies the app profile; it does not confer any routing permissions.
+pub(crate) fn answer(
+    body: &[u8],
+    config_path: &Path,
+    stamped_project: Option<&str>,
+) -> Result<impl Serialize, ErrorBody> {
+    let invalid = || ErrorBody::new("invalid_request", "invalid personal model request");
+    let envelope: Envelope = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if envelope.method != OP {
+        return Err(invalid());
+    }
+    let request = Request::decode(&envelope.params).map_err(|_| invalid())?;
+    let harness = match request.harness() {
+        "opencode2" => Some(PersonalModelHarness::Opencode2),
+        "pi" => Some(PersonalModelHarness::Pi),
+        _ => None,
+    };
+    let settings = live_config(config_path);
+    let orders = harness
+        .map(|harness| settings.personal_model_orders(harness, request.profile(), stamped_project))
+        .unwrap_or_default();
+    let (profile, project) = orders.as_policy();
+    Ok(request.select(&profile, project.as_ref()))
+}
 
 pub(super) struct Request {
     wire: WireRequest,
@@ -211,7 +250,7 @@ impl Binding {
 #[derive(Clone, Copy)]
 enum TaskKind {
     Summary,
-    Nightly,
+    Nightly { suffix_start: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +273,7 @@ impl Request {
         // Serde errors may include payload values or names of unexpected members.
         let wire: WireRequest = object(value).map_err(|_| DecodeError::InvalidShape)?;
         let task = task_kind(&wire.task)?;
-        if matches!(task, TaskKind::Nightly) && wire.chat_model.is_some() {
+        if matches!(task, TaskKind::Nightly { .. }) && wire.chat_model.is_some() {
             return Err(DecodeError::UnexpectedChatModel);
         }
         let sign_ins = validate_inventory(&wire.app_models)?;
@@ -260,17 +299,18 @@ impl Request {
         Ok(Self { wire, task })
     }
 
-    /// The app's claim, which must be checked against the verified personal scope.
+    /// An exact profile lookup key from the authenticated owner's inventory.
     pub(super) fn profile(&self) -> &str {
         &self.wire.app_models.app.profile
     }
 
-    /// The harness reported by the app, not an attestation of the caller.
+    /// An exact harness lookup key from the inventory, not caller attestation.
     pub(super) fn harness(&self) -> &str {
         &self.wire.app_models.app.harness
     }
 
-    /// Select only from this inventory and the orders for the verified profile and project.
+    /// Select only from this inventory, using orders for its profile and the
+    /// project ID from the daemon's scope stamp.
     pub(super) fn select(
         &self,
         profile: &ApprovedOrders<'_>,
@@ -301,9 +341,9 @@ impl Request {
                 Consumer::Summary,
                 self.wire.chat_model.as_ref().map(Binding::identity),
             ),
-            TaskKind::Nightly => (
+            TaskKind::Nightly { suffix_start } => (
                 Consumer::Nightly {
-                    task: &self.wire.task,
+                    task: &self.wire.task[suffix_start..],
                 },
                 None,
             ),
@@ -325,16 +365,16 @@ impl Request {
 }
 
 fn task_kind(task: &str) -> Result<TaskKind, DecodeError> {
-    match task {
-        "magic-context.summary" => Ok(TaskKind::Summary),
-        "magic-context.dream" => Ok(TaskKind::Nightly),
-        _ if task
-            .strip_prefix("magic-context.dream.")
-            .is_some_and(|suffix| suffix.split('.').all(valid_name)) =>
-        {
-            Ok(TaskKind::Nightly)
-        }
-        _ => Err(DecodeError::UnsupportedTask),
+    match SettingsConsumer::parse(task) {
+        Some(SettingsConsumer::Summary) => Ok(TaskKind::Summary),
+        // An empty suffix can only use the generic dream order.
+        Some(SettingsConsumer::Dream) => Ok(TaskKind::Nightly {
+            suffix_start: task.len(),
+        }),
+        Some(SettingsConsumer::Task(suffix)) => Ok(TaskKind::Nightly {
+            suffix_start: task.len() - suffix.len(),
+        }),
+        None => Err(DecodeError::UnsupportedTask),
     }
 }
 

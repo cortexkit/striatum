@@ -11,7 +11,7 @@ use super::test_thread_state::{hold_request, HeldAt};
 enum Read<T, J> {
     Served(T),
     /// The rest of the work, which has to wait for an earlier request.
-    Waits(J),
+    Waits(Arc<crate::request_order::Arrival>, J),
 }
 
 /// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
@@ -69,7 +69,8 @@ pub(super) async fn handle_frame(
             // A cancellation must not overtake the question that it cancels,
             // on whichever routes the two came. Only this loop knows which of
             // them was first.
-            let arrival = Arc::new(routes.arrive(&caller.principal));
+            let arrival =
+                (!caller.is_personal()).then(|| Arc::new(routes.arrive(&caller.principal)));
             // Data-plane request on a route channel. Spawn so a slow selection
             // never head-of-line-blocks another route, and run the handler on
             // the blocking pool because it calls the SQLite store synchronously
@@ -88,14 +89,30 @@ pub(super) async fn handle_frame(
                     // with every other request. It is then answered from this
                     // task, so that it holds no blocking thread while it waits.
                     let settings_reply = reply.clone();
-                    let turn = Arc::clone(&arrival);
-                    let started = Arc::clone(&arrival);
+                    let started = arrival.clone();
                     let read = run_route_handler_off_async_workers(async move {
                         #[cfg(test)]
                         hold_request(HeldAt::Unread, corr);
                         let request = routing_v1::parse_route_body(&frame.body);
-                        let may_start =
-                            started.read(request.as_ref().unwrap_or(&serde_json::Value::Null));
+                        let op = request
+                            .as_ref()
+                            .ok()
+                            .and_then(|body| body.get("method"))
+                            .and_then(serde_json::Value::as_str);
+                        let may_start = started.as_ref().is_none_or(|started| {
+                            started.read(request.as_ref().unwrap_or(&serde_json::Value::Null))
+                        });
+                        let started = match started {
+                            Some(started) if op != Some(routing_v1::personal_model::OP) => started,
+                            _ => {
+                                // Neither a personal caller nor this private method may reach
+                                // call recording, credential checks or the managed handlers.
+                                serve_personal_request(&frame, &reply, op, &caller, &config_path)
+                                    .await?;
+                                return Ok(Read::Served(None));
+                            }
+                        };
+                        let turn = Arc::clone(&started);
                         let job = Box::pin(async move {
                             // Whoever waits for this request waits for this work, too,
                             // even if the task that answers it is gone.
@@ -246,13 +263,13 @@ pub(super) async fn handle_frame(
                         Ok(if may_start {
                             Read::Served(job.await?)
                         } else {
-                            Read::Waits(job)
+                            Read::Waits(turn, job)
                         })
                     });
                     async move {
                         let checked = match read.await? {
                             Read::Served(checked) => checked,
-                            Read::Waits(job) => {
+                            Read::Waits(turn, job) => {
                                 // Waiting here holds no blocking thread: enough
                                 // waiting requests would otherwise leave none to
                                 // the requests that they wait for.
@@ -277,6 +294,44 @@ pub(super) async fn handle_frame(
             Ok(true)
         }
         _ => Ok(true),
+    }
+}
+
+async fn serve_personal_request(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    operation: Option<&str>,
+    caller: &routing_v1::Caller,
+    config_path: &Path,
+) -> Result<(), ModuleError> {
+    let header = &frame.header;
+    let answer = route_access::personal_project(operation, caller)
+        .and_then(|project| routing_v1::personal_model::answer(&frame.body, config_path, project));
+    match answer {
+        Ok(answer) => {
+            let body =
+                serde_json::to_vec(&json!({ "result": answer })).map_err(ModuleError::Json)?;
+            let response = routing_v1::reply_frame(
+                header.ver,
+                FrameType::Response,
+                header.channel,
+                header.epoch,
+                header.corr,
+                body,
+            )?;
+            send(writer, response).await
+        }
+        Err(refusal) => {
+            send_route_error_body(
+                writer,
+                header.ver,
+                header.channel,
+                header.epoch,
+                header.corr,
+                refusal,
+            )
+            .await
+        }
     }
 }
 

@@ -146,14 +146,14 @@ fn is_id(value: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Consumer<'a> {
+pub(crate) enum Consumer<'a> {
     Summary,
     Dream,
     Task(&'a str),
 }
 
 impl<'a> Consumer<'a> {
-    fn parse(name: &'a str) -> Option<Self> {
+    pub(crate) fn parse(name: &'a str) -> Option<Self> {
         match name {
             SUMMARY => Some(Self::Summary),
             DREAM => Some(Self::Dream),
@@ -324,13 +324,14 @@ impl PersonalOrders<'_> {
 
 pub(super) fn lookup<'a>(
     profiles: &'a [PersonalModelProfile],
-    verified_harness: PersonalModelHarness,
-    verified_profile_id: &str,
+    harness: PersonalModelHarness,
+    profile_id: &str,
     project_id: Option<&str>,
 ) -> PersonalOrders<'a> {
-    let Some(profile) = profiles.iter().find(|profile| {
-        profile.harness == verified_harness && profile.profile_id == verified_profile_id
-    }) else {
+    let Some(profile) = profiles
+        .iter()
+        .find(|profile| profile.harness == harness && profile.profile_id == profile_id)
+    else {
         return PersonalOrders::default();
     };
     let project = project_id.and_then(|id| {

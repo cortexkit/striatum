@@ -749,6 +749,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | ROUTE_CLEAR_CREDENTIAL_FENCES_OP
             | ROUTE_WHAT_IF_OP
             | ROUTE_EXPLAIN_OP
+            | routing_v1::personal_model::OP
             | diagnostics_findings::OP
             | account_selection::ACCOUNT_FOR_OP
             | account_selection::ACCOUNT_STATUS_OP
@@ -760,6 +761,11 @@ pub(crate) fn handles(method: &str) -> bool {
 /// Operations registered in HELLO and exposed by `--print-manifest`.
 pub(crate) fn served_operations() -> Vec<ManagementOperation> {
     vec![
+        ManagementOperation {
+            name: routing_v1::personal_model::OP.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Choose from a personal chat's own model inventory".into()),
+        },
         ManagementOperation {
             name: cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE.to_string(),
             kind: ManagementOperationKind::Mutate,
@@ -1117,10 +1123,13 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         // by the daemon without treating the app as a reserved module.
         // Agent identities on delegated scopes, agent runs and worker runs
         // are recorded with decisions, not used to authorize the caller.
+        // Personal scope support is not required of the daemon. Older daemons
+        // can still open managed routes, but cannot stamp a personal route.
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![
                 routing_v1::PROVIDES.to_string(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
+                subc_protocol::scope::SCOPE_PERSONAL_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
                 subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.to_string(),

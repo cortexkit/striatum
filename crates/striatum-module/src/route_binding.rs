@@ -44,6 +44,12 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    pub(crate) fn is_personal(&self) -> bool {
+        self.scope_authority
+            .as_ref()
+            .is_some_and(|scope| scope.personal)
+    }
+
     pub(crate) fn new(
         epoch: u32,
         principal: Option<&Principal>,
@@ -146,6 +152,7 @@ pub(crate) struct ScopeAuthority {
     pub(crate) scope_epoch: u64,
     pub(crate) project_id: Option<String>,
     pub(crate) owner_authorized: bool,
+    pub(crate) personal: bool,
     /// The flow the scope belongs to, when the daemon stamped one: the route
     /// carries a flow step, never its owner agent.
     pub(crate) flow_id: Option<String>,
@@ -162,6 +169,9 @@ impl ScopeAuthority {
             scope_epoch: stamp.scope_epoch,
             project_id: stamp.project_id.clone(),
             owner_authorized: stamp.owner_authorized,
+            // Only the daemon's bind can mark a scope personal. Older daemons
+            // omit the attribute, so their scopes keep managed behavior.
+            personal: stamp.attributes.personal == Some(true),
             flow_id: stamp.attributes.flow_id.clone(),
             run_id: stamp.attributes.run_id.clone(),
         }

@@ -1259,18 +1259,18 @@ impl LiveConfig {
         })
     }
 
-    /// Only call after verifying the app and profile associated with the request.
-    #[allow(dead_code, reason = "the personal request handler is not wired yet")]
+    /// Look up orders using the authenticated owner's inventory keys and the
+    /// project ID the daemon attached when it bound the route.
     pub(crate) fn personal_model_orders(
         &self,
-        verified_harness: personal_models::PersonalModelHarness,
-        verified_profile_id: &str,
+        harness: personal_models::PersonalModelHarness,
+        profile_id: &str,
         project_id: Option<&str>,
     ) -> personal_models::PersonalOrders<'_> {
         personal_models::lookup(
             &self.config.personal_models,
-            verified_harness,
-            verified_profile_id,
+            harness,
+            profile_id,
             project_id,
         )
     }
