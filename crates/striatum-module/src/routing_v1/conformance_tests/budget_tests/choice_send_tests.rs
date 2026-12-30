@@ -329,10 +329,17 @@ async fn an_independent_extension_neither_uses_nor_withdraws_an_older_card() {
         choice(runner.call("route.account_for", &new).await, Some(1000)),
         issued
     );
-    assert_eq!(
-        choice(runner.call("route.account_for", &new).await, Some(1999)),
-        issued
-    );
+    // The request that got the older card can still be saving it. Until that is
+    // done, a repeat is told to come back and asks the owner nothing.
+    let settled = loop {
+        let answer = runner.call("route.account_for", &new).await;
+        if answer.1["detail"]["retry_after_ms"] != 1000 {
+            break answer;
+        }
+        assert_eq!(owner.calls.lock().unwrap().len(), 4);
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(choice(settled, Some(1999)), issued);
     assert_eq!(records().approvals(), before.approvals());
     assert_eq!(runner.call("route.account_for", &old).await, recorded);
     let calls = owner.calls.lock().unwrap();
