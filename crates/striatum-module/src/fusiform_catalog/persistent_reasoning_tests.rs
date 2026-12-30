@@ -157,7 +157,7 @@ fn assert_derivations_equal(
         "{label}: audio input prices are identical"
     );
     assert_eq!(
-        with_fact.video_facts, without_fact.video_facts,
+        with_fact.media_output_facts, without_fact.media_output_facts,
         "{label}: video facts are identical"
     );
     assert_eq!(

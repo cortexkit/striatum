@@ -68,7 +68,7 @@ async fn video_aspect_ratio_requires_an_exact_catalog_string() {
 }
 
 #[tokio::test]
-async fn video_audio_matches_the_catalog_boolean_in_both_directions() {
+async fn video_sound_needs_the_ability_and_a_silent_video_needs_nothing() {
     video_choice(
         "capability.output_audio",
         json!(false),
@@ -78,15 +78,74 @@ async fn video_audio_matches_the_catalog_boolean_in_both_directions() {
     super::super::super::describe::with_candidate_capabilities(
         &["select_kind", "select_media"],
         async {
-            let h = setup(vec![video("silent")]);
-            let mut row = video_row();
-            row["capability.output_audio"] = json!(false);
-            catalog(&h, json!({"media-vendor/silent":row}));
+            let h = setup(vec![video("only")]);
+            let route = h.bind(reserved("colliculus"), None).await;
+            for ability in [Some(true), Some(false), None] {
+                let mut row = video_row();
+                match ability {
+                    Some(ability) => row["capability.output_audio"] = json!(ability),
+                    None => {
+                        row.as_object_mut()
+                            .unwrap()
+                            .remove("capability.output_audio");
+                    }
+                }
+                catalog(&h, json!({"media-vendor/only":row}));
+                let mut params = request();
+                params["kind"] = json!("video");
+                params["requirements"] = json!({"audio":false});
+                assert_eq!(
+                    select(&route, &params).await["engine"]["model"],
+                    "only",
+                    "{ability:?}"
+                );
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn media_pin_names_all_failed_requirements_only_for_the_named_engine() {
+    super::super::super::describe::with_candidate_capabilities(
+        &["select_kind", "select_media"],
+        async {
+            let mut named = video("named");
+            named["languages"] = json!(["en"]);
+            let mut other = video("other");
+            other["languages"] = json!(["fr"]);
+            other["sizes"] = json!(["large"]);
+            other["formats"] = json!(["video/mp4"]);
+            let h = setup(vec![named, other]);
+            let mut good = video_row();
+            good["capability.aspect_ratios"] = json!(["4:3"]);
+            catalog(
+                &h,
+                json!({"media-vendor/named":video_row(),"media-vendor/other":good}),
+            );
             let route = h.bind(reserved("colliculus"), None).await;
             let mut params = request();
             params["kind"] = json!("video");
-            params["requirements"] = json!({"audio":false});
-            assert_eq!(select(&route, &params).await["engine"]["model"], "silent");
+            params["requirements"] = json!({
+                "size":"large", "language":"fr", "format":"video/mp4",
+                "aspect_ratio":"4:3", "audio":true, "output_duration_ms":1000
+            });
+            assert_eq!(select(&route, &params).await["engine"]["model"], "other");
+            params["pin"] = json!("media-vendor/named");
+            let rejected = refuse(&route, &params, "pin_unavailable", None).await;
+            assert_eq!(
+                rejected["detail"],
+                json!({
+                    "pin":"media-vendor/named", "reason":"not_available",
+                    "unmet":["aspect_ratio","format","language","size"]
+                })
+            );
+            params["pin"] = json!("media-vendor/missing");
+            let missing = refuse(&route, &params, "pin_unavailable", None).await;
+            assert_eq!(
+                missing["detail"],
+                json!({"pin":"media-vendor/missing","reason":"not_available"})
+            );
         },
     )
     .await;
@@ -115,8 +174,8 @@ async fn video_missing_and_malformed_facts_fail_closed_by_name() {
                 (
                     "capability.output_audio",
                     "audio",
-                    json!(false),
-                    vec![json!(0), json!("false"), Value::Null],
+                    json!(true),
+                    vec![json!(1), json!("true"), Value::Null],
                 ),
             ] {
                 for invalid in std::iter::once(None).chain(malformed.into_iter().map(Some)) {
@@ -171,7 +230,7 @@ async fn pinned_served_video_rows_still_refuse_all_unstated_output_facts() {
                     for (field, value, fact) in [
                         ("output_duration_ms", json!(1), "limit.output_duration_ms"),
                         ("aspect_ratio", json!("16:9"), "capability.aspect_ratios"),
-                        ("audio", json!(false), "capability.output_audio"),
+                        ("audio", json!(true), "capability.output_audio"),
                     ] {
                         assert!(
                             row.get(fact).is_none(),

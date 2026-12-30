@@ -40,6 +40,9 @@ mod pricing;
 #[path = "media_ordering.rs"]
 mod ordering;
 
+#[path = "media_requirements.rs"]
+mod requirements;
+
 pub(super) fn now(deps: &Deps<'_>) -> u64 {
     #[cfg(test)]
     let offset = deps
@@ -192,48 +195,6 @@ pub(super) fn preview_media(
         None,
         Some(view),
     )
-}
-
-fn failed_video_requirement(
-    request: &SelectMediaRequest,
-    facts: Option<&crate::fusiform_catalog::VideoFacts>,
-) -> Option<&'static str> {
-    // Stated output requirements need catalog evidence. Input duration and a
-    // same-named caller_local request entry cannot supply a module's output facts.
-    [
-        (
-            request
-                .requirements
-                .output_duration_ms
-                .is_some_and(|duration| {
-                    facts
-                        .and_then(|facts| facts.max_output_duration_ms)
-                        .is_none_or(|limit| duration > limit)
-                }),
-            "limit.output_duration_ms",
-        ),
-        (
-            request
-                .requirements
-                .aspect_ratio
-                .as_ref()
-                .is_some_and(|ratio| {
-                    facts
-                        .and_then(|facts| facts.aspect_ratios.as_ref())
-                        .is_none_or(|ratios| !ratios.contains(ratio))
-                }),
-            "capability.aspect_ratios",
-        ),
-        (
-            request
-                .requirements
-                .audio
-                .is_some_and(|audio| facts.and_then(|facts| facts.audio) != Some(audio)),
-            "capability.output_audio",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(present, fact)| present.then_some(fact))
 }
 
 fn select_inner(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
@@ -400,7 +361,7 @@ fn select_request(
     }
     // Preserve declaration identity before any availability gate removes a
     // module engine: a same-named caller offer must never stand in for it.
-    let declared_routes = candidates
+    let declared_routes: HashSet<_> = candidates
         .iter()
         .filter(|candidate| {
             !candidate.selected.caller_local && candidate.engine.kind == request.kind
@@ -760,6 +721,7 @@ fn select_request(
         })
         .collect();
     let words = media.is_some() && request.requirements.bias == Some(true);
+    let mut pin_unmet = Vec::new();
     if let Some(media) = media {
         super::select::route_keys::refuse_variants("exclude", media.exclude.as_deref(), |key| {
             CapacityId::from_legacy_key(key).is_some_and(|capacity| {
@@ -768,18 +730,90 @@ fn select_request(
                     .any(|candidate| engine_capacity(candidate) == capacity)
             })
         })?;
+        let takes_words = |candidate: &EngineCandidate<EvalScore, FactNumber>| {
+            candidate.engine.bias_limit.is_some()
+                || (candidate.engine.local
+                    && (candidate.selected.caller_local
+                        || candidate
+                            .selected
+                            .module
+                            .as_ref()
+                            .is_some_and(|module| joined.takes_words_locally.contains(module))))
+        };
+        let output_facts = |candidate: &EngineCandidate<EvalScore, FactNumber>| {
+            if candidate.selected.caller_local {
+                return None;
+            }
+            let provider = catalog_provider(&joined, candidate);
+            catalog
+                .as_ref()?
+                .media_output_facts(&striatum_core::make_capacity_key(
+                    provider,
+                    &candidate.engine.model,
+                ))
+        };
+        let allowed = |candidate: &EngineCandidate<EvalScore, FactNumber>| {
+            let capacity = engine_capacity(candidate);
+            // The shared selector ignores temporary reachability blocks on
+            // local engines. Policy still decides whether they may be used.
+            config.media_route_allowed(
+                &request.consumer,
+                &capacity.legacy_capacity_key(),
+                pin_capacity == Some(capacity),
+            ) && media.exclude.as_ref().is_none_or(|routes| {
+                !routes
+                    .iter()
+                    .any(|route| CapacityId::from_legacy_key(route) == Some(capacity))
+            }) && media
+                .exclude_providers
+                .as_ref()
+                .is_none_or(|providers| !providers.contains(&candidate.engine.provider))
+                && media.eligible_routes.as_ref().is_none_or(|routes| {
+                    routes.iter().any(|route| {
+                        CapacityId::from_parts(route.provider.as_str(), route.model.as_str())
+                            == capacity
+                    })
+                })
+        };
+        let is_reachable_pin = |candidate: &EngineCandidate<EvalScore, FactNumber>| {
+            let Some(capacity) = pin_capacity else {
+                return false;
+            };
+            let declared = declared_routes.contains(&capacity as &dyn CapacityLookup);
+            engine_capacity(candidate) == capacity
+                && candidate.selected.caller_local != declared
+                && candidate.engine.kind == request.kind
+                && (candidate.engine.local
+                    || (!candidate.fenced && request.privacy == wire::Privacy::RemoteAllowed))
+                && allowed(candidate)
+        };
+        if pin_capacity.is_some() {
+            // Collect the pin's failures before the first requirement drops it.
+            // An excluded or unreachable engine cannot be served even with no requirements.
+            pin_unmet = candidates
+                .iter()
+                .filter(|candidate| is_reachable_pin(candidate))
+                .map(|candidate| {
+                    requirements::unmet(
+                        &request,
+                        media,
+                        candidate,
+                        output_facts(candidate),
+                        takes_words(candidate),
+                        &evaluations,
+                    )
+                })
+                // Several modules can offer the same route. Report the nearest
+                // reachable declaration, not a union that none of them fails.
+                .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+                .unwrap_or_default();
+        }
         if words {
             // A pin can bypass ranking, but not a module's refusal to take
             // unused words. Even an empty preferred list says it can drop them.
             request.requirements.bias = None;
             candidates.retain(|candidate| {
-                let stays = candidate.engine.kind != request.kind
-                    || candidate.engine.bias_limit.is_some()
-                    || (candidate.engine.local
-                        && (candidate.selected.caller_local
-                            || candidate.selected.module.as_ref().is_some_and(|module| {
-                                joined.takes_words_locally.contains(module)
-                            })));
+                let stays = candidate.engine.kind != request.kind || takes_words(candidate);
                 if !stays && evaluation.is_some() {
                     excluded.insert(
                         striatum_core::make_capacity_key(
@@ -797,18 +831,9 @@ fn select_request(
             if candidate.engine.kind != request.kind {
                 return true;
             }
-            let facts = (!candidate.selected.caller_local)
-                .then(|| {
-                    catalog.as_ref().and_then(|catalog| {
-                        let provider = catalog_provider(&joined, candidate);
-                        catalog.video_facts(&striatum_core::make_capacity_key(
-                            provider,
-                            &candidate.engine.model,
-                        ))
-                    })
-                })
-                .flatten();
-            if let Some(fact) = failed_video_requirement(media, facts) {
+            if let Some((_, fact)) =
+                requirements::failed_output(media, output_facts(candidate)).next()
+            {
                 failed_fact.get_or_insert(fact);
                 if evaluation.is_some() {
                     excluded.insert(
@@ -835,13 +860,7 @@ fn select_request(
                     .collect::<Vec<_>>());
             }
             if let Some(pin) = &pin {
-                // The failed feature is proved for the filtered engine set,
-                // not necessarily for the named pin.
-                return Err(Refusal::pin_unavailable(
-                    pin,
-                    PinUnavailableReason::NotAvailable,
-                    None,
-                ));
+                return Err(requirements::pin_unavailable(pin, &pin_unmet));
             }
             let mut refusal = Refusal::no_route(NoRouteReason::MissingCapability, None);
             refusal.message = format!("catalog fact {fact} does not satisfy the request");
@@ -852,28 +871,9 @@ fn select_request(
             });
         }
         candidates.retain(|candidate| {
-            let capacity = engine_capacity(candidate);
-            let key = capacity.legacy_capacity_key();
-            // Local engines bypass the compatibility selector's reachability
-            // fence, so apply policy as admission instead of a transient fence.
-            let allowed =
-                config.media_route_allowed(&request.consumer, &key, pin_capacity == Some(capacity))
-                    && media.exclude.as_ref().is_none_or(|routes| {
-                        !routes
-                            .iter()
-                            .any(|route| CapacityId::from_legacy_key(route) == Some(capacity))
-                    })
-                    && media
-                        .exclude_providers
-                        .as_ref()
-                        .is_none_or(|providers| !providers.contains(&candidate.engine.provider))
-                    && media.eligible_routes.as_ref().is_none_or(|routes| {
-                        routes.iter().any(|route| {
-                            CapacityId::from_parts(route.provider.as_str(), route.model.as_str())
-                                == capacity
-                        })
-                    });
+            let allowed = allowed(candidate);
             if !allowed && evaluation.is_some() {
+                let key = engine_capacity(candidate).legacy_capacity_key();
                 excluded.insert(
                     key.clone(),
                     config
@@ -889,8 +889,14 @@ fn select_request(
             let mut floor_request = request.clone();
             floor_request.requirements.metric = Some(limit.metric.clone());
             measurements::apply_evaluations(&floor_request, &mut candidates, &evaluations);
+            let mut pin_at_floor = None;
             candidates.retain(|candidate| {
                 let allowed = limit.admits(candidate.accuracy.map(EvalScore::get));
+                if is_reachable_pin(candidate)
+                    && wire::meets_requirements(&candidate.engine, &request.requirements)
+                {
+                    pin_at_floor = Some(pin_at_floor.unwrap_or(false) || allowed);
+                }
                 if !allowed && evaluation.is_some() {
                     excluded.insert(
                         striatum_core::make_capacity_key(
@@ -902,6 +908,9 @@ fn select_request(
                 }
                 allowed
             });
+            if pin_at_floor == Some(false) {
+                pin_unmet = vec!["metric_limit"];
+            }
         }
     }
     measurements::apply_evaluations(&request, &mut candidates, &evaluations);
@@ -1003,9 +1012,8 @@ fn select_request(
             return Err(refusal);
         }
         if let Some(pin) = &pin {
-            ordering::entry(&request, &candidates, &declared_routes, pin).ok_or_else(|| {
-                Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, None)
-            })?
+            ordering::entry(&request, &candidates, &declared_routes, pin)
+                .ok_or_else(|| requirements::pin_unavailable(pin, &pin_unmet))?
         } else if let Some(first) = ranked.first.filter(|_| !policy.operator_ladder()) {
             first
         } else if policy.mode == Some(crate::config_policy::ConsumerMode::Ladder) {

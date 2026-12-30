@@ -141,7 +141,7 @@ fn media_wave_catalog_rows_survive_single_and_paged_reads() {
         (KLING, 15_000, &["16:9", "9:16", "1:1"][..], true),
         (WAN, 7_562, &["16:9", "9:16"][..], false),
     ] {
-        let video = paged.video_facts(route).unwrap();
+        let video = paged.media_output_facts(route).unwrap();
         assert_eq!(video.max_output_duration_ms, Some(duration));
         assert_eq!(video.aspect_ratios.as_deref().unwrap(), ratios);
         assert_eq!(video.audio, Some(audio));

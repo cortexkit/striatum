@@ -229,6 +229,6 @@ impl CatalogSnapshot {
         release("snapshot.grades", self.grades);
         release("snapshot.media_choice_facts", self.media_choice_facts);
         release("snapshot.model_kinds", self.model_kinds);
-        release("snapshot.video_facts", self.video_facts);
+        release("snapshot.media_output_facts", self.media_output_facts);
     }
 }

@@ -2890,6 +2890,9 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "account_release_unstarted",
         "account_release_started",
         "account_release_twice",
+        "select_media_video",
+        "select_media_image",
+        "select_media_unmet",
         "select_media_preferred_first",
         "select_media_local_bias_last",
         "head_choices_absent_program",
@@ -2919,7 +2922,7 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
             report.render()
         );
     }
-    assert_kit_failure_matches(&report);
+    assert!(report.failing().is_empty(), "{}", report.render());
     let expected_not_applicable: Vec<_> = NOT_APPLICABLE
         .iter()
         .copied()
@@ -2974,22 +2977,7 @@ async fn routing_v1_explicit_harness_needs_conformance_case() {
         "{}",
         report.render()
     );
-    assert_kit_failure_matches(&report);
-}
-
-fn assert_kit_failure_matches(report: &cortexkit_role_routing_conformance::SuiteReport) {
-    assert_eq!(
-        report.failing(),
-        ["key_search_provisional"],
-        "{}",
-        report.render()
-    );
-    assert_eq!(
-        report.outcome("key_search_provisional"),
-        Some(&budget_tests::spend_kit_tests::provisional_kit_failure()),
-        "{}",
-        report.render(),
-    );
+    assert!(report.failing().is_empty(), "{}", report.render());
 }
 
 #[tokio::test]

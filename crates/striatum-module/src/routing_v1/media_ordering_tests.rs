@@ -13,6 +13,14 @@ async fn unavailable(route: &Route, params: &Value, pin: &str, reason: &str) {
     assert_eq!(refusal["detail"], json!({"pin":pin,"reason":reason}));
 }
 
+async fn unavailable_for_requirement(route: &Route, params: &Value, pin: &str, member: &str) {
+    let refusal = refuse(route, params, "pin_unavailable", None).await;
+    assert_eq!(
+        refusal["detail"],
+        json!({"pin":pin,"reason":"not_available","unmet":[member]})
+    );
+}
+
 #[tokio::test]
 async fn media_ordering_settings_pin_precedes_mode_and_bypasses_model_pin_only() {
     super::super::super::describe::with_candidate_capabilities(
@@ -90,7 +98,11 @@ async fn media_ordering_unavailable_pin_never_substitutes_or_reports_reset() {
                 } else {
                     "media-vendor/z-pinned"
                 };
-                unavailable(&route, &params, pin, "not_available").await;
+                if cause == "requirements" {
+                    unavailable_for_requirement(&route, &params, pin, "format").await;
+                } else {
+                    unavailable(&route, &params, pin, "not_available").await;
+                }
             }
         },
     )
@@ -129,7 +141,17 @@ async fn media_ordering_request_pin_precedes_settings_and_keeps_hard_admission()
                 for (key, value) in extra.as_object().unwrap() {
                     narrowed[key] = value.clone();
                 }
-                unavailable(&route, &narrowed, "media-vendor/y-request", "not_available").await;
+                if extra.get("requirements").is_some() {
+                    unavailable_for_requirement(
+                        &route,
+                        &narrowed,
+                        "media-vendor/y-request",
+                        "metric_limit",
+                    )
+                    .await;
+                } else {
+                    unavailable(&route, &narrowed, "media-vendor/y-request", "not_available").await;
+                }
             }
             params["pin"] = json!("media-vendor/absent");
             unavailable(&route, &params, "media-vendor/absent", "not_available").await;
@@ -152,7 +174,7 @@ async fn media_ordering_request_pin_precedes_settings_and_keeps_hard_admission()
             params["kind"] = json!("video");
             params["pin"] = json!("media-vendor/video");
             params["requirements"]["audio"] = json!(true);
-            unavailable(&route, &params, "media-vendor/video", "not_available").await;
+            unavailable_for_requirement(&route, &params, "media-vendor/video", "audio").await;
         },
     )
     .await;

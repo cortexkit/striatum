@@ -375,7 +375,7 @@ async fn media_entry_uses_closed_media_requirements_and_missing_video_facts() {
         for (field, value) in [
             ("output_duration_ms", json!(1000)),
             ("aspect_ratio", json!("16:9")),
-            ("audio", json!(false)),
+            ("audio", json!(true)),
         ] {
             params["requirements"] = json!({field: value});
             let refusal = refuse(&route, &params, "no_route", None).await;
@@ -390,6 +390,8 @@ async fn media_entry_uses_closed_media_requirements_and_missing_video_facts() {
             assert_eq!(refusal["detail"], json!({"reason":"missing_capability"}));
             assert!(refusal["message"].as_str().unwrap().contains(field));
         }
+        params["requirements"] = json!({"audio":false});
+        assert_eq!(select(&route, &params).await["engine"]["model"], "video");
     })
     .await;
 }

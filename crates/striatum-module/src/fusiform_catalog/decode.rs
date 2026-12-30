@@ -222,7 +222,7 @@ struct ModelRow {
     decommissioned: Option<String>,
     grade: Option<striatum_store::OperatorQuality>,
     media_grade: MediaGrade,
-    video: Option<VideoFacts>,
+    media_output: Option<MediaOutputFacts>,
     media_rates: Arc<MediaRates>,
     media_choice_facts: Option<Arc<MediaChoiceFacts>>,
     audio: Option<AudioInputPrice>,
@@ -269,8 +269,9 @@ impl ModelRow {
                     eq,
                 }),
             media_grade: media_grades::catalog_row(entry),
-            video: (readable && entry.get("model.type").and_then(Value::as_str) == Some("video"))
-                .then(|| VideoFacts::decode(key, entry)),
+            media_output: readable
+                .then(|| MediaOutputFacts::decode(key, entry))
+                .flatten(),
             media_rates: if readable {
                 Arc::new(
                     entry
@@ -481,7 +482,7 @@ impl CatalogPage {
             local_grades: Default::default(),
             media_rates: BTreeMap::new(),
             media_choice_facts: BTreeMap::new(),
-            video_facts: BTreeMap::new(),
+            media_output_facts: BTreeMap::new(),
             names: BTreeMap::new(),
             quality_scores: self.quality_scores,
             grades: BTreeMap::new(),
@@ -549,8 +550,8 @@ impl CatalogPage {
                     {
                         snapshot.audio_input_prices.insert(key.clone(), audio);
                     }
-                    if let Some(video) = row.video {
-                        snapshot.video_facts.insert(key.clone(), video);
+                    if let Some(output) = row.media_output {
+                        snapshot.media_output_facts.insert(key.clone(), output);
                     }
                     if let Some(kind) = row.kind {
                         snapshot.model_kinds.insert(key.clone(), kind);

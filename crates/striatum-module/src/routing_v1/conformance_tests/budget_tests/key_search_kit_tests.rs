@@ -24,7 +24,20 @@ impl SearchBudget {
         let key = ask["credential_id"].as_str().unwrap();
         self.questions.push(ask.clone());
 
-        let hold_id = format!("fixture-key-search/{id}");
+        // Moving a running request asks for a new verdict but extends the
+        // original hold, whose ID must stay the same.
+        let hold_id = if let Some(hold) = ask["hold_id"].as_str() {
+            assert!(
+                self.holds.iter().any(|(request_id, question)| {
+                    question.get("hold_id").is_none()
+                        && hold == format!("fixture-key-search/{request_id}")
+                }),
+                "unknown hold: {ask}"
+            );
+            hold.to_owned()
+        } else {
+            format!("fixture-key-search/{id}")
+        };
         let grant = || {
             json!({"decision":"allow", "limits":"set", "hold_id":hold_id,
                 "hold_expires_at_ms":EXPIRES})
@@ -173,6 +186,7 @@ async fn published_key_search_outcomes_match_served_capabilities() {
         "key_search_older_owner",
         "key_search_unknown_or_foreign_admission",
         "key_search_full_list",
+        "key_search_provisional",
         "key_search_repeat_after_prior_end",
     ] {
         assert_eq!(
@@ -192,20 +206,7 @@ async fn published_key_search_outcomes_match_served_capabilities() {
         })
         .map(|check| (check.check, &check.outcome))
         .collect();
-    assert_eq!(
-        not_passed,
-        [("key_search_provisional", &provisional_kit_failure())],
-        "{}",
-        report.render()
-    );
-}
-
-pub(in crate::routing_v1) fn provisional_kit_failure() -> CheckOutcome {
-    // The kit treats a healthy pin kept by reassign as a replacement. Starting
-    // the provisional grant may replace that pin, but not a genuinely new one.
-    CheckOutcome::Failed {
-        reason: "starting the provisional grant overwrote a newer pin".into(),
-    }
+    assert!(not_passed.is_empty(), "{}", report.render());
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
 #[path = "key_search_kit_tests.rs"]
 mod key_search_kit_tests;
-pub(in super::super) use key_search_kit_tests::{configure_key_search, provisional_kit_failure};
+pub(in super::super) use key_search_kit_tests::configure_key_search;
 
 pub(in super::super) const OWNER: &str = BUDGET_MODULE;
 type Connection = (crate::routing_v1::budget::Budget, Option<PathBuf>);

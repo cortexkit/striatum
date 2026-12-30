@@ -361,7 +361,7 @@ pub(crate) struct CatalogSnapshot {
     local_grades: media_grades::LocalGrades,
     media_rates: BTreeMap<String, Arc<MediaRates>>,
     media_choice_facts: BTreeMap<String, Arc<MediaChoiceFacts>>,
-    video_facts: BTreeMap<String, VideoFacts>,
+    media_output_facts: BTreeMap<String, MediaOutputFacts>,
     /// Display names, for screens that list models.
     names: BTreeMap<String, String>,
     quality_scores: Option<QualityScores>,
@@ -456,14 +456,19 @@ impl MediaChoiceFacts {
 /// Video output limits are independent of an engine's input-duration limit.
 /// Keep missing or malformed fields unknown rather than inventing support.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct VideoFacts {
+pub(crate) struct MediaOutputFacts {
     pub max_output_duration_ms: Option<u64>,
     pub aspect_ratios: Option<Vec<String>>,
     pub audio: Option<bool>,
 }
 
-impl VideoFacts {
-    fn decode(route: &str, entry: &Value) -> Self {
+impl MediaOutputFacts {
+    fn decode(route: &str, entry: &Value) -> Option<Self> {
+        let is_video = match entry.get("model.type").and_then(Value::as_str) {
+            Some("video") => true,
+            Some("image") => false,
+            _ => return None,
+        };
         fn field<T: serde::de::DeserializeOwned>(
             route: &str,
             entry: &Value,
@@ -479,18 +484,26 @@ impl VideoFacts {
                         std::sync::OnceLock::new();
                     if let Ok(mut reported) = REPORTED.get_or_init(Default::default).lock() {
                         if reported.insert(format!("{route}:{key}")) {
-                            eprintln!("[striatum] warning: video catalog {route} has invalid {key}; the fact remains unknown");
+                            eprintln!("[striatum] warning: media catalog {route} has invalid {key}; the fact remains unknown");
                         }
                     }
                     None
                 }
             }
         }
-        Self {
-            max_output_duration_ms: field(route, entry, "limit.output_duration_ms"),
+        Some(Self {
+            max_output_duration_ms: if is_video {
+                field(route, entry, "limit.output_duration_ms")
+            } else {
+                None
+            },
             aspect_ratios: field(route, entry, "capability.aspect_ratios"),
-            audio: field(route, entry, "capability.output_audio"),
-        }
+            audio: if is_video {
+                field(route, entry, "capability.output_audio")
+            } else {
+                None
+            },
+        })
     }
 }
 
@@ -519,8 +532,8 @@ impl CatalogSnapshot {
             .map(|fact| (fact.provider_id.as_str(), fact.model_id.as_str()))
     }
 
-    pub(crate) fn video_facts(&self, route: &str) -> Option<&VideoFacts> {
-        self.video_facts.get(route)
+    pub(crate) fn media_output_facts(&self, route: &str) -> Option<&MediaOutputFacts> {
+        self.media_output_facts.get(route)
     }
 
     pub(crate) fn input_modalities(&self, route: &str) -> Option<&[String]> {
@@ -1340,7 +1353,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     let mut media_grades = BTreeMap::new();
     let mut media_rates = BTreeMap::new();
     let mut media_choice_facts = BTreeMap::new();
-    let mut video_facts = BTreeMap::new();
+    let mut media_output_facts = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut grades = BTreeMap::new();
     let mut decommissioned = BTreeMap::new();
@@ -1412,8 +1425,8 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                 if let Some(name) = model_name(&entry) {
                     names.insert(served_key.clone(), name);
                 }
-                if entry.get("model.type").and_then(Value::as_str) == Some("video") {
-                    video_facts.insert(served_key.clone(), VideoFacts::decode(&served_key, &entry));
+                if let Some(output) = MediaOutputFacts::decode(&served_key, &entry) {
+                    media_output_facts.insert(served_key.clone(), output);
                 }
                 if let Some(fields) = MediaChoiceFacts::decode(&entry, fact.model_type.as_deref()) {
                     media_choice_facts.insert(served_key.clone(), fields);
@@ -1481,7 +1494,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         local_grades: Default::default(),
         media_rates,
         media_choice_facts,
-        video_facts,
+        media_output_facts,
         names,
         quality_scores: reply.quality_scores,
         grades,
