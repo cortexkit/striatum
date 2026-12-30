@@ -4,6 +4,10 @@ use cortexkit_role_routing_conformance::{SpendCheckEffects, SpendingQuestion};
 use std::collections::BTreeSet;
 use striatum_store::{ModelSpendCatalog, ModelSpendLimits, ModelSpendState};
 
+#[path = "key_search_kit_tests.rs"]
+mod key_search_kit_tests;
+pub(in super::super) use key_search_kit_tests::configure_key_search;
+
 pub(in super::super) const OWNER: &str = BUDGET_MODULE;
 type Connection = (crate::routing_v1::budget::Budget, Option<PathBuf>);
 
@@ -23,10 +27,14 @@ struct Verdicts {
     questions: Vec<SpendingQuestion>,
     last_allowed_hold: Option<Value>,
     expected_extension: Option<Value>,
+    key_search: Option<key_search_kit_tests::SearchBudget>,
 }
 
 impl Verdicts {
     fn answer(&mut self, call: &Value, capabilities: &Value) -> Option<Value> {
+        if let Some(search) = &mut self.key_search {
+            return search.answer(call);
+        }
         assert_eq!(call["method"], "budget.verdict", "{call}");
         let ask = &call["params"];
         let accepts_wait = capabilities
@@ -69,6 +77,19 @@ impl Verdicts {
 }
 
 impl Fixture {
+    fn owner_modules(&self) -> Value {
+        let verdicts = self.verdicts.lock().unwrap();
+        if verdicts
+            .key_search
+            .as_ref()
+            .is_some_and(|search| !search.strict_placement())
+        {
+            running_owner()
+        } else {
+            wait_answer_tests::capable()
+        }
+    }
+
     pub(in super::super) fn remember_catalog(&self, catalog: &Catalog) {
         *self.catalog.lock().unwrap() = Some(catalog.clone());
     }
@@ -119,7 +140,7 @@ impl Fixture {
         let verdicts = Arc::clone(&self.verdicts);
         let owner = Provider::script_tracking_bindings(
             harness,
-            wait_answer_tests::capable(),
+            self.owner_modules(),
             vec![Reply::Repeat(Arc::new(move |call, capabilities| {
                 verdicts
                     .lock()
@@ -145,7 +166,7 @@ impl Fixture {
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
-        budget.replace_catalog(&wait_answer_tests::capable(), &owner.consumer);
+        budget.replace_catalog(&self.owner_modules(), &owner.consumer);
         harness.credentials().lock().unwrap().spending_tracker = budget;
         Ok(())
     }

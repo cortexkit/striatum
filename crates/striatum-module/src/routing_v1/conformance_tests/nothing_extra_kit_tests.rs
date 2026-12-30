@@ -42,7 +42,7 @@ pub(super) fn configure_paid_overage(harness: &Harness, credential: &str) -> Res
     restore_paid_overage(harness, &catalog)
 }
 
-fn canonicalize_fixture_families(catalog: &mut Catalog) -> Result<(), String> {
+pub(super) fn canonicalize_fixture_families(catalog: &mut Catalog) -> Result<(), String> {
     let labels: BTreeSet<_> = catalog
         .models
         .iter()

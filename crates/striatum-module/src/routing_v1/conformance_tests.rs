@@ -1848,6 +1848,25 @@ impl RoutingSubject for KitSubject {
         Ok(true)
     }
 
+    async fn configure_key_search_budget(
+        &self,
+        budget: &cortexkit_role_routing_conformance::KeySearchBudget,
+    ) -> Result<bool, String> {
+        if !super::describe::capabilities()
+            .contains(&cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY)
+        {
+            return Ok(false);
+        }
+        budget_tests::spend_kit_tests::configure_key_search(self, budget).await?;
+        Ok(true)
+    }
+
+    async fn key_search_budget_trace(
+        &self,
+    ) -> Result<Option<cortexkit_role_routing_conformance::KeySearchBudgetTrace>, String> {
+        Ok(self.harness().kit_spend.key_search_trace())
+    }
+
     async fn configure_continue_credentials(
         &self,
         credentials: &[cortexkit_role_routing_conformance::ContinueCredential],
