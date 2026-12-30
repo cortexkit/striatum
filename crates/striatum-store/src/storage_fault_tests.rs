@@ -60,6 +60,30 @@ fn sqlites_own_errors_are_recognized() {
 }
 
 #[test]
+fn startup_requires_typed_damage_even_when_a_message_matches() {
+    for code in [
+        rusqlite::ffi::SQLITE_CORRUPT,
+        rusqlite::ffi::SQLITE_CORRUPT_INDEX,
+        rusqlite::ffi::SQLITE_NOTADB,
+    ] {
+        let error = crate::err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+        assert!(
+            StorageFault::sqlite_reported_damage(error.kind, error.cause.as_deref()),
+            "{error}"
+        );
+    }
+    let text_only = crate::err(StoreError::Backend("file is not a database".into()));
+    assert_eq!(text_only.kind, StoreErrorKind::Damaged);
+    assert!(!StorageFault::sqlite_reported_damage(
+        text_only.kind,
+        text_only.cause.as_deref()
+    ));
+}
+
+#[test]
 fn the_store_of_a_running_process_is_recognized() {
     let dir = ScratchDir::new("storage-fault-lease");
     let path = dir.path().join("store.db");

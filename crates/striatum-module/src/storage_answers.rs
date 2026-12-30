@@ -160,6 +160,15 @@ pub(crate) fn relay(cause: Option<Cause>) -> Option<Causes> {
 }
 
 impl StoreFailure {
+    /// Use only for required startup reads from the state file, not history.
+    pub(crate) fn at_startup(self) -> ModuleError {
+        if StorageFault::sqlite_reported_damage(self.kind, self.cause()) {
+            ModuleError::StartupStateDamaged(self)
+        } else {
+            ModuleError::Store(self)
+        }
+    }
+
     /// A fault in routing itself, such as state that can't be decoded.
     fn other(text: impl Into<String>) -> Self {
         Self {

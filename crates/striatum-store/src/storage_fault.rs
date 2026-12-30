@@ -49,6 +49,16 @@ const MESSAGES: [(&str, StorageFault); 12] = [
 ];
 
 impl StorageFault {
+    /// Only typed SQLite evidence can keep routing down at startup. The usual
+    /// storage-fault classification also covers older errors kept only as text.
+    pub fn sqlite_reported_damage(
+        kind: StoreErrorKind,
+        cause: Option<&cortexkit_causes::Cause>,
+    ) -> bool {
+        kind == StoreErrorKind::Damaged
+            && cause.is_some_and(|cause| cause.code == "database_damaged")
+    }
+
     /// The storage fault that an error of this kind is about, if it is about
     /// one.
     pub fn of(kind: StoreErrorKind) -> Option<Self> {

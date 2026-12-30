@@ -410,6 +410,11 @@ pub(super) async fn handle_control_request(
     .await
 }
 
+pub(super) enum NotReady {
+    Starting(Concern),
+    Damaged(Concern),
+}
+
 pub(super) async fn handle_control_request_with_readiness(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -417,7 +422,7 @@ pub(super) async fn handle_control_request_with_readiness(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
-    not_ready: Option<Concern>,
+    not_ready: Option<NotReady>,
     // Faults to report in health even while routing can handle requests.
     problems: Vec<Concern>,
 ) -> Result<(), ModuleError> {
@@ -564,8 +569,13 @@ pub(super) async fn handle_control_request_with_readiness(
                 ),
             };
             let serving = not_ready.is_none();
-            for concern in usage.into_iter().chain(problems).chain(not_ready) {
+            for concern in usage.into_iter().chain(problems) {
                 health.add(concern);
+            }
+            match not_ready {
+                Some(NotReady::Starting(concern)) => health.add(concern),
+                Some(NotReady::Damaged(concern)) => health.fail(concern),
+                None => {}
             }
             let mut catalog = catalog_health
                 .lock()

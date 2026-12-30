@@ -27,7 +27,9 @@ use crate::{
     registration_session::ClaimSession,
     repeated_failures::RepeatedFailures,
     route_binding::BoundRoutes,
-    route_transport::{handle_control_request_with_readiness, send_pong, send_route_error_body},
+    route_transport::{
+        handle_control_request_with_readiness, send_pong, send_route_error_body, NotReady,
+    },
     storage_answers, BrocaCredentials, ErrorBody, Frame, FrameType, ModuleError,
     SharedBrocaCredentials, SharedCatalogHealth, SharedQuotaCache,
 };
@@ -40,6 +42,8 @@ const STARTUP_HOLD_TIME: Duration = Duration::from_secs(3);
 const STARTUP_HOLD_LIMIT: usize = 256;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+const SECOND_LOOK: Duration = Duration::from_millis(200);
+const DAMAGED: &str = "AI Model Routing can't choose models or accounts because its database is damaged. Run `ck doctor`.";
 
 /// What requests are waiting for, as health checks and refusals name it.
 enum WaitingFor {
@@ -47,6 +51,7 @@ enum WaitingFor {
     State(Option<StartupStorageFault>),
     /// The first settings for this file.
     Settings(PathBuf),
+    Damaged(Option<Box<cortexkit_causes::Cause>>),
 }
 
 /// Why waiting alone may not end the wait.
@@ -98,6 +103,7 @@ impl WaitingFor {
         match self {
             Self::State(fault) => fault.as_ref().map(Trouble::Storage),
             Self::Settings(path) => problem(path).map(Trouble::Settings),
+            Self::Damaged(_) => None,
         }
     }
 
@@ -111,12 +117,19 @@ impl WaitingFor {
             }
             (Self::State(_), None) => common::single(&common::LOADING_DATA),
             (Self::Settings(_), None) => common::single(&common::LOADING_SETTINGS),
+            (Self::Damaged(cause), None) => storage_answers::relay(cause.as_deref().cloned()),
         }
     }
 
     fn concern(&self) -> Concern {
         let (note, summary, definition) = match (self, self.trouble()) {
             (_, Some(trouble)) => return trouble.concern(),
+            (Self::Damaged(cause), None) => return Concern {
+                area: Area::Storage,
+                note: "routing did not load its database because it is damaged".into(),
+                summary: DAMAGED,
+                cause: cause.as_deref().cloned(),
+            },
             (Self::State(_), None) => (
                 "loading routing's saved state",
                 "AI Model Routing is still starting and loads its saved data; new requests have to wait a moment, and this ends by itself.",
@@ -245,6 +258,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
         const JOB: &str = "loading the saved state";
         let failures = RepeatedFailures::default();
         let mut pause = FIRST_PAUSE;
+        let mut saw_damage = false;
         loop {
             let error = match self.until(attempt(), session).await? {
                 None => return Ok(None),
@@ -255,6 +269,22 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 }
                 Some(Err(error)) => error,
             };
+            if matches!(error, ModuleError::StartupStateDamaged(_)) {
+                if saw_damage {
+                    return Err(error);
+                }
+                // A failed disk read can look like damage. Check only once more.
+                saw_damage = true;
+                if self
+                    .until(tokio::time::sleep(SECOND_LOOK), session)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+            saw_damage = false;
             let fault = match &error {
                 ModuleError::Store(failure) => StorageFault::of(failure.kind)
                     .filter(|fault| fault.can_pass())
@@ -280,6 +310,31 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 return Ok(None);
             }
             pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+    }
+
+    pub(super) async fn damaged(
+        mut self,
+        failure: storage_answers::StoreFailure,
+    ) -> Result<(), ModuleError> {
+        tracing::error!(error = %failure, "routing cannot use its damaged database");
+        self.waiting_for = WaitingFor::Damaged(failure.cause().cloned().map(Box::new));
+        for (_, frame) in std::mem::take(&mut self.held) {
+            refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
+        }
+        for frame in std::mem::take(&mut self.early_settings) {
+            self.answer(frame, None).await?;
+        }
+        loop {
+            match self.next_event(std::future::pending::<()>()).await? {
+                Event::Frame(frame) => {
+                    if !self.answer(frame, None).await? {
+                        return Ok(());
+                    }
+                }
+                Event::Closed => return Ok(()),
+                Event::Done(()) => unreachable!("pending work never ends"),
+            }
         }
     }
 
@@ -359,10 +414,17 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
             },
             None => frame,
         };
+        let damaged = matches!(self.waiting_for, WaitingFor::Damaged(_));
         match session {
             Some(session) if session.dispatch(&frame) => return Ok(true),
             None if self.managed_settings && is_settings_frame(&frame) => {
-                self.early_settings.push(frame);
+                if damaged {
+                    if frame.header.ty == FrameType::Request {
+                        refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
+                    }
+                } else {
+                    self.early_settings.push(frame);
+                }
                 return Ok(true);
             }
             _ => {}
@@ -383,14 +445,18 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                     self.catalog_health,
                     &self.credentials,
                     self.quota_cache,
-                    Some(self.waiting_for.concern()),
+                    Some(if damaged {
+                        NotReady::Damaged(self.waiting_for.concern())
+                    } else {
+                        NotReady::Starting(self.waiting_for.concern())
+                    }),
                     Vec::new(),
                 )
                 .await?;
                 self.drop_unbound_requests();
             }
             FrameType::Request if self.routes.is_bound(header.channel, header.epoch) => {
-                if self.held.len() == STARTUP_HOLD_LIMIT {
+                if damaged || self.held.len() == STARTUP_HOLD_LIMIT {
                     refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 } else {
                     self.held
@@ -424,6 +490,7 @@ async fn refuse_unready_request(
     let trouble = waiting_for.trouble();
     let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
     let method = request["method"].as_str().unwrap_or_default();
+    let damaged = matches!(waiting_for, WaitingFor::Damaged(_));
     let mut body = if method == crate::account_selection::ACCOUNT_FOR_OP {
         let (cause, message, reason) = match (waiting_for, &trouble) {
             (_, Some(trouble)) => (trouble.cause(), trouble.refusal(), trouble.concern().note),
@@ -436,6 +503,11 @@ async fn refuse_unready_request(
                 "settings_not_loaded",
                 "Routing is awaiting its first settings view; retry shortly.".into(),
                 "routing just started and hasn't received its settings yet".into(),
+            ),
+            (WaitingFor::Damaged(_), None) => (
+                storage_answers::CAUSE,
+                DAMAGED.into(),
+                "routing's database is damaged".into(),
             ),
         };
         let retry_after_s = trouble.as_ref().map_or(1, Trouble::retry_after_s);
@@ -452,15 +524,26 @@ async fn refuse_unready_request(
             })
             .collect();
         let code = "account_selection_unavailable";
+        let mut detail = serde_json::json!({
+            "code": code, "cause": cause, "decision_id": params["decision_id"],
+            "exclusions": exclusions
+        });
+        if damaged {
+            detail["retryable"] = false.into();
+        } else {
+            detail["retry_after_s"] = retry_after_s.into();
+            detail["retry_after_ms"] = (retry_after_s * 1000).into();
+        }
         ErrorBody {
             code: code.into(),
             message,
-            detail: Some(serde_json::json!({
-                "code": code, "retry_after_s": retry_after_s,
-                "retry_after_ms": retry_after_s * 1000,
-                "cause": cause, "decision_id": params["decision_id"],
-                "exclusions": exclusions
-            })),
+            detail: Some(detail),
+        }
+    } else if damaged {
+        ErrorBody {
+            code: "store_error".into(),
+            message: DAMAGED.into(),
+            detail: Some(serde_json::json!({"retryable": false, "cause": storage_answers::CAUSE})),
         }
     } else if let Some(trouble) = &trouble {
         ErrorBody {

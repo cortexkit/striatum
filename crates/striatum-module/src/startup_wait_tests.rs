@@ -720,6 +720,35 @@ impl FailingStart {
 const FULL: &str = "/data/striatum/store.db: storage backend: database or disk is full";
 
 #[tokio::test(start_paused = true)]
+async fn a_read_that_looks_damaged_is_checked_once_more() {
+    let damage = || {
+        ModuleError::StartupStateDamaged(StoreFailure::from(RouteStateStoreError::new(
+            StoreErrorKind::Damaged,
+            "database disk image is malformed",
+        )))
+    };
+    for recovers in [true, false] {
+        let mut start = FailingStart::new();
+        let (first, end) = within(start.attempts.recv()).await.unwrap();
+        end.send(Err(damage())).unwrap();
+        let (second, end) = within(start.attempts.recv()).await.unwrap();
+        assert!(second > first, "allow a moment for a passing disk fault");
+        end.send(if recovers { Ok(()) } else { Err(damage()) })
+            .unwrap();
+        let result = within(start.start).await.unwrap();
+        if recovers {
+            assert!(matches!(result, Ok(Some(()))));
+        } else {
+            assert!(matches!(result, Err(ModuleError::StartupStateDamaged(_))));
+        }
+        assert!(
+            start.attempts.recv().await.is_none(),
+            "there is no third attempt"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_start_waits_for_a_fault_to_pass_with_growing_pauses() {
     let mut start = FailingStart::new();
     let mut before = start.fail(StoreErrorKind::Full, FULL).await;

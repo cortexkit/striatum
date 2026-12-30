@@ -1014,6 +1014,7 @@ pub struct SqliteRouteStateStore {
     history: Option<history::History>,
     after_history: close_diagnostics::NextCloseStep,
     close_progress: Option<StoreCloseProgress>,
+    damaged_startup: std::sync::atomic::AtomicBool,
     call_counts: call_counts::RoutingCallBuffer,
     /// Same-model score disagreements already logged by this process, so a
     /// read on every selection does not repeat the same warning.
@@ -1073,6 +1074,20 @@ impl SqliteRouteStateStore {
     /// lease per database, by construction), so there is no lease-dir to pass.
     pub fn open(descriptor: &StorageDescriptor) -> RouteStateResult<Self> {
         Self::open_with_migrations(descriptor, &route_state_migrations())
+    }
+
+    /// Also say whether SQLite identified damage in the state file, not its archive.
+    pub fn open_for_startup(
+        descriptor: &StorageDescriptor,
+    ) -> Result<Self, (RouteStateStoreError, bool)> {
+        Self::open_classified(descriptor, &route_state_migrations()).map_err(|failure| {
+            let damaged_state = !failure.history
+                && StorageFault::sqlite_reported_damage(
+                    failure.error.kind,
+                    failure.error.cause.as_deref(),
+                );
+            (failure.error, damaged_state)
+        })
     }
 
     /// Run WAL maintenance on a dedicated connection, never on the request writer.

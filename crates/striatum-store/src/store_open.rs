@@ -1,13 +1,85 @@
 use super::*;
 use crate::catalog::{install_catalog_change_tracking, next_catalog_cache_identity};
 
+pub(super) struct OpenError {
+    pub(super) error: RouteStateStoreError,
+    pub(super) history: bool,
+}
+
+impl From<RouteStateStoreError> for OpenError {
+    fn from(error: RouteStateStoreError) -> Self {
+        Self {
+            error,
+            history: false,
+        }
+    }
+}
+
+fn history_error(error: RouteStateStoreError) -> OpenError {
+    OpenError {
+        error,
+        history: true,
+    }
+}
+
+fn disable_close_checkpoint(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    Ok(())
+}
+
+pub(super) fn suppress_writer_checkpoint(store: &SqliteStore) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    if let Err(error) = store.with_conn_mut(|conn| {
+        disable_close_checkpoint(conn)?;
+        // The shared store also issues an explicit checkpoint from its destructor.
+        conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma { pragma_name, .. }
+                if pragma_name.eq_ignore_ascii_case("wal_checkpoint") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))
+    }) {
+        tracing::error!(%error, "could not turn off automatic store checkpoints");
+    }
+}
+
 impl SqliteRouteStateStore {
+    /// Omit flushes and checkpoints when this store drops after a failed startup.
+    /// Opening it may already have recovered a journal or completed a migration.
+    pub fn close_damaged_startup(&self) {
+        self.damaged_startup
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.store.suppress_startup_checkpoint();
+        if let Some(maintenance) = &self.maintenance {
+            let conn = maintenance.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(error) = disable_close_checkpoint(&conn) {
+                tracing::error!(%error, "could not turn off the checkpoint on closing the maintenance connection");
+            }
+        }
+        if let Some(history) = &self.history {
+            history.suppress_startup_checkpoint();
+        }
+    }
+
     pub(super) fn open_with_migrations(
         descriptor: &StorageDescriptor,
         migrations: &[Migration],
     ) -> RouteStateResult<Self> {
+        Self::open_classified(descriptor, migrations).map_err(|failure| failure.error)
+    }
+
+    pub(super) fn open_classified(
+        descriptor: &StorageDescriptor,
+        migrations: &[Migration],
+    ) -> Result<Self, OpenError> {
         let StorageBackend::Sqlite { path } = &descriptor.backend else {
-            return Err(err("route state requires a sqlite descriptor"));
+            return Err(err("route state requires a sqlite descriptor").into());
         };
         let memory = path.is_empty()
             || path == ":memory:"
@@ -19,12 +91,39 @@ impl SqliteRouteStateStore {
         // SQLite's own messages don't say which of the two files they are about.
         let named = |error: RouteStateStoreError| error.within(path);
         if split && !memory {
+            history::check_before_rollback(path)?;
             history::stray_journal::move_aside(std::path::Path::new(path), || {
                 cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(err(error)))
             })?;
             history::inspect_state(path)?;
         }
         let store = open_sqlite(descriptor).map_err(|error| named(err(error)))?;
+        let mut store_slot = Some(store);
+        let result =
+            Self::finish_open(&mut store_slot, descriptor, path, migrations, split, memory);
+        if let (Err(failure), Some(store)) = (&result, &store_slot) {
+            if !failure.history
+                && StorageFault::sqlite_reported_damage(
+                    failure.error.kind,
+                    failure.error.cause.as_deref(),
+                )
+            {
+                suppress_writer_checkpoint(store);
+            }
+        }
+        result
+    }
+
+    fn finish_open(
+        store_slot: &mut Option<SqliteStore>,
+        descriptor: &StorageDescriptor,
+        path: &str,
+        migrations: &[Migration],
+        split: bool,
+        memory: bool,
+    ) -> Result<Self, OpenError> {
+        let store = store_slot.as_ref().unwrap();
+        let named = |error: RouteStateStoreError| error.within(path);
         let recorded = store
             .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))
             .map_err(|error| named(err(error)))?;
@@ -34,40 +133,38 @@ impl SqliteRouteStateStore {
                     .iter()
                     .position(|migration| migration.version == history::STATE_MIGRATION.version)
                     .unwrap();
-                migrate_route_state(&store, &migrations[..before_split])
+                migrate_route_state(store, &migrations[..before_split])
                     .map_err(|error| named(err(error)))?;
             }
             // Check again with the state writer lease held. For example,
             // migration 082 can create archived retry clocks in fence_recheck.
             store
-                .with_conn(|conn| {
-                    history::refuse_moved_rows(conn)
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-                })
-                .map_err(err)?;
+                .with_conn(|conn| Ok(history::refuse_moved_rows(conn)))
+                .map_err(err)??;
             let state = store
-                .with_conn(|conn| {
-                    history::state_binding(conn, path, recorded)
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-                })
-                .map_err(err)?;
+                .with_conn(|conn| Ok(history::state_binding(conn, path, recorded)))
+                .map_err(err)??;
             let (archive, identity) = if memory {
-                let archive = history::History::open(path, true, &descriptor.module_id)?;
-                let identity = archive.bind(std::path::Path::new(path), state.as_ref())?;
+                let archive = history::History::open(path, true, &descriptor.module_id)
+                    .map_err(history_error)?;
+                let identity = archive
+                    .bind(std::path::Path::new(path), state.as_ref())
+                    .map_err(history_error)?;
                 (archive, identity)
             } else {
-                history::open_paired(path, &descriptor.module_id, state.as_ref())?
+                history::open_paired(path, &descriptor.module_id, state.as_ref())
+                    .map_err(history_error)?
             };
             // Binding history first makes an interrupted first open retryable
             // only while its archive is still empty.
-            history::migrate_split(&store, migrations, identity)
+            history::migrate_split(store, migrations, identity)
                 .map_err(|error| named(err(error)))?;
             Some(archive)
         } else {
-            migrate_route_state(&store, migrations).map_err(|error| named(err(error)))?;
+            migrate_route_state(store, migrations).map_err(|error| named(err(error)))?;
             None
         };
-        validate_family_spellings(&store).map_err(|error| named(err(error)))?;
+        validate_family_spellings(store).map_err(|error| named(err(error)))?;
         if !memory
             && migrations
                 .last()
@@ -76,7 +173,9 @@ impl SqliteRouteStateStore {
             // Backfill the migration writes before opening serving readers, so an
             // immediate shutdown doesn't have to copy and sync the new schema.
             if let Some(history) = &archive {
-                history.checkpoint_after_migrations()?;
+                history
+                    .checkpoint_after_migrations()
+                    .map_err(history_error)?;
             }
             store
                 .with_conn(history::checkpoint_after_migrations)
@@ -111,7 +210,7 @@ impl SqliteRouteStateStore {
         #[cfg(any(test, feature = "test-support"))]
         let reader_authorizer = {
             let watch = crate::reader_authorizer::HistoryReadWatch::default();
-            watch.install_on_pool(&store).map_err(err)?;
+            watch.install_on_pool(store).map_err(err)?;
             watch
         };
         // Hold each checkout until the next is configured, filling the lazy pool.
@@ -130,10 +229,10 @@ impl SqliteRouteStateStore {
             nested
         }
         if let Some(history) = archive.as_mut().filter(|_| !memory) {
-            history.open_reader()?;
+            history.open_reader().map_err(history_error)?;
         }
         prewarm(
-            &store,
+            store,
             if memory {
                 1
             } else {
@@ -141,13 +240,7 @@ impl SqliteRouteStateStore {
             },
         )
         .map_err(err)?;
-        let mut result = Self::from_inner(connection_store::ConnectionStore::live(store));
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            result.reader_authorizer = reader_authorizer;
-        }
-        result.history = archive;
-        if !memory {
+        let maintenance = if !memory {
             let maintenance = Connection::open_with_flags(
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -166,8 +259,19 @@ impl SqliteRouteStateStore {
             maintenance
                 .pragma_update(None, "synchronous", "NORMAL")
                 .map_err(err)?;
-            result.maintenance = Some(Mutex::new(maintenance));
+            Some(Mutex::new(maintenance))
+        } else {
+            None
+        };
+        let mut result = Self::from_inner(connection_store::ConnectionStore::live(
+            store_slot.take().unwrap(),
+        ));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            result.reader_authorizer = reader_authorizer;
         }
+        result.maintenance = maintenance;
+        result.history = archive;
         Ok(result)
     }
 
@@ -181,6 +285,7 @@ impl SqliteRouteStateStore {
             after_maintenance: Default::default(),
             after_history: Default::default(),
             close_progress: None,
+            damaged_startup: Default::default(),
             account_writer: std::sync::OnceLock::new(),
             account_state: std::sync::Arc::new(std::sync::OnceLock::new()),
             account_state_retry: Mutex::new(None),

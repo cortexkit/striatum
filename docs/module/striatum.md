@@ -962,7 +962,7 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 
 `ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck config status` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [If `store.db` is damaged](#if-storedb-is-damaged) says what to do then. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
-The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
+The version and integrity checks, and the check that both files belong together, need databases that are not in use. If damage prevents routing from starting, it lets go of its database so you can check it without stopping the program. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
 ### Restoring a lost computer
 
@@ -970,9 +970,11 @@ An automatic restore brings back your approved routing settings. It leaves the d
 
 ### If `store.db` is damaged
 
-Routing can begin again with an empty store, and you don't need a backup for it:
+If damage prevents routing from starting, it stays connected to CortexKit but can't choose models or accounts. Its health says `failing`. Routing doesn't replace the damaged file or check it again until the next start. If only data that routing can start without is unreadable, such as a saved usage reading, routing starts anyway and logs what it couldn't read.
 
-1. Run `ck module stop striatum`, and `ck doctor --full` to make sure that it is damaged. While routing runs, the check skips the file.
+You can restore a backup or begin again with an empty store:
+
+1. Run `ck doctor --full` to check the file. If it says the file is in use, run `ck module stop striatum` and check again. Stop routing before moving files, even if the check could read them while it was running.
 2. In routing's data folder, move `store.db` to another place, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. They belong to the old database. Left behind, they can damage the new one.
 3. If you have a backup of `store.db`, copy it into the data folder. Backup and Restore in the Alfonso Desktop app gives you `store.db` from a day you choose, but puts it into a folder of its own, so this copy is yours to make.
 4. Run `ck module start striatum`. Without a backup, routing creates an empty `store.db`.
@@ -981,7 +983,7 @@ Routing can begin again with an empty store, and you don't need a backup for it:
 
 ### Live health
 
-Run `ck health striatum`. It asks routing at that moment and shows its status, `ok` or `degraded`, and below it one sentence. When all is well, that's "Running normally". Otherwise the sentence says what the problem means for you and what you can do, if there is anything to do. If there are several problems, you see the most important one, in this order:
+Run `ck health striatum`. It asks routing at that moment and shows its status, `ok`, `degraded`, or `failing`, and below it one sentence. When all is well, that's "Running normally". Otherwise the sentence says what the problem means for you and what you can do, if there is anything to do. If there are several problems, you see the most important one, in this order:
 
 1. Routing can't save its data, for example because the disk is full or its database is locked, damaged or not accessible.
 2. Routing can't use its settings, or the CortexKit service doesn't give it any. It keeps working with the last good settings if it has some. `ck config status` shows more.
@@ -991,7 +993,7 @@ Run `ck health striatum`. It asks routing at that moment and shows its status, `
 6. The prices from the Model Catalog haven't arrived yet.
 7. Routing has had no new readings from Usage Limits for over 15 minutes, or the last try to get them failed.
 
-Two values follow the sentence: `pricingReady` says whether the prices have arrived, and `serving` is `false` while routing still starts.
+Two values follow the sentence: `pricingReady` says whether the prices have arrived, and `serving` is `false` while routing still starts or can't use its database at startup.
 
 `ck health striatum --verbose` adds routing's notes for operators, which name every problem that is present, with ages and error texts. It also shows all measured values, such as whether the Model Catalog has been reached, how many active logins routing knows, and when it last got readings from Usage Limits. A note can also be there while routing is `ok`: "no model sign-ins in the vault yet" on a new computer, or "no quota module" when Usage Limits isn't running.
 

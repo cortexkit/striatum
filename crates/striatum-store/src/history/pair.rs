@@ -135,7 +135,13 @@ pub(crate) fn state_binding(
     let incomplete = || {
         err(format!("{path}: route_state version {recorded} has incomplete history_layout; restore a matching, supported split pair"))
     };
-    let value = binding(conn, "history_layout").map_err(|_| incomplete())?;
+    let value = binding(conn, "history_layout").map_err(|error| {
+        if cortexkit_store::sqlite_error_is_damaged(&error) {
+            err(error).within(path)
+        } else {
+            incomplete()
+        }
+    })?;
     if value.is_none() && recorded >= STATE_MIGRATION.version {
         return Err(incomplete());
     }

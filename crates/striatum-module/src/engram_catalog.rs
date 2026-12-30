@@ -15,9 +15,15 @@ const CATALOG_BYTES: &[u8] = include_bytes!("../engram-catalog.json");
 pub(crate) fn open_route_state_store(
     descriptor: &StorageDescriptor,
 ) -> Result<SharedStore, ModuleError> {
-    let store = SqliteRouteStateStore::open(descriptor)
-        .map_err(|error| StoreFailure::from(error).within("open route-state store"))
-        .map_err(ModuleError::Store)?;
+    let store =
+        SqliteRouteStateStore::open_for_startup(descriptor).map_err(|(error, damaged_state)| {
+            let failure = StoreFailure::from(error).within("open route-state store");
+            if damaged_state {
+                ModuleError::StartupStateDamaged(failure)
+            } else {
+                ModuleError::Store(failure)
+            }
+        })?;
     write_startup_catalog(descriptor);
     Ok(Arc::new(store))
 }

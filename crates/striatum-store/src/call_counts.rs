@@ -176,6 +176,13 @@ impl SqliteRouteStateStore {
 
 impl Drop for SqliteRouteStateStore {
     fn drop(&mut self) {
+        if self
+            .damaged_startup
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            drop(self.account_writer.take());
+            return;
+        }
         let progress = self.close_progress.as_ref();
         if let Some(progress) = progress {
             progress.step("flush routing call counts");

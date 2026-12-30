@@ -452,10 +452,14 @@ where
             })?
         }
     };
-    let Some(loaded) = wait.until_storage_works(None, load).await? else {
-        return Ok(());
+    let loaded = match wait.until_storage_works(None, load).await {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Ok(()),
+        Err(ModuleError::StartupStateDamaged(failure)) => return wait.damaged(failure).await,
+        Err(error) => return Err(error),
     };
-    let store = &*store.insert(loaded);
+    let store_slot = store;
+    let store = &*store_slot.insert(loaded);
     let (wake, publisher, bus_slot) = preferences_changed::channel();
     let mut settings = if daemon_has_config_gate {
         Some(managed_settings::Session::start(
@@ -481,9 +485,20 @@ where
     // cold disk, so frames are answered during this step too.
     logging::startup_phase("background startup entered");
     let restore = || background::restore(store);
-    let Some(restored) = wait.until_storage_works(settings.as_ref(), restore).await? else {
-        store.stop_recorded_demand_reads();
-        return Ok(());
+    let restored = match wait.until_storage_works(settings.as_ref(), restore).await {
+        Ok(Some(restored)) => restored,
+        Ok(None) => {
+            store.stop_recorded_demand_reads();
+            return Ok(());
+        }
+        Err(ModuleError::StartupStateDamaged(failure)) => {
+            drop(settings.take());
+            let damaged = store_slot.take().expect("startup holds the open store");
+            damaged.close_damaged_startup();
+            drop(damaged);
+            return wait.damaged(failure).await;
+        }
+        Err(error) => return Err(error),
     };
     let start = background::start(
         config,
@@ -1189,6 +1204,7 @@ fn declared_provenance() -> Option<ManifestProvenance> {
 enum ModuleError {
     Message(String),
     Store(storage_answers::StoreFailure),
+    StartupStateDamaged(storage_answers::StoreFailure),
     Json(serde_json::Error),
 }
 
@@ -1196,7 +1212,7 @@ impl fmt::Display for ModuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message(m) => write!(f, "{m}"),
-            Self::Store(failure) => write!(f, "{failure}"),
+            Self::Store(failure) | Self::StartupStateDamaged(failure) => write!(f, "{failure}"),
             Self::Json(e) => write!(f, "json: {e}"),
         }
     }

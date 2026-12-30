@@ -176,6 +176,8 @@ pub(super) struct Restored {
 pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError> {
     let store = Arc::clone(store);
     crate::shutdown::spawn_blocking(move || {
+        // These reads already have fallbacks. Only a restore error that would
+        // stop routing can leave it registered but unable to serve.
         let clock = ClockWatch::start(store.as_ref(), crate::now_ms() as i64);
         let accounts = account_quota::restore_account_state(store.as_ref());
         let mut credentials = BrocaCredentials::default();
@@ -193,7 +195,7 @@ pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError
     })
     .await
     .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
-    .map_err(ModuleError::Store)
+    .map_err(StoreFailure::at_startup)
 }
 
 pub(super) async fn start(
