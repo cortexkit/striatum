@@ -542,7 +542,7 @@ fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
     rusqlite::Connection::open(harness.store_path())
         .unwrap()
         .execute_batch(
-            "INSERT INTO spending_release_exclusion VALUES ('issuer','123','principal','request');
+            "INSERT INTO spending_release_exclusion VALUES ('issuer','123','principal','request','admission',1,1800001);
              INSERT INTO spending_approval_issuer VALUES ('issuer','principal','selection','true',NULL,'admission',1);
              INSERT INTO spending_recovered_run_hold VALUES ('principal','admission','issuer','[]',1,NULL);",
         )
@@ -553,6 +553,7 @@ fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
         populated["spending_release_exclusion"],
         json!([{
             "issuer": "issuer", "hold_id": "123", "principal": "principal", "request_id": "request",
+            "admission_id": "admission", "written_at_ms": 1, "retain_until_ms": 1800001,
         }])
     );
     assert_eq!(

@@ -118,6 +118,129 @@ async fn positive_input_rate_still_checks_the_zero_spend_limit() {
 }
 
 #[tokio::test]
+async fn first_paid_grant_rechecks_the_published_price() {
+    for (id, rate) in [("higher", 3.0), ("equal", 2.0), ("lower", 1.0)] {
+        let (subject, runner) = setup_with_rates(
+            true,
+            [Some(2.0), Some(0.0)],
+            &[("rate.input", 2.0), ("rate.output", 0.0)],
+        )
+        .await;
+        let mut allowed = allow();
+        allowed["limits"] = json!("set");
+        let (verdict, waiting) = tokio::sync::oneshot::channel();
+        let owner = Provider::script(
+            &subject.harness(),
+            running_owner(),
+            vec![Reply::Wait(waiting), Reply::Now(json!({"released":true}))],
+        )
+        .await;
+        let id = format!("fixture-first-paid-{id}");
+        let params = request(&id);
+        let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+            owner.received.notified().await;
+            let ask = owner.calls.lock().unwrap()[0].clone();
+            assert_eq!(ask["method"], "budget.verdict");
+            assert_eq!(ask["params"]["credential_id"], "credential-1");
+            assert_eq!(ask["params"]["est_cost_nanos"], 2_048_000);
+            set_rates(
+                &subject,
+                [Some(rate), Some(0.0)],
+                &[("rate.input", rate), ("rate.output", 0.0)],
+            );
+            verdict.send(allowed).unwrap();
+        });
+        if rate > 2.0 {
+            assert_eq!(ty, FrameType::Error, "{id}: {answer}");
+            assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+            assert!(
+                answer["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("price changed"),
+                "{answer}"
+            );
+            no_admission(&subject, &id);
+            wait_for_release_dispatch(&owner.received, &owner.calls).await;
+            assert_eq!(
+                *owner.calls.lock().unwrap().last().unwrap(),
+                json!({"method":"budget.release","params":{"hold_id":HOLD}})
+            );
+        } else {
+            assert_eq!(ty, FrameType::Response, "{id}: {answer}");
+            assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+            assert_eq!(
+                runner.call("route.account_for", &params).await,
+                (ty, answer)
+            );
+            assert_eq!(owner.calls.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_run_grant_retries_after_the_catalog_unit_price_increases() {
+    use super::budget_request_vectors_tests::{linked_run_request, RUN_PRICE_NANOS};
+
+    let (subject, runner) = setup_with_rates(
+        true,
+        [Some(2.0), Some(0.0)],
+        &[("rate.input", 2.0), ("rate.output", 0.0)],
+    )
+    .await;
+    let harness = subject.harness();
+    let mut allowed = allow();
+    allowed["limits"] = json!("set");
+    let mut replacement = allowed.clone();
+    replacement["hold_id"] = json!("fixture-repriced-run-hold");
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let owner = Provider::script(
+        &harness,
+        searching_owner(),
+        vec![
+            Reply::Wait(waiting),
+            Reply::Now(json!({"released":true})),
+            Reply::Now(replacement),
+        ],
+    )
+    .await;
+    let id = "fixture-repriced-whole-run";
+    let params = linked_run_request(&harness, id).await;
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        let ask = owner.calls.lock().unwrap()[0].clone();
+        assert_eq!(ask["method"], "budget.verdict");
+        assert_eq!(ask["params"]["est_covers"], "run");
+        assert_eq!(ask["params"]["est_cost_nanos"], RUN_PRICE_NANOS);
+        set_rates(
+            &subject,
+            [Some(3.0), Some(0.0)],
+            &[("rate.input", 3.0), ("rate.output", 0.0)],
+        );
+        verdict.send(allowed).unwrap();
+    });
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    no_admission(&subject, id);
+    wait_for_release_dispatch(&owner.received, &owner.calls).await;
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        answer["result"]["budget_hold"]["hold_id"],
+        "fixture-repriced-run-hold"
+    );
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+    assert_eq!(calls[2]["method"], "budget.verdict");
+    assert_eq!(calls[2]["params"]["est_covers"], "run");
+    assert_eq!(calls[2]["params"]["est_cost_nanos"], RUN_PRICE_NANOS);
+}
+
+#[tokio::test]
 async fn positive_cache_rate_keeps_the_spending_check() {
     assert_spend_refused(
         [Some(0.0); 2],

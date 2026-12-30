@@ -15,10 +15,13 @@ use super::{
     VerdictRequest,
 };
 
+// An unused Tracker reservation expires after 30 minutes. A retained question
+// or a reservation with a later reported expiry can keep the exclusion longer.
+const RELEASE_EXCLUSION_GRACE_MS: i64 = 30 * 60_000;
+
 #[derive(Debug, Default)]
 pub(super) struct Releases {
     queued: HashSet<Key>,
-    committed: HashSet<Key>,
     extending: HashMap<Key, usize>,
     // A hold returned on the old terms is not proof of permission for new
     // ones, even if cleanup couldn't commit its exclusion.
@@ -142,11 +145,16 @@ impl CommitHoldCheck {
 }
 
 impl State {
-    pub(super) fn release_excluded(&self, issuer: &str, hold_id: &str) -> bool {
+    pub(super) fn release_excluded(
+        &self,
+        store: &SqliteRouteStateStore,
+        issuer: &str,
+        hold_id: &str,
+    ) -> bool {
         let key = key(issuer, hold_id);
         self.releases.queued.contains(&key)
-            || self.releases.committed.contains(&key)
-            || self.spending_records.release_is_excluded(issuer, hold_id)
+            || crate::account_state::published_spending_records(store)
+                .is_some_and(|records| records.release_is_excluded(issuer, hold_id))
     }
 
     pub(super) fn obsolete_terms(
@@ -175,9 +183,14 @@ impl State {
 }
 
 impl Budget {
-    pub(super) fn pin_extension(&self, issuer: &str, hold: &str) -> Option<ExtensionPin> {
+    pub(super) fn pin_extension(
+        &self,
+        store: &SqliteRouteStateStore,
+        issuer: &str,
+        hold: &str,
+    ) -> Option<ExtensionPin> {
         let mut state = self.0.lock().unwrap();
-        if state.release_excluded(issuer, hold) {
+        if state.release_excluded(store, issuer, hold) {
             return None;
         }
         let identity = key(issuer, hold);
@@ -219,7 +232,7 @@ impl Budget {
         let (excluded, obsolete) = {
             let state = self.0.lock().unwrap();
             (
-                state.release_excluded(hold.owner(), &hold.hold_id),
+                state.release_excluded(store, hold.owner(), &hold.hold_id),
                 state.obsolete_terms(hold.owner(), &hold.hold_id, Some(terms)),
             )
         };
@@ -278,7 +291,7 @@ impl Budget {
         let identity = key(hold.owner(), &hold.hold_id);
         if let Some(terms) = terms {
             let mut state = self.0.lock().unwrap();
-            if !state.release_excluded(&identity.0, &identity.1) {
+            if !state.release_excluded(store, &identity.0, &identity.1) {
                 state
                     .releases
                     .approved
@@ -287,11 +300,15 @@ impl Budget {
             }
         }
         crate::account_state::initialize(store)?;
-        let row = ReleaseExclusion {
+        let hold_expiry = i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX);
+        let mut row = ReleaseExclusion {
             issuer: identity.0.clone(),
             hold_id: identity.1.clone(),
             principal: original.0.clone(),
             request_id: request_id.to_owned(),
+            admission_id: original.1.clone(),
+            written_at_ms: 0,
+            retain_until_ms: hold_expiry,
         };
         let (receipt, released) = oneshot::channel();
         let runtime = tokio::runtime::Handle::current();
@@ -299,7 +316,7 @@ impl Budget {
         let settled_identity = identity.clone();
         let job = {
             let mut state = self.0.lock().unwrap();
-            if state.release_excluded(&identity.0, &identity.1) {
+            if state.release_excluded(store, &identity.0, &identity.1) {
                 return Ok(None);
             }
             if state.hold_known(&hold)
@@ -313,7 +330,12 @@ impl Budget {
                 store,
                 AccountCommandKind::Release,
                 turn,
-                move |cmd| cmd.exclude_unused_hold(&row),
+                move |cmd| {
+                    row.written_at_ms = cmd.now_ms();
+                    row.retain_until_ms = hold_expiry
+                        .max(row.written_at_ms.saturating_add(RELEASE_EXCLUSION_GRACE_MS));
+                    cmd.exclude_unused_hold(&row)
+                },
                 move |result| {
                     let mut state = budget.0.lock().unwrap();
                     state.releases.queued.remove(&settled_identity);
@@ -322,7 +344,6 @@ impl Budget {
                         Ok(ReleaseWrite::Saved | ReleaseWrite::AlreadyExcluded)
                     ) {
                         state.releases.approved.remove(&settled_identity);
-                        state.releases.committed.insert(settled_identity);
                     }
                     drop(state);
                     if matches!(result, Ok(ReleaseWrite::Saved)) {
@@ -358,7 +379,7 @@ impl Budget {
         let identity = key(hold.owner(), &hold.hold_id);
         let job = {
             let state = self.0.lock().unwrap();
-            if state.hold_known(hold) || state.release_excluded(&identity.0, &identity.1) {
+            if state.hold_known(hold) || state.release_excluded(store, &identity.0, &identity.1) {
                 return false;
             }
             record_writer::queue(

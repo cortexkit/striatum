@@ -157,7 +157,7 @@ impl Budget {
         {
             let state = self.0.lock().unwrap();
             if state.disputes.covers_hold(hold.owner(), &hold.hold_id)
-                || state.release_excluded(hold.owner(), &hold.hold_id)
+                || state.release_excluded(store, hold.owner(), &hold.hold_id)
                 || request.request_id != original.1
             {
                 return Ok(());

@@ -5,6 +5,13 @@ use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
 use crate::{err, AccountTx, RouteStateResult, STATE_DIVERGED};
 
+#[path = "spending_retention.rs"]
+mod retention;
+pub use retention::SpendingRetention;
+#[path = "spending_approval_index.rs"]
+mod approval_index;
+pub use approval_index::ApprovalIndex;
+
 /// Recorded principal and public admission ID, including session scope in
 /// the principal. Neither component is an allocator-internal storage key.
 pub type SpendingRunKey = (String, String);
@@ -15,6 +22,9 @@ pub struct ReleaseExclusion {
     pub hold_id: String,
     pub principal: String,
     pub request_id: String,
+    pub admission_id: String,
+    pub written_at_ms: i64,
+    pub retain_until_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +59,7 @@ pub struct RecoveredRunHold {
 pub struct SpendingRecords {
     exclusions: Arc<BTreeMap<(String, String), ReleaseExclusion>>,
     approvals: Arc<BTreeMap<ApprovalIssuerKey, ApprovalIssuer>>,
+    approval_index: Arc<ApprovalIndex>,
     recovered: Arc<BTreeMap<SpendingRunKey, RecoveredRunHold>>,
 }
 
@@ -73,6 +84,7 @@ impl ReleaseExclusion {
                 &self.hold_id,
                 &self.principal,
                 &self.request_id,
+                &self.admission_id,
             ],
             &[],
         )
@@ -137,7 +149,8 @@ impl AccountTx<'_> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT issuer, hold_id, principal, request_id FROM spending_release_exclusion",
+                "SELECT issuer, hold_id, principal, request_id, admission_id, written_at_ms,
+                        retain_until_ms FROM spending_release_exclusion",
             )
             .map_err(err)?;
         for row in stmt
@@ -147,6 +160,9 @@ impl AccountTx<'_> {
                     hold_id: row.get(1)?,
                     principal: row.get(2)?,
                     request_id: row.get(3)?,
+                    admission_id: row.get(4)?,
+                    written_at_ms: row.get(5)?,
+                    retain_until_ms: row.get(6)?,
                 })
             })
             .map_err(err)?
@@ -157,6 +173,7 @@ impl AccountTx<'_> {
         }
 
         let mut approvals = BTreeMap::new();
+        let mut approval_index = ApprovalIndex::default();
         let mut stmt = self.conn.prepare(
             "SELECT issuer, principal, admission_id, card_id, spending_request_id, run_admission_id,
                     resolved FROM spending_approval_issuer",
@@ -179,6 +196,7 @@ impl AccountTx<'_> {
         {
             let record = row.map_err(err)?;
             record.validate()?;
+            approval_index.insert(&record);
             approvals.insert(record.key.clone(), record);
         }
 
@@ -209,6 +227,7 @@ impl AccountTx<'_> {
         Ok(SpendingRecords {
             exclusions: Arc::new(exclusions),
             approvals: Arc::new(approvals),
+            approval_index: Arc::new(approval_index),
             recovered: Arc::new(recovered),
         })
     }
@@ -257,6 +276,38 @@ impl SpendingRecords {
         &self.approvals
     }
 
+    pub fn approvals_for_work<'a>(
+        &'a self,
+        work: &SpendingRunKey,
+        run: Option<&SpendingRunKey>,
+    ) -> impl Iterator<Item = &'a ApprovalIssuer> + use<'a> {
+        self.approval_index
+            .work(work, run)
+            .map(move |key| &self.approvals[key])
+    }
+
+    pub fn approvals_for_card<'a>(
+        &'a self,
+        issuer: &str,
+        principal: &str,
+        card: &str,
+    ) -> impl Iterator<Item = &'a ApprovalIssuer> + use<'a> {
+        self.approval_index
+            .card(issuer, principal, card)
+            .map(move |key| &self.approvals[key])
+    }
+
+    pub fn approvals_for_request<'a>(
+        &'a self,
+        issuer: &str,
+        principal: &str,
+        request: &str,
+    ) -> impl Iterator<Item = &'a ApprovalIssuer> + use<'a> {
+        self.approval_index
+            .request(issuer, principal, request)
+            .map(move |key| &self.approvals[key])
+    }
+
     pub fn recovered(&self) -> &BTreeMap<SpendingRunKey, RecoveredRunHold> {
         &self.recovered
     }
@@ -273,9 +324,18 @@ impl SpendingRecords {
             return Ok(false);
         }
         expect_changed(tx.conn.execute(
-            "INSERT INTO spending_release_exclusion (issuer, hold_id, principal, request_id)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (issuer, hold_id) DO NOTHING",
-            params![row.issuer, row.hold_id, row.principal, row.request_id],
+            "INSERT INTO spending_release_exclusion
+             (issuer, hold_id, principal, request_id, admission_id, written_at_ms, retain_until_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (issuer, hold_id) DO NOTHING",
+            params![
+                row.issuer,
+                row.hold_id,
+                row.principal,
+                row.request_id,
+                row.admission_id,
+                row.written_at_ms,
+                row.retain_until_ms
+            ],
         ))?;
         Arc::make_mut(&mut self.exclusions).insert(key, row.clone());
         Ok(true)
@@ -289,7 +349,10 @@ impl SpendingRecords {
         row.validate()?;
         let key = &row.key;
         if let Some(stored) = self.approvals.get(key) {
-            if stored.spending_request_id.is_some() || row.spending_request_id.is_none() {
+            let Some(request) = row.spending_request_id.as_deref() else {
+                return Ok(false);
+            };
+            if stored.spending_request_id.is_some() {
                 return Ok(false);
             }
             expect_changed(tx.conn.execute(
@@ -309,6 +372,7 @@ impl SpendingRecords {
                 .unwrap()
                 .spending_request_id
                 .clone_from(&row.spending_request_id);
+            Arc::make_mut(&mut self.approval_index).attach_request(key, request);
         } else {
             expect_changed(tx.conn.execute(
                 "INSERT INTO spending_approval_issuer
@@ -319,6 +383,7 @@ impl SpendingRecords {
                         row.run_admission_id, row.resolved],
             ))?;
             Arc::make_mut(&mut self.approvals).insert(key.clone(), row.clone());
+            Arc::make_mut(&mut self.approval_index).insert(row);
         }
         Ok(true)
     }
@@ -352,7 +417,10 @@ impl SpendingRecords {
         if retain_for_replay {
             approvals.get_mut(key).unwrap().resolved = true;
         } else {
-            approvals.remove(key);
+            let row = approvals
+                .remove(key)
+                .expect("the resolved card was present");
+            Arc::make_mut(&mut self.approval_index).remove(&row);
         }
         Ok(true)
     }

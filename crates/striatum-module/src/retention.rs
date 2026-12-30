@@ -392,6 +392,8 @@ pub struct RetentionPassReport {
     pub v1_admissions: usize,
     pub v1_affinities: usize,
     pub account_continuations: usize,
+    pub released_holds: usize,
+    pub recovered_holds: usize,
     pub speed_samples: usize,
     pub routing_call_counts: usize,
     /// Physical rows deleted across retired blocks, rows for absent sources,
@@ -430,6 +432,8 @@ impl RetentionPassReport {
             + self.v1_admissions
             + self.v1_affinities
             + self.account_continuations
+            + self.released_holds
+            + self.recovered_holds
             + self.speed_samples
             + self.routing_call_counts
             + self.retired_fence_origins
@@ -822,6 +826,25 @@ fn run_retention_pass_with_affinity_sweep(
                 rows,
             ))
         });
+    let prune_spending = |table, name, batches: &mut usize| {
+        drain(name, control, per_table, batches, || {
+            counted(crate::account_writer::prune_spending_holds(
+                store, table, now_ms, rows,
+            ))
+        })
+    };
+    // A saved reply can keep a spending record alive after the allocator
+    // removes the admission, so prune only after sweeping both histories.
+    let (released_holds, released_holds_drained) = prune_spending(
+        striatum_store::SpendingRetention::ReleasedHolds,
+        "spending_release_exclusion",
+        batches,
+    );
+    let (recovered_holds, recovered_holds_drained) = prune_spending(
+        striatum_store::SpendingRetention::RecoveredHolds,
+        "spending_recovered_run_hold",
+        batches,
+    );
     let (v1_affinities, v1_affinities_drained) =
         drain("routing_v1_affinity", control, per_table, batches, || {
             counted(crate::account_writer::prune_v1_affinities(
@@ -905,6 +928,8 @@ fn run_retention_pass_with_affinity_sweep(
     report.decision_details_stripped = details_stripped;
     report.decision_details_sampled = details_sampled;
     report.account_continuations = continuations;
+    report.released_holds = released_holds;
+    report.recovered_holds = recovered_holds;
     report.v1_decisions = v1_decisions;
     report.v1_reports = v1_reports + orphan_reports;
     report.v1_report_deliveries = v1_report_deliveries + orphan_deliveries;
@@ -934,6 +959,8 @@ fn run_retention_pass_with_affinity_sweep(
         && orphan_reports_drained
         && orphan_deliveries_drained
         && v1_admissions_drained
+        && released_holds_drained
+        && recovered_holds_drained
         && v1_affinities_drained
         && speed_samples_drained
         && call_counts_drained

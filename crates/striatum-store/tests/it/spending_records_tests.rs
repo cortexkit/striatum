@@ -2,7 +2,7 @@ use cortexkit_test_support::ScratchDir;
 use rusqlite::Connection;
 use striatum_store::{
     dev_descriptor, AccountCommandKind, ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold,
-    ReleaseExclusion, SpendingRecords, SqliteRouteStateStore,
+    ReleaseExclusion, SpendingRecords, SpendingRetention, SqliteRouteStateStore,
 };
 
 fn approval(card: &str) -> ApprovalIssuer {
@@ -17,6 +17,53 @@ fn approval(card: &str) -> ApprovalIssuer {
         run_admission_id: Some("run-admission".into()),
         resolved: false,
     }
+}
+
+#[test]
+fn recovered_hold_retention_preserves_an_unexpired_return_duty() {
+    let scratch = ScratchDir::new("spending-return-retention");
+    let db = scratch.path().join("store.db");
+    let descriptor = dev_descriptor("striatum", db.to_string_lossy());
+    let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let row = RecoveredRunHold {
+        run: ("runner:fixture".into(), "fixture-removed-admission".into()),
+        issuer: "fixture-owner".into(),
+        hold_id: Some("fixture-held".into()),
+        inherited: false,
+        return_until_ms: Some(20_000),
+    };
+    let table = SpendingRetention::RecoveredHolds;
+    let saved = row.clone();
+    store
+        .account_command(AccountCommandKind::Repair, move |tx| {
+            assert!(tx
+                .load_spending_records()?
+                .insert_recovered_run_hold(tx, &saved)?);
+            Ok(())
+        })
+        .unwrap();
+    assert!(store
+        .plan_spending_retention(table, 19_999, 1)
+        .unwrap()
+        .is_empty());
+    let planned = store.plan_spending_retention(table, 20_000, 1).unwrap();
+    assert_eq!(planned.len(), 1);
+    store
+        .account_command(AccountCommandKind::Repair, move |tx| {
+            let mut records = tx.load_spending_records()?;
+            assert!(records.replace_recovered_run_hold(
+                tx,
+                &row,
+                row.hold_id.clone(),
+                false,
+                Some(21_000)
+            )?);
+            assert_eq!(records.prune_holds(tx, table, 20_000, &planned)?, 0);
+            assert_eq!(records.prune_holds(tx, table, 21_000, &planned)?, 1);
+            assert!(records.recovered().is_empty());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -66,6 +113,9 @@ fn spending_records_upgrade_real_120_and_survive_reopen() {
         hold_id: "already-released".into(),
         principal: older.key.principal.clone(),
         request_id: "initial-request".into(),
+        admission_id: "initial-admission".into(),
+        written_at_ms: 1,
+        retain_until_ms: 1_800_001,
     };
     let writer_older = older.clone();
     let writer_newer = newer.clone();
