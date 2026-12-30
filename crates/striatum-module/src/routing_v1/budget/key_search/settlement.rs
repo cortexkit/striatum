@@ -8,13 +8,14 @@ pub(in crate::routing_v1::budget) struct Settlement<'a> {
     pub(in crate::routing_v1::budget) caller: &'a Caller,
     pub(in crate::routing_v1::budget) connected: bool,
     pub(in crate::routing_v1::budget) spending_unsettled: bool,
+    pub(in crate::routing_v1::budget) stop_after: bool,
     pub(in crate::routing_v1::budget) echo: Option<choice_attempt::Echo<'a>>,
     pub(in crate::routing_v1::budget) progress: Progress,
 }
 
 impl Budget {
     /// Resolve the open placement without trying to allocate it. A changed
-    /// listing can rule out the key, but it does not cancel the Tracker's ask.
+    /// listing or an ended source does not cancel an outstanding spending question.
     pub(in crate::routing_v1::budget) async fn settle_unavailable_key(
         &self,
         settlement: Settlement<'_>,
@@ -26,6 +27,7 @@ impl Budget {
             caller,
             connected,
             spending_unsettled,
+            stop_after,
             echo,
             mut progress,
         } = settlement;
@@ -114,6 +116,11 @@ impl Budget {
                 if let Some(limit) = limit_refusal(Some(&verdict), &credential) {
                     progress
                         .refused(&credential, limit)
+                        .map_err(|_| waiting())?;
+                }
+                if stop_after {
+                    self.finish_refused_search(store, turn, original, progress.clone(), echo)
+                        .await
                         .map_err(|_| waiting())?;
                 }
                 progress = progress.next();

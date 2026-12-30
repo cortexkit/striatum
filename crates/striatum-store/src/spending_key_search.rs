@@ -194,7 +194,8 @@ impl KeySearchRecord {
             && !self.issuer.is_empty()
             && !body.request_id.is_empty()
             && !body.credential_id.is_empty()
-            && body.strict_placement == Some(true)
+            && (body.strict_placement == Some(true)
+                || (self.source.is_some() && body.strict_placement.is_none()))
             && body.hold_id.is_none()
             && (body.est_cost_nanos.is_some()
                 || (body.max_cost_nanos.is_none() && body.est_covers.is_none()))
@@ -213,7 +214,9 @@ impl KeySearchRecord {
                 .wider_refused
                 .as_ref()
                 .is_none_or(|refusal| !own(refusal))
-            && self.source.as_ref().is_none_or(|_| !self.card_permitted)
+            && self.source.as_ref().is_none_or(|source| {
+                !self.card_permitted && !source.limited_keys.contains(&body.credential_id)
+            })
     }
 }
 

@@ -79,6 +79,7 @@ pub(crate) struct Allocation {
     pub(crate) exhausted: Arc<AtomicBool>,
     pub(crate) writer_failed: Arc<AtomicBool>,
     matched_body: Arc<AtomicBool>,
+    source_ineligible: Arc<AtomicBool>,
     fingerprint: String,
     linked: Option<Arc<std::sync::OnceLock<striatum_store::KeySearchSource>>>,
     stop: Option<Refusal>,
@@ -102,6 +103,7 @@ impl Allocation {
             exhausted: Arc::default(),
             writer_failed: Arc::default(),
             matched_body: Arc::default(),
+            source_ineligible: Arc::default(),
             fingerprint: String::new(),
             linked: Some(Arc::default()),
             stop: None,
@@ -121,6 +123,20 @@ impl Allocation {
         if let Some(linked) = &self.linked {
             let _ = linked.set(source);
         }
+    }
+
+    pub(in crate::routing_v1) fn reject_source(&self) {
+        self.source_ineligible.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn source_ineligible(&self) -> bool {
+        self.source_ineligible.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::routing_v1) fn closed_refusal(&self) -> Option<Refusal> {
+        self.stop
+            .clone()
+            .filter(|stop| stop.code == RefusalCode::AccountSelectionUnavailable)
     }
 
     pub(crate) fn excluded_keys(&self) -> BTreeSet<String> {
@@ -164,7 +180,10 @@ impl Allocation {
             return Some(super::admission_conflict());
         }
         self.matched_body.store(true, Ordering::Relaxed);
-        self.stop.clone()
+        // A linked retry rechecks its source even if it is only returning a hold.
+        self.stop.clone().filter(|stop| {
+            self.source().is_none() || stop.code != RefusalCode::AccountSelectionUnavailable
+        })
     }
 }
 
@@ -261,7 +280,7 @@ impl Progress {
             issuer: record.issuer.clone(),
             chosen_tier: record.chosen_tier.clone(),
             source: record.source.clone(),
-            strict: true,
+            strict: record.outstanding.body.strict_placement == Some(true),
             first_refused: record.first_refused.clone(),
             last_refused: None,
             wider_refused: record.wider_refused.clone(),
@@ -306,6 +325,7 @@ impl Progress {
             exhausted: Arc::default(),
             writer_failed: Arc::default(),
             matched_body: Arc::default(),
+            source_ineligible: Arc::default(),
             fingerprint: self.fingerprint.clone(),
             linked: self
                 .source
@@ -454,6 +474,10 @@ impl Progress {
         self.outstanding.as_ref().filter(|_| self.repeating)
     }
 
+    pub(super) fn has_open_question(&self) -> bool {
+        self.repeated_question().is_some() && !self.finished_refused && !self.closed
+    }
+
     pub(super) fn final_exhausted<R: AllocationReply>(
         &self,
         verdict: Option<&Verdict>,
@@ -519,7 +543,9 @@ impl Progress {
                 wider_refused: self.wider_refused.clone(),
                 outstanding,
             },
-            None if self.force_save => KeySearchChange::Create(Box::new(self.record(outstanding))),
+            None if self.force_save || self.is_linked() => {
+                KeySearchChange::Create(Box::new(self.record(outstanding)))
+            }
             None if self.first_refused.is_some() && !self.is_final() => {
                 KeySearchChange::Create(Box::new(self.record(outstanding)))
             }

@@ -338,7 +338,12 @@ impl Budget {
                 settle_unused!(Box::pin(
                     self.return_closed_search(store, turn, &original, endpoint)
                 ));
-                return Attempt::Answered(R::refused(key_search::cannot_grant()));
+                let refusal = if search.source_ineligible() {
+                    key_search::no_other_key(false)
+                } else {
+                    key_search::cannot_grant()
+                };
+                return Attempt::Answered(R::refused(refusal));
             }
         }
         if has_answer && (echo.is_none() || answer.placed(continuation)) {

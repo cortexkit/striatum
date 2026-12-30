@@ -2031,6 +2031,10 @@ impl Budget {
                             self.return_closed_search(store, &turn, &original, None)
                         ));
                     } else if key_search::matched(allocation) && answer.is_error() {
+                        let source_ineligible = allocation.source_ineligible();
+                        if source_ineligible && !progress.has_open_question() {
+                            return Attempt::Answered(R::refused(key_search::no_other_key(false)));
+                        }
                         if progress.repeating {
                             // Keep the settlement transport off the ordinary
                             // admission future's stack, even when it isn't polled.
@@ -2042,12 +2046,16 @@ impl Budget {
                                     caller,
                                     connected,
                                     spending_unsettled,
+                                    stop_after: source_ineligible,
                                     echo,
                                     progress: progress.clone(),
                                 },
                             ))
                             .await
                             {
+                                Ok(_) if source_ineligible => {
+                                    Attempt::Answered(R::refused(key_search::no_other_key(false)))
+                                }
                                 Ok(progress) => continue_search(progress, settings),
                                 Err(refusal) => Attempt::Answered(R::refused(refusal)),
                             };
@@ -3977,6 +3985,13 @@ impl Budget {
                 self.clear_search_choice(&original);
                 let progress = progress.next();
                 if linked && !progress.strict() {
+                    settle_resolution!(Box::pin(self.finish_refused_search(
+                        store,
+                        &turn,
+                        &original,
+                        progress.clone(),
+                        echo
+                    )));
                     return Attempt::Answered(progress.finish_legacy(
                         caller,
                         &proposal,
