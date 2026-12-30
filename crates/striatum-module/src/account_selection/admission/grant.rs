@@ -1,22 +1,166 @@
 use super::{
-    budget_checked, cost, media_admission, pin_generation, refresh_adapter_for, AccountForParams,
-    RequestMode, STALE_VAULT_ACCOUNT,
+    cost, media_admission, pin_generation, refresh_adapter_for, AccountForParams, RequestMode,
+    STALE_VAULT_ACCOUNT,
 };
 use crate::account_selection::{
-    rfc3339, rfc3339_millis, wire, CommandContext, OpReply, RosterBuild, ADMISSION_VALID_MS,
-    AFFINITY_IDLE_MS, AFFINITY_TOUCH_MS, LEASE_MS,
+    normalize, other_key::ProvisionalPin, rfc3339, rfc3339_millis, wire, ClassContext,
+    CommandContext, OpReply, RosterBuild, ADMISSION_VALID_MS, AFFINITY_IDLE_MS, AFFINITY_TOUCH_MS,
+    LEASE_MS,
 };
+use crate::account_state::AccountCommand;
 use crate::routing_v1::{accounts::AdmissionError, budget};
 use serde_json::{json, Value};
 use striatum_core::accounts::{AffinityOutcome, CallerKind, Decision};
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
 use striatum_store::{AccountAdmissionRow, AccountAffinityRow, AccountPinRow};
 
+fn budget_checked(
+    tx: &mut crate::account_state::AccountCommand<'_>,
+    result: &Value,
+    params: &AccountForParams,
+    ctx: &CommandContext,
+    fingerprint: &str,
+    select_id: Option<&str>,
+) -> Result<(), crate::routing_v1::accounts::AdmissionError> {
+    let Some(pass) = &params.budget else {
+        return Ok(());
+    };
+    // Payment restrictions rule out a paid verdict, but an echoed choice still
+    // has to compare the live placement before it can commit an answer.
+    let nonpayable = params.may_not_pay();
+    let validate_approval = !nonpayable && result["reason"]["decision_id"] == pass.decision_id();
+    if validate_approval {
+        pass.check_exclusion(tx)?;
+        if let Some(refusal) = pass.retry_approval() {
+            return Err(crate::routing_v1::accounts::AdmissionError::Refusal(
+                refusal,
+            ));
+        }
+    }
+    let route = std::cell::LazyCell::new(|| {
+        let classes = ctx.classes.as_ref()?;
+        let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;
+        Some((classes, fact))
+    });
+    let fact = |ordinary_price: bool| {
+        let (classes, fact) = (*route)?;
+        let mut fact = fact.clone();
+        if let Some(method) = result["account"]["method"]
+            .as_str()
+            .filter(|_| ordinary_price)
+        {
+            classes
+                .credentials
+                .price_for_method(&mut fact, method, classes.config.pricing());
+        }
+        Some(fact)
+    };
+    pass.check(
+        result,
+        fingerprint,
+        select_id.or(params.model_decision_id.as_deref()),
+        params
+            .decision
+            .if_read()
+            .and_then(|decision| decision.facts().estimated_task_usd),
+        (
+            &params.provider,
+            &params.model,
+            params.requested_model.as_deref(),
+        ),
+        crate::routing_v1::budget::proposal_input_tokens(
+            params.request_input_tokens,
+            params.initial_input_bytes,
+        ),
+        nonpayable,
+        |credential| {
+            route.is_some_and(|(classes, fact)| {
+                // A plan pays for its key's usage, but not for bought credit.
+                classes.subscription_covers(fact, credential)
+                    && !classes.spends_bought_credit(credential, fact)
+            })
+        },
+        |credit_at_ms| {
+            if nonpayable {
+                return Default::default();
+            }
+            let credit_rates = credit_at_ms.and_then(|at_ms| {
+                let (classes, fact) = (*route)?;
+                classes.credentials.paid_extra_rates(
+                    fact,
+                    result["account"]["method"].as_str()?,
+                    result["service_tier_chosen"].as_str(),
+                    crate::routing_v1::budget::proposal_input_tokens(
+                        params.request_input_tokens,
+                        params.initial_input_bytes,
+                    ),
+                    at_ms,
+                )
+            });
+            crate::routing_v1::budget::PriceInputs {
+                fact: fact(credit_at_ms.is_none()),
+                time_windows: (*route)
+                    .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
+                    .unwrap_or_default(),
+                catalog: ctx
+                    .classes
+                    .as_ref()
+                    .map(|classes| &classes.credentials.billing_catalog),
+                credit_rates,
+            }
+        },
+    )?;
+    if validate_approval {
+        pass.check_approvals(tx)?;
+    }
+    Ok(())
+}
+
+pub(in crate::account_selection) fn check_plan_reply(
+    reply: &OpReply,
+    params: &AccountForParams,
+) -> Result<(), crate::routing_v1::accounts::AdmissionError> {
+    // Looking for a plan instead must not store a refusal that contradicts
+    // the spending limit reply that the caller will actually see.
+    if matches!(reply, OpReply::Error { .. })
+        && !params.may_not_pay()
+        && params.budget.as_ref().is_some_and(|pass| pass.plans_only())
+    {
+        return Err(crate::routing_v1::accounts::AdmissionError::Budget);
+    }
+    Ok(())
+}
+
+pub(in crate::account_selection) fn finish_reply(
+    tx: &AccountCommand<'_>,
+    reply: OpReply,
+    finish: Option<&crate::routing_v1::accounts::AdmissionRecord>,
+    now: i64,
+    classes: Option<&ClassContext>,
+) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
+    match finish {
+        Some(finish) => finish.finish(tx, reply, now, classes),
+        None => Ok(reply),
+    }
+}
+
+pub(in crate::account_selection) fn echo_requested_decision(
+    mut reply: OpReply,
+    decision_id: Option<&str>,
+    replayed_move: bool,
+) -> OpReply {
+    // A resumed run reports the decision for its current login, not the
+    // selection that placed it on the original login.
+    if let (false, Some(decision_id), OpReply::Result(result)) =
+        (replayed_move, decision_id, &mut reply)
+    {
+        result["reason"]["decision_id"] = json!(decision_id);
+    }
+    reply
+}
+
 fn spending(params: &AccountForParams) -> Option<&budget::Pass> {
-    params
-        .budget
-        .as_ref()
-        .filter(|_| params.cost_restriction.is_none() && !params.decision.project_nonpayable())
+    params.budget.as_ref().filter(|_| !params.may_not_pay())
 }
 
 pub(super) enum ServingRun<'a> {
@@ -191,7 +335,15 @@ pub(super) fn check_admission(
                 .into());
             }
             (
-                cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule)),
+                if params.search_source().is_some() {
+                    format!(
+                        "{}{}",
+                        striatum_store::RUNNER_PROVISIONAL_PIN_PREFIX,
+                        super::new_id("pin")
+                    )
+                } else {
+                    cost::mint_pin(params.cost_restriction.as_ref().map(|fact| fact.rule))
+                },
                 tx.next_pin_generation(principal, hash, provider)?,
                 if provisional {
                     lease_valid_until
@@ -360,7 +512,9 @@ pub(super) fn commit_admission(
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
                 pin_mode: pin_mode.to_owned(),
-                previous_pin_id: if provisional {
+                previous_pin_id: if let Some(source) = params.search_source() {
+                    Some(source.baseline.id.clone())
+                } else if provisional {
                     affinity_row.map(|row| row.pin_id.clone())
                 } else {
                     previous.as_ref().map(|pin| pin.pin_id.clone())
@@ -413,7 +567,7 @@ pub(super) fn commit_admission(
             &admission.credential_id,
         )?;
     }
-    tx.insert_admission(&AccountAdmissionRow {
+    let row = AccountAdmissionRow {
         principal: principal.to_string(),
         admission_id: params.admission_id.clone(),
         request_fingerprint: request_fingerprint.to_string(),
@@ -433,23 +587,32 @@ pub(super) fn commit_admission(
         committed_at: now,
         admission_valid_until,
         lease_valid_until,
-        reply_json: media_admission::stored_reply(
-            &reply,
-            params,
-            provider,
-            admission,
-            provisional.then(|| {
-                media_admission::ProvisionalPin::new(
-                    affinity_row,
-                    params.affinity_model(),
-                    decision.explanation.policy_version,
-                )
-            }),
-            media_renewal
-                .owner
-                .as_deref()
-                .filter(|_| media_renewal.attached),
-        ),
+        reply_json: if let Some(source) = params.search_source() {
+            crate::account_selection::other_key::store_runner_pin(
+                &reply,
+                source,
+                params.affinity_model(),
+                decision.explanation.policy_version,
+            )
+        } else {
+            media_admission::stored_reply(
+                &reply,
+                params,
+                provider,
+                admission,
+                provisional.then(|| {
+                    ProvisionalPin::new(
+                        affinity_row,
+                        params.affinity_model(),
+                        decision.explanation.policy_version,
+                    )
+                }),
+                media_renewal
+                    .owner
+                    .as_deref()
+                    .filter(|_| media_renewal.attached),
+            )
+        },
         replay_cost_fact: params
             .cost_restriction
             .as_ref()
@@ -460,7 +623,16 @@ pub(super) fn commit_admission(
         released_at: None,
         finished_at: None,
         last_observed_at: None,
-    })?;
+    };
+    match params
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation())
+        .and_then(|search| search.revision())
+    {
+        Some(revision) => tx.insert_key_search_grant(&row, revision)?,
+        None => tx.insert_admission(&row)?,
+    }
     if let Some(owner) = &media_renewal.owner {
         tx.extend_admission_deadlines(
             principal,

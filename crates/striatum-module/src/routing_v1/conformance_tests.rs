@@ -661,6 +661,35 @@ impl Route {
         super::Caller::for_route(&self.harness.routes, self.channel, self.epoch).unwrap()
     }
 
+    pub(super) fn key_search_probe(
+        &self,
+        params: &Value,
+    ) -> Result<Value, cortexkit_role_routing::errors::Refusal> {
+        let config_path = self.harness.config_path.lock().unwrap().clone();
+        let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
+        let deps = super::Deps {
+            quota_cache: &self.harness.quota_cache,
+            store: &self.harness.store,
+            settings: RequestSettings::read(&config_path),
+            broca_credentials: &credentials,
+        };
+        let caller = self.caller_for_test();
+        super::accounts::account_for_pass(
+            params,
+            &caller,
+            &deps,
+            Some(super::budget::Pass::key_search_probe()),
+            &super::resolved_limits::AccountLimits::new(
+                super::operator_config(&deps),
+                None,
+                &caller,
+            ),
+            None,
+            &Default::default(),
+            None,
+        )
+    }
+
     /// Preview a task under the live settings, capturing accounts and inputs as
     /// `route.what_if` does.
     pub(super) async fn task_preview(
@@ -1821,6 +1850,25 @@ impl RoutingSubject for KitSubject {
     async fn restart_for_spending_limits(&self) -> Result<bool, String> {
         nothing_extra_kit_tests::restart(self).await?;
         Ok(true)
+    }
+
+    async fn configure_key_search_budget(
+        &self,
+        budget: &cortexkit_role_routing_conformance::KeySearchBudget,
+    ) -> Result<bool, String> {
+        if !super::describe::capabilities()
+            .contains(&cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY)
+        {
+            return Ok(false);
+        }
+        budget_tests::spend_kit_tests::configure_key_search(self, budget).await?;
+        Ok(true)
+    }
+
+    async fn key_search_budget_trace(
+        &self,
+    ) -> Result<Option<cortexkit_role_routing_conformance::KeySearchBudgetTrace>, String> {
+        Ok(self.harness().kit_spend.key_search_trace())
     }
 
     async fn configure_continue_credentials(

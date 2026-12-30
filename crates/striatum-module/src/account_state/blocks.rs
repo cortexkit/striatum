@@ -13,7 +13,7 @@
 //! read as an inherent method, so a caller needn't import the trait.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use striatum_core::model_router::ModelRouteStateSnapshot;
@@ -340,6 +340,23 @@ pub(crate) fn published(
 }
 
 impl Published<'_> {
+    pub(crate) fn billing_exclusions_for_admission(
+        &self,
+        principal: &str,
+        admission: &str,
+    ) -> BTreeSet<String> {
+        let Self::State { state, .. } = self else {
+            return BTreeSet::new();
+        };
+        state
+            .admissions
+            .open_admission(principal, admission)
+            .and_then(|open| open.row.run_id.as_deref())
+            .map_or_else(BTreeSet::new, |run| {
+                state.run_evidence.billing_exclusions(principal, run)
+            })
+    }
+
     /// The published block state, or `None` where SQL answers.
     pub(crate) fn block_state(&self) -> Option<&BlockState> {
         self.blocks()

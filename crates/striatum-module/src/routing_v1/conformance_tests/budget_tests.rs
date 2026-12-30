@@ -31,6 +31,7 @@ mod project_payment_admission_tests;
 mod project_payment_select_tests;
 mod purchased_credit_tests;
 mod second_admission_tests;
+pub(super) mod serial_search_tests;
 mod service_level_tests;
 mod settings_change_tests;
 mod silent_tracker_tests;
@@ -208,6 +209,7 @@ impl Provider {
                                 .await.unwrap();
                             let mut route_epoch = 2;
                             let mut bindings = BTreeMap::new();
+                            let mut deferred = Vec::new();
                             while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
                                 match frame.header.ty {
                                     FrameType::Goodbye if frame.header.channel == 0 => break,
@@ -312,6 +314,17 @@ impl Provider {
                                             }
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
+                                            Reply::Deferred(value) => {
+                                                deferred.push((frame.clone(), value));
+                                                None
+                                            }
+                                            Reply::FlushDeferred(value) => {
+                                                assert!(!deferred.is_empty(), "no delayed replies on this connection");
+                                                for (request, reply) in deferred.drain(..) {
+                                                    respond(&mut stream, &request, json!({"result":reply})).await;
+                                                }
+                                                Some(value)
+                                            }
                                             Reply::Apply(_) | Reply::Repeat(_) => unreachable!("resolved scripted action"),
                                             Reply::Wire(bytes) => {
                                                 send_reply_bytes(&mut stream, &frame, FrameType::Response, bytes.to_vec()).await;
@@ -409,6 +422,8 @@ enum Reply {
     },
     Wait(tokio::sync::oneshot::Receiver<Value>),
     Never,
+    Deferred(Value),
+    FlushDeferred(Value),
     Wire(&'static [u8]),
     WaitWire(tokio::sync::oneshot::Receiver<()>, &'static [u8]),
     Refuse(&'static str),

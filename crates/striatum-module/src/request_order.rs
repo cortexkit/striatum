@@ -4,7 +4,10 @@
 //! therefore overtake the question that it cancels: it finds nothing to end,
 //! and nobody ends the grant that comes afterwards. So a cancellation starts
 //! only once the questions that arrived before it are answered, and a question
-//! starts only once the cancellations that arrived before it are done.
+//! starts only once the cancellations that arrived before it are done. A release
+//! can overtake a linked alternate-key question: it cannot release a reservation
+//! that doesn't exist yet. If the question later grants a reservation, the runner
+//! is responsible for returning its spending hold before releasing the admission.
 //!
 //! The frame loop notes each arrival before it starts the request's task. What
 //! a request is about is known only after its body was read, away from that
@@ -56,8 +59,21 @@ struct Pending {
 #[derive(Debug, PartialEq, Eq)]
 struct Step {
     admission_id: String,
-    /// It ends the admission; otherwise it asks for it.
-    ends: bool,
+    kind: StepKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepKind {
+    Question,
+    LinkedQuestion,
+    Release,
+    Finish,
+}
+
+impl StepKind {
+    fn ends(self) -> bool {
+        matches!(self, Self::Release | Self::Finish)
+    }
 }
 
 impl Step {
@@ -65,22 +81,35 @@ impl Step {
     /// about a run in progress, not about an admission that could be cancelled.
     fn of(request: &Value) -> Option<Self> {
         let params = &request["params"];
-        let ends = match request["method"].as_str()? {
-            ACCOUNT_FOR_OP if asks_before_answering(params) => false,
-            ACCOUNT_RELEASE_OP => true,
-            ACCOUNT_OBSERVE_OP if params["kind"] == "run_finished" => true,
+        let kind = match request["method"].as_str()? {
+            ACCOUNT_FOR_OP if asks_before_answering(params) => {
+                if params.get("other_key").is_some()
+                    && params["mode"].as_str().is_none_or(|mode| mode == "admit")
+                {
+                    StepKind::LinkedQuestion
+                } else {
+                    StepKind::Question
+                }
+            }
+            ACCOUNT_RELEASE_OP => StepKind::Release,
+            ACCOUNT_OBSERVE_OP if params["kind"] == "run_finished" => StepKind::Finish,
             _ => return None,
         };
         Some(Self {
             admission_id: params["admission_id"].as_str()?.to_owned(),
-            ends,
+            kind,
         })
     }
 
     /// Two questions about one admission need no order here: the spending check
     /// already takes them one at a time, and a repeat gets the first answer.
     fn waits_for(&self, earlier: &Self) -> bool {
-        self.admission_id == earlier.admission_id && (self.ends || earlier.ends)
+        self.admission_id == earlier.admission_id
+            && (self.kind.ends() || earlier.kind.ends())
+            && !matches!(
+                (self.kind, earlier.kind),
+                (StepKind::Release, StepKind::LinkedQuestion)
+            )
     }
 }
 

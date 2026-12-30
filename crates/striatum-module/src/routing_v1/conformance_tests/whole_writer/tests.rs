@@ -732,6 +732,7 @@ fn public_headers(source: &str) -> std::collections::BTreeMap<String, String> {
 fn declared_mutable_commands() -> BTreeSet<String> {
     [
         include_str!("../../../account_state.rs"),
+        include_str!("../../../account_state/key_search.rs"),
         include_str!("../../../account_state/pin_generations.rs"),
         include_str!("../../../account_state/reconcile.rs"),
     ]
@@ -827,6 +828,9 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // the holding conversation frees its slot.
         crate::routing_v1::engines_tests::other_key_search::full_alternate_witness().await;
         crate::routing_v1::engines_tests::other_key_lifecycle::writer_witness().await;
+        crate::routing_v1::budget::key_search_tests::writer_witness().await;
+        super::budget_tests::serial_search_tests::writer_witness().await;
+        super::budget_tests::serial_search_tests::linked_admission_tests::writer_witness().await;
         // A sequential repeat finds the public answer before reaching the
         // writer. Race it against an identical grant while the channel opens
         // so the repeat discovers the grant inside the writer command.

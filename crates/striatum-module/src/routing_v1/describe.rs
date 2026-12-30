@@ -88,6 +88,21 @@ pub(crate) fn capabilities() -> std::borrow::Cow<'static, [&'static str]> {
     std::borrow::Cow::Borrowed(CAPABILITIES)
 }
 
+/// Historical replies predate `account_for_other_key`. Check that the live
+/// reply agrees with the serving list before removing only that capability.
+#[cfg(test)]
+pub(super) fn project_account_for_other_key_for_history(groups: &mut Vec<Value>) {
+    use cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY;
+
+    let advertised = capabilities().contains(&ACCOUNT_FOR_OTHER_KEY);
+    let count = groups
+        .iter()
+        .filter(|group| *group == ACCOUNT_FOR_OTHER_KEY)
+        .count();
+    assert_eq!(count, usize::from(advertised), "{groups:?}");
+    groups.retain(|group| group != ACCOUNT_FOR_OTHER_KEY);
+}
+
 #[cfg(test)]
 tokio::task_local! {
     static CANDIDATE_CAPABILITIES: Vec<&'static str>;

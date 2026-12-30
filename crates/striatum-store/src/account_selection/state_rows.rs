@@ -13,6 +13,8 @@ pub struct AdmissionStateRow {
     pub input_size_class: Option<u32>,
     pub model_decision_id: Option<String>,
     pub rowid: i64,
+    pub decision_context: Option<String>,
+    pub normalized_request: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +197,9 @@ const OPEN_STATES: &str = "('reserved', 'started', 'expired')";
 const LATEST_COLUMNS: &str = "principal, conversation_hash, provider, admission_id, committed_at, \
      rowid, pin_id, pin_generation, state, admission_valid_until, lease_valid_until, account_id";
 
+const NORMALIZED_REQUEST_SQL: &str = "(SELECT body_json FROM routing_v1_admission WHERE \
+    principal = account_admission.principal AND admission_id = account_admission.admission_id)";
+
 /// Every open admission with all its columns, in rowid order. The inner select
 /// repeats the predicate of the partial index `account_admission_open` and needs
 /// only what that index holds, so SQLite finds the rows there without reading a
@@ -205,11 +210,13 @@ const LATEST_COLUMNS: &str = "principal, conversation_hash, provider, admission_
 /// is still correct without the index, only slower, but a pinned statement fails
 /// outright when the index is missing or no longer fits, and routing can't start
 /// without this load. The plan tests below notice when SQLite stops using them.
-fn open_admissions_sql(scope: &str) -> String {
+fn open_admissions_sql(scope: &str, request: &str) -> String {
     let proof =
         admission_cost_proof_sql("account_admission.pin_id", "account_admission.decision_id");
     format!(
-        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, {proof} FROM account_admission \
+        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid, \
+         (SELECT context_json FROM account_decision WHERE decision_id = account_admission.decision_id), \
+         {request}, {proof} FROM account_admission \
          WHERE rowid IN (SELECT rowid FROM account_admission WHERE state IN {OPEN_STATES}) \
          ORDER BY rowid"
     )
@@ -351,7 +358,15 @@ impl AccountTx<'_> {
             } else {
                 "NULL, NULL"
             };
-            let open = collect(conn, &open_admissions_sql(scope), [], |row| {
+            let request = if crate::block_state::model_retirement::table_exists(
+                conn,
+                "routing_v1_admission",
+            )? {
+                NORMALIZED_REQUEST_SQL
+            } else {
+                "NULL"
+            };
+            let open = collect(conn, &open_admissions_sql(scope, request), [], |row| {
                 Ok(AdmissionStateRow {
                     row: admission_with_proof(row, row.as_ref().column_count() - 1)?,
                     input_size_class: row
@@ -359,6 +374,8 @@ impl AccountTx<'_> {
                         .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
                     model_decision_id: row.get(ADMISSION_COLUMN_COUNT + 1)?,
                     rowid: row.get(ADMISSION_COLUMN_COUNT + 2)?,
+                    decision_context: row.get(ADMISSION_COLUMN_COUNT + 3)?,
+                    normalized_request: row.get(ADMISSION_COLUMN_COUNT + 4)?,
                 })
             })?;
             let admissions = collect(conn, &admission_history_sql(), [], |row| {
@@ -539,9 +556,10 @@ impl AccountTx<'_> {
 // so each must be an indexed lookup (migration 91), never a principal scan.
 fn latest_admission_for_conversation_sql() -> String {
     let attached = super::attached_renewal_sql("account_admission");
+    let unstarted = super::unstarted_runner_provisional_sql();
     format!(
         "SELECT {LATEST_COLUMNS} FROM account_admission \
-         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 AND NOT ({attached}) \
+         WHERE principal = ?1 AND conversation_hash = ?2 AND provider = ?3 AND NOT ({attached}) AND NOT ({unstarted}) \
          ORDER BY committed_at DESC, rowid DESC LIMIT 1"
     )
 }
@@ -982,6 +1000,8 @@ impl AccountTx<'_> {
                             .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
                         model_decision_id: row.get(ADMISSION_COLUMN_COUNT + 1)?,
                         rowid: row.get(ADMISSION_COLUMN_COUNT + 2)?,
+                        decision_context: None,
+                        normalized_request: None,
                     })
                 },
             )

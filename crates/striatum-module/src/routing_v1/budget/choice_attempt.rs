@@ -13,6 +13,7 @@ pub(super) struct ProbeInputs {
 impl Pass {
     pub(crate) fn choice_probe() -> Self {
         Self {
+            search: None,
             decision_id: crate::account_selection::new_id("acd"),
             phase: Phase::Propose {
                 output: Arc::default(),
@@ -25,6 +26,7 @@ impl Pass {
                 changed_owner: None,
                 plans_only: false,
                 probe: true,
+                key_search_probe: false,
                 needs_live_terms: true,
                 choice_probe: true,
                 choice_inputs: Some(ProbeInputs::default()),

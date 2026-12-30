@@ -401,6 +401,23 @@ async fn a_wait_changes_nothing_but_the_question() {
 }
 
 #[tokio::test]
+async fn key_search_probe_does_not_attempt_a_saved_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = Rig::new(&[FIRST]).await;
+    rig.use_up_all().await;
+    let body = rig.request_on(FIRST, "probe-empty");
+    let refusal = rig.runner.key_search_probe(&body).unwrap_err();
+    assert!(matches!(
+        refusal.code.as_str(),
+        "account_pool_exhausted" | "account_pool_reserve_limited" | "account_hold"
+    ));
+    rig.no_question();
+
+    waits(&rig.ask(&body).await);
+    assert_eq!(rig.question().question.credential_refs, [credential(FIRST)]);
+}
+
+#[tokio::test]
 async fn after_none_the_refusal_comes_back_and_the_provider_rests() {
     let _clock = crate::InjectedClock::set(NOW);
     let mut rig = Rig::new(&[FIRST]).await;

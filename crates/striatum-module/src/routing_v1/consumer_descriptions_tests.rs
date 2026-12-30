@@ -28,6 +28,7 @@ const SAMPLES_ENV: &str = "UPDATE_ROUTE_CONSUMER_DESCRIPTIONS_VECTORS";
 /// byte comparison with the published samples.
 pub(super) fn consumer_sample_capabilities(reply: &Value) -> Vec<Value> {
     let mut groups = reply["result"]["capabilities"].as_array().unwrap().clone();
+    super::describe::project_account_for_other_key_for_history(&mut groups);
     for name in [
         cortexkit_role_routing::capabilities::PINNABLE_MODELS,
         MEDIA_OTHER_KEY,
@@ -285,6 +286,33 @@ async fn unknown_declaration_members_warn_once_per_set_without_discarding_the_ta
             })),
         "{reply}"
     );
+}
+
+#[tokio::test]
+async fn candidate_other_key_projects_to_the_published_consumer_describe() {
+    use cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY;
+
+    let recording: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/route-consumer-descriptions-v1/role-describe.json"
+    )))
+    .unwrap();
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = Harness::new("consumer-descriptions-candidate");
+    prepare(&harness);
+    let operator = harness.bind(json!({"kind": "direct"}), None).await;
+    super::describe::with_candidate_capabilities(&[ACCOUNT_FOR_OTHER_KEY], async {
+        let (frame, reply) = call(&operator, "role.describe", &json!({})).await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        assert_eq!(
+            json!({"result": {
+                "capabilities": consumer_sample_capabilities(&reply),
+                "consumers": reply["result"]["consumers"],
+            }}),
+            recording["reply"],
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

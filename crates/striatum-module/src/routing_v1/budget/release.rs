@@ -5,19 +5,26 @@ use std::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
-use striatum_store::{AccountCommandKind, ReleaseExclusion, SqliteRouteStateStore};
+use striatum_store::{
+    AccountCommandKind, KeySearchChange, ReleaseExclusion, SearchRevision, SqliteRouteStateStore,
+};
 use tokio::sync::{oneshot, OwnedMutexGuard};
 
 use crate::account_state::ReleaseWrite;
 
 use super::{
-    record_writer, same_hold, transport, Budget, BudgetHold, Caller, Key, Proposal, Refusal, State,
-    VerdictRequest,
+    key_search, pending_cards::PendingCard, record_writer, same_hold, transport, Allowed, Budget,
+    BudgetHold, Caller, End, Key, Proposal, Reached, Refusal, State, VerdictRequest,
 };
 
 // An unused Tracker reservation expires after 30 minutes. A retained question
 // or a reservation with a later reported expiry can keep the exclusion longer.
 const RELEASE_EXCLUSION_GRACE_MS: i64 = 30 * 60_000;
+
+pub(crate) struct LapsedGrant {
+    pub(crate) key: Key,
+    pub(crate) hold: BudgetHold,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Releases {
@@ -202,6 +209,449 @@ impl State {
 }
 
 impl Budget {
+    #[cfg(test)]
+    pub(in crate::routing_v1) fn knows_hold_for_test(&self, hold: &BudgetHold) -> bool {
+        self.0.lock().unwrap().hold_known(hold)
+    }
+
+    pub(crate) async fn return_lapsed(&self, store: &SqliteRouteStateStore, lapsed: LapsedGrant) {
+        self.end_run(
+            store,
+            lapsed.key,
+            End::Unused {
+                named: Some(lapsed.hold.clone()),
+                placed: Some(lapsed.hold),
+            },
+        )
+        .await;
+    }
+    /// Give back the unused holds that can be attributed to an ending run.
+    ///
+    /// A recovered hold known only from the spending records expires unused
+    /// without a charge. Its record cannot prove that a renewal or later step
+    /// has not taken it over, so returning it could close a live reservation.
+    ///
+    /// Whether anything was withdrawn or given back.
+    pub(crate) async fn end_run(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        original: Key,
+        end: End,
+    ) -> bool {
+        if !matches!(end, End::Unknown) {
+            self.0.lock().unwrap().note_end(&original, end.named());
+        }
+        // An unknown admission may be granted while cancellation waits here.
+        // In that case the grant owns the hold until its own end.
+        let turn = Arc::new(self.flight(&original).lock_owned().await);
+        let runner_released = matches!(end, End::RunnerReleased)
+            || (matches!(end, End::Unknown)
+                && crate::account_state::open_preflight_admission(
+                    store,
+                    &original.0,
+                    &original.1,
+                    crate::now_ms() as i64,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    row.started_at.is_none()
+                        && crate::account_selection::other_key::is_runner_grant(&row.reply_json)
+                }));
+        let (cards, hold, recovered_from, superseded) = {
+            let mut state = self.0.lock().unwrap();
+            let superseded = if matches!(end, End::Unknown) {
+                Vec::new()
+            } else {
+                state.note_end(&original, end.named());
+                state.unsaved_holds.remove(&original);
+                state.paid_recoveries.remove(&original);
+                if state
+                    .holds
+                    .get(&original)
+                    .is_some_and(|known| known.hold.expires_at_ms <= crate::now_ms())
+                {
+                    state.holds.remove(&original);
+                }
+                state.superseded_holds.take(&original, &end)
+            };
+            let recovered_from = state
+                .holds
+                .get(&original)
+                .and_then(|run| Some((run.recovered_from.clone()?, run.hold.clone())));
+            // A pending extension identifies the owner of the run's hold even
+            // after its card is no longer useful for withdrawal.
+            let pending_extension = state
+                .holds
+                .get(&original)
+                .filter(|_| matches!(end, End::Used { .. }))
+                .and_then(|run| {
+                    state
+                        .continuation_pending
+                        .get(&original)
+                        .into_iter()
+                        .chain(state.standing.get(&original))
+                        .chain(
+                            state
+                                .standing_by_run
+                                .get(&original)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|admission| state.standing.get(admission)),
+                        )
+                        .find(|pending| {
+                            pending.owner == run.hold.owner()
+                                && pending.terms.request.hold_id.as_ref() == Some(&run.hold.hold_id)
+                        })
+                        .map(|_| run.hold.clone())
+                });
+            state.forget_standing(&original);
+            if let Some(admissions) = state.standing_by_run.remove(&original) {
+                for admission in admissions {
+                    state.standing.remove(&admission);
+                }
+            }
+            state.continuation_pending.remove(&original);
+            state.kept_questions.end(&original);
+            state.refused.retain(|admission, refused| {
+                *admission != original && refused.run.as_ref() != Some(&original)
+            });
+            state.pending_cards.forget_expired(crate::now_ms());
+            state.disputes.run_ended(&original);
+            let asked_for_run = state.pending_cards.admissions_asking_for(&original);
+            let mut cards: Vec<_> = state.pending_cards.take(&original).into_iter().collect();
+            for admission in asked_for_run {
+                state.forget_standing(&admission);
+                cards.extend(state.pending_cards.take(&admission));
+            }
+            let hold = if runner_released {
+                state.holds.remove(&original);
+                None
+            } else if matches!(end, End::Unknown) {
+                None
+            } else if matches!(end, End::Unused { .. }) {
+                let ended = state.holds.remove(&original);
+                match (ended, end) {
+                    (Some(ended), _) => {
+                        // A renewal or reassignment may have been admitted on
+                        // this hold already, and its run can go on. Then giving
+                        // the hold back becomes the task of that one's end.
+                        let heir = state
+                            .holds
+                            .values_mut()
+                            .find(|run| same_hold(&run.hold, &ended.hold));
+                        match heir {
+                            Some(heir) => {
+                                heir.placed_by = heir.placed_by.take().or(ended.placed_by);
+                                heir.run_owned = true;
+                                None
+                            }
+                            None => ended.placed_by.map(|_| (ended.hold, ended.run_owned)),
+                        }
+                    }
+                    // Routing was restarted since the grant. Only its issuing
+                    // module can give back the hold named in the stored answer.
+                    (
+                        None,
+                        End::Unused {
+                            placed: Some(hold), ..
+                        },
+                    ) if hold.expires_at_ms > crate::now_ms()
+                        && !superseded.iter().any(|old| same_hold(&old.hold, &hold))
+                        && !state.holds.values().any(|run| same_hold(&run.hold, &hold)) =>
+                    {
+                        Some((hold, false))
+                    }
+                    _ => None,
+                }
+            } else {
+                let hold = state
+                    .holds
+                    .get(&original)
+                    .and_then(|run| {
+                        cards
+                            .iter()
+                            .find(|(_, card)| {
+                                card.owner == run.hold.owner()
+                                    && card.hold_id.as_ref() == Some(&run.hold.hold_id)
+                            })
+                            .map(|_| run.hold.clone())
+                    })
+                    .or(pending_extension);
+                if hold.is_some() {
+                    state.holds.remove(&original);
+                }
+                // Keep a known hold that the runner was told about. A later
+                // unused end may name the same hold, which the runner owns.
+                hold.or_else(|| {
+                    state
+                        .take_unannounced(&original, end.named())
+                        .map(|ended| ended.hold)
+                })
+                .map(|hold| (hold, true))
+            };
+            let superseded = superseded
+                .into_iter()
+                .filter(|old| {
+                    !state.disputes.contains(&original, old.hold.owner())
+                        && hold
+                            .as_ref()
+                            .is_none_or(|(hold, _)| !same_hold(hold, &old.hold))
+                        && state
+                            .holds
+                            .values()
+                            .all(|run| !same_hold(&run.hold, &old.hold))
+                })
+                .collect::<Vec<_>>();
+            (
+                cards,
+                hold.filter(|(hold, _)| !state.disputes.contains(&original, hold.owner())),
+                recovered_from,
+                superseded,
+            )
+        };
+        let mut returned = false;
+        if let Some((hold, run_owned)) = hold {
+            let endpoint = recovered_from
+                .filter(|(_, recovered)| same_hold(recovered, &hold))
+                .map(|(endpoint, _)| endpoint);
+            returned = if run_owned {
+                self.release_run_hold(store, &turn, &original.0, endpoint, &hold)
+                    .await
+            } else {
+                match self
+                    .exclude_unused(store, &turn, &original, &original.1, endpoint, hold, None)
+                    .await
+                {
+                    Ok(Some(receipt)) => receipt.await.unwrap_or(false),
+                    _ => false,
+                }
+            };
+        }
+        for old in superseded.into_iter().filter(|_| !runner_released) {
+            returned |= self
+                .release_run_hold(store, &turn, &original.0, Some(old.endpoint), &old.hold)
+                .await;
+        }
+        let withdrawn = self.withdraw_cards(store, &turn, &original, cards).await;
+        self.cancel_key_search(store, &turn, &original).await;
+        withdrawn || returned
+    }
+
+    /// Give a hold back, unless the Spending Tracker said that it was placed for
+    /// other terms than routing asked for.
+    async fn give_back(&self, previous: Option<transport::Endpoint>, hold: &BudgetHold) -> bool {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .disputes
+            .covers_hold(hold.owner(), &hold.hold_id)
+        {
+            return false;
+        }
+        let endpoint = self
+            .1
+            .endpoint_for(hold.owner())
+            .or_else(|| previous.filter(|endpoint| endpoint.module() == hold.owner()));
+        match endpoint {
+            Some(endpoint) => self.1.release(endpoint, &hold.hold_id).await,
+            None => false,
+        }
+    }
+
+    pub(super) async fn close_search(
+        &self,
+        store: &SqliteRouteStateStore,
+        turn: &Arc<OwnedMutexGuard<()>>,
+        original: &Key,
+        expected: SearchRevision,
+        unused: Option<(&BudgetHold, ApprovedTerms)>,
+    ) -> RouteStateResult<()> {
+        let returning = unused.and_then(|(hold, terms)| {
+            let identity = key(hold.owner(), &hold.hold_id);
+            let mut state = self.0.lock().unwrap();
+            if state.hold_known(hold)
+                || state.releases.extending.contains_key(&identity)
+                || state.release_excluded(store, &identity.0, &identity.1)
+                || state.disputes.covers_hold(&identity.0, &identity.1)
+            {
+                return None;
+            }
+            state
+                .releases
+                .approved
+                .entry(identity.clone())
+                .or_insert(terms);
+            state.releases.queued.insert(identity.clone());
+            Some((
+                RunReturn {
+                    budget: self.clone(),
+                    identity,
+                },
+                hold,
+            ))
+        });
+        // Close the question and exclude its unused hold in one writer command.
+        let change = KeySearchChange::Close {
+            expected,
+            hold_id: returning.as_ref().map(|(_, hold)| hold.hold_id.clone()),
+            hold_expires_at_ms: returning.as_ref().map(|(_, hold)| hold.expires_at_ms),
+        };
+        key_search::write(
+            store,
+            turn,
+            original.clone(),
+            change,
+            crate::now_ms() as i64,
+        )
+        .await?;
+        if let Some((guard, _)) = &returning {
+            self.0
+                .lock()
+                .unwrap()
+                .releases
+                .approved
+                .remove(&guard.identity);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn return_excluded_search_hold(
+        &self,
+        issuer: &str,
+        id: &str,
+        previous: Option<transport::Endpoint>,
+    ) -> bool {
+        let identity = key(issuer, id);
+        if !self
+            .0
+            .lock()
+            .unwrap()
+            .releases
+            .queued
+            .insert(identity.clone())
+        {
+            return false;
+        }
+        let _returning = RunReturn {
+            budget: self.clone(),
+            identity,
+        };
+        let hold = BudgetHold::new(id.to_owned(), 0).with_owner(issuer);
+        self.give_back(previous, &hold).await
+    }
+
+    /// Whether the Spending Tracker took any of the cards back. One that was
+    /// answered already stays as it is.
+    async fn withdraw_cards(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        original: &Key,
+        cards: Vec<(String, PendingCard)>,
+    ) -> bool {
+        let mut any = false;
+        let mut withdrawn = HashSet::new();
+        let durable = self.0.lock().unwrap().approvals.take_cleanup(original);
+        let cards = cards
+            .into_iter()
+            .map(|(request, card)| (card.owner, request, card.expires_at_ms))
+            .chain(durable);
+        for (owner, request_id, expires_at_ms) in cards {
+            let placement = (original.0.clone(), request_id.clone());
+            if self.0.lock().unwrap().disputes.contains(&placement, &owner)
+                || !withdrawn.insert((owner.clone(), request_id.clone()))
+            {
+                continue;
+            }
+            if self
+                .withdraw_approval(store, turn, &original.0, &owner, &request_id, expires_at_ms)
+                .await
+            {
+                crate::logging::info_operator(format!(
+                    "[striatum] withdrew spending card for request {request_id:?}"
+                ));
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Forget the question of `original` and withdraw its cards.
+    pub(super) async fn withdraw_question(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        original: &Key,
+    ) {
+        let cards = {
+            let mut state = self.0.lock().unwrap();
+            state.forget_standing(original);
+            if let Some(refused) = state.refused.get_mut(original) {
+                refused.limit.card_id = None;
+            }
+            state.pending_cards.forget_expired(crate::now_ms());
+            state.pending_cards.take(original)
+        };
+        self.withdraw_cards(store, turn, original, cards.into_iter().collect())
+            .await;
+    }
+
+    /// Give back the hold of a request that starts again and doesn't ask.
+    pub(crate) async fn abandon(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        reached: Reached,
+        caller: &Caller,
+    ) -> Result<(), Refusal> {
+        self.release_unused(store, &reached.turn, &reached.original, reached.allowed)
+            .await
+            .map_err(|error| self.release_refusal(&reached.original, caller, Some(error)))
+    }
+
+    pub(super) async fn release_unused(
+        &self,
+        store: &striatum_store::SqliteRouteStateStore,
+        turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        original: &Key,
+        allowed: Option<Box<Allowed>>,
+    ) -> striatum_core::route_state_store::RouteStateResult<()> {
+        if let Some(mut allowed) = allowed {
+            let resolved = match allowed.resolution.take() {
+                Some(resolution) => self.save_resolution(store, turn, resolution).await,
+                None => Ok(()),
+            };
+            if !allowed.releasable {
+                if let Some(run) = &allowed.recovery_run {
+                    self.save_run_hold(
+                        store,
+                        turn,
+                        run,
+                        original,
+                        &allowed.hold,
+                        allowed.watch.as_ref(),
+                    )
+                    .await?;
+                }
+                return resolved;
+            }
+            let terms = ApprovedTerms::new(&allowed.proposal, &allowed.asked, allowed.unpriced);
+            self.exclude_unused(
+                store,
+                turn,
+                original,
+                &allowed.asked.request_id,
+                Some(allowed.endpoint),
+                allowed.hold,
+                Some(terms),
+            )
+            .await?;
+            resolved?;
+        }
+        Ok(())
+    }
+
     pub(super) fn pin_extension(
         &self,
         store: &SqliteRouteStateStore,

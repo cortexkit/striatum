@@ -15,16 +15,28 @@ pub(crate) fn repair<T: Send + 'static>(
     execute(store, AccountCommandKind::Repair, command)
 }
 
+#[cfg(test)]
 pub(crate) fn tick(store: &SqliteRouteStateStore, now_ms: i64) -> RouteStateResult<()> {
+    tick_with_lapsed_grants(store, now_ms).map(|_| ())
+}
+
+pub(crate) fn tick_with_lapsed_grants(
+    store: &SqliteRouteStateStore,
+    now_ms: i64,
+) -> RouteStateResult<Vec<crate::routing_v1::budget::LapsedGrant>> {
     #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::tick");
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::tick_with_lapsed_grants");
     // Reading the state at `now_ms` sets blocks from a clock that ran ahead
     // right. It can't be a step of the command below, which decides on the
     // state as it was when the command began.
     if !store.is_private_account_copy() {
         crate::account_state::published_at(store, now_ms)?;
     }
-    execute(store, AccountCommandKind::Tick, move |tx| tx.tick(now_ms))
+    execute(store, AccountCommandKind::Tick, move |tx| {
+        tx.tick(now_ms)?;
+        tx.lapse_runner_grants(now_ms)
+    })
 }
 
 /// Set right what was stored while the clock ran ahead. Reading the account
@@ -425,6 +437,19 @@ pub(crate) fn prune_account_pins(
     }
     execute(store, AccountCommandKind::HistoryMaintenance, move |tx| {
         tx.delete_account_pins(before, &keys)
+    })
+}
+
+pub(crate) fn prune_key_searches(
+    store: &SqliteRouteStateStore,
+    before: i64,
+    limit: usize,
+) -> RouteStateResult<usize> {
+    #[cfg(test)]
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::prune_key_searches");
+    execute(store, AccountCommandKind::Maintenance, move |tx| {
+        tx.prune_key_searches(before, limit)
     })
 }
 

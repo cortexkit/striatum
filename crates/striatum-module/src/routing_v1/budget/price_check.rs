@@ -1,5 +1,6 @@
 use super::{
-    choice_digest, estimate, normalized_tier, pays_for_use, PriceInputs, Proposal, VerdictRequest,
+    choice_digest, estimate, normalized_tier, pays_for_use, EstCovers, PriceInputs, Proposal,
+    VerdictRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -14,6 +15,10 @@ enum Limit {
     Run {
         nanos: u64,
         unit_rates: Option<estimate::TokenRates>,
+    },
+    Search {
+        nanos: Option<u64>,
+        whole_run: bool,
     },
 }
 
@@ -56,8 +61,17 @@ impl Check {
         }
     }
 
-    pub(super) fn is_extension(&self) -> bool {
-        matches!(self.limit, Limit::Extension(_))
+    pub(super) fn search(asked: &VerdictRequest, omitted: bool) -> Self {
+        Self {
+            limit: Limit::Search {
+                nanos: (!omitted).then_some(asked.est_cost_nanos),
+                whole_run: asked.est_covers == Some(EstCovers::Run),
+            },
+        }
+    }
+
+    pub(super) fn normalizes_tier(&self) -> bool {
+        matches!(self.limit, Limit::Extension(_) | Limit::Search { .. })
     }
 
     pub(super) fn covers<'a>(
@@ -96,7 +110,10 @@ impl Check {
         {
             // Free is within a quoted amount. It's still a newly known price
             // for an unpriced question and is not an extension of paid work.
-            return matches!(self.limit, Limit::Step(Some(_)) | Limit::Run { .. });
+            return matches!(
+                self.limit,
+                Limit::Step(Some(_)) | Limit::Run { .. } | Limit::Search { nanos: Some(_), .. }
+            );
         }
         let repriced = Proposal {
             fact,
@@ -127,6 +144,20 @@ impl Check {
                     }
             }
             Limit::Step(nanos) | Limit::Extension(nanos) => step_is_covered(&repriced, now, nanos),
+            Limit::Search { nanos, whole_run } => {
+                let live = if whole_run {
+                    repriced.whole_run_estimate(now)
+                } else {
+                    let profiles = crate::task_profile_refresh::cache().published_snapshot();
+                    repriced.step_estimate(now, profiles.as_deref(), || {}).ok()
+                };
+                live.is_some_and(|estimate| match (estimate.nanos, nanos) {
+                    (Some(live), Some(asked)) => live <= asked,
+                    (None, None) => true,
+                    (None, Some(asked)) => asked == estimate::UNPRICED_MINIMUM_NANOS,
+                    _ => false,
+                })
+            }
         }
     }
 }

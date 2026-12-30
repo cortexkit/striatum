@@ -1055,12 +1055,13 @@ impl AccountTx<'_> {
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::account_selection::parent_used_account");
         let attached = attached_renewal_sql("account_admission");
+        let unstarted = unstarted_runner_provisional_sql();
         self.conn
             .query_row(
                 &format!(
                     "SELECT a.account_id FROM (
                 SELECT * FROM account_admission
-                 WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 AND NOT ({attached})
+                  WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 AND NOT ({attached}) AND NOT ({unstarted})
                  ORDER BY committed_at DESC, rowid DESC LIMIT 1
              ) a JOIN account_affinity f
                ON f.principal=a.principal AND f.conversation_hash=a.conversation_hash
@@ -1645,6 +1646,21 @@ pub(crate) fn attached_renewal_sql(admission: &str) -> String {
     format!("{admission}.request_bytes = {ATTACHED_RENEWAL_BYTES}")
 }
 
+/// A separate namespace lets the covering admission history index recognize a
+/// runner's provisional pin without fetching its reply body.
+pub const RUNNER_PROVISIONAL_PIN_PREFIX: &str = "runprovisional:";
+
+pub fn is_runner_provisional_pin(id: &str) -> bool {
+    id.starts_with(RUNNER_PROVISIONAL_PIN_PREFIX)
+}
+
+fn unstarted_runner_provisional_sql() -> String {
+    format!("pin_id GLOB '{RUNNER_PROVISIONAL_PIN_PREFIX}*' AND started_at IS NULL AND NOT EXISTS (\
+        SELECT 1 FROM account_affinity f WHERE f.principal = account_admission.principal \
+        AND f.conversation_hash = account_admission.conversation_hash AND f.provider = account_admission.provider \
+        AND f.pin_id = account_admission.pin_id AND f.pin_generation = account_admission.pin_generation)")
+}
+
 fn admission_request_bytes(bytes: i64) -> u64 {
     if is_attached_renewal_bytes(bytes) {
         0
@@ -2116,10 +2132,16 @@ impl AccountTx<'_> {
             "account_tx::account_selection::mark_admission_released",
         );
         let provisional = provisional_pin_sql("account_admission");
+        // Once the alternate key becomes the conversation's current login,
+        // later admissions can share that pin ID. Match the provisional grant
+        // itself: before start its lease exists only on its admission row.
+        let runner_grant = "CASE WHEN instr(reply_json, '_provisional_runner_pin') > 0 AND json_valid(reply_json) \
+                            THEN json_type(reply_json, '$._provisional_runner_pin') = 'object' ELSE 0 END";
         self.conn
             .execute(
                 &format!("UPDATE account_admission SET state = 'released', released_at = ?3, \
-                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    lease_valid_until = CASE WHEN {provisional} OR {runner_grant} \
+                    THEN MIN(lease_valid_until, ?3, \
                     CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
                     ELSE lease_valid_until END WHERE principal = ?1 AND admission_id = ?2 \
                     AND state IN ('reserved', 'expired')"),

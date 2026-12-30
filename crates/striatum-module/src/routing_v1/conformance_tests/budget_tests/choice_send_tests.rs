@@ -585,6 +585,8 @@ async fn choice_repeats_add_only_the_catalog_key_and_keyed_writer_replay_reads()
         }
         let harness = subject.harness();
         let store = harness.store();
+        // Production loads the account snapshot before serving requests; count only request reads.
+        crate::account_state::initialize(store).unwrap();
         let snapshot = store.get_selection_catalog().unwrap();
         let reads = trace_choice_reads(store);
         let issued = choice(runner.call("route.account_for", &params).await, Some(1731));

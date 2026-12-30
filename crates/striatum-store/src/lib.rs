@@ -68,7 +68,9 @@ mod model_spend_state;
 pub use model_spend_state::{
     ContinuationCardRecord, ModelSpendCatalog, ModelSpendLimits, ModelSpendState,
 };
+mod spending_key_search;
 mod spending_records;
+pub use spending_key_search::*;
 pub use spending_records::{
     ApprovalIndex, ApprovalIssuer, ApprovalIssuerKey, RecoveredRunHold, ReleaseExclusion,
     SpendingRecords, SpendingRetention, SpendingRunKey,
@@ -171,6 +173,7 @@ pub use account_selection::attached_renewal_owner;
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;
+pub use account_selection::{is_runner_provisional_pin, RUNNER_PROVISIONAL_PIN_PREFIX};
 pub use account_selection::{
     keyed_exception_reads, note_keyed_exception, AccountAdmissionRow, AccountAffinityRow,
     AccountDecisionRecord, AccountDemandRow, AccountEligibilityFact, AccountExclusionRow,
@@ -371,7 +374,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 120] {
+fn route_state_migrations() -> [Migration; 121] {
     [
         Migration {
             version: 1,
@@ -849,6 +852,10 @@ fn route_state_migrations() -> [Migration; 120] {
         Migration {
             version: 121,
             statements: include_str!("../migrations/121_spending_records.sql"),
+        },
+        Migration {
+            version: 122,
+            statements: include_str!("../migrations/122_spending_key_search.sql"),
         },
     ]
 }

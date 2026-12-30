@@ -39,6 +39,7 @@ use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
 const MEDIA_OTHER_KEY: &str = "media_other_key";
+mod other_key;
 const NO_OTHER_KEY: &str = "no_other_key";
 const STORED_NO_OTHER_KEY: &str = "_no_other_key";
 
@@ -489,7 +490,10 @@ fn keys_withheld(what: &str, groups: &[&str]) -> Refusal {
 }
 
 fn check_other_key_group(params: &Value, capabilities: &[&str]) -> Result<(), Refusal> {
-    if params.get("other_key").is_some() && !capabilities.contains(&MEDIA_OTHER_KEY) {
+    if params.get("other_key").is_some()
+        && !capabilities.contains(&MEDIA_OTHER_KEY)
+        && !capabilities.contains(&other_key::GROUP)
+    {
         return Err(Refusal::invalid_request(
             "other_key",
             "Routing does not serve the media_other_key capability",
@@ -587,16 +591,35 @@ async fn account_for_under(
     choice: Option<&Value>,
 ) -> Attempt<Result<Value, Refusal>> {
     let authority = account_caller(caller, deps).ok();
-    let budget = if params.get("other_key").is_some()
+    let linked = other_key::enabled(params, caller, deps)
+        && authority.as_ref().is_some_and(|authority| {
+            authority.session.is_none() && !super::consumers::is_media_provider(authority.module)
+        });
+    let budget = if linked {
+        super::budget::Budget::for_linked(deps.broca_credentials)
+    } else if params.get("other_key").is_some()
         || authority
             .as_ref()
             .is_some_and(|authority| super::consumers::is_media_provider(authority.module))
     {
         None
-    } else if choice.is_some() {
-        super::budget::Budget::for_choice(deps.broca_credentials, deps.store)
     } else {
-        super::budget::Budget::for_account(deps.broca_credentials, deps.store)
+        let budget = if choice.is_some() {
+            super::budget::Budget::for_choice(deps.broca_credentials, deps.store)
+        } else {
+            super::budget::Budget::for_account(deps.broca_credentials, deps.store)
+        };
+        budget.or_else(|| {
+            let original = (
+                authority.as_ref()?.recorded_principal(),
+                params["admission_id"].as_str()?.to_owned(),
+            );
+            super::budget::Budget::for_stored_key_search(
+                deps.broca_credentials,
+                deps.store,
+                &original,
+            )
+        })
     };
     let continuation = params["mode"] == "continue";
     let selection = authority
@@ -641,46 +664,53 @@ async fn account_for_under(
                     });
                 parse_continue_request(params, &describe).ok()
             });
-            return Box::pin(budget.admit(
-                Question {
-                    renewal: params["mode"] == "renew",
-                    connected: *connected,
-                    store: deps.store,
-                    credentials: deps.broca_credentials,
-                    surface,
-                    original,
-                    selection: selection_id,
-                    on_pin: continuation
-                        || matches!(params["mode"].as_str(), Some("renew" | "reassign")),
-                    continuation_question: continuation_question.as_ref(),
-                    params,
-                    caller,
-                    card: requested_card(params).or_else(|| purchased_credit_card(deps, selection)),
-                    settings: &deps.settings,
-                    choice: echo.as_ref(),
-                },
-                reached,
-                |settings, pass| {
-                    let current = deps.under(settings.clone());
-                    let limits = AccountLimits::new(
-                        super::operator_config(&current),
-                        scoped.clone(),
-                        caller,
-                    );
-                    account_for_pass(
+            return budget
+                .admit(
+                    Question {
+                        renewal: params["mode"] == "renew",
+                        connected: *connected,
+                        store: deps.store,
+                        credentials: deps.broca_credentials,
+                        surface,
+                        original,
+                        selection: selection_id,
+                        on_pin: continuation
+                            || matches!(params["mode"].as_str(), Some("renew" | "reassign")),
+                        continuation_question: continuation_question.as_ref(),
                         params,
                         caller,
-                        &current,
-                        Some(pass),
-                        &limits,
-                        selection,
-                        decision,
-                        choice,
-                    )
-                },
-            ))
-            .await;
+                        card: requested_card(params)
+                            .or_else(|| purchased_credit_card(deps, selection)),
+                        settings: &deps.settings,
+                        choice: echo.as_ref(),
+                    },
+                    reached,
+                    |settings, pass| {
+                        let current = deps.under(settings.clone());
+                        let limits = AccountLimits::new(
+                            super::operator_config(&current),
+                            scoped.clone(),
+                            caller,
+                        );
+                        account_for_pass(
+                            params,
+                            caller,
+                            &current,
+                            Some(pass),
+                            &limits,
+                            selection,
+                            decision,
+                            choice,
+                        )
+                    },
+                )
+                .await;
         }
+    }
+    if reached.as_ref().is_some_and(Reached::searching_keys) {
+        // A different key needs its own spending check even if the Spending Tracker
+        // disappears between the first refusal and the next allocation pass.
+        return Attempt::Answered(Err(super::budget::key_search::unavailable(caller)));
     }
     if let (Some((budget, _)), Some(reached)) = (&budget, reached) {
         // The new settings refuse this caller before any spending question, so
@@ -777,7 +807,7 @@ fn limits_selection<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn account_for_pass(
+pub(super) fn account_for_pass(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
@@ -871,8 +901,21 @@ fn account_for_inner(
     named: &RequestDecision,
     choice: Option<&Value>,
 ) -> Result<Value, Refusal> {
-    let capabilities = super::describe::capabilities();
+    let mut capabilities = super::describe::capabilities();
     let other_key = params.get("other_key").is_some();
+    let linked_enabled = other_key::enabled(params, caller, deps);
+    if other_key
+        && caller
+            .attested_module()
+            .is_some_and(super::consumers::is_media_provider)
+    {
+        // The runner's group does not handle requests from media providers.
+        capabilities
+            .to_mut()
+            .retain(|group| *group != other_key::GROUP);
+    } else if linked_enabled && !capabilities.contains(&other_key::GROUP) {
+        capabilities.to_mut().push(other_key::GROUP);
+    }
     check_other_key_group(params, &capabilities)?;
     // Keep the existing authorization order for ordinary requests. For
     // other_key, validate the shape before checking who can use the group.
@@ -916,7 +959,8 @@ fn account_for_inner(
     let media_caller = super::consumers::is_media_provider(authority.module);
     let media_renewal =
         media_caller && authority.session.is_none() && request.mode == Some(AccountMode::Renew);
-    if other_key && (!media_caller || authority.session.is_some()) {
+    let linked = linked_enabled && !media_caller && authority.session.is_none();
+    if other_key && !linked && (!media_caller || authority.session.is_some()) {
         let message = if authority.session.is_none() {
             "other_key requires account_for_other_key"
         } else {
@@ -966,6 +1010,7 @@ fn account_for_inner(
     .map_err(op_refusal)?;
     parsed.scope_fork_parent(|id| authority.admission_key(id));
     let plain = media_caller
+        || linked
         || (request.mode().as_str() == "admit"
             && request.cost.is_none()
             && request.decision_id.is_none()
@@ -1016,7 +1061,7 @@ fn account_for_inner(
         .as_ref()
         .is_some_and(super::budget::Pass::at_choice_dispatch);
     let replay = |first: striatum_store::V1AdmissionReplay| {
-        if media_caller {
+        if media_caller || linked {
             // Media grants have no cost proof or continuation to project.
             // Even a missing decision cannot invalidate an exact stored answer.
             standing_answer(first.recorded, &body_json)
@@ -1040,6 +1085,9 @@ fn account_for_inner(
     }
     if let Some(refusal) = budget.as_ref().and_then(|pass| pass.retry_approval()) {
         return Err(refusal);
+    }
+    if linked {
+        other_key::bind_source(deps, &authority, &request, &parsed, call, budget.as_ref())?;
     }
     #[cfg(test)]
     account_selection::admission::run_after_roster_hook(&format!(
@@ -1065,7 +1113,9 @@ fn account_for_inner(
         let keyless;
         let mut kind = media_admission::DecisionKind::Unbound;
         let mut decision_expires_at = None;
-        if let Some(decision_id) = &request.decision_id {
+        if linked {
+            keyless = false;
+        } else if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
             // named; anything else is refused as if the decision never existed.
@@ -1172,7 +1222,9 @@ fn account_for_inner(
         parsed.call = Some(call.clone());
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
-        parsed.set_named_decision(named);
+        if !linked {
+            parsed.set_named_decision(named);
+        }
         parsed.track_derived_cost(|| derived_cost.get_or_init(Default::default).clone());
         parsed.recover_derived_cost();
         if keyless && !parsed.has_derived_cost_source() {
@@ -1209,7 +1261,7 @@ fn account_for_inner(
         let config = super::operator_config(deps);
         let flags = config.account_flags();
         let policy = config.allocator_policy(&request.provider);
-        if other_key {
+        if other_key && media_caller {
             if !flags.enabled {
                 return Err(Refusal::new(
                     RefusalCode::parse(account_selection::DISABLED_CODE),
@@ -1340,7 +1392,9 @@ fn account_for_inner(
         |refusal: &Refusal| {
             saved_reset::concerns(refusal.code.as_str())
                 && choice.is_none()
-                && !budget.as_ref().is_some_and(|budget| budget.rolled_back())
+                && !budget.as_ref().is_some_and(|budget| {
+                    budget.rolled_back() || budget.search_allocation().is_some()
+                })
         },
         saved_resets_can_help,
         |opened| {
@@ -1443,7 +1497,8 @@ fn search_other_key(
     parsed: account_selection::admission::AccountForParams,
     mut search: Result<media_admission::SearchContext, Refusal>,
 ) -> Result<Value, Refusal> {
-    use media_admission::{Original, Search};
+    use account_selection::other_key::Source;
+    use media_admission::Search;
 
     let other = record
         .request
@@ -1469,7 +1524,7 @@ fn search_other_key(
                 &other.limited_keys,
                 &parsed,
             )? {
-                Original::Held(original) => {
+                Source::Valid(original) => {
                     // A listing failure says nothing about whether the named
                     // admission is an unused reservation for this job.
                     let search = search
@@ -1499,17 +1554,17 @@ fn search_other_key(
                         ),
                     }
                 }
-                Original::Missing => (
+                Source::Missing => (
                     "Routing has no original media admission for this job",
                     false,
                 ),
-                Original::Invalid => {
+                Source::Invalid => {
                     return Err(AdmissionError::Refusal(Refusal::invalid_request(
                         "other_key.admission_id",
                         "Name an unused, held admission for this media job and decision",
                     )))
                 }
-                Original::CredentialNotLimited => {
+                Source::CredentialNotLimited => {
                     return Err(AdmissionError::Refusal(Refusal::invalid_request(
                         "other_key.limited_keys",
                         "Include the original admission's credential in limited_keys",
@@ -1940,7 +1995,7 @@ fn keys_exhausted(detail: &Value) -> bool {
     detail.get("keys_exhausted").and_then(Value::as_bool) == Some(true)
 }
 
-fn no_other_key(message: String, exhausted: bool) -> Refusal {
+pub(super) fn no_other_key(message: String, exhausted: bool) -> Refusal {
     let mut refusal = Refusal::new(RefusalCode::parse(NO_OTHER_KEY), message);
     if exhausted {
         refusal.detail.insert("keys_exhausted".into(), json!(true));
@@ -2834,10 +2889,13 @@ pub(crate) async fn cleanup_legacy_budget(
         }
         _ => return,
     };
-    if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        let took_back = budget
-            .end_run(deps.store, (principal, id.to_owned()), end)
-            .await;
+    let original = (principal, id.to_owned());
+    let budget = super::budget::Budget::for_connection(deps.broca_credentials).or_else(|| {
+        super::budget::Budget::for_stored_key_search(deps.broca_credentials, deps.store, &original)
+            .map(|(budget, _)| budget)
+    });
+    if let Some(budget) = budget {
+        let took_back = budget.end_run(deps.store, original, end).await;
         // A pending spending card can be withdrawn even before the allocator
         // has granted an admission. That withdrawal counts as a release.
         if took_back && method == ACCOUNT_RELEASE_OP {

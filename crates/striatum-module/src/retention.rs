@@ -660,6 +660,14 @@ fn run_retention_pass_with_affinity_sweep(
     let (holds, holds_drained) = drain("account_hold", control, per_table, batches, || {
         counted(store.prune_account_holds(history_before, rows))
     });
+    let (_, key_searches_drained) =
+        drain("spending_key_search", control, per_table, batches, || {
+            counted(crate::account_writer::prune_key_searches(
+                store,
+                history_before,
+                rows,
+            ))
+        });
     let mut pins = 0;
     let affinity_before = before(now_ms, ACCOUNT_AFFINITY_GRACE_MS);
     let scan_limit = rows.saturating_mul(per_table);
@@ -947,6 +955,7 @@ fn run_retention_pass_with_affinity_sweep(
     report.pool_key_rows = pool_key_rows;
     report.drained = shadow_drained
         && admissions_drained
+        && key_searches_drained
         && holds_drained
         && affinities_drained
         && pins_drained

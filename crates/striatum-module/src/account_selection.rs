@@ -517,6 +517,7 @@ pub(crate) mod status;
 use status::*;
 pub(crate) mod media_admission;
 pub(crate) mod observations;
+pub(crate) mod other_key;
 use observations::*;
 #[cfg(test)]
 mod demand_floor_tests;

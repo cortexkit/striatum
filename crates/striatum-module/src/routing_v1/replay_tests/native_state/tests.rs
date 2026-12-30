@@ -17,6 +17,7 @@ const NEWER_TABLES: &[&str] = &[
     "model_retired_event",
     "model_spend_state",
     "spending_approval_issuer",
+    "spending_key_search",
     "spending_recovered_run_hold",
     "spending_release_exclusion",
 ];
@@ -80,6 +81,7 @@ pub(super) const INCLUDED_TABLES: &[&str] = &[
     "routing_v1_report",
     "routing_v1_report_delivery",
     "spending_approval_issuer",
+    "spending_key_search",
     "spending_recovered_run_hold",
     "spending_release_exclusion",
     "success_proof",
@@ -343,6 +345,7 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                                     *name,
                                     "model_spend_state"
                                         | "spending_approval_issuer"
+                                        | "spending_key_search"
                                         | "spending_recovered_run_hold"
                                         | "spending_release_exclusion"
                                 ) {
@@ -453,7 +456,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (44, 24));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (45, 24));
     let captured = snapshot(&harness);
     assert_eq!(
         captured
@@ -473,6 +476,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
         "model_retired_event",
         "model_spend_state",
         "spending_approval_issuer",
+        "spending_key_search",
         "spending_recovered_run_hold",
         "spending_release_exclusion",
     ] {
@@ -534,6 +538,7 @@ fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
     project_empty_newer_tables(empty.as_object_mut().unwrap());
     for table in [
         "spending_approval_issuer",
+        "spending_key_search",
         "spending_recovered_run_hold",
         "spending_release_exclusion",
     ] {
@@ -544,7 +549,8 @@ fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
         .execute_batch(
             "INSERT INTO spending_release_exclusion VALUES ('issuer','123','principal','request','admission',1,1800001);
              INSERT INTO spending_approval_issuer VALUES ('issuer','principal','selection','true',NULL,'admission',1);
-             INSERT INTO spending_recovered_run_hold VALUES ('principal','admission','issuer','[]',1);",
+              INSERT INTO spending_recovered_run_hold VALUES ('principal','admission','issuer','[]',1);
+              INSERT INTO spending_key_search VALUES ('principal','0001','principal','0001',2,zeroblob(16),1,'{}');",
         )
         .unwrap();
     let mut populated = snapshot(&harness);
@@ -568,6 +574,14 @@ fn replay_spending_records_preserve_populated_tables_and_opaque_ids() {
         json!([{
             "principal": "principal", "admission_id": "admission", "issuer": "issuer",
             "hold_id": "[]", "inherited": 1,
+        }])
+    );
+    assert_eq!(
+        populated["spending_key_search"],
+        json!([{
+            "principal": "principal", "admission_id": "0001",
+            "allocator_principal": "principal", "allocator_admission_id": "0001",
+            "format": 2, "revision": vec![0; 16], "touched_at_ms": 1, "body_json": "{}",
         }])
     );
 }

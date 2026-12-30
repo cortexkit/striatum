@@ -619,6 +619,10 @@ impl AccountForParams {
         self.cost_restriction.is_some() || self.decision.panel_spare_nonpayable()
     }
 
+    pub(super) fn search_source(&self) -> Option<&striatum_store::KeySearchSource> {
+        self.budget.as_ref()?.search_allocation()?.source()
+    }
+
     pub(crate) fn set_hold_wait_max_s(&mut self, seconds: u64) {
         self.hold_wait_max_s = Some(seconds);
     }
@@ -651,6 +655,21 @@ impl AccountForParams {
     /// already uses. Neither is placed anywhere else.
     pub(super) fn keeps_login(&self) -> bool {
         self.fork_of.is_some() || self.extends_running_work()
+    }
+
+    pub(super) fn may_not_pay(&self) -> bool {
+        self.requires_covered_allowance() || self.decision.project_nonpayable()
+    }
+
+    /// Affinity is a placement preference; only a caller's pin bars a move.
+    #[allow(dead_code)]
+    pub(super) fn may_search_spending_keys(&self) -> bool {
+        self.mode == RequestMode::Admit
+            && !self.keeps_login()
+            && !self.admission_id_generated
+            && self.media.is_none()
+            && self.requested_account.is_none()
+            && !self.may_not_pay()
     }
 
     /// A renewal, unless its run is known to be over.
@@ -1066,10 +1085,16 @@ pub(super) fn account_for_with_restriction(
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
+    let search_probe = parsed
+        .budget
+        .as_ref()
+        .is_some_and(|pass| pass.is_key_search_probe());
     let reply = account_for_parsed(parsed, principal, own_ctx(), None, limits, choice);
     let reply = saved_reset::instead_of(
         reply.outcome(),
-        |refusal| choice.is_none() && refusal.code().is_some_and(saved_reset::concerns),
+        |refusal| {
+            !search_probe && choice.is_none() && refusal.code().is_some_and(saved_reset::concerns)
+        },
         || {
             ctx.classes
                 .as_ref()
@@ -1138,7 +1163,13 @@ pub(crate) fn account_for_parsed(
         classes.probe_owner = parsed.model_decision_id.clone();
     }
     let ctx = &ctx;
-    let request_fingerprint = fingerprint(&parsed);
+    let mut request_fingerprint = fingerprint(&parsed);
+    if let Some(source) = parsed.search_source() {
+        request_fingerprint = format!(
+            "other_key:{}:{request_fingerprint}",
+            serde_json::json!([source.admission_id, source.limited_keys])
+        );
+    }
     parsed.use_catalog_spelling(ctx.classes.as_ref());
     // A caller can retry with the old spelling after its credential has
     // refreshed. Keep its original fingerprint for exact replays.
@@ -1146,6 +1177,9 @@ pub(crate) fn account_for_parsed(
     // credential. Each pair names routing's seat key for that sign-in.
     if let Some(classes) = &ctx.classes {
         resolve_candidate_accounts(&mut parsed, classes);
+    }
+    if let Some(source) = parsed.search_source().cloned() {
+        super::other_key::constrain(&mut parsed, &source);
     }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
@@ -1155,6 +1189,10 @@ pub(crate) fn account_for_parsed(
         .budget
         .as_ref()
         .is_some_and(|pass| pass.at_choice_dispatch());
+    let search_probe = parsed
+        .budget
+        .as_ref()
+        .is_some_and(|pass| pass.is_key_search_probe());
     // An admission the published state holds open replays at once. Any other
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
@@ -1263,7 +1301,7 @@ pub(crate) fn account_for_parsed(
                             return reply;
                         }
                     }
-                    match prepared_reset {
+                    match prepared_reset.filter(|_| !search_probe) {
                         Some(prepared) => prepared.reset.attach(
                             refusal,
                             &prepared.params,
@@ -1575,6 +1613,23 @@ fn prepare_and_admit(
         );
     }
     checking("roster_prepare");
+    let requested_tier = parsed.service_tier;
+    if let Some(search) = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation())
+    {
+        // This is an allocation constraint, not a change to the caller's
+        // request or fingerprint. A replacement keeps the originally asked tier.
+        parsed.service_tier = Some(
+            search
+                .source()
+                .map(|source| source.tier.as_str())
+                .or(search.chosen_tier.as_deref())
+                .and_then(ServiceTier::parse)
+                .unwrap_or(ServiceTier::Standard),
+        );
+    }
     let decision = parsed.decision.get().map_err(store_error)?;
     let tier = decision
         .and_then(|decision| decision.facts().service_tier.as_ref())
@@ -1695,6 +1750,65 @@ fn prepare_and_admit(
         }
     };
     let tier = parsed.service_tier_chosen;
+    parsed.service_tier = requested_tier;
+    let search = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation());
+    let mut spending_keys = None;
+    if let Some(search) = search {
+        let mut excluded = search.excluded_keys();
+        if let Some(source) = search.source() {
+            excluded.extend(
+                published.billing_exclusions_for_admission(principal, &source.admission_id),
+            );
+        }
+        let wanted = search
+            .source()
+            .map(|source| source.tier.as_str())
+            .or(search.chosen_tier.as_deref())
+            .and_then(ServiceTier::parse)
+            .unwrap_or(ServiceTier::Standard);
+        let candidates = ctx
+            .classes
+            .as_ref()
+            .filter(|_| tier.unwrap_or(ServiceTier::Standard) == wanted)
+            .and_then(|classes| {
+                continuation::paid_candidates::SearchCandidates::prepare(
+                    &parsed,
+                    classes,
+                    &roster,
+                    search.first.as_deref().or_else(|| {
+                        search
+                            .source()
+                            .filter(|_| search.is_first_linked())
+                            .map(|source| source.baseline.credential_id.as_str())
+                    }),
+                    &excluded,
+                )
+            });
+        let Some(mut candidates) = candidates else {
+            return Err(OpReply::typed(
+                "account_selection_unavailable",
+                "No eligible paid key for the spending check.",
+                Value::Null,
+            ));
+        };
+        search.exhausted.store(
+            candidates.exhausted(
+                search
+                    .source()
+                    .map_or(&[], |source| source.limited_keys.as_slice()),
+                &search.own_limits,
+                ctx.now_ms.max(0) as u64,
+            ),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Some(only) = &search.only {
+            candidates.paid.restrict(|id| id == only);
+        }
+        spending_keys = Some(candidates.paid);
+    }
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,
         principal,
@@ -1827,6 +1941,11 @@ fn prepare_and_admit(
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
             let mut details = ServeDetails::default();
+            let mut spending_keys = spending_keys.clone();
+            if let Some(keys) = &mut spending_keys {
+                keys.exclude_current_fences(tx, &writer_provider)?;
+            }
+            details.paid_candidates = spending_keys.as_ref();
             if let Some(pass) = &writer_params.budget {
                 pass.reset_exclusion_check();
                 if !pass.is_choice_commit() {
@@ -1845,15 +1964,17 @@ fn prepare_and_admit(
             }
             // Expired probes and offers the selection read as released are
             // released before the admission decides.
-            if !writer_params
-                .budget
-                .as_ref()
-                .is_some_and(|pass| pass.is_choice_probe() || pass.is_choice_commit())
-            {
+            if !writer_params.budget.as_ref().is_some_and(|pass| {
+                pass.is_choice_probe() || pass.is_choice_commit() || pass.is_key_search_probe()
+            }) {
                 tx.release_expired(command_ctx.now_ms)?;
                 tx.release_expired_continuations(command_ctx.now_ms)?;
             }
-            details.reset = Some(&reset);
+            let search_probe = writer_params
+                .budget
+                .as_ref()
+                .is_some_and(|pass| pass.is_key_search_probe());
+            details.reset = (!search_probe && spending_keys.is_none()).then_some(&reset);
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -1882,7 +2003,12 @@ fn prepare_and_admit(
             };
             check_plan_reply(&reply, &writer_params)?;
             if writer_params.budget.as_ref().is_some_and(|pass| {
-                pass.at_choice_dispatch() || (pass.is_choice_probe() && reply.code().is_some())
+                // An empty search is not a request refusal. Roll the command
+                // back too: the capacity gate may have queued a waiter.
+                search_probe
+                    || (pass.search_allocation().is_some() && reply.code().is_some())
+                    || pass.at_choice_dispatch()
+                    || (pass.is_choice_probe() && reply.code().is_some())
             }) {
                 return Err(crate::routing_v1::accounts::AdmissionError::Preview(
                     echo_requested_decision(
@@ -1927,158 +2053,27 @@ fn prepare_and_admit(
             reply
         }
         Ok((reply, None)) => reply,
-        Err(error) => admission_error(error),
+        Err(error) => {
+            if striatum_store::AccountCommandError::store_error(&error).is_some() {
+                if let Some(search) = parsed
+                    .budget
+                    .as_ref()
+                    .and_then(|pass| pass.search_allocation())
+                {
+                    search
+                        .writer_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            admission_error(error)
+        }
     };
     // The account handler reads the log reason from its own thread-local
     // trace, so record the wait here after the writer returns.
     Ok(check_held_test(&parsed, reply))
 }
 
-pub(super) fn budget_checked(
-    tx: &mut crate::account_state::AccountCommand<'_>,
-    result: &Value,
-    params: &AccountForParams,
-    ctx: &CommandContext,
-    fingerprint: &str,
-    select_id: Option<&str>,
-) -> Result<(), crate::routing_v1::accounts::AdmissionError> {
-    let Some(pass) = &params.budget else {
-        return Ok(());
-    };
-    // Both rules rule out a paid verdict, but an echoed choice still has to
-    // compare the live placement before it can commit an answer.
-    let nonpayable = params.cost_restriction.is_some() || params.decision.project_nonpayable();
-    let validate_approval = !nonpayable && result["reason"]["decision_id"] == pass.decision_id();
-    if validate_approval {
-        pass.check_exclusion(tx)?;
-        if let Some(refusal) = pass.retry_approval() {
-            return Err(crate::routing_v1::accounts::AdmissionError::Refusal(
-                refusal,
-            ));
-        }
-    }
-    let route = std::cell::LazyCell::new(|| {
-        let classes = ctx.classes.as_ref()?;
-        let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;
-        Some((classes, fact))
-    });
-    let fact = |ordinary_price: bool| {
-        let (classes, fact) = (*route)?;
-        let mut fact = fact.clone();
-        if let Some(method) = result["account"]["method"]
-            .as_str()
-            .filter(|_| ordinary_price)
-        {
-            classes
-                .credentials
-                .price_for_method(&mut fact, method, classes.config.pricing());
-        }
-        Some(fact)
-    };
-    pass.check(
-        result,
-        fingerprint,
-        select_id.or(params.model_decision_id.as_deref()),
-        params
-            .decision
-            .if_read()
-            .and_then(|decision| decision.facts().estimated_task_usd),
-        (
-            &params.provider,
-            &params.model,
-            params.requested_model.as_deref(),
-        ),
-        crate::routing_v1::budget::proposal_input_tokens(
-            params.request_input_tokens,
-            params.initial_input_bytes,
-        ),
-        nonpayable,
-        |credential| {
-            route.is_some_and(|(classes, fact)| {
-                // A plan pays for its key's usage, but not for bought credit.
-                classes.subscription_covers(fact, credential)
-                    && !classes.spends_bought_credit(credential, fact)
-            })
-        },
-        |credit_at_ms| {
-            if nonpayable {
-                return Default::default();
-            }
-            let credit_rates = credit_at_ms.and_then(|at_ms| {
-                let (classes, fact) = (*route)?;
-                classes.credentials.paid_extra_rates(
-                    fact,
-                    result["account"]["method"].as_str()?,
-                    result["service_tier_chosen"].as_str(),
-                    crate::routing_v1::budget::proposal_input_tokens(
-                        params.request_input_tokens,
-                        params.initial_input_bytes,
-                    ),
-                    at_ms,
-                )
-            });
-            crate::routing_v1::budget::PriceInputs {
-                fact: fact(credit_at_ms.is_none()),
-                time_windows: (*route)
-                    .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
-                    .unwrap_or_default(),
-                catalog: ctx
-                    .classes
-                    .as_ref()
-                    .map(|classes| &classes.credentials.billing_catalog),
-                credit_rates,
-            }
-        },
-    )?;
-    if validate_approval {
-        pass.check_approvals(tx)?;
-    }
-    Ok(())
-}
-
-pub(super) fn check_plan_reply(
-    reply: &OpReply,
-    params: &AccountForParams,
-) -> Result<(), crate::routing_v1::accounts::AdmissionError> {
-    // Looking for a plan instead must not store a refusal that contradicts
-    // the spending limit reply that the caller will actually see.
-    if matches!(reply, OpReply::Error { .. })
-        && params.cost_restriction.is_none()
-        && !params.decision.project_nonpayable()
-        && params.budget.as_ref().is_some_and(|pass| pass.plans_only())
-    {
-        return Err(crate::routing_v1::accounts::AdmissionError::Budget);
-    }
-    Ok(())
-}
-
-pub(super) fn finish_reply(
-    tx: &AccountCommand<'_>,
-    reply: OpReply,
-    finish: Option<&crate::routing_v1::accounts::AdmissionRecord>,
-    now: i64,
-    classes: Option<&ClassContext>,
-) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
-    match finish {
-        Some(finish) => finish.finish(tx, reply, now, classes),
-        None => Ok(reply),
-    }
-}
-
-pub(super) fn echo_requested_decision(
-    mut reply: OpReply,
-    decision_id: Option<&str>,
-    replayed_move: bool,
-) -> OpReply {
-    // A resumed run reports the decision for its current login, not the
-    // selection that placed it on the original login.
-    if let (false, Some(decision_id), OpReply::Result(result)) =
-        (replayed_move, decision_id, &mut reply)
-    {
-        result["reason"]["decision_id"] = json!(decision_id);
-    }
-    reply
-}
+pub(super) use grant::{check_plan_reply, echo_requested_decision, finish_reply};
 
 #[cfg(test)]
 type RosterHook = Box<dyn FnOnce() + Send>;
@@ -2124,6 +2119,14 @@ pub(crate) fn run_after_roster_hook(admission_id: &str) {
 pub(super) fn decision_class(
     parsed: &AccountForParams,
 ) -> Result<striatum_core::accounts::AllowedAccountClass, OpReply> {
+    if let Some(source) = parsed.search_source() {
+        return serde_json::from_str(&source.payment_class).map_err(|_| {
+            OpReply::error(
+                "account_selection_unavailable",
+                "Routing cannot read the original account's payment class.",
+            )
+        });
+    }
     match parsed.decision.get().map_err(store_error)? {
         Some(decision) => Ok(decision.allowed_account_class()),
         None if parsed.model_decision_id.is_none() => {
@@ -3060,6 +3063,11 @@ pub(super) fn serve_with_details(
         None,
     )? {
         Evaluation::Reply(reply) => Ok(reply),
+        Evaluation::NoOtherKey if params.search_source().is_some() => Ok(OpReply::typed(
+            "no_other_key",
+            "Routing found no eligible alternate key for this run",
+            Value::Null,
+        )),
         Evaluation::NoOtherKey => unreachable!("ordinary admission has its own refusals"),
     }
 }
@@ -3369,7 +3377,7 @@ fn evaluate_admission(
             roster
         });
     let roster = paid_roster.as_ref().unwrap_or(roster);
-    let billing_excluded = run_exclusions::for_reassignment(
+    let billing_excluded = run_exclusions::for_placement(
         tx,
         params,
         principal,
@@ -3764,6 +3772,7 @@ fn evaluate_admission(
         roster: probe_roster,
         affinity: affinity_row
             .as_ref()
+            .filter(|_| params.search_source().is_none())
             .map(|row| conversation_affinity(row, now)),
         fences,
         principal_exclusions: load_exclusions(&*tx, principal, &params.admission_id)?,
@@ -3808,8 +3817,8 @@ fn evaluate_admission(
             },
         )
     });
-    let provisional = search_conversation.is_some();
-    let baseline = if provisional {
+    let provisional = search_conversation.is_some() || params.search_source().is_some();
+    let baseline = if search_conversation.is_some() {
         tx.affinity(principal, &hash, provider)?
     } else {
         None
@@ -4512,6 +4521,7 @@ fn evaluate_admission(
             context["spend_estimate"]["cost_nanos"] = json!(nanos);
         }
     }
+    let mut search_terms = None;
     if let (Some(input), Outcome::Admit(admitted)) = (&params.continuation_input, &decision.outcome)
     {
         let mut input = input.clone();
@@ -4520,6 +4530,7 @@ fn evaluate_admission(
             .as_ref()
             .map_or("oauth", |classes| classes.method(&admitted.credential_id))
             .into();
+        search_terms = input.search_terms();
         context["continuation_input"] = json!(input);
     }
     if let Some(credential) = &params.warm_credential {
@@ -4589,6 +4600,9 @@ fn evaluate_admission(
                 provisional,
                 &renewal_plan,
             )?;
+            if let Some(terms) = search_terms {
+                tx.set_search_terms(principal, &params.admission_id, terms);
+            }
             // Taking a slot on a count it waits on ends the conversation's
             // wait; a slot elsewhere leaves it waiting.
             if let (Some(count), OpReply::Result(_)) = (&taken, &reply) {

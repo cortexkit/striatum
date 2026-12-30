@@ -822,10 +822,11 @@ async fn answer_account_request(
                     settings: &settings,
                     choice: choice.as_ref(),
                 };
-                Box::pin(budget.admit(question, reached.take(), |settings, pass| {
-                    answer(settings, Some(pass))
-                }))
-                .await
+                budget
+                    .admit(question, reached.take(), |settings, pass| {
+                        answer(settings, Some(pass))
+                    })
+                    .await
             }
             None => Attempt::Answered(answer(&settings, None)),
         };

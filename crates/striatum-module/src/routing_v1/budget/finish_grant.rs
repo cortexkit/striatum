@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct Grant<'a> {
     pub(super) store: &'a striatum_store::SqliteRouteStateStore,
     pub(super) settings: &'a RequestSettings,
+    pub(super) search: Option<key_search::Allocation>,
     pub(super) choice: Option<choice_commit::Request<'a>>,
     pub(super) turn: &'a Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) original: Key,
@@ -43,6 +44,7 @@ impl Budget {
         let Grant {
             store,
             settings,
+            search,
             choice,
             turn,
             original,
@@ -140,6 +142,7 @@ impl Budget {
                 nonblocking: echo.is_some(),
             });
         let mut pass = Pass {
+            search: search.clone().map(Arc::new),
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
                 proposal,
@@ -162,7 +165,10 @@ impl Budget {
                 changed: changed.clone(),
             },
         };
-        let (answer, replayed) = if let Some(choice) = &choice {
+        let (answer, replayed) = if search.is_some() {
+            let current = settings.replaced();
+            (allocate(current.as_ref().unwrap_or(settings), pass), false)
+        } else if let Some(choice) = &choice {
             let mut did_refresh = false;
             loop {
                 let current = settings.replaced();
@@ -197,6 +203,9 @@ impl Budget {
         };
         if answer.placed(continuation) && !replayed {
             approval_check.committed();
+            if search.is_some() {
+                self.forget_search(&original);
+            }
         } else if let (Some(run), Some(hold)) = (recovery_run, &hold) {
             if !hold_check.as_ref().is_some_and(|check| check.rejected())
                 && !approval_check.rejected.load(Ordering::Relaxed)
@@ -256,7 +265,9 @@ impl Budget {
             .as_ref()
             .and_then(|resolution| resolution.failed.lock().unwrap().take())
         {
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+            if let (true, Some(endpoint), Some(hold)) =
+                (search.is_none() && releasable, endpoint, hold)
+            {
                 settle_unused!(self.exclude_unused(
                     store,
                     turn,
@@ -294,6 +305,39 @@ impl Budget {
             return Attempt::Answered(unavailable_for(&|| {
                 self.release_refusal(&original, caller, None)
             }));
+        }
+        if let Some(search) = search.filter(|_| !answer.placed(continuation)) {
+            if search.writer_failed.load(Ordering::Relaxed) {
+                // The writer did not commit this grant. Keep its question and
+                // hold available for the same eligibility check on a retry.
+                return Attempt::Answered(answer);
+            }
+            if let Some(expected) = search.revision() {
+                let unused = hold
+                    .as_ref()
+                    .filter(|_| releasable)
+                    .map(|hold| (hold, approved_terms));
+                if let Err(error) = self
+                    .close_search(store, turn, &original, expected, unused)
+                    .await
+                {
+                    return Attempt::Answered(R::refused(self.release_refusal(
+                        &original,
+                        caller,
+                        Some(error),
+                    )));
+                }
+                self.clear_search_choice(&original);
+                if let Some(resolution) = approval_resolution {
+                    // Closing the search prevents a repeat from taking the old hold.
+                    // The approval can then be retired without waiting for the hold return.
+                    let _ = self
+                        .try_save_resolution(store, turn, resolution.resolution)
+                        .await;
+                }
+                self.return_closed_search(store, &original, endpoint).await;
+                return Attempt::Answered(R::refused(key_search::cannot_grant()));
+            }
         }
         if has_answer && (echo.is_none() || answer.placed(continuation)) {
             self.note_allowed(

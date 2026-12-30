@@ -97,6 +97,7 @@ fn extension_ids_distinguish_all_spending_terms_but_not_the_decision_id() {
 fn a_paid_subscription_probe_needs_a_spending_verdict() {
     let output = Arc::default();
     let pass = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -111,6 +112,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             probe: false,
             needs_live_terms: false,
             choice_probe: false,
+            key_search_probe: false,
             choice_inputs: None,
             approval_retry: None,
         },
@@ -157,6 +159,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
 fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
     let output = Arc::default();
     let pass = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -169,6 +172,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             changed_owner: None,
             plans_only: false,
             probe: false,
+            key_search_probe: false,
             needs_live_terms: false,
             choice_probe: false,
             choice_inputs: None,
@@ -204,6 +208,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
     let estimate = proposal.step_estimate(99, None, || unreachable!()).unwrap();
     assert_eq!(estimate.nanos, Some(2_000));
     let commit = Pass {
+        search: None,
         decision_id: pass.decision_id,
         phase: Phase::Commit {
             proposal,
@@ -240,6 +245,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
 fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     let output = Arc::default();
     let pass = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -254,6 +260,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             probe: false,
             needs_live_terms: false,
             choice_probe: false,
+            key_search_probe: false,
             choice_inputs: None,
             approval_retry: None,
         },
@@ -279,6 +286,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     ));
     let proposal = output.lock().unwrap().take().unwrap();
     let commit = Pass {
+        search: None,
         decision_id: pass.decision_id,
         phase: Phase::Commit {
             proposal,
@@ -342,6 +350,7 @@ fn check_unpriced(pass: &Pass, method: &str) -> Result<(), AdmissionError> {
 fn credit_proposal(method: &str) -> Proposal {
     let output = Arc::default();
     let propose = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -354,6 +363,7 @@ fn credit_proposal(method: &str) -> Proposal {
             changed_owner: None,
             plans_only: false,
             probe: false,
+            key_search_probe: false,
             needs_live_terms: false,
             choice_probe: false,
             choice_inputs: None,
@@ -385,6 +395,7 @@ fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
         ("apikey", "apikey", true),
     ] {
         let commit = Pass {
+            search: None,
             decision_id: "fixture-decision".into(),
             phase: Phase::Commit {
                 proposal: credit_proposal(asked),
@@ -439,6 +450,7 @@ fn an_open_card_covers_no_other_source_of_payment() {
 fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
     let output = Arc::default();
     let probe = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -451,6 +463,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             changed_owner: None,
             plans_only: false,
             probe: false,
+            key_search_probe: false,
             needs_live_terms: false,
             choice_probe: false,
             choice_inputs: None,
@@ -476,6 +489,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
     };
     assert!(matches!(check(&probe), Err(AdmissionError::Budget)));
     let commit = Pass {
+        search: None,
         decision_id: probe.decision_id,
         phase: Phase::Commit {
             proposal: output.lock().unwrap().take().unwrap(),

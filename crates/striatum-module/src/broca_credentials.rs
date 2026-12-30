@@ -108,6 +108,8 @@ impl AuthCatalog {
 #[derive(Debug, Clone, Default)]
 pub struct BrocaCredentials {
     inner: Arc<CredentialData>,
+    #[cfg(test)]
+    pub(crate) spending_key_search: bool,
 }
 
 impl BrocaCredentials {
@@ -156,6 +158,8 @@ impl BrocaCredentials {
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            #[cfg(test)]
+            spending_key_search: self.spending_key_search,
         }
     }
 
@@ -247,6 +251,7 @@ impl BrocaCredentials {
     pub(crate) fn api_test_credentials(facts: &[ModelFact]) -> Self {
         Self {
             inner: Arc::new(CredentialData::api_test_credentials(facts)),
+            spending_key_search: false,
         }
     }
 }
@@ -599,13 +604,21 @@ pub(crate) fn credential_serves_fact(
     catalog: &AuthCatalog,
     _credentials: &CredentialData,
 ) -> bool {
-    row.state == "active"
-        && row
-            .categories
-            .iter()
-            .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
+    row.state == "active" && credential_matches_fact(row, fact, catalog, row.auth_method.as_deref())
+}
+
+/// Route reach does not establish that the credential is signed in right now.
+pub(crate) fn credential_matches_fact(
+    row: &ListedCredential,
+    fact: &ModelFact,
+    catalog: &AuthCatalog,
+    method: Option<&str>,
+) -> bool {
+    row.categories
+        .iter()
+        .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
         && credential_providers(row, catalog).contains(&fact.provider_id)
-        && catalog.allows(fact, row.auth_method.as_deref())
+        && catalog.allows(fact, method)
 }
 
 fn choose_method(roster: BTreeSet<String>, listed: BTreeSet<String>) -> ServingMethod {

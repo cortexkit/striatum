@@ -1,4 +1,5 @@
-use super::admission::{request_pool, AccountForParams, AccountRefParams, CandidateParams};
+use super::admission::{request_pool, AccountForParams, AccountRefParams};
+use super::other_key::{ProvisionalPin, Restriction, Source};
 use super::{
     class_context::media_credential_serves, conversation_hash, normalize, CommandContext, Ctx,
     OpReply, RouteStateResult, RouteStateStoreError,
@@ -9,7 +10,7 @@ use cortexkit_role_routing::service_tier::ServiceTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use striatum_store::{AccountAffinityRow, AdmissionStateRow};
+use striatum_store::AdmissionStateRow;
 
 #[path = "media_renewal.rs"]
 pub(super) mod renewal;
@@ -64,64 +65,6 @@ impl Request {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Restriction {
-    candidates: Option<Vec<CandidateParams>>,
-    requested_account: Option<AccountRefParams>,
-}
-
-impl Restriction {
-    fn from_params(params: &AccountForParams) -> Self {
-        Self {
-            candidates: params.offered().map(|view| view.accounts.clone()),
-            requested_account: params.requested_account.clone(),
-        }
-    }
-
-    fn intersect(mut self, new: Self) -> Self {
-        self.candidates = match (self.candidates, new.candidates) {
-            (Some(mut old), Some(new)) => {
-                old.retain(|pair| new.contains(pair));
-                Some(old)
-            }
-            (old, new) => old.or(new),
-        };
-        self.requested_account = match (self.requested_account, new.requested_account) {
-            (Some(old), Some(new)) => {
-                let conflicts = |old: Option<&str>, new: Option<&str>| matches!((old, new), (Some(old), Some(new)) if old != new);
-                if conflicts(old.account_id.as_deref(), new.account_id.as_deref())
-                    || conflicts(old.credential_id.as_deref(), new.credential_id.as_deref())
-                {
-                    self.candidates = Some(Vec::new());
-                }
-                Some(AccountRefParams {
-                    account_id: old.account_id.or(new.account_id),
-                    credential_id: old.credential_id.or(new.credential_id),
-                })
-            }
-            (old, new) => old.or(new),
-        };
-        self
-    }
-
-    pub(super) fn allows(&self, account: &str, credential: &str) -> bool {
-        self.candidates.as_ref().is_none_or(|pairs| {
-            pairs
-                .iter()
-                .any(|pair| pair.account_id == account && pair.credential_id == credential)
-        }) && self.requested_account.as_ref().is_none_or(|requested| {
-            requested
-                .account_id
-                .as_deref()
-                .is_none_or(|id| id == account)
-                && requested
-                    .credential_id
-                    .as_deref()
-                    .is_none_or(|id| id == credential)
-        })
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 struct Metadata {
     #[serde(flatten)]
@@ -135,36 +78,6 @@ struct Metadata {
     provisional_pin: Option<ProvisionalPin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal_owner: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct ProvisionalPin {
-    baseline: Option<Baseline>,
-    affinity_model: String,
-    policy_version: u32,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Baseline {
-    id: String,
-    generation: u64,
-}
-
-impl ProvisionalPin {
-    pub(super) fn new(
-        affinity: Option<&AccountAffinityRow>,
-        affinity_model: &str,
-        policy_version: u32,
-    ) -> Self {
-        Self {
-            baseline: affinity.map(|row| Baseline {
-                id: row.pin_id.clone(),
-                generation: row.pin_generation,
-            }),
-            affinity_model: affinity_model.to_owned(),
-            policy_version,
-        }
-    }
 }
 
 pub(crate) fn has_provisional_pin(reply: &str) -> bool {
@@ -209,55 +122,7 @@ pub(super) fn start_grant(
     let reply: Value = serde_json::from_str(&row.reply_json).map_err(invalid_metadata)?;
     let pin: ProvisionalPin = serde_json::from_value(reply[MEMBER]["provisional_pin"].clone())
         .map_err(invalid_metadata)?;
-    let current = tx.affinity(&row.principal, &row.conversation_hash, &row.provider)?;
-    let baseline = pin
-        .baseline
-        .as_ref()
-        .map(|pin| (pin.id.as_str(), pin.generation));
-    let current_pin = current
-        .as_ref()
-        .map(|pin| (pin.pin_id.as_str(), pin.pin_generation));
-    if current_pin == baseline
-        && current_pin.is_none_or(|(_, generation)| generation < row.pin_generation)
-    {
-        let binding_revision = match current {
-            Some(ref pin) if pin.credential_id == row.credential_id => {
-                pin.credential_binding_revision
-            }
-            Some(ref pin) => pin.credential_binding_revision + 1,
-            None => 1,
-        };
-        // Install the pin before recording start evidence so the writer's
-        // started count is keyed to the same pin a fresh load would see.
-        if !tx.promote_grant_pin(
-            &AccountAffinityRow {
-                principal: row.principal.clone(),
-                conversation_hash: row.conversation_hash.clone(),
-                provider: row.provider.clone(),
-                affinity_model: pin.affinity_model,
-                pin_id: row.pin_id.clone(),
-                pin_generation: row.pin_generation,
-                account_id: row.account_id.clone(),
-                credential_id: row.credential_id.clone(),
-                credential_binding_revision: binding_revision,
-                policy_version: pin.policy_version,
-                initial_demand_bytes: row.request_bytes,
-                created_at: row.committed_at,
-                last_used_at: now,
-                expires_at: now + super::AFFINITY_IDLE_MS,
-                lease_valid_until: Some(
-                    row.finished_at
-                        .map_or(row.lease_valid_until, |at| at.min(row.lease_valid_until)),
-                ),
-            },
-            baseline,
-            grant,
-        )? {
-            return Err(RouteStateStoreError::other(
-                "conversation pin changed inside the grant start transaction",
-            ));
-        }
-    }
+    super::other_key::promote_pin(tx, grant, pin)?;
     let decision = grant.model_decision_id.as_deref().ok_or_else(|| {
         RouteStateStoreError::other("stored alternate-key grant has no model decision ID")
     })?;
@@ -344,6 +209,7 @@ pub(super) fn stored_reply(
 }
 
 pub(super) fn hide_metadata(reply: &mut Value) {
+    super::other_key::hide_runner_pin(reply);
     if let Some(reply) = reply.as_object_mut() {
         reply.remove(MEMBER);
     }
@@ -374,13 +240,6 @@ fn invalid_metadata(error: serde_json::Error) -> RouteStateStoreError {
     ))
 }
 
-pub(crate) enum Original {
-    Held(HeldOriginal),
-    Missing,
-    Invalid,
-    CredentialNotLimited,
-}
-
 pub(crate) struct HeldOriginal {
     metadata: Metadata,
     pub(super) conversation_hash: String,
@@ -409,9 +268,9 @@ pub(crate) fn original(
     id: &str,
     limited_keys: &[String],
     params: &AccountForParams,
-) -> RouteStateResult<Original> {
+) -> RouteStateResult<Source<HeldOriginal>> {
     let Some(row) = tx.admission(principal, id)? else {
-        return Ok(Original::Missing);
+        return Ok(Source::Missing);
     };
     let reply: Value = serde_json::from_str(&row.reply_json).map_err(invalid_metadata)?;
     let Some(media) = reply
@@ -420,7 +279,7 @@ pub(crate) fn original(
     else {
         // An older reply doesn't establish how much work may already have run
         // or which credentials the caller allowed.
-        return Ok(Original::Missing);
+        return Ok(Source::Missing);
     };
     let media: Metadata = serde_json::from_value(media.clone()).map_err(invalid_metadata)?;
     let request = params.media.as_ref().expect("validated media request");
@@ -446,15 +305,16 @@ pub(crate) fn original(
             .as_ref()
             .is_some_and(|pool| media.pool.as_ref() != Some(pool))
     {
-        return Ok(Original::Invalid);
+        return Ok(Source::Invalid);
     }
-    if !limited_keys.contains(&row.credential_id) {
-        return Ok(Original::CredentialNotLimited);
-    }
-    Ok(Original::Held(HeldOriginal {
-        metadata: media,
-        conversation_hash: row.conversation_hash,
-    }))
+    Ok(Source::with_limited_key(
+        limited_keys,
+        &row.credential_id,
+        || HeldOriginal {
+            metadata: media,
+            conversation_hash: row.conversation_hash,
+        },
+    ))
 }
 
 pub(crate) struct SearchContext(CommandContext);

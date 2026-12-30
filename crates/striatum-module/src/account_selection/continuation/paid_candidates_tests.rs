@@ -462,3 +462,282 @@ fn paid_continuation_filters_class_global_blocks_and_run_exclusions_by_key() {
             .is_empty()
     );
 }
+
+fn search_params() -> AccountForParams {
+    serde_json::from_value(json!({
+        "provider": PROVIDER, "model": MODEL, "caller": {"runner":"example-runner"},
+        "admission_id":"example-admission", "conversation_key":"established-conversation"
+    }))
+    .unwrap()
+}
+
+fn built(accounts: Vec<AccountView>) -> RosterBuild {
+    RosterBuild {
+        roster: Some(roster(accounts, VIEW)),
+        context: Value::Null,
+    }
+}
+
+#[test]
+fn search_uses_the_paid_allocator_with_exact_exclusions_and_caller_candidates() {
+    let rows = ["key-a", "key-b", "key-c", "key-d"]
+        .map(|id| {
+            let mut row = key(id, None);
+            row.account_id = Some(if id == "key-d" { "unoffered" } else { "shared" }.into());
+            row
+        })
+        .to_vec();
+    let classes = context(rows, &[], VIEW);
+    let mut built = built(vec![
+        view("shared", &["key-a", "key-b", "key-c"]),
+        view("unoffered", &["key-d"]),
+    ]);
+    let mut params = search_params();
+    params.candidates = Some(
+        serde_json::from_value(json!({"view_digest":VIEW, "accounts":[
+            {"account_id":"shared", "credential_id":"key-a"},
+            {"account_id":"shared", "credential_id":"key-b"},
+            {"account_id":"shared", "credential_id":"key-c"}
+        ]}))
+        .unwrap(),
+    );
+    let search = SearchCandidates::prepare(
+        &params,
+        &classes,
+        &built,
+        Some("key-a"),
+        &BTreeSet::from(["key-a".into()]),
+    )
+    .unwrap();
+    assert!(!search.paid.allows("key-a"));
+    assert!(search.paid.allows("key-b"));
+    assert!(search.paid.allows("key-c"));
+    assert!(!search.paid.allows("key-d"));
+    search.paid.retain(&mut built);
+    let mut state = state(built.roster.unwrap());
+    state.affinity = Some(ConversationAffinity {
+        pin_id: "old-pin".into(),
+        pin_generation: 1,
+        account_id: "shared".into(),
+        credential_id: "key-a".into(),
+        affinity_model: MODEL.into(),
+        expires_at_ms: NOW + 1000,
+        lease_active: true,
+    });
+    let alloc = allocator_inputs(&search.paid);
+    assert_eq!(
+        chosen(&search.paid.decide(
+            &params.request("reserved:example-runner", false),
+            &state,
+            NOW,
+            &alloc
+        )),
+        "key-b"
+    );
+}
+
+#[test]
+fn search_proof_uses_the_union_not_the_length_and_keeps_blocked_keys() {
+    let ids: Vec<_> = (0..65).map(|i| format!("key-{i:02}")).collect();
+    let listed = &ids[..64];
+    let excluded: BTreeSet<_> = listed.iter().cloned().collect();
+    let mut classes = context(ids.iter().map(|id| key(id, None)).collect(), &[], VIEW);
+    let mut built = built(ids.iter().map(|id| view(id, &[id])).collect());
+    let params = search_params();
+    let assess = |classes: &ClassContext, built: &RosterBuild| {
+        SearchCandidates::prepare(&params, classes, built, Some(&ids[0]), &excluded).unwrap()
+    };
+    let only_64 = context(listed.iter().map(|id| key(id, None)).collect(), &[], VIEW);
+    assert!(assess(&only_64, &built).exhausted(listed, &BTreeMap::new(), NOW as u64));
+    let search = assess(&classes, &built);
+    assert!(search.paid.allows(&ids[64]));
+    let mut live = built.clone();
+    search.paid.retain(&mut live);
+    assert_eq!(
+        chosen(&search.paid.decide(
+            &request(),
+            &state(live.roster.unwrap()),
+            NOW,
+            &allocator_inputs(&search.paid)
+        )),
+        ids[64]
+    );
+    assert!(!search.exhausted(listed, &BTreeMap::new(), NOW as u64));
+    let own = BTreeMap::from([(ids[64].clone(), NOW as u64 + 1)]);
+    assert!(search.exhausted(listed, &own, NOW as u64));
+    assert!(!search.exhausted(listed, &own, NOW as u64 + 1));
+    classes.replace_refusals(vec![CredentialEntitlementFence {
+        provider_id: PROVIDER.into(),
+        credential_id: ids[64].clone(),
+        code: "ENTITLEMENT_ERROR".into(),
+        listing_fingerprint: None,
+        observed_at_ms: NOW,
+        console_credit_micros_at_refusal: None,
+    }]);
+    let search = assess(&classes, &built);
+    search.paid.retain(&mut built);
+    assert!(built.roster.unwrap().accounts.is_empty());
+    assert!(!search.exhausted(listed, &BTreeMap::new(), NOW as u64));
+}
+
+#[test]
+fn a_search_survives_removal_of_the_first_key() {
+    let classes = context(vec![key("key-b", None)], &[], VIEW);
+    let built = built(vec![view("key-b", &["key-b"])]);
+    let params = search_params();
+    let excluded = BTreeSet::from(["key-a".into()]);
+    assert!(
+        SearchCandidates::prepare(&params, &classes, &built, Some("key-a"), &excluded).is_none()
+    );
+    let search = SearchCandidates::prepare(&params, &classes, &built, None, &excluded).unwrap();
+    assert!(search.paid.allows("key-b"));
+    assert_eq!(search.proof, BTreeSet::from(["key-b".into()]));
+}
+
+#[test]
+fn search_proof_distinguishes_structural_mismatches_from_inactive_or_unknown_logins() {
+    let mut plan = key("plan-key", None);
+    plan.charge_basis = ChargeBasis::SubscriptionIncluded;
+    let mut sign_in = key("plan-sign-in", None);
+    sign_in.credential_type = "oauth".into();
+    sign_in.auth_method = Some("oauth".into());
+    let mut foreign = key("foreign", None);
+    foreign.provider_ids = vec!["example-other".into()];
+    let mut wrong_model = key("wrong-model", None);
+    wrong_model.auth_method = Some("gateway".into());
+    wrong_model.credential_type = "gateway".into();
+    let mut inactive = key("inactive", None);
+    inactive.state = "disabled".into();
+    let mut unknown = key("unknown", None);
+    unknown.auth_method = None;
+    let mut classes = context(
+        vec![
+            key("key-a", None),
+            wrong_model,
+            key("too-small", None),
+            plan,
+            sign_in,
+            foreign,
+            inactive,
+            unknown,
+        ],
+        &[],
+        VIEW,
+    );
+    let fact = Arc::make_mut(&mut classes.catalog)
+        .facts
+        .iter_mut()
+        .find(|fact| fact.provider_id == PROVIDER && fact.model_id == MODEL)
+        .unwrap();
+    fact.login_methods_documented = true;
+    fact.auth_methods = Some(vec!["apikey".into(), "oauth".into()]);
+    let size = input_size_class(100);
+    let at = classes.now_ms;
+    classes
+        .size_refusals
+        .push(striatum_store::AccountSizeRefusal {
+            provider: PROVIDER.into(),
+            model: MODEL.into(),
+            credential_id: "too-small".into(),
+            size_class: size,
+            expires_at: at + 1000,
+            observed_at: at,
+        });
+    classes.replace_rechecks(vec![striatum_store::FenceRecheck {
+        kind: "non_quota_size".into(),
+        origin_key: "[]".into(),
+        account_id: Some("too-small".into()),
+        credential_id: Some("too-small".into()),
+        provider: PROVIDER.into(),
+        model: Some(MODEL.into()),
+        evidence_at: at,
+        quota: false,
+        evidence: "{}".into(),
+        console_credit_micros_at_refusal: None,
+        size_class: Some(i64::from(size)),
+        principal: None,
+        admission_id: None,
+        classified: true,
+        next_recheck_at: at + 1000,
+        reset_check_at: None,
+        last_claimed_at: Some(at),
+        claim_owner: Some("fixture-selection".into()),
+        early_billing_probe: false,
+        cleared_models: vec![],
+    }]);
+    let views = [
+        "key-a",
+        "plan-key",
+        "plan-sign-in",
+        "foreign",
+        "too-small",
+        "wrong-model",
+    ]
+    .map(|id| view(id, &[id]))
+    .to_vec();
+    let built = built(views);
+    let mut params = search_params();
+    params.request_input_tokens = Some(100);
+    let excluded = BTreeSet::from(["key-a".into()]);
+    let search =
+        SearchCandidates::prepare(&params, &classes, &built, Some("key-a"), &excluded).unwrap();
+    assert_eq!(search.paid.allowed, BTreeSet::new());
+    assert_eq!(
+        search.proof,
+        BTreeSet::from(["key-a".into(), "inactive".into()])
+    );
+    assert!(search.unknown_kind);
+    let own = BTreeMap::from([("key-a".into(), NOW as u64 + 1000)]);
+    assert!(!search.exhausted(&["inactive".into()], &own, NOW as u64));
+    for rejected_anchor in ["plan-key", "plan-sign-in", "foreign", "unknown"] {
+        assert!(SearchCandidates::prepare(
+            &params,
+            &classes,
+            &built,
+            Some(rejected_anchor),
+            &excluded
+        )
+        .is_none());
+    }
+
+    params.requested_account =
+        Some(serde_json::from_value(json!({"credential_id":"key-a"})).unwrap());
+    let pinned =
+        SearchCandidates::prepare(&params, &classes, &built, Some("key-a"), &excluded).unwrap();
+    assert!(pinned.exhausted(&[], &own, NOW as u64));
+    assert!(pinned.paid.allowed.is_empty());
+}
+
+#[test]
+fn only_a_movable_paid_model_admit_may_search() {
+    let mut params = search_params();
+    assert!(params.may_search_spending_keys());
+    for mode in [RequestMode::Renew, RequestMode::Reassign] {
+        params.mode = mode;
+        assert!(!params.may_search_spending_keys(), "{mode:?}");
+    }
+    params.mode = RequestMode::Admit;
+    params.fork_of = Some(serde_json::from_value(json!({"admission_id":"parent"})).unwrap());
+    assert!(!params.may_search_spending_keys());
+    params.fork_of = None;
+    params.admission_id_generated = true;
+    assert!(!params.may_search_spending_keys());
+    params.admission_id_generated = false;
+    params.requested_account =
+        Some(serde_json::from_value(json!({"credential_id":"key-a"})).unwrap());
+    assert!(!params.may_search_spending_keys());
+    params.requested_account = None;
+    params.media = Some(
+        serde_json::from_value(json!({"kind":"media", "provider":"media-vendor",
+        "engine":"example-engine", "effective_tier":"standard"}))
+        .unwrap(),
+    );
+    assert!(!params.may_search_spending_keys());
+    params.media = None;
+    params.cost_restriction = Some(
+        crate::account_selection::admission::cost::CostFact::explicit(
+            cortexkit_role_routing::cost::Cost::NothingExtra,
+        ),
+    );
+    assert!(!params.may_search_spending_keys());
+}

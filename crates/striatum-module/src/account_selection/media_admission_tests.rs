@@ -1,4 +1,4 @@
-use super::{CandidateParams, Restriction};
+use super::{super::admission::CandidateParams, Restriction};
 
 fn candidates(keys: &[&str]) -> Restriction {
     Restriction {

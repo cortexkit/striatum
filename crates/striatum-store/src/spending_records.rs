@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use rusqlite::{params, Row};
 use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
+use crate::spending_key_search::KeySearches;
 use crate::{err, AccountTx, RouteStateResult, STATE_DIVERGED};
 
 #[path = "spending_retention.rs"]
@@ -59,6 +60,7 @@ pub struct SpendingRecords {
     approvals: Arc<BTreeMap<ApprovalIssuerKey, ApprovalIssuer>>,
     approval_index: Arc<ApprovalIndex>,
     recovered: Arc<BTreeMap<SpendingRunKey, RecoveredRunHold>>,
+    pub(crate) searches: KeySearches,
 }
 
 fn validate(kind: &str, required: &[&str], optional: &[Option<&str>]) -> RouteStateResult<()> {
@@ -223,6 +225,7 @@ impl AccountTx<'_> {
             approvals: Arc::new(approvals),
             approval_index: Arc::new(approval_index),
             recovered: Arc::new(recovered),
+            searches: KeySearches::load(self)?,
         })
     }
 }
@@ -246,7 +249,7 @@ fn historical_fixture_has_no_spending_tables(
     Ok((1..121).contains(&version))
 }
 
-fn expect_changed(result: rusqlite::Result<usize>) -> RouteStateResult<()> {
+pub(crate) fn expect_changed(result: rusqlite::Result<usize>) -> RouteStateResult<()> {
     if result.map_err(err)? != 1 {
         return Err(RouteStateStoreError::new(
             StoreErrorKind::Diverged,

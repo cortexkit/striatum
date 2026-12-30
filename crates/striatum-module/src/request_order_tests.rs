@@ -27,10 +27,10 @@ fn is_ready(wait: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
 
 #[test]
 fn only_questions_and_ends_of_a_named_admission_have_an_order() {
-    let step = |ends| {
+    let step = |kind| {
         Some(Step {
             admission_id: "a".into(),
-            ends,
+            kind,
         })
     };
     for mode in [
@@ -41,10 +41,13 @@ fn only_questions_and_ends_of_a_named_admission_have_an_order() {
     ] {
         let mut request = question("a");
         request["params"]["mode"] = mode;
-        assert_eq!(Step::of(&request), step(false), "{request}");
+        assert_eq!(Step::of(&request), step(StepKind::Question), "{request}");
     }
-    assert_eq!(Step::of(&release("a")), step(true));
-    assert_eq!(Step::of(&report("run_finished", "a")), step(true));
+    assert_eq!(Step::of(&release("a")), step(StepKind::Release));
+    assert_eq!(
+        Step::of(&report("run_finished", "a")),
+        step(StepKind::Finish)
+    );
 
     let mut moving = question("a");
     moving["params"]["mode"] = json!("continue");
@@ -60,6 +63,27 @@ fn only_questions_and_ends_of_a_named_admission_have_an_order() {
         Value::Null,
     ] {
         assert_eq!(Step::of(&request), None, "{request}");
+    }
+}
+
+#[test]
+fn release_can_pass_an_earlier_linked_question_but_finish_cannot() {
+    let mut linked = question("a");
+    linked["params"]["other_key"] = json!({"admission_id":"source", "limited_keys":["key"]});
+    for (earlier, later, starts) in [
+        (linked.clone(), release("a"), true),
+        (linked.clone(), report("run_finished", "a"), false),
+        (release("a"), linked, false),
+    ] {
+        let order = ArrivalOrder::default();
+        let [first, second] = [order.arrive(RUNNER), order.arrive(RUNNER)];
+        assert!(!second.read(&later), "the first request has not been read");
+        first.read(&earlier);
+        assert_eq!(
+            is_ready(pin!(second.turn())),
+            starts,
+            "{earlier} then {later}"
+        );
     }
 }
 

@@ -569,7 +569,7 @@ impl AccountCommand<'_> {
         })
     }
 
-    fn with_spending_records<T>(
+    pub(super) fn with_spending_records<T>(
         &mut self,
         apply: impl FnOnce(&mut SpendingRecords, &AccountTx<'_>) -> RouteStateResult<T>,
     ) -> RouteStateResult<T> {

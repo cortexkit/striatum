@@ -63,6 +63,37 @@ fn principal_harness(principal: &str) -> String {
 }
 
 impl Inputs {
+    pub(in crate::account_selection) fn search_terms(
+        &self,
+    ) -> Option<super::super::other_key::OpenTerms> {
+        use striatum_store::{KeySearchCandidate, KeySearchRestriction};
+        (self.version == 1).then_some(())?;
+        Some(super::super::other_key::OpenTerms {
+            scope: self.spending_attribution.clone()?,
+            paid: self.subscription == Some(false)
+                && striatum_core::billing::is_api_metered_auth_method(&self.auth_method),
+            class: serde_json::to_string(&self.allowed_account_class).ok()?,
+            tier: self.service_tier.unwrap_or_default(),
+            decision: self.model_decision_id.clone(),
+            requested: self
+                .requested_account
+                .as_ref()
+                .map(|requested| KeySearchRestriction {
+                    account_id: requested.account_id.clone(),
+                    credential_id: requested.credential_id.clone(),
+                }),
+            candidates: self.candidates.as_ref().map(|view| {
+                view.accounts
+                    .iter()
+                    .map(|pair| KeySearchCandidate {
+                        account_id: pair.account_id.clone(),
+                        credential_id: pair.credential_id.clone(),
+                    })
+                    .collect()
+            }),
+        })
+    }
+
     pub(crate) fn prepare(
         params: &AccountForParams,
         principal: &str,

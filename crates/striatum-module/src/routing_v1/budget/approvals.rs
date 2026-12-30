@@ -312,6 +312,19 @@ pub(crate) struct PendingSave {
 }
 
 impl PendingSave {
+    pub(super) fn issuer_row(&self) -> ApprovalIssuer {
+        self.row.clone()
+    }
+
+    pub(super) fn search_committed(&self) {
+        let mut state = self.budget.0.lock().unwrap();
+        state.approvals.mark_saved(&self.row);
+        state.search_questions.remove(&(
+            self.row.key.principal.clone(),
+            self.row.key.admission_id.clone(),
+        ));
+    }
+
     pub(super) fn verify_terms(&self, standing: super::Standing) {
         if self.new_card {
             if let Some(binding) = self
