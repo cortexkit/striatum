@@ -5,6 +5,7 @@ mod final_question_tests;
 pub(in crate::routing_v1) mod linked_admission_tests;
 mod price_recheck_tests;
 mod reader_pairs_tests;
+mod retry_tests;
 mod search_race_tests;
 
 const A: &str = "credential-1";
@@ -398,6 +399,8 @@ async fn closes_on_live_change(price_rise: bool) {
     }
     let (ready, waiting) = tokio::sync::oneshot::channel();
     let witness = harness.clone();
+    let mut resumed = allow();
+    resumed["hold_id"] = json!("fixture-resumed-search-hold");
     let owner = Provider::script(
         &harness,
         strict_owner(),
@@ -416,6 +419,7 @@ async fn closes_on_live_change(price_rise: bool) {
                 Reply::Now(json!({"released":false}))
             })),
             Reply::Now(json!({"released":true})),
+            Reply::Now(resumed),
         ],
     )
     .await;
@@ -440,13 +444,24 @@ async fn closes_on_live_change(price_rise: bool) {
         runner.call("route.account_for", &params).await,
         (ty, answer.clone())
     );
+    let (ty, granted) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{granted}");
     assert_eq!(
-        runner.call("route.account_for", &params).await,
-        (ty, answer)
+        granted["result"]["budget_hold"]["hold_id"],
+        "fixture-resumed-search-hold"
     );
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls.len(), 5, "{calls:?}");
     assert_eq!(calls[2], calls[3]);
+    let credential = if price_rise { B } else { "credential-4" };
+    assert_eq!(granted["result"]["account"]["credential_id"], credential);
+    verify_question(&calls[4]["params"], ID, credential);
+    if price_rise {
+        assert!(
+            calls[4]["params"]["est_cost_nanos"].as_u64().unwrap()
+                > calls[1]["params"]["est_cost_nanos"].as_u64().unwrap()
+        );
+    }
 }
 
 #[tokio::test]

@@ -306,7 +306,7 @@ impl Budget {
                 self.release_refusal(&original, caller, None)
             }));
         }
-        if let Some(search) = search.filter(|_| !answer.placed(continuation)) {
+        if let Some(search) = search.as_ref().filter(|_| !answer.placed(continuation)) {
             if search.writer_failed.load(Ordering::Relaxed) {
                 // The writer did not commit this grant. Keep its question and
                 // hold available for the same eligibility check on a retry.
@@ -316,7 +316,7 @@ impl Budget {
                 let unused = hold
                     .as_ref()
                     .filter(|_| releasable)
-                    .map(|hold| (hold, approved_terms));
+                    .map(|hold| (hold, Some(approved_terms)));
                 if let Err(error) = self
                     .close_search(store, turn, &original, expected, unused)
                     .await
@@ -335,7 +335,9 @@ impl Budget {
                         .try_save_resolution(store, turn, resolution.resolution)
                         .await;
                 }
-                self.return_closed_search(store, &original, endpoint).await;
+                settle_unused!(Box::pin(
+                    self.return_closed_search(store, turn, &original, endpoint)
+                ));
                 return Attempt::Answered(R::refused(key_search::cannot_grant()));
             }
         }
@@ -388,6 +390,9 @@ impl Budget {
                     hold,
                     Some(approved_terms)
                 ));
+            }
+            if search.is_some() {
+                self.forget_search(&original);
             }
             // A changed placement needs its own verdict. The runner decides
             // whether to try again after this admission failed.

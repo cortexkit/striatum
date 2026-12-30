@@ -173,7 +173,6 @@ struct State {
     kept_questions: KeptQuestions,
     search_choices: HashMap<Key, key_search::WaitingChoice>,
     search_questions: HashMap<Key, key_search::RememberedQuestion>,
-    search_returns: HashMap<Key, striatum_store::SearchRevision>,
     releases: Releases,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: PendingCards,
@@ -1879,6 +1878,7 @@ impl Budget {
         };
         let search_enabled = surface == Surface::RoutingV1 && key_search::enabled(credentials);
         let linked = search_enabled && params.get("other_key").is_some();
+        let stated_card_never = super::accounts::requested_card(params).is_some();
         let card = if linked {
             Some(CardPolicy::Never)
         } else {
@@ -1894,7 +1894,13 @@ impl Budget {
                 }
                 Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
             };
+            if let Some(progress) = &mut search {
+                progress.prepare_retry(crate::now_ms());
+            }
         }
+        let card = search
+            .as_ref()
+            .map_or(card, key_search::Progress::card_policy);
         let continue_search = |progress, settings: &RequestSettings| Attempt::SettingsChanged {
             settings: settings.replaced().unwrap_or_else(|| settings.clone()),
             verdict: Reached {
@@ -1909,7 +1915,7 @@ impl Budget {
             .map(|progress| {
                 let mut allocation = progress.allocation(None, progress.only());
                 if !advancing {
-                    progress.validate(&mut allocation, card);
+                    progress.validate(&mut allocation, stated_card_never);
                 }
                 allocation
             })
@@ -2021,14 +2027,41 @@ impl Budget {
                     search.as_ref().zip(search_allocation.as_ref())
                 {
                     if key_search::closed_matches(allocation) {
-                        self.return_closed_search(store, &original, None).await;
+                        settle_unused!(Box::pin(
+                            self.return_closed_search(store, &turn, &original, None)
+                        ));
                     } else if key_search::matched(allocation) && answer.is_error() {
                         if progress.repeating {
-                            return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+                            // Keep the settlement transport off the ordinary
+                            // admission future's stack, even when it isn't polled.
+                            return match Box::pin(self.settle_unavailable_key(
+                                key_search::Settlement {
+                                    store,
+                                    turn: &turn,
+                                    original: &original,
+                                    caller,
+                                    connected,
+                                    spending_unsettled,
+                                    echo,
+                                    progress: progress.clone(),
+                                },
+                            ))
+                            .await
+                            {
+                                Ok(progress) => continue_search(progress, settings),
+                                Err(refusal) => Attempt::Answered(R::refused(refusal)),
+                            };
                         }
                         if let Some(final_question) = progress.final_question(card) {
                             return continue_search(final_question, settings);
                         }
+                        settle_resolution!(Box::pin(self.finish_refused_search(
+                            store,
+                            &turn,
+                            &original,
+                            progress.clone(),
+                            echo
+                        )));
                         return Attempt::Answered(
                             progress.finish(caller, (!progress.is_final()).then_some(allocation)),
                         );
@@ -2038,7 +2071,13 @@ impl Budget {
             }
         };
         if linked && search.is_none() {
-            search = self.linked_progress(&proposal, search_allocation.as_ref(), caller, connected);
+            search = self.linked_progress(
+                &proposal,
+                search_allocation.as_ref(),
+                caller,
+                connected,
+                stated_card_never,
+            );
             if search.is_none() {
                 return Attempt::Answered(R::refused(key_search::unavailable(caller)));
             }
@@ -2053,9 +2092,12 @@ impl Budget {
         {
             if let (Ok(endpoint), _) = self.1.verdict_endpoint(caller.spend_check_wait) {
                 if connected && endpoint.accepts_strict_placement() {
-                    if let Some(progress) =
-                        key_search::Progress::first(&proposal, endpoint.module(), card)
-                    {
+                    if let Some(progress) = key_search::Progress::first(
+                        &proposal,
+                        endpoint.module(),
+                        card,
+                        stated_card_never,
+                    ) {
                         let alternatives = Pass::key_search_probe()
                             .with_search(progress.allocation(Some(&proposal.credential_id), None));
                         let _ = allocate_current(settings, alternatives.clone());
@@ -2075,7 +2117,7 @@ impl Budget {
         let final_search_question = search.as_ref().is_some_and(key_search::Progress::is_final);
         let saved_question = search
             .as_ref()
-            .and_then(|progress| progress.outstanding.as_ref());
+            .and_then(key_search::Progress::repeated_question);
         let saved_request = match saved_question.map(key_search::saved_request).transpose() {
             Ok(saved) => saved,
             Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
@@ -3884,27 +3926,56 @@ impl Budget {
         {
             return Attempt::Answered(R::refused(key_search::unavailable(caller)));
         }
+        if final_search_question && !failed_refusal_save && !change {
+            if let (Some(search), Some(Verdict::Refuse { .. })) = (&search, &verdict) {
+                let mut progress = search.lock().unwrap().clone();
+                if let Some(limit) =
+                    key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id)
+                {
+                    if progress.refused(&proposal.credential_id, limit).is_err() {
+                        return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+                    }
+                }
+                settle_resolution!(Box::pin(
+                    self.finish_refused_search(store, &turn, &original, progress, echo)
+                ));
+            }
+        }
         if !final_search_question && !failed_refusal_save && !change {
             if let (Some(search), Some(limit)) = (
                 &search,
                 key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id),
             ) {
-                let mut progress = search.lock().unwrap();
-                match progress.refused(&proposal.credential_id, limit) {
+                let (result, progress) = {
+                    let mut progress = search.lock().unwrap();
+                    (
+                        progress.refused(&proposal.credential_id, limit),
+                        progress.clone(),
+                    )
+                };
+                match result {
                     Ok(true) => {}
                     Ok(false) => {
                         return match progress.final_question(card) {
                             Some(final_question) => continue_search(final_question, settings),
-                            None => Attempt::Answered(progress.finish(caller, None)),
+                            None => {
+                                settle_resolution!(Box::pin(self.finish_refused_search(
+                                    store,
+                                    &turn,
+                                    &original,
+                                    progress.clone(),
+                                    echo
+                                )));
+                                Attempt::Answered(progress.finish(caller, None))
+                            }
                         }
                     }
                     Err(_) => {
                         return Attempt::Answered(R::refused(key_search::unavailable(caller)))
                     }
                 }
-                drop(progress);
                 self.clear_search_choice(&original);
-                let progress = search.lock().unwrap().clone().next();
+                let progress = progress.next();
                 if linked && !progress.strict() {
                     return Attempt::Answered(progress.finish_legacy(
                         caller,
@@ -3927,8 +3998,8 @@ impl Budget {
                 key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id),
             ) {
                 (Some(issuer), Some(limit @ key_search::LimitRefusal::Own(_))) => {
-                    key_search::Progress::first(&proposal, issuer, card).is_some_and(
-                        |mut progress| {
+                    key_search::Progress::first(&proposal, issuer, card, stated_card_never)
+                        .is_some_and(|mut progress| {
                             if progress.refused(&proposal.credential_id, limit).is_err() {
                                 return false;
                             }
@@ -3939,8 +4010,7 @@ impl Budget {
                                 Pass::key_search_probe().with_search(proof.clone()),
                             );
                             proof.exhausted.load(Ordering::Relaxed)
-                        },
-                    )
+                        })
                 }
                 _ => false,
             }

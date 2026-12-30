@@ -1,0 +1,201 @@
+use super::super::{choice_attempt, spending_scope, transport, BudgetHold};
+use super::*;
+
+pub(in crate::routing_v1::budget) struct Settlement<'a> {
+    pub(in crate::routing_v1::budget) store: &'a SqliteRouteStateStore,
+    pub(in crate::routing_v1::budget) turn: &'a Arc<OwnedMutexGuard<()>>,
+    pub(in crate::routing_v1::budget) original: &'a Key,
+    pub(in crate::routing_v1::budget) caller: &'a Caller,
+    pub(in crate::routing_v1::budget) connected: bool,
+    pub(in crate::routing_v1::budget) spending_unsettled: bool,
+    pub(in crate::routing_v1::budget) echo: Option<choice_attempt::Echo<'a>>,
+    pub(in crate::routing_v1::budget) progress: Progress,
+}
+
+impl Budget {
+    /// Resolve the open placement without trying to allocate it. A changed
+    /// listing can rule out the key, but it does not cancel the Tracker's ask.
+    pub(in crate::routing_v1::budget) async fn settle_unavailable_key(
+        &self,
+        settlement: Settlement<'_>,
+    ) -> Result<Progress, Refusal> {
+        let Settlement {
+            store,
+            turn,
+            original,
+            caller,
+            connected,
+            spending_unsettled,
+            echo,
+            mut progress,
+        } = settlement;
+        let waiting = || unavailable(caller);
+        let question = progress.repeated_question().ok_or_else(waiting)?;
+        let credential = question.body.credential_id.clone();
+        let (request, mut omitted) = saved_request(question).map_err(|_| waiting())?;
+        if !self.matches_search_choice(original, &progress, echo) {
+            return Err(echo.map_or_else(waiting, |echo| echo.retry()));
+        }
+        let (agent, project) = spending_scope(caller);
+        let (endpoint, generation) = self.1.verdict_endpoint(true);
+        let endpoint = endpoint.map_err(|_| waiting())?;
+        if !connected
+            || request.agent_id.as_deref() != agent
+            || request.project_id.as_deref() != project
+            || !progress.endpoint_matches(&endpoint)
+            || !endpoint.accepts_unchanged(&request, omitted)
+        {
+            return Err(waiting());
+        }
+
+        let deadline = transport::verdict_deadline();
+        let (owner, reply, mut observation) = Box::pin(self.1.guarded_verdict(
+            Ok(endpoint),
+            &request,
+            &mut omitted,
+            deadline,
+            true,
+            generation,
+            transport::VerdictHooks {
+                spending_unsettled,
+                before_send: None,
+                check_choice: None,
+                can_send: &|issuer, _| !self.approval_blocks(store, original, None, Some(issuer)),
+                stamp_approval: &|issuer, request| {
+                    Some(
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .approvals
+                            .stamp(&original.0, issuer, request),
+                    )
+                },
+                read_reply: &|issuer, request, reply| {
+                    self.card_arrived(
+                        store,
+                        original,
+                        None,
+                        issuer,
+                        &request.request_id,
+                        reply,
+                        caller.spend_check_wait,
+                    )
+                },
+            },
+        ))
+        .await;
+        observation.wait_for_final_save(deadline).await;
+        if let Some(pending) = observation.approval.as_ref() {
+            if progress.is_final() {
+                let _ = self
+                    .save_search_card(store, turn, original, &Mutex::new(progress), pending)
+                    .await;
+            } else {
+                let _ = self.save_card(store, turn, pending).await;
+            }
+            return Err(waiting());
+        }
+        let superseded = observation.learning.superseded;
+        if superseded
+            && !matches!(
+                reply.as_ref().map(|reply| &reply.verdict),
+                Some(Verdict::Allow { .. })
+            )
+        {
+            return Err(waiting());
+        }
+        if let Some(resolution) = self.verdict_resolution(&owner, &reply, &mut observation) {
+            self.save_resolution(store, turn, resolution)
+                .await
+                .map_err(|_| waiting())?;
+        }
+        match reply.map(|reply| reply.verdict) {
+            Some(verdict @ Verdict::Refuse { .. }) => {
+                if let Some(limit) = limit_refusal(Some(&verdict), &credential) {
+                    progress
+                        .refused(&credential, limit)
+                        .map_err(|_| waiting())?;
+                }
+                progress = progress.next();
+                progress.final_key = None;
+            }
+            Some(Verdict::Allow {
+                hold_id,
+                hold_expires_at_ms,
+            }) => {
+                let issuer = owner
+                    .as_ref()
+                    .map(transport::Endpoint::module)
+                    .ok_or_else(waiting)?;
+                let hold = hold_id.map(|id| {
+                    BudgetHold::new(id, hold_expires_at_ms.unwrap_or_default()).with_owner(issuer)
+                });
+                if let Some(revision) = progress.revision {
+                    self.close_search(
+                        store,
+                        turn,
+                        original,
+                        revision,
+                        hold.as_ref().map(|hold| (hold, None)),
+                    )
+                    .await
+                    .map_err(|_| waiting())?;
+                    if !self
+                        .return_closed_search(store, turn, original, owner)
+                        .await
+                        .map_err(|_| waiting())?
+                    {
+                        return Err(waiting());
+                    }
+                    let entry = read(store, original)
+                        .map_err(|_| waiting())?
+                        .ok_or_else(waiting)?;
+                    progress = Progress::loaded(entry, crate::now_ms());
+                } else if let Some(hold) = hold {
+                    let receipt = self
+                        .exclude_unused(
+                            store,
+                            turn,
+                            original,
+                            &request.request_id,
+                            owner.clone(),
+                            hold.clone(),
+                            None,
+                        )
+                        .await
+                        .map_err(|_| waiting())?;
+                    let returned = if let Some(receipt) = receipt {
+                        receipt.await.unwrap_or(false)
+                    } else if crate::account_state::published_spending_records(store).is_some_and(
+                        |records| {
+                            records
+                                .exclusions()
+                                .get(&(hold.owner().to_owned(), hold.hold_id.clone()))
+                                .is_some_and(|row| {
+                                    row.principal == original.0
+                                        && row.request_id == request.request_id
+                                })
+                        },
+                    ) {
+                        self.return_excluded_search_hold(hold.owner(), &hold.hold_id, owner)
+                            .await
+                    } else {
+                        false
+                    };
+                    if !returned {
+                        return Err(waiting());
+                    }
+                }
+                progress.resume(crate::now_ms());
+                self.forget_search(original);
+                if superseded {
+                    return Err(waiting());
+                }
+            }
+            _ => return Err(waiting()),
+        }
+        progress.force_save = true;
+        self.clear_search_choice(original);
+        Ok(progress)
+    }
+}

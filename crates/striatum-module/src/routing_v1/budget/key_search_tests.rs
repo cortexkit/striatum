@@ -106,6 +106,7 @@ fn create() -> KeySearchChange {
         chosen_tier: None,
         request_fingerprint: "request-fingerprint".into(),
         card_permitted: true,
+        stated_card_never: false,
         own_limits: BTreeMap::from([("key-a".into(), 2_000)]),
         first_refused: Some(own_limit()),
         wider_refused: None,
@@ -174,6 +175,7 @@ pub(crate) async fn writer_witness() {
     let advance = KeySearchChange::Advance {
         expected: initial,
         own_limits: entry.record.own_limits.clone(),
+        first_refused: entry.record.first_refused.clone(),
         wider_refused: None,
         outstanding: final_question.clone(),
     };
