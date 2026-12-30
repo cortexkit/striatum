@@ -10,7 +10,9 @@ use striatum_core::{
 };
 
 mod allowance;
-pub(super) use allowance::{AllowanceBlocks, LoginAllowance, TransientPause};
+pub(super) use allowance::{
+    covered_recovery_probe, AllowanceBlocks, LoginAllowance, TransientPause,
+};
 mod bought_credit;
 mod continuation_credit;
 mod coverage_identity;

@@ -24,12 +24,17 @@ pub(in crate::account_selection) struct LoginAllowance {
     pub state: AllowanceState,
     /// Kept separate from quota evidence: a pause can be rechecked without a provider reset.
     pub transient_pause: Option<TransientPause>,
+    pub needs_probe: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::account_selection) struct TransientPause {
     pub retry_at_ms: i64,
     pub scoped: bool,
+}
+
+pub(in crate::account_selection) fn covered_recovery_probe(origin: &FenceRecheck) -> bool {
+    !origin.quota && origin.kind == "transient_route"
 }
 
 impl ClassContext {
@@ -157,6 +162,7 @@ impl ClassContext {
                     .is_some()
         });
         let mut transient_pause = None;
+        let mut needs_probe = false;
         for origin in standing.rechecks {
             // Account quota blocks are represented by the fences above.
             if origin.kind == "account"
@@ -181,15 +187,17 @@ impl ClassContext {
                 cleared_quota = true;
                 continue;
             }
-            if !origin.quota && matches!(origin.kind.as_str(), "observation" | "transient_route") {
+            if covered_recovery_probe(origin) || (!origin.quota && origin.kind == "observation") {
                 let retry_at = origin.due_at();
                 if retry_at > self.now_ms {
                     transient_pause = transient_pause.max(Some(TransientPause {
                         retry_at_ms: retry_at,
                         scoped: origin.kind == "transient_route",
                     }));
-                    continue;
+                } else {
+                    needs_probe |= covered_recovery_probe(origin);
                 }
+                continue;
             }
             blocks.push(origin.reset_check_at.filter(|_| origin.quota));
         }
@@ -200,15 +208,27 @@ impl ClassContext {
         {
             blocks.push(None);
         }
-        let state = AllowanceEvidence {
+        let mut state = AllowanceEvidence {
             other_blocks: &blocks,
             ..allowance
         }
         .evaluate(self.now_ms, policy);
+        let pause_with_room = transient_pause.filter(|_| state == AllowanceState::Eligible);
+        if let Some(pause) = transient_pause {
+            state = match state {
+                AllowanceState::Eligible => AllowanceState::Blocked { reset_at_ms: None },
+                AllowanceState::Blocked {
+                    reset_at_ms: Some(reset),
+                } => AllowanceState::Blocked {
+                    reset_at_ms: Some(reset.max(pause.retry_at_ms)),
+                },
+                other => other,
+            };
+        }
         LoginAllowance {
-            // A recheck cannot promise a provider reset when another blocker also stands.
-            state: transient_pause.map_or(state, |_| AllowanceState::Blocked { reset_at_ms: None }),
-            transient_pause: transient_pause.filter(|_| state == AllowanceState::Eligible),
+            state,
+            transient_pause: pause_with_room,
+            needs_probe,
         }
     }
 }

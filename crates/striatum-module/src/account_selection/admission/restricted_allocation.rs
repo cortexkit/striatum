@@ -7,6 +7,42 @@ use striatum_core::accounts::{
 };
 use striatum_core::ModelFact;
 
+/// A current Vault row can confirm the runner offered a paid key even when
+/// that key is signed out and absent from the allocation roster.
+pub(in crate::account_selection) fn only_metered_offers(
+    classes: &ClassContext,
+    provider: &str,
+    params: &AccountForParams,
+    in_scope: impl Fn(&str) -> bool,
+) -> bool {
+    params.cost_restriction.is_some()
+        && params.offered().is_some_and(|offer| {
+            !offer.accounts.is_empty()
+                && offer.accounts.iter().all(|candidate| {
+                    in_scope(&candidate.credential_id)
+                        && classes.credentials.listed_credentials().iter().any(|row| {
+                            if row.id != candidate.credential_id
+                                || classes.account_id(row) != candidate.account_id
+                                || !row
+                                    .auth_method
+                                    .as_deref()
+                                    .is_some_and(striatum_core::billing::is_api_metered_auth_method)
+                                || crate::plan_coverage::key_plan_covered(row)
+                            {
+                                return false;
+                            }
+                            row.provider_ids.iter().any(|id| id == provider)
+                                || crate::broca_credentials::credential_providers(
+                                    row,
+                                    &classes.catalog.auth,
+                                )
+                                .iter()
+                                .any(|id| id == provider)
+                        })
+                })
+        })
+}
+
 /// A metered login with no sign-in condition cannot hide a condition on every
 /// covered login the runner offered.
 pub(super) fn covered_offers(
@@ -81,8 +117,15 @@ impl Logins {
                                 )
                         })
                         .map(|row| {
-                            let allowance = classes
+                            let mut allowance = classes
                                 .nothing_extra_allowance_with(row, fact, pool, inputs, &standing);
+                            if allowance.state == AllowanceState::Unknown
+                                && !classes.quota_module_absent
+                            {
+                                allowance.state = AllowanceState::AwaitingReading {
+                                    retry_at_ms: classes.now_ms.saturating_add(3_000),
+                                };
+                            }
                             (
                                 row.id.clone(),
                                 (classes.account_id(row).to_owned(), allowance),
@@ -100,11 +143,39 @@ impl Logins {
         now: i64,
         inputs: &AllocationContext,
     ) -> Result<CoveredDecision, CostRefusal> {
-        decide_without_extra_cost_with_timing(request, state, now, inputs, |account, credential| {
-            self.0
-                .get(credential)
-                .and_then(|(bound, allowance)| (bound == account).then_some(allowance.state))
-        })
+        let place = |allow_probe: bool| {
+            decide_without_extra_cost_with_timing(
+                request,
+                state,
+                now,
+                inputs,
+                |account, credential| {
+                    self.0.get(credential).and_then(|(bound, allowance)| {
+                        (bound == account).then_some(if !allow_probe && allowance.needs_probe {
+                            AllowanceState::Blocked { reset_at_ms: None }
+                        } else {
+                            allowance.state
+                        })
+                    })
+                },
+            )
+        };
+        if self.0.values().any(|(_, allowance)| {
+            allowance.needs_probe && allowance.state == AllowanceState::Eligible
+        }) {
+            if let Ok(room) = place(false) {
+                if room.decision.admission().is_some() {
+                    return Ok(room);
+                }
+            }
+        }
+        place(true)
+    }
+
+    pub(super) fn needs_probe(&self, credential: &str) -> bool {
+        self.0
+            .get(credential)
+            .is_some_and(|(_, allowance)| allowance.needs_probe)
     }
 
     /// An exact, read-only placement check keeps a pause separate from a
@@ -233,6 +304,32 @@ impl Logins {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wait_refusal(
+        &self,
+        request: &AccountRequest,
+        params: &AccountForParams,
+        state: &AllocatorState,
+        now: i64,
+        inputs: &AllocationContext,
+        refusal: CostRefusal,
+        lost: &BTreeMap<String, i64>,
+    ) -> OpReply {
+        let next = match refusal {
+            CostRefusal::Allowance { reset_at_ms } => reset_at_ms,
+            CostRefusal::AwaitingReading { retry_at_ms } => Some(retry_at_ms),
+            CostRefusal::NoCoverage => None,
+        };
+        let lost_at = lost
+            .values()
+            .copied()
+            .min()
+            .filter(|at| next.is_none_or(|next| *at < next));
+        self.transient_refusal(request, params, state, now, inputs, lost_at.or(next))
+            .or_else(|| lost_at.map(|at| lost_probe_refusal(at, now, Value::Null, json!([]))))
+            .unwrap_or_else(|| admission_refusal(refusal, now))
+    }
+
     pub(super) fn admissible_logins(
         &self,
         request: &AccountRequest,
@@ -279,8 +376,19 @@ impl Logins {
     }
 }
 
-pub(super) fn admission_refusal(refusal: CostRefusal, now: i64) -> OpReply {
-    if let CostRefusal::Allowance {
+pub(in crate::account_selection) fn admission_refusal(refusal: CostRefusal, now: i64) -> OpReply {
+    if let CostRefusal::AwaitingReading { retry_at_ms } = refusal {
+        OpReply::typed(
+            "account_selection_unavailable",
+            "Routing needs a current usage reading to confirm that the plan pays for this request.",
+            json!({
+                "code": "account_selection_unavailable",
+                "retry_after_s": (retry_at_ms.saturating_sub(now).max(0) as u64).div_ceil(1_000),
+                "decision_id": null,
+                "exclusions": [],
+            }),
+        )
+    } else if let CostRefusal::Allowance {
         reset_at_ms: Some(at),
     } = refusal
     {
@@ -315,6 +423,11 @@ pub(super) fn select_refusal(refusal: CostRefusal) -> PreflightRefusal {
             "quota_exhausted",
             "no covered login has allowance now",
             reset_at_ms,
+        ),
+        CostRefusal::AwaitingReading { retry_at_ms } => (
+            "usage_reading_pending",
+            "Routing needs a current usage reading to confirm that the plan pays for this request.",
+            Some(retry_at_ms),
         ),
     };
     PreflightRefusal {

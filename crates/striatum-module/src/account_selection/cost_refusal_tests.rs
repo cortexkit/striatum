@@ -266,7 +266,7 @@ fn cost_refusal_does_not_hide_the_covered_login_that_needs_sign_in() {
 }
 
 #[test]
-fn cost_refusal_for_unknown_allowance_has_no_quota_retry_hint() {
+fn cost_refusal_for_unknown_allowance_retries_without_a_provider_reset() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = Fixture::new(0);
     fixture.listing.view = "unknown-allowance".into();
@@ -278,14 +278,13 @@ fn cost_refusal_for_unknown_allowance_has_no_quota_retry_hint() {
     });
 
     let refusal = preview(&fixture);
-    assert_eq!(refusal.code, "quota_exhausted");
-    assert_eq!(refusal.reset_at_ms, None);
+    assert_eq!(refusal.code, "usage_reading_pending");
+    assert_eq!(refusal.reset_at_ms, Some(NOW + 3_000));
     let detail = refusal_detail(
         grant(&fixture, restricted_params("unknown-allowance")),
-        "account_unservable",
+        "account_selection_unavailable",
     );
-    assert_eq!(detail["reason"], "none_without_extra_cost");
-    assert!(detail["retry_after_s"].is_null());
+    assert_eq!(detail["retry_after_s"], 3);
     assert!(detail["reset_at_ms"].is_null());
 }
 

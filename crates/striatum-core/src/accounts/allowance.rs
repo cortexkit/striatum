@@ -13,6 +13,7 @@ use super::{
 pub enum AllowanceState {
     Eligible,
     Unknown,
+    AwaitingReading { retry_at_ms: EpochMs },
     Blocked { reset_at_ms: Option<EpochMs> },
 }
 

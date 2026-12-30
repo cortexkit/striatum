@@ -1,6 +1,7 @@
 //! Service-tier validation and admission refusals.
 //! The explanations and retry hints use the same roster evidence for preflight and admission.
 
+use super::admission::restricted_allocation;
 use super::class_context::BoughtCredit;
 use super::*;
 
@@ -829,6 +830,14 @@ pub(super) fn empty_roster_refusal_scoped(
         Some(reply)
     };
     let fact = classes.fact_for(provider, model);
+    if params.is_some_and(|params| {
+        restricted_allocation::only_metered_offers(classes, provider, params, &in_scope)
+    }) {
+        return Some(restricted_allocation::admission_refusal(
+            striatum_core::accounts::CostRefusal::NoCoverage,
+            now,
+        ));
+    }
     let project_nonpayable = params.is_some_and(|params| params.decision.project_nonpayable());
     let route_class = fact.map(|fact| classes.request_class(fact, priced, project_nonpayable));
     let paid_rows = if params.is_some_and(|params| params.model_decision_id.is_none())

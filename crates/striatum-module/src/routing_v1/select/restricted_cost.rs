@@ -228,6 +228,12 @@ pub(in crate::routing_v1) fn account_refusal(
             Refusal::pin_unavailable(pin, PinUnavailableReason::parse("costs_extra"), None)
         }
         (None, NO_COVERAGE) => Refusal::no_route(NoRouteReason::parse(NO_COVERAGE), None),
+        (Some(pin), "usage_reading_pending") => {
+            Refusal::pin_unavailable(pin, PinUnavailableReason::Backoff, reset)
+        }
+        (None, "usage_reading_pending") => {
+            Refusal::no_route(NoRouteReason::parse("accounts_blocked"), reset)
+        }
         (Some(pin), code) if is_quota(code) => {
             Refusal::pin_unavailable(pin, PinUnavailableReason::QuotaExhausted, reset)
         }
