@@ -168,6 +168,7 @@ pub(super) struct Observation {
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
     pub(super) spending_unsettled: bool,
+    pub(super) before_send: Option<&'a SaveQuestion<'a>>,
     pub(super) check_choice: Option<&'a ChoiceGuard<'a>>,
     pub(super) can_send: &'a (dyn Fn(&str, &VerdictRequest) -> bool + Sync),
     pub(super) stamp_approval:
@@ -180,10 +181,22 @@ pub(super) struct VerdictHooks<'a> {
              + Sync),
 }
 
+pub(super) type SaveQuestion<'a> = dyn Fn(
+        Endpoint,
+        VerdictAsk,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>>
+    + Sync
+    + 'a;
+
 type ChoiceGuard<'a> =
     dyn Fn(&Endpoint, &VerdictRequest, &VerdictAsk) -> Result<(), &'static str> + Sync + 'a;
 
 pub(super) const CHOICE_CHANGED: &str = "choice_terms_changed";
+
+enum QuestionGuard<'a> {
+    Choice(&'a VerdictRequest, bool),
+    KeySearch(&'a VerdictRequest, bool),
+}
 
 /// A question may have reached the owner even when Routing has no readable answer.
 pub(super) struct SentQuestion {
@@ -411,6 +424,15 @@ impl Endpoint {
                 VerdictAsk::Priced(request.clone()),
             )
         };
+        if let Some(save) = hooks.before_send {
+            if !(hooks.can_send)(self.module(), request) {
+                return Err(Refused::new("approval_issuer_changed"));
+            }
+            timeout_at(deadline, save(self.clone(), ask.clone()))
+                .await
+                .map_err(|_| Refused::new("timed_out"))?
+                .map_err(Refused::new)?;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Refused::new("timed_out"));
@@ -497,11 +519,22 @@ impl Endpoint {
             .send_context(
                 self,
                 observation.expected_generation,
-                hooks.spending_unsettled && !super::moves::only_looks_for_hold(request),
-                hooks
-                    .check_choice
-                    .is_some()
-                    .then_some((request, matches!(ask, VerdictAsk::Unpriced(_)))),
+                (hooks.spending_unsettled || hooks.before_send.is_some())
+                    && !super::moves::only_looks_for_hold(request),
+                if hooks.before_send.is_some() {
+                    Some(QuestionGuard::KeySearch(
+                        request,
+                        matches!(ask, VerdictAsk::Unpriced(_)),
+                    ))
+                } else {
+                    hooks
+                        .check_choice
+                        .is_some()
+                        .then_some(QuestionGuard::Choice(
+                            request,
+                            matches!(ask, VerdictAsk::Unpriced(_)),
+                        ))
+                },
             )
             .map_err(|reason| {
                 observation.superseded_before_send = reason == "selected_owner_changed";
@@ -671,7 +704,7 @@ impl Transport {
         endpoint: &Endpoint,
         expected_generation: Option<u64>,
         requires_consistent_limits: bool,
-        choice_form: Option<(&VerdictRequest, bool)>,
+        guard: Option<QuestionGuard<'_>>,
     ) -> Result<Question, &'static str> {
         // A catalog refresh can land between a hold lookup and an extension.
         // Check the selected route and generation when stamping the send.
@@ -690,12 +723,19 @@ impl Transport {
         {
             return Err(INCONSISTENT_LIMITS);
         }
-        if let Some((request, omitted)) = choice_form {
+        if let Some(guard) = guard {
+            let (request, omitted, changed) = match guard {
+                QuestionGuard::Choice(request, omitted) => (request, omitted, CHOICE_CHANGED),
+                QuestionGuard::KeySearch(request, omitted) if current => {
+                    (request, omitted, "key_search_issuer_changed")
+                }
+                QuestionGuard::KeySearch(..) => return Err("key_search_issuer_changed"),
+            };
             if !state
                 .endpoint()
                 .is_ok_and(|owner| owner.accepts_unchanged(request, omitted))
             {
-                return Err(CHOICE_CHANGED);
+                return Err(changed);
             }
         }
         state
@@ -807,6 +847,7 @@ impl Transport {
             unchanged,
             expected_generation,
             VerdictHooks {
+                before_send: None,
                 spending_unsettled: false,
                 check_choice: None,
                 can_send: &|_, _| true,

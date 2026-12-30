@@ -593,10 +593,23 @@ async fn account_for_under(
             .is_some_and(|authority| super::consumers::is_media_provider(authority.module))
     {
         None
-    } else if choice.is_some() {
-        super::budget::Budget::for_choice(deps.broca_credentials, deps.store)
     } else {
-        super::budget::Budget::for_account(deps.broca_credentials, deps.store)
+        let budget = if choice.is_some() {
+            super::budget::Budget::for_choice(deps.broca_credentials, deps.store)
+        } else {
+            super::budget::Budget::for_account(deps.broca_credentials, deps.store)
+        };
+        budget.or_else(|| {
+            let original = (
+                authority.as_ref()?.recorded_principal(),
+                params["admission_id"].as_str()?.to_owned(),
+            );
+            super::budget::Budget::for_stored_key_search(
+                deps.broca_credentials,
+                deps.store,
+                &original,
+            )
+        })
     };
     let continuation = params["mode"] == "continue";
     let selection = authority
@@ -681,6 +694,11 @@ async fn account_for_under(
             ))
             .await;
         }
+    }
+    if reached.as_ref().is_some_and(Reached::searching_keys) {
+        // A different key needs its own spending check even if the Spending Tracker
+        // disappears between the first refusal and the next allocation pass.
+        return Attempt::Answered(Err(super::budget::key_search::unavailable(caller)));
     }
     if let (Some((budget, _)), Some(reached)) = (&budget, reached) {
         // The new settings refuse this caller before any spending question, so
@@ -1340,7 +1358,9 @@ fn account_for_inner(
         |refusal: &Refusal| {
             saved_reset::concerns(refusal.code.as_str())
                 && choice.is_none()
-                && !budget.as_ref().is_some_and(|budget| budget.rolled_back())
+                && !budget.as_ref().is_some_and(|budget| {
+                    budget.rolled_back() || budget.search_allocation().is_some()
+                })
         },
         saved_resets_can_help,
         |opened| {

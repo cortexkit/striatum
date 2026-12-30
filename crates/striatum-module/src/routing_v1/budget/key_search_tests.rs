@@ -102,6 +102,7 @@ fn own_limit() -> KeySearchRefusal {
 
 fn create() -> KeySearchChange {
     KeySearchChange::Create(Box::new(KeySearchRecord {
+        chosen_tier: None,
         request_fingerprint: "request-fingerprint".into(),
         card_permitted: true,
         own_limits: BTreeMap::from([("key-a".into(), 2_000)]),

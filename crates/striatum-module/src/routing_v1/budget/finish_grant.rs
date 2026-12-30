@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct Grant<'a> {
     pub(super) store: &'a striatum_store::SqliteRouteStateStore,
     pub(super) settings: &'a RequestSettings,
+    pub(super) search: Option<key_search::Allocation>,
     pub(super) choice: Option<choice_commit::Request<'a>>,
     pub(super) turn: &'a Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) original: Key,
@@ -43,6 +44,7 @@ impl Budget {
         let Grant {
             store,
             settings,
+            search,
             choice,
             turn,
             original,
@@ -140,6 +142,7 @@ impl Budget {
                 nonblocking: echo.is_some(),
             });
         let mut pass = Pass {
+            search: search.clone(),
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
                 proposal,
@@ -161,7 +164,10 @@ impl Budget {
                 changed: changed.clone(),
             },
         };
-        let (answer, replayed) = if let Some(choice) = &choice {
+        let (answer, replayed) = if search.is_some() {
+            let current = settings.replaced();
+            (allocate(current.as_ref().unwrap_or(settings), pass), false)
+        } else if let Some(choice) = &choice {
             let mut did_refresh = false;
             loop {
                 let current = settings.replaced();
@@ -196,6 +202,9 @@ impl Budget {
         };
         if answer.placed(continuation) && !replayed {
             approval_check.committed();
+            if search.is_some() {
+                self.clear_search_choice(&original);
+            }
         } else if let (Some(run), Some(hold)) = (recovery_run, &hold) {
             if !hold_check.as_ref().is_some_and(|check| check.rejected())
                 && !approval_check.rejected.load(Ordering::Relaxed)
@@ -293,6 +302,37 @@ impl Budget {
             return Attempt::Answered(unavailable_for(&|| {
                 self.release_refusal(&original, caller, None)
             }));
+        }
+        if let Some(search) = search.filter(|_| !answer.placed(continuation)) {
+            if search.writer_failed.load(Ordering::Relaxed) {
+                // The writer did not commit this grant. Keep its question and
+                // hold available for the same eligibility check on a retry.
+                return Attempt::Answered(answer);
+            }
+            if let Some(expected) = search.revision() {
+                let change = striatum_store::KeySearchChange::Close {
+                    expected,
+                    hold_id: hold.as_ref().map(|hold| hold.hold_id.clone()),
+                };
+                if let Err(error) = key_search::write(
+                    store,
+                    turn,
+                    original.clone(),
+                    change,
+                    crate::now_ms() as i64,
+                )
+                .await
+                {
+                    return Attempt::Answered(R::refused(self.release_refusal(
+                        &original,
+                        caller,
+                        Some(error),
+                    )));
+                }
+                self.clear_search_choice(&original);
+                self.return_closed_search(store, &original, endpoint).await;
+                return Attempt::Answered(R::refused(key_search::cannot_grant()));
+            }
         }
         if has_answer && (echo.is_none() || answer.placed(continuation)) {
             self.note_allowed(

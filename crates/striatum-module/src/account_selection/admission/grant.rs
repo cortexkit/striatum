@@ -347,7 +347,7 @@ pub(super) fn commit_admission(
             &admission.credential_id,
         )?;
     }
-    tx.insert_admission(&AccountAdmissionRow {
+    let row = AccountAdmissionRow {
         principal: principal.to_string(),
         admission_id: params.admission_id.clone(),
         request_fingerprint: request_fingerprint.to_string(),
@@ -394,7 +394,16 @@ pub(super) fn commit_admission(
         released_at: None,
         finished_at: None,
         last_observed_at: None,
-    })?;
+    };
+    match params
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation())
+        .and_then(|search| search.revision())
+    {
+        Some(revision) => tx.insert_key_search_grant(&row, revision)?,
+        None => tx.insert_admission(&row)?,
+    }
     if let Some(owner) = &media_renewal.owner {
         tx.extend_admission_deadlines(
             principal,

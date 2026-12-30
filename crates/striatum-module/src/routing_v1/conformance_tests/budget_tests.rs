@@ -29,6 +29,7 @@ mod prepaid_key_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
 mod second_admission_tests;
+pub(super) mod serial_search_tests;
 mod service_level_tests;
 mod settings_change_tests;
 mod silent_tracker_tests;

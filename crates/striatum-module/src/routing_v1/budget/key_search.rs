@@ -1,21 +1,326 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cortexkit_role_budget::{
     decode_verdict_ask, RefuseReason, Scope, SpendLimit, Verdict, VerdictAsk,
 };
 use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
 use striatum_store::{
-    AccountCommandKind, KeySearchChange, KeySearchEntry, KeySearchLoad, KeySearchQuestion,
-    KeySearchWrite, SpendingRunKey, SqliteRouteStateStore,
+    AccountCommandKind, KeySearchChange, KeySearchEntry, KeySearchLoad, KeySearchOutcome,
+    KeySearchQuestion, KeySearchRecord, KeySearchRefusal, KeySearchWrite, SearchRevision,
+    SpendingRunKey, SqliteRouteStateStore,
 };
 use tokio::sync::OwnedMutexGuard;
 
 use super::{record_writer, AccountUnservableReason, AdmissionError, Pass, Phase, Refusal};
+use super::{AllocationReply, Budget, Caller, Key, Proposal, RefusalCode, SpendLimitReached};
+use super::{CardPolicy, EstCovers, VerdictRequest};
+
+pub(super) fn saved_request(
+    question: &KeySearchQuestion,
+) -> RouteStateResult<(VerdictRequest, bool)> {
+    match restore(question)? {
+        VerdictAsk::Priced(request) => Ok((request, false)),
+        VerdictAsk::Unpriced(body) => {
+            let mut request = VerdictRequest::new(
+                body.request_id,
+                body.kind,
+                super::estimate::UNPRICED_MINIMUM_NANOS,
+            );
+            request.agent_id = body.agent_id;
+            request.project_id = body.project_id;
+            request.credential_id = body.credential_id;
+            request.decision_id = body.decision_id;
+            request.hold_id = body.hold_id;
+            request.card = body.card;
+            request.strict_placement = body.strict_placement;
+            Ok((request, true))
+        }
+        _ => Err(RouteStateStoreError::other(
+            "unsupported saved spending question",
+        )),
+    }
+}
+
+pub(super) fn enabled(_credentials: &crate::SharedBrocaCredentials) -> bool {
+    #[cfg(test)]
+    return _credentials.lock().unwrap().spending_key_search;
+    #[cfg(not(test))]
+    false
+}
+
+fn fingerprint(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Allocation {
+    pub(crate) chosen_tier: Option<String>,
+    pub(crate) first: Option<String>,
+    pub(crate) only: Option<String>,
+    pub(crate) excluded: BTreeSet<String>,
+    pub(crate) own_limits: BTreeMap<String, u64>,
+    pub(crate) exhausted: Arc<AtomicBool>,
+    pub(crate) writer_failed: Arc<AtomicBool>,
+    matched_body: Arc<AtomicBool>,
+    fingerprint: String,
+    stop: Option<Refusal>,
+    commit: Option<Commit>,
+}
+
+#[derive(Clone, Debug)]
+struct Commit {
+    revision: Option<SearchRevision>,
+    amount: Option<u64>,
+    whole_run: bool,
+}
+
+impl Allocation {
+    pub(super) fn for_commit(
+        mut self,
+        revision: Option<SearchRevision>,
+        asked: &VerdictRequest,
+        omitted: bool,
+    ) -> Self {
+        self.commit = Some(Commit {
+            revision,
+            amount: (!omitted).then_some(asked.est_cost_nanos),
+            whole_run: asked.est_covers == Some(EstCovers::Run),
+        });
+        self
+    }
+
+    pub(super) fn covers(&self, live: &Proposal) -> bool {
+        let Some(commit) = &self.commit else {
+            return true;
+        };
+        let now = crate::now_ms();
+        let profiles = crate::task_profile_refresh::cache().published_snapshot();
+        let quote = if commit.whole_run {
+            live.whole_run_quote(now)
+        } else {
+            live.step_quote(now, profiles.as_deref(), || {}).ok()
+        };
+        quote.is_some_and(|quote| match (quote.estimate.nanos, commit.amount) {
+            (Some(live), Some(asked)) => live <= asked,
+            (None, None) => true,
+            (None, Some(asked)) => asked == super::estimate::UNPRICED_MINIMUM_NANOS,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn revision(&self) -> Option<SearchRevision> {
+        self.commit.as_ref()?.revision
+    }
+
+    pub(super) fn check_body(&self, body: &str) -> Option<Refusal> {
+        if self.fingerprint != fingerprint(body) {
+            return Some(super::admission_conflict());
+        }
+        self.matched_body.store(true, Ordering::Relaxed);
+        self.stop.clone()
+    }
+}
+
+/// A request holds the per-admission mutex across allocator passes, keeping
+/// this progress until the next question. Persist the body the transport sends.
+#[derive(Clone)]
+pub(super) struct Progress {
+    fingerprint: String,
+    card_permitted: bool,
+    issuer: String,
+    chosen_tier: Option<String>,
+    first_refused: Option<KeySearchRefusal>,
+    last_refused: Option<KeySearchRefusal>,
+    wider_refused: Option<KeySearchRefusal>,
+    own_limits: BTreeMap<String, u64>,
+    pub(super) revision: Option<SearchRevision>,
+    pub(super) outstanding: Option<KeySearchQuestion>,
+    pub(super) closed: bool,
+    pub(super) repeating: bool,
+    pub(super) expired_when_loaded: bool,
+}
+
+impl Progress {
+    pub(super) fn first(
+        proposal: &Proposal,
+        issuer: &str,
+        card: Option<CardPolicy>,
+    ) -> Option<Self> {
+        Some(Self {
+            fingerprint: fingerprint(proposal.admission_body.as_deref()?),
+            card_permitted: card.is_none(),
+            issuer: issuer.to_owned(),
+            chosen_tier: proposal.chosen_tier.clone(),
+            first_refused: None,
+            last_refused: None,
+            wider_refused: None,
+            own_limits: BTreeMap::new(),
+            revision: None,
+            outstanding: None,
+            closed: false,
+            repeating: false,
+            expired_when_loaded: false,
+        })
+    }
+
+    pub(super) fn loaded(entry: KeySearchEntry, now: u64) -> Self {
+        let record = &entry.record;
+        Self {
+            fingerprint: record.request_fingerprint.clone(),
+            card_permitted: record.card_permitted,
+            issuer: record.issuer.clone(),
+            chosen_tier: record.chosen_tier.clone(),
+            first_refused: Some(record.first_refused.clone()),
+            last_refused: None,
+            wider_refused: record.wider_refused.clone(),
+            own_limits: record.own_limits.clone(),
+            revision: Some(entry.revision),
+            outstanding: Some(record.outstanding.clone()),
+            closed: record.outcome != KeySearchOutcome::Outstanding,
+            repeating: true,
+            expired_when_loaded: record.own_limits.values().any(|reset| *reset <= now),
+        }
+    }
+
+    pub(super) fn allocation(&self, first: Option<&str>, only: Option<&str>) -> Allocation {
+        let mut excluded = BTreeSet::new();
+        if only.is_none() {
+            excluded.extend(self.own_limits.keys().cloned());
+            excluded.extend(first.map(str::to_owned));
+        }
+        Allocation {
+            chosen_tier: self.chosen_tier.clone(),
+            first: first.map(str::to_owned),
+            only: only.map(str::to_owned),
+            excluded,
+            own_limits: self.own_limits.clone(),
+            exhausted: Arc::default(),
+            writer_failed: Arc::default(),
+            matched_body: Arc::default(),
+            fingerprint: self.fingerprint.clone(),
+            stop: None,
+            commit: None,
+        }
+    }
+
+    pub(super) fn validate(&self, allocation: &mut Allocation, card: Option<CardPolicy>) {
+        allocation.stop = if self.card_permitted != card.is_none() {
+            Some(super::admission_conflict())
+        } else if self.closed {
+            Some(cannot_grant())
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn endpoint_matches(&self, endpoint: &super::transport::Endpoint) -> bool {
+        self.issuer == endpoint.module() && endpoint.accepts_strict_placement()
+    }
+
+    pub(super) fn refused(
+        &mut self,
+        credential: &str,
+        limit: LimitRefusal<'_>,
+    ) -> RouteStateResult<bool> {
+        let (limit, own) = match limit {
+            LimitRefusal::Own(limit) => (limit, true),
+            LimitRefusal::Wider(limit) => (limit, false),
+        };
+        let detail = serde_json::to_value(limit)
+            .and_then(serde_json::from_value)
+            .map_err(|error| RouteStateStoreError::other(error.to_string()))?;
+        let refused = KeySearchRefusal {
+            credential_id: credential.to_owned(),
+            limit: detail,
+        };
+        if own {
+            self.own_limits
+                .insert(credential.to_owned(), limit.resets_at_ms);
+            self.first_refused.get_or_insert_with(|| refused.clone());
+            self.last_refused = Some(refused);
+        } else {
+            self.wider_refused = Some(refused);
+        }
+        Ok(own)
+    }
+
+    /// There is no other key to ask, or the owner refused a wider limit.
+    pub(super) fn finish<R: AllocationReply>(
+        &self,
+        caller: &Caller,
+        allocation: Option<&Allocation>,
+    ) -> R {
+        let expired = self.expired_when_loaded
+            || self
+                .own_limits
+                .values()
+                .any(|reset| *reset <= crate::now_ms());
+        let refused = self
+            .wider_refused
+            .as_ref()
+            .or_else(|| expired.then_some(self.last_refused.as_ref()).flatten())
+            .or(self.first_refused.as_ref());
+        let Some(limit) = refused.and_then(|refused| {
+            let mut value = serde_json::to_value(&refused.limit).ok()?;
+            // The store represents absent optional limits with nulls. The
+            // spending contract represents them by omitting those fields.
+            value.as_object_mut()?.retain(|_, field| !field.is_null());
+            serde_json::from_value(value).ok()
+        }) else {
+            return R::refused(unavailable(caller));
+        };
+        let mut refusal = super::refusal(&SpendLimitReached::new(limit), caller);
+        if self.wider_refused.is_none()
+            && !expired
+            && allocation.is_some_and(|allocation| allocation.exhausted.load(Ordering::Relaxed))
+            && caller.reads_spend_keys_exhausted
+        {
+            refusal.detail.insert("keys_exhausted".into(), true.into());
+        }
+        R::refused(refusal)
+    }
+
+    pub(super) fn after_refusal(&self) -> bool {
+        self.first_refused.is_some() || self.wider_refused.is_some()
+    }
+
+    pub(super) fn next(mut self) -> Self {
+        self.repeating = false;
+        self.outstanding = None;
+        self
+    }
+
+    fn change(&self, outstanding: KeySearchQuestion) -> Option<KeySearchChange> {
+        Some(match self.revision {
+            Some(expected) => KeySearchChange::Advance {
+                expected,
+                own_limits: self.own_limits.clone(),
+                wider_refused: self.wider_refused.clone(),
+                outstanding,
+            },
+            None => KeySearchChange::Create(Box::new(KeySearchRecord {
+                request_fingerprint: self.fingerprint.clone(),
+                card_permitted: self.card_permitted,
+                own_limits: self.own_limits.clone(),
+                first_refused: self.first_refused.clone()?,
+                wider_refused: self.wider_refused.clone(),
+                issuer: self.issuer.clone(),
+                chosen_tier: self.chosen_tier.clone(),
+                source: None,
+                outstanding,
+                outcome: KeySearchOutcome::Outstanding,
+            })),
+        })
+    }
+}
 
 impl Pass {
-    #[allow(dead_code)]
     pub(crate) fn key_search_probe() -> Self {
         Self {
+            search: None,
             decision_id: crate::account_selection::new_id("acd"),
             phase: Phase::Propose {
                 output: Arc::default(),
@@ -36,6 +341,26 @@ impl Pass {
         }
     }
 
+    pub(super) fn with_search(mut self, search: Allocation) -> Self {
+        if let Phase::Propose {
+            probe,
+            key_search_probe,
+            needs_live_terms,
+            ..
+        } = &mut self.phase
+        {
+            *probe = true;
+            *key_search_probe = true;
+            *needs_live_terms = true;
+        }
+        self.search = Some(search);
+        self
+    }
+
+    pub(crate) fn search_allocation(&self) -> Option<&Allocation> {
+        self.search.as_ref()
+    }
+
     pub(crate) fn is_key_search_probe(&self) -> bool {
         matches!(
             self.phase,
@@ -45,6 +370,196 @@ impl Pass {
             }
         )
     }
+}
+
+pub(in crate::routing_v1) fn unavailable(caller: &Caller) -> Refusal {
+    if caller.spend_check_wait && caller.account_final_on_resume {
+        super::spend_check_unavailable()
+    } else {
+        Refusal::new(
+            RefusalCode::AccountSelectionUnavailable,
+            "Routing could not check the spending limit. Retry the same account request.",
+        )
+    }
+}
+
+pub(super) fn cannot_grant() -> Refusal {
+    super::moved()
+}
+
+/// Treat an allocator refusal as the end of a search only after matching the
+/// request body to the one that began the search.
+pub(super) fn matched(allocation: &Allocation) -> bool {
+    allocation.matched_body.load(Ordering::Relaxed) && allocation.stop.is_none()
+}
+
+pub(super) fn closed_matches(allocation: &Allocation) -> bool {
+    allocation.matched_body.load(Ordering::Relaxed)
+        && allocation
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.code == RefusalCode::AccountSelectionUnavailable)
+}
+
+impl Budget {
+    pub(super) fn matches_search_choice(
+        &self,
+        original: &Key,
+        progress: &Progress,
+        echo: Option<super::choice_attempt::Echo<'_>>,
+    ) -> bool {
+        let state = self.0.lock().unwrap();
+        if let Some(waiting) = state
+            .search_choices
+            .get(original)
+            .filter(|waiting| Some(waiting.revision) == progress.revision)
+        {
+            return echo.is_some_and(|echo| echo.choice == &waiting.choice);
+        }
+        !progress
+            .outstanding
+            .as_ref()
+            .is_some_and(|question| question.carried_choice)
+            || echo.is_some()
+    }
+
+    pub(super) fn keep_search_choice(
+        &self,
+        original: &Key,
+        progress: &Progress,
+        refusal: &Refusal,
+    ) {
+        let Some(choice) = refusal
+            .detail
+            .get("choice")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|choice| cortexkit_role_routing::errors::SpendingChoice::new(choice).ok())
+        else {
+            return;
+        };
+        self.keep_search_token(original, progress, choice);
+    }
+
+    pub(super) fn keep_search_token(
+        &self,
+        original: &Key,
+        progress: &Progress,
+        choice: cortexkit_role_routing::errors::SpendingChoice,
+    ) {
+        let Some(revision) = progress.revision else {
+            return;
+        };
+        let mut state = self.0.lock().unwrap();
+        if state.search_choices.len() >= super::MAX_REFUSED {
+            let oldest = state
+                .search_choices
+                .iter()
+                .min_by_key(|(_, waiting)| waiting.at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                state.search_choices.remove(&oldest);
+            }
+        }
+        state.search_choices.insert(
+            original.clone(),
+            WaitingChoice {
+                revision,
+                choice,
+                at: crate::now_ms(),
+            },
+        );
+    }
+
+    pub(super) fn clear_search_choice(&self, original: &Key) {
+        self.0.lock().unwrap().search_choices.remove(original);
+    }
+
+    pub(super) async fn return_closed_search(
+        &self,
+        store: &SqliteRouteStateStore,
+        original: &Key,
+        previous: Option<super::transport::Endpoint>,
+    ) {
+        let Some(records) = crate::account_state::published_spending_records(store) else {
+            return;
+        };
+        let (Some(row), Some(KeySearchLoad::OutstandingOrClosed(entry))) = (
+            records.key_search_return(original),
+            records.key_search(original),
+        ) else {
+            return;
+        };
+        if self.0.lock().unwrap().search_returns.get(original) == Some(&entry.revision) {
+            return;
+        }
+        let endpoint = self
+            .1
+            .endpoint_for(&row.issuer)
+            .or_else(|| previous.filter(|endpoint| endpoint.module() == row.issuer));
+        if let Some(endpoint) = endpoint {
+            if self.1.release(endpoint, &row.hold_id).await {
+                // This reply acknowledges the return, not financial settlement.
+                // The durable exclusion is what permits a retry after a restart.
+                let mut state = self.0.lock().unwrap();
+                if state.search_returns.len() >= super::MAX_REFUSED {
+                    state.search_returns.clear();
+                }
+                state
+                    .search_returns
+                    .insert(original.clone(), entry.revision);
+            }
+        }
+    }
+}
+
+pub(super) struct WaitingChoice {
+    revision: SearchRevision,
+    choice: cortexkit_role_routing::errors::SpendingChoice,
+    at: u64,
+}
+
+impl std::fmt::Debug for WaitingChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitingChoice").finish_non_exhaustive()
+    }
+}
+
+pub(super) async fn save_send(
+    progress: &Mutex<Progress>,
+    store: &SqliteRouteStateStore,
+    turn: &Arc<OwnedMutexGuard<()>>,
+    original: &Key,
+    endpoint: &super::transport::Endpoint,
+    ask: &VerdictAsk,
+    carried_choice: bool,
+) -> Result<(), &'static str> {
+    let question = capture(ask, carried_choice).map_err(|_| "unrecordable_key_search_question")?;
+    let change = {
+        let progress = progress.lock().unwrap();
+        if !progress.endpoint_matches(endpoint) {
+            return Err("key_search_issuer_changed");
+        }
+        if progress.repeating && progress.outstanding.as_ref() == Some(&question) {
+            return Ok(());
+        }
+        progress.change(question.clone())
+    };
+    let Some(change) = change else { return Ok(()) };
+    let Ok(KeySearchWrite::Saved(revision)) = write(
+        store,
+        turn,
+        original.clone(),
+        change,
+        crate::now_ms() as i64,
+    )
+    .await
+    else {
+        return Err("key_search_write_failed");
+    };
+    let mut progress = progress.lock().unwrap();
+    progress.revision = Some(revision);
+    progress.outstanding = Some(question);
+    Ok(())
 }
 
 #[allow(dead_code)]

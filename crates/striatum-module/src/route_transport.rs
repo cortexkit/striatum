@@ -509,6 +509,7 @@ pub(super) async fn handle_control_request_with_readiness(
             bound.reads_causes = capabilities.contains(&"causes/v1");
             bound.reads_open_spend_limit =
                 capabilities.contains(&cortexkit_role_budget::OPEN_SPEND_LIMIT_CONSUMER);
+            bound.reads_spend_keys_exhausted = capabilities.contains(&"spend-keys-exhausted/v1");
             routes.bind(route_channel, bound);
             Ok(())
         }

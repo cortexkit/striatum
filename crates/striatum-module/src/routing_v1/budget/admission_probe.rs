@@ -29,6 +29,7 @@ impl Budget {
         connected: bool,
         on_pin: bool,
         kept_scope: Option<KeptScope<'_>>,
+        searching: bool,
         allowed: &mut Option<Box<Allowed>>,
         echo: Option<choice_attempt::Echo<'_>>,
         now: u64,
@@ -60,7 +61,7 @@ impl Budget {
                 card.and_then(|prior| Some((prior.owner.clone(), prior.card_id.clone()?)));
             let mut kept_generation = None;
             let previous = card.map(|prior| prior.terms.clone()).or_else(|| {
-                let scope = kept_scope.filter(|_| caller.spend_check_wait)?;
+                let scope = kept_scope.filter(|_| caller.spend_check_wait && !searching)?;
                 let generation = self.1.model_spend().generation();
                 if echo.is_none() {
                     state.kept_questions.set_generation(generation);
@@ -138,6 +139,7 @@ impl Budget {
             inherited_hold: Arc::default(),
         };
         let pass = Pass {
+            search: None,
             // A continuation or strict card checks the live roster before
             // asking again. A missing login can leave a refusal in the ledger,
             // so that check must not consume the card's original decision id.

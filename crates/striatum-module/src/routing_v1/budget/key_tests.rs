@@ -97,6 +97,7 @@ fn extension_ids_distinguish_all_spending_terms_but_not_the_decision_id() {
 fn a_paid_subscription_probe_needs_a_spending_verdict() {
     let output = Arc::default();
     let pass = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -157,6 +158,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
 fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     let output = Arc::default();
     let pass = Pass {
+        search: None,
         decision_id: "fixture-decision".into(),
         phase: Phase::Propose {
             output: Arc::clone(&output),
@@ -196,6 +198,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     ));
     let proposal = output.lock().unwrap().take().unwrap();
     let commit = Pass {
+        search: None,
         decision_id: pass.decision_id,
         phase: Phase::Commit {
             proposal,

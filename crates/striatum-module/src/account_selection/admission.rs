@@ -1559,6 +1559,22 @@ fn prepare_and_admit(
         );
     }
     checking("roster_prepare");
+    let requested_tier = parsed.service_tier;
+    if let Some(search) = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation())
+    {
+        // This is an allocation constraint, not a change to the caller's
+        // request or fingerprint. A replacement keeps the originally asked tier.
+        parsed.service_tier = Some(
+            search
+                .chosen_tier
+                .as_deref()
+                .and_then(ServiceTier::parse)
+                .unwrap_or(ServiceTier::Standard),
+        );
+    }
     let decision = parsed.decision.get().map_err(store_error)?;
     let tier = decision
         .and_then(|decision| decision.facts().service_tier.as_ref())
@@ -1679,6 +1695,47 @@ fn prepare_and_admit(
         }
     };
     let tier = parsed.service_tier_chosen;
+    parsed.service_tier = requested_tier;
+    let search = parsed
+        .budget
+        .as_ref()
+        .and_then(|pass| pass.search_allocation());
+    let mut spending_keys = None;
+    if let Some(search) = search {
+        let wanted = search
+            .chosen_tier
+            .as_deref()
+            .and_then(ServiceTier::parse)
+            .unwrap_or(ServiceTier::Standard);
+        let candidates = ctx
+            .classes
+            .as_ref()
+            .filter(|_| tier.unwrap_or(ServiceTier::Standard) == wanted)
+            .and_then(|classes| {
+                continuation::paid_candidates::SearchCandidates::prepare(
+                    &parsed,
+                    classes,
+                    &roster,
+                    search.first.as_deref(),
+                    &search.excluded,
+                )
+            });
+        let Some(mut candidates) = candidates else {
+            return Err(OpReply::typed(
+                "account_selection_unavailable",
+                "No eligible paid key for the spending check.",
+                Value::Null,
+            ));
+        };
+        search.exhausted.store(
+            candidates.exhausted(&[], &search.own_limits, ctx.now_ms.max(0) as u64),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Some(only) = &search.only {
+            candidates.paid.restrict(|id| id == only);
+        }
+        spending_keys = Some(candidates.paid);
+    }
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,
         principal,
@@ -1811,6 +1868,11 @@ fn prepare_and_admit(
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
             let mut details = ServeDetails::default();
+            let mut spending_keys = spending_keys.clone();
+            if let Some(keys) = &mut spending_keys {
+                keys.exclude_current_fences(tx, &writer_provider)?;
+            }
+            details.paid_candidates = spending_keys.as_ref();
             if let Some(pass) = &writer_params.budget {
                 pass.reset_exclusion_check();
                 if !pass.is_choice_commit() {
@@ -1839,7 +1901,7 @@ fn prepare_and_admit(
                 .budget
                 .as_ref()
                 .is_some_and(|pass| pass.is_key_search_probe());
-            details.reset = (!search_probe).then_some(&reset);
+            details.reset = (!search_probe && spending_keys.is_none()).then_some(&reset);
             let result = serve_with_details(
                 tx,
                 &command_ctx,
@@ -1871,6 +1933,7 @@ fn prepare_and_admit(
                 // An empty search is not a request refusal. Roll the command
                 // back too: the capacity gate may have queued a waiter.
                 search_probe
+                    || (pass.search_allocation().is_some() && reply.code().is_some())
                     || pass.at_choice_dispatch()
                     || (pass.is_choice_probe() && reply.code().is_some())
             }) {
@@ -1917,7 +1980,20 @@ fn prepare_and_admit(
             reply
         }
         Ok((reply, None)) => reply,
-        Err(error) => admission_error(error),
+        Err(error) => {
+            if striatum_store::AccountCommandError::store_error(&error).is_some() {
+                if let Some(search) = parsed
+                    .budget
+                    .as_ref()
+                    .and_then(|pass| pass.search_allocation())
+                {
+                    search
+                        .writer_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            admission_error(error)
+        }
     };
     // The account handler reads the log reason from its own thread-local
     // trace, so record the wait here after the writer returns.

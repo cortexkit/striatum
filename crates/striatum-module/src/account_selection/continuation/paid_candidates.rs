@@ -10,7 +10,7 @@ use striatum_core::accounts::{
 };
 use striatum_core::{billing, ModelFact};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::account_selection) struct PaidCandidates {
     allowed: BTreeSet<String>,
     funded: BTreeSet<String>,
@@ -23,33 +23,14 @@ impl PaidCandidates {
         inputs: &Inputs,
         classes: &ClassContext,
         built: &RosterBuild,
-        mut excluded: BTreeSet<String>,
+        excluded: BTreeSet<String>,
     ) -> RouteStateResult<Self> {
         let Some((roster, fact)) = built.roster.as_ref().zip(inputs.route_fact(classes)) else {
             return Ok(Self::default());
         };
-        // The prepared roster may predate a refusal written by another command
-        // in this batch. Read the current credential fences and pool-billing
-        // rechecks before choosing.
-        excluded.extend(
-            tx.admission_fence_rechecks(&fact.provider_id)?
-                .into_iter()
-                .filter(|origin| origin.kind == "pool_billing")
-                .filter_map(|origin| origin.credential_id),
-        );
-        for id in roster
-            .accounts
-            .iter()
-            .flat_map(|account| &account.credentials)
-        {
-            if tx
-                .credential_entitlement_fence(&fact.provider_id, &id.credential_id)?
-                .is_some()
-            {
-                excluded.insert(id.credential_id.clone());
-            }
-        }
-        Ok(Self::for_roster(inputs, classes, roster, &excluded))
+        let mut candidates = Self::for_roster(inputs, classes, roster, &excluded);
+        candidates.exclude_current_fences(tx, &fact.provider_id)?;
+        Ok(candidates)
     }
 
     pub(in crate::account_selection) fn for_roster(
@@ -124,6 +105,34 @@ impl PaidCandidates {
 
     pub(in crate::account_selection) fn allows(&self, credential: &str) -> bool {
         self.allowed.contains(credential)
+    }
+
+    pub(in crate::account_selection) fn restrict(&mut self, keep: impl Fn(&str) -> bool) {
+        self.allowed.retain(|id| keep(id));
+        self.funded.retain(|id| keep(id));
+        self.expiries.retain(|id, _| keep(id));
+    }
+
+    pub(in crate::account_selection) fn exclude_current_fences(
+        &mut self,
+        tx: &AccountCommand<'_>,
+        provider: &str,
+    ) -> RouteStateResult<()> {
+        // A prepared roster can predate a refusal by another command in the
+        // same batch. The writer has the current credential fences.
+        let mut excluded: BTreeSet<_> = tx
+            .admission_fence_rechecks(provider)?
+            .into_iter()
+            .filter(|origin| origin.kind == "pool_billing")
+            .filter_map(|origin| origin.credential_id)
+            .collect();
+        for id in &self.allowed {
+            if tx.credential_entitlement_fence(provider, id)?.is_some() {
+                excluded.insert(id.clone());
+            }
+        }
+        self.restrict(|id| !excluded.contains(id));
+        Ok(())
     }
 
     pub(in crate::account_selection) fn retain(&self, built: &mut RosterBuild) {

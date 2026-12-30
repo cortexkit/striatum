@@ -25,6 +25,8 @@ pub struct KeySearchRecord {
     pub first_refused: KeySearchRefusal,
     pub wider_refused: Option<KeySearchRefusal>,
     pub issuer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_tier: Option<String>,
     pub source: Option<KeySearchSource>,
     pub outstanding: KeySearchQuestion,
     pub outcome: KeySearchOutcome,
