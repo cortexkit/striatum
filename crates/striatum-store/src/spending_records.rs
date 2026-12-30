@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use rusqlite::{params, Row};
 use striatum_core::route_state_store::{RouteStateStoreError, StoreErrorKind};
 
+use crate::spending_key_search::KeySearches;
 use crate::{err, AccountTx, RouteStateResult, STATE_DIVERGED};
 
 /// Recorded principal and public admission ID, including session scope in
@@ -48,6 +49,7 @@ pub struct SpendingRecords {
     exclusions: Arc<BTreeMap<(String, String), ReleaseExclusion>>,
     approvals: Arc<BTreeMap<ApprovalIssuerKey, ApprovalIssuer>>,
     recovered: Arc<BTreeMap<SpendingRunKey, RecoveredRunHold>>,
+    pub(crate) searches: KeySearches,
 }
 
 fn validate(kind: &str, required: &[&str], optional: &[Option<&str>]) -> RouteStateResult<()> {
@@ -200,6 +202,7 @@ impl AccountTx<'_> {
             exclusions: Arc::new(exclusions),
             approvals: Arc::new(approvals),
             recovered: Arc::new(recovered),
+            searches: KeySearches::load(self)?,
         })
     }
 }
@@ -223,7 +226,7 @@ fn historical_fixture_has_no_spending_tables(
     Ok((1..121).contains(&version))
 }
 
-fn expect_changed(result: rusqlite::Result<usize>) -> RouteStateResult<()> {
+pub(crate) fn expect_changed(result: rusqlite::Result<usize>) -> RouteStateResult<()> {
     if result.map_err(err)? != 1 {
         return Err(RouteStateStoreError::new(
             StoreErrorKind::Diverged,

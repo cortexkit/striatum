@@ -401,6 +401,19 @@ pub(crate) fn prune_account_pins(
     })
 }
 
+pub(crate) fn prune_key_searches(
+    store: &SqliteRouteStateStore,
+    before: i64,
+    limit: usize,
+) -> RouteStateResult<usize> {
+    #[cfg(test)]
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::prune_key_searches");
+    execute(store, AccountCommandKind::Maintenance, move |tx| {
+        tx.prune_key_searches(before, limit)
+    })
+}
+
 pub(crate) fn prune_account_affinities(
     store: &SqliteRouteStateStore,
     keys: Vec<AffinityRetentionKey>,

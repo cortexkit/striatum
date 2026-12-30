@@ -18,6 +18,7 @@ mod blocks;
 mod compact_rows;
 mod conversation_hash;
 mod inflight;
+mod key_search;
 mod operations;
 mod pin_generations;
 mod pin_members;

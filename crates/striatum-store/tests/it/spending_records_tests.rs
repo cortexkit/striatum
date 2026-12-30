@@ -42,7 +42,7 @@ fn spending_records_upgrade_real_120_and_survive_reopen() {
     );
 
     let upgraded = SqliteRouteStateStore::open(&descriptor).unwrap();
-    assert_eq!(schema(version), 121);
+    assert_eq!(schema(version), 122);
     assert_eq!(upgraded.quota_snapshot().unwrap().unwrap(), quota);
     assert_eq!(
         upgraded
@@ -196,7 +196,10 @@ fn spending_records_only_accept_absent_tables_on_a_verified_historical_fixture()
     let external = Connection::open(&db).unwrap();
     external
         .execute_batch(
-            "DROP TABLE spending_release_exclusion;
+            "DROP TRIGGER spending_key_search_before_account_grant;
+          DROP TRIGGER spending_key_search_before_replay;
+          DROP TABLE spending_key_search;
+          DROP TABLE spending_release_exclusion;
          DROP TABLE spending_approval_issuer;
          DROP TABLE spending_recovered_run_hold;",
         )

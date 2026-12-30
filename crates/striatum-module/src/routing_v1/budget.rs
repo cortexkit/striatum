@@ -20,6 +20,9 @@ mod estimate;
 mod finish_grant;
 mod first_wait;
 mod kept_questions;
+mod key_search;
+#[cfg(test)]
+pub(crate) mod key_search_tests;
 #[cfg(test)]
 mod key_tests;
 mod model_spend;

@@ -199,6 +199,7 @@ pub const ACCOUNT_TABLES: &[&str] = &[
     "spending_release_exclusion",
     "spending_approval_issuer",
     "spending_recovered_run_hold",
+    "spending_key_search",
 ];
 
 #[cfg(any(test, feature = "test-support"))]
