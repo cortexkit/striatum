@@ -19,6 +19,12 @@ async fn recv(mut replies: mpsc::Receiver<Frame>) -> (FrameType, Value) {
 
 #[tokio::test]
 async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_refusal() {
+    for caller_bearing in [false, true] {
+        overlapping_repeats(caller_bearing).await;
+    }
+}
+
+async fn overlapping_repeats(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, _) = computer(false, true).await;
@@ -46,7 +52,7 @@ async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_ref
         .trace_admission_group_reads_for_test()
         .unwrap();
     reads.take();
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (timed_out, ()) = tokio::join!(
         first.call("route.account_for", &params),
         owner.expire_call(2),
@@ -108,13 +114,26 @@ async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_ref
     assert_eq!(grant["result"]["account"]["credential_id"], B);
     assert_eq!(grant["result"]["budget_hold"]["hold_id"], HOLD);
     assert_eq!(recv(exact).await, (ty, grant.clone()));
-    assert_refusal(recv(contender).await, "admission_conflict");
+    let contender = recv(contender).await;
+    if caller_bearing {
+        // The allocator's replay treats the input size as advisory. The v1
+        // replay table compares it as part of the original request body.
+        assert_eq!(contender, (ty, grant.clone()));
+    } else {
+        assert_refusal(contender, "admission_conflict");
+    }
     assert!(record(&harness, ID).is_none());
+    // The writer must consume the search before inserting either replay row.
+    // Caller-bearing admission uses only the allocator's row.
+    assert_eq!(
+        harness.store().v1_admission(&key.0, ID).unwrap().is_some(),
+        !caller_bearing
+    );
     assert_eq!(search_writes(&trace), 2);
 
     // The control verdict flushes the old B refusal only after the grant is
     // committed. It is also an independent, uncharged question about A.
-    let mut control = request(CONTROL);
+    let mut control = on_account_surface(request(CONTROL), caller_bearing);
     control["requested_account"] = json!({"credential_id": A});
     control["card"] = json!("never");
     let reply = assert_refusal(
@@ -160,6 +179,12 @@ async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_ref
 
 #[tokio::test]
 async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() {
+    for caller_bearing in [false, true] {
+        retry_hold_return_after_close(caller_bearing).await;
+    }
+}
+
+async fn retry_hold_return_after_close(caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -176,7 +201,7 @@ async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() 
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (reply, ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 2).await;
         assert_eq!(search_writes(&trace), 1);

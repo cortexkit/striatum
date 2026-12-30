@@ -105,6 +105,12 @@ async fn wait_for_calls(owner: &Provider, count: usize) {
 
 #[tokio::test]
 async fn allow_first_never_creates_a_search_record() {
+    for caller_bearing in [false, true] {
+        allow_first(caller_bearing).await;
+    }
+}
+
+async fn allow_first(caller_bearing: bool) {
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, runner) = computer(false, true).await;
@@ -120,7 +126,12 @@ async fn allow_first_never_creates_a_search_record() {
         }))],
     )
     .await;
-    let (ty, answer) = runner.call("route.account_for", &request(ID)).await;
+    let (ty, answer) = runner
+        .call(
+            "route.account_for",
+            &on_account_surface(request(ID), caller_bearing),
+        )
+        .await;
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["account"]["credential_id"], A);
     assert_eq!(owner.calls.lock().unwrap().len(), 1);
@@ -131,6 +142,10 @@ async fn allow_first_never_creates_a_search_record() {
 /// Drives the queued account handler so writer coverage includes the committed
 /// search record and the grant that consumes it.
 pub(in crate::routing_v1) async fn writer_witness() {
+    write_searched_grant(false).await;
+}
+
+async fn write_searched_grant(caller_bearing: bool) {
     let trace = writer_entry_trace::current().unwrap_or_default();
     let _trace = trace.install();
     let before_writes = search_writes(&trace);
@@ -171,11 +186,14 @@ pub(in crate::routing_v1) async fn writer_witness() {
     )
     .await;
     let (ty, first) = runner
-        .call("route.account_for", &request("search-conversation"))
+        .call(
+            "route.account_for",
+            &on_account_surface(request("search-conversation"), caller_bearing),
+        )
         .await;
     assert_eq!(ty, FrameType::Response, "{first}");
     assert_eq!(first["result"]["account"]["credential_id"], A);
-    let mut next = request(ID);
+    let mut next = on_account_surface(request(ID), caller_bearing);
     next["conversation_key"] = json!("search-conversation");
     let (ty, answer) = runner.call("route.account_for", &next).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
@@ -191,7 +209,9 @@ pub(in crate::routing_v1) async fn writer_witness() {
 
 #[tokio::test]
 async fn own_limit_searches_and_moves_an_existing_conversation_pin() {
-    writer_witness().await;
+    for caller_bearing in [false, true] {
+        write_searched_grant(caller_bearing).await;
+    }
 }
 
 #[tokio::test]
@@ -265,7 +285,7 @@ async fn caller_bearing_search_moves_the_pin_and_replays_the_grant() {
     assert_eq!(conflict["code"], "admission_conflict", "{conflict}");
     assert!(record(&harness, ID).is_none());
 
-    // Prefer the limited key again, so ordinary ordering cannot explain the
+    // Prefer account-2 again, so ordinary ordering cannot explain the
     // later turn staying on the replacement.
     order("account-2", "account-1");
     let later_id = "runner-later-turn";
@@ -287,6 +307,12 @@ async fn caller_bearing_search_moves_the_pin_and_replays_the_grant() {
 
 #[tokio::test]
 async fn ordinary_placements_keep_their_question_form() {
+    for caller_bearing in [false, true] {
+        ordinary_placement_forms(caller_bearing).await;
+    }
+}
+
+async fn ordinary_placement_forms(caller_bearing: bool) {
     for (one, enabled, pinned, older, card) in [
         (false, false, false, false, false),
         (true, true, false, false, false),
@@ -302,7 +328,7 @@ async fn ordinary_placements_keep_their_question_form() {
             strict_owner()
         };
         let owner = Provider::register(&harness, modules, vec![Some(own_limit(A))]).await;
-        let mut params = request(ID);
+        let mut params = on_account_surface(request(ID), caller_bearing);
         if card {
             params["card"] = json!("never");
         }
@@ -325,11 +351,17 @@ async fn ordinary_placements_keep_their_question_form() {
 
 #[tokio::test]
 async fn a_pinned_own_limit_proves_exhaustion_without_searching() {
+    for caller_bearing in [false, true] {
+        pinned_own_limit(caller_bearing).await;
+    }
+}
+
+async fn pinned_own_limit(caller_bearing: bool) {
     let (subject, _) = computer(false, true).await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
     let owner = Provider::register(&harness, strict_owner(), vec![Some(own_limit(A))]).await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["requested_account"] = json!({"credential_id":A});
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
@@ -341,6 +373,12 @@ async fn a_pinned_own_limit_proves_exhaustion_without_searching() {
 
 #[tokio::test]
 async fn mismatch_never_searches_and_only_a_final_reader_gets_a_final_refusal() {
+    for caller_bearing in [false, true] {
+        mismatched_placement(caller_bearing).await;
+    }
+}
+
+async fn mismatched_placement(caller_bearing: bool) {
     for final_reader in [false, true] {
         let (subject, runner) = computer(false, true).await;
         let harness = subject.harness();
@@ -355,7 +393,12 @@ async fn mismatch_never_searches_and_only_a_final_reader_gets_a_final_refusal() 
             vec![Some(json!({"decision":"placement_mismatch"}))],
         )
         .await;
-        let (ty, answer) = runner.call("route.account_for", &request(ID)).await;
+        let (ty, answer) = runner
+            .call(
+                "route.account_for",
+                &on_account_surface(request(ID), caller_bearing),
+            )
+            .await;
         assert_eq!(ty, FrameType::Error, "{answer}");
         if final_reader {
             assert_eq!(answer["code"], "account_unservable", "{answer}");
@@ -379,6 +422,12 @@ async fn mismatch_never_searches_and_only_a_final_reader_gets_a_final_refusal() 
 
 #[tokio::test]
 async fn an_unreadable_alternate_never_uses_the_first_refusal_or_grants() {
+    for caller_bearing in [false, true] {
+        unreadable_alternate(caller_bearing).await;
+    }
+}
+
+async fn unreadable_alternate(caller_bearing: bool) {
     for (capabilities, expected, missing) in [
         (&[][..], "account_selection_unavailable", false),
         (&[WAIT][..], "account_selection_unavailable", false),
@@ -411,7 +460,7 @@ async fn an_unreadable_alternate_never_uses_the_first_refusal_or_grants() {
             ],
         )
         .await;
-        let params = request(ID);
+        let params = on_account_surface(request(ID), caller_bearing);
         let (ty, answer) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{answer}");
         assert_eq!(answer["code"], expected, "{answer}");
@@ -476,15 +525,19 @@ async fn check_stored_wait(caller_bearing: bool) {
 
 #[tokio::test]
 async fn ineligible_allow_closes_before_returning_and_repeats_only_the_return() {
-    closes_on_live_change(false).await;
+    for caller_bearing in [false, true] {
+        closes_on_live_change(false, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn a_costlier_live_alternate_also_closes_without_granting() {
-    closes_on_live_change(true).await;
+    for caller_bearing in [false, true] {
+        closes_on_live_change(true, caller_bearing).await;
+    }
 }
 
-async fn closes_on_live_change(price_rise: bool) {
+async fn closes_on_live_change(price_rise: bool, caller_bearing: bool) {
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     if price_rise {
@@ -520,7 +573,7 @@ async fn closes_on_live_change(price_rise: bool) {
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 2).await;
         if price_rise {
@@ -608,6 +661,12 @@ const WRONG_ESTIMATE: &[u8] =
 
 #[tokio::test]
 async fn the_estimate_fallback_is_saved_before_dispatch_and_replayed_verbatim() {
+    for caller_bearing in [false, true] {
+        replay_estimate_fallback(caller_bearing).await;
+    }
+}
+
+async fn replay_estimate_fallback(caller_bearing: bool) {
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     let witness = harness.clone();
@@ -635,7 +694,7 @@ async fn the_estimate_fallback_is_saved_before_dispatch_and_replayed_verbatim() 
         ],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let refusal = runner.call("route.account_for", &params).await;
     assert_eq!(refusal.0, FrameType::Error, "{:?}", refusal.1);
@@ -661,6 +720,12 @@ async fn the_estimate_fallback_is_saved_before_dispatch_and_replayed_verbatim() 
 
 #[tokio::test]
 async fn an_estimate_fallback_that_cannot_be_saved_is_not_sent() {
+    for caller_bearing in [false, true] {
+        failed_estimate_fallback(caller_bearing).await;
+    }
+}
+
+async fn failed_estimate_fallback(caller_bearing: bool) {
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     let db = rusqlite::Connection::open(harness.store_path()).unwrap();
@@ -678,7 +743,12 @@ async fn an_estimate_fallback_that_cannot_be_saved_is_not_sent() {
         vec![Reply::Now(own_limit(A)), Reply::RefuseWire(WRONG_ESTIMATE)],
     )
     .await;
-    let (ty, answer) = runner.call("route.account_for", &request(ID)).await;
+    let (ty, answer) = runner
+        .call(
+            "route.account_for",
+            &on_account_surface(request(ID), caller_bearing),
+        )
+        .await;
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "account_selection_unavailable");
     let calls = owner.calls.lock().unwrap();

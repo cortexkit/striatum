@@ -9,7 +9,7 @@ fn set_input_rate(subject: &KitSubject, rate: f64) {
     );
 }
 
-async fn assert_rate_rise_vetoes(granted_key: &str) {
+async fn assert_rate_rise_vetoes(granted_key: &str, caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     set_input_rate(&subject, 2.0);
@@ -20,7 +20,7 @@ async fn assert_rate_rise_vetoes(granted_key: &str) {
     }
     replies.extend([Reply::Wait(waiting), Reply::Now(json!({"released":true}))]);
     let owner = Provider::script(&harness, strict_owner(), replies).await;
-    let params = linked_run_request(&harness, ID).await;
+    let params = on_account_surface(linked_run_request(&harness, ID).await, caller_bearing);
     let ask_count = if granted_key == A { 1 } else { 2 };
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, ask_count).await;
@@ -56,16 +56,26 @@ async fn assert_rate_rise_vetoes(granted_key: &str) {
 
 #[tokio::test]
 async fn first_search_key_whole_run_grant_rechecks_asked_rates() {
-    assert_rate_rise_vetoes(A).await;
+    for caller_bearing in [false, true] {
+        assert_rate_rise_vetoes(A, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn alternate_search_key_whole_run_grant_rechecks_asked_rates() {
-    assert_rate_rise_vetoes(B).await;
+    for caller_bearing in [false, true] {
+        assert_rate_rise_vetoes(B, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn restarted_search_whole_run_grant_rechecks_asked_rates() {
+    for caller_bearing in [false, true] {
+        recheck_restarted_run_rates(caller_bearing).await;
+    }
+}
+
+async fn recheck_restarted_run_rates(caller_bearing: bool) {
     let (subject, _) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     set_input_rate(&subject, 2.0);
@@ -76,7 +86,7 @@ async fn restarted_search_whole_run_grant_rechecks_asked_rates() {
         vec![Reply::Now(own_limit(A)), Reply::Never],
     )
     .await;
-    let params = linked_run_request(&harness, ID).await;
+    let params = on_account_surface(linked_run_request(&harness, ID).await, caller_bearing);
     let (ty, waiting) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{waiting}");
     assert_eq!(waiting["code"], "spend_check_unavailable", "{waiting}");

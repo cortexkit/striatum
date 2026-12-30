@@ -76,6 +76,12 @@ fn rates(subject: &KitSubject, rate: f64) {
 
 #[tokio::test]
 async fn final_question_is_durable_before_the_send_and_its_allow_wins() {
+    for caller_bearing in [false, true] {
+        grant_after_final_answer(caller_bearing).await;
+    }
+}
+
+async fn grant_after_final_answer(caller_bearing: bool) {
     for (second_refuses, target) in [(B, A), (A, B)] {
         let trace = writer_entry_trace::Trace::default();
         let _trace = trace.install();
@@ -102,7 +108,7 @@ async fn final_question_is_durable_before_the_send_and_its_allow_wins() {
             ],
         )
         .await;
-        let params = request(ID);
+        let params = on_account_surface(request(ID), caller_bearing);
         let (ty, answer) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(answer["result"]["account"]["credential_id"], target);
@@ -121,6 +127,12 @@ async fn final_question_is_durable_before_the_send_and_its_allow_wins() {
 
 #[tokio::test]
 async fn first_wider_limit_and_silence_replay_the_same_unstored_final_question() {
+    for caller_bearing in [false, true] {
+        retry_unstored_final_answer(caller_bearing).await;
+    }
+}
+
+async fn retry_unstored_final_answer(caller_bearing: bool) {
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, _) = computer_pair().await;
@@ -137,7 +149,7 @@ async fn first_wider_limit_and_silence_replay_the_same_unstored_final_question()
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "spend_check_unavailable", "{answer}");
@@ -156,6 +168,12 @@ async fn first_wider_limit_and_silence_replay_the_same_unstored_final_question()
 
 #[tokio::test]
 async fn final_refusal_alone_counts_on_reopen_and_requires_the_exhaustion_capability() {
+    for caller_bearing in [false, true] {
+        refuse_after_final_answer(caller_bearing).await;
+    }
+}
+
+async fn refuse_after_final_answer(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let last = different_limit(A, 300);
@@ -170,7 +188,7 @@ async fn final_refusal_alone_counts_on_reopen_and_requires_the_exhaustion_capabi
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 3).await;
         harness.replace_settings(|config| {
@@ -179,15 +197,26 @@ async fn final_refusal_alone_counts_on_reopen_and_requires_the_exhaustion_capabi
         finish.send(last.clone()).unwrap();
     });
     assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
     assert_eq!(answer["detail"]["limit"], last["limit"]);
     assert!(answer["detail"].get("keys_exhausted").is_none());
-    let sent = owner.calls.lock().unwrap()[2].clone();
+    let sent = {
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        verify_question(&calls[0]["params"], ID, A);
+        verify_question(&calls[1]["params"], ID, B);
+        // When the Tracker refuses even without card: never, the fresh
+        // refusal is for the first key, not the last key in the search.
+        final_ask(&calls[2]["params"], A);
+        calls[2].clone()
+    };
     let (fresh, _) = reopen(&harness).await;
     let harness = fresh.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
     let owner = Provider::register(&harness, strict_owner(), vec![Some(last.clone())]).await;
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
     assert_eq!(answer["detail"]["limit"], last["limit"]);
     assert_eq!(answer["detail"]["keys_exhausted"], true);
     assert_eq!(*owner.calls.lock().unwrap(), vec![sent]);
@@ -196,6 +225,12 @@ async fn final_refusal_alone_counts_on_reopen_and_requires_the_exhaustion_capabi
 
 #[tokio::test]
 async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
+    for caller_bearing in [false, true] {
+        refuse_until_reset(caller_bearing).await;
+    }
+}
+
+async fn refuse_until_reset(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, _) = computer_pair().await;
@@ -209,7 +244,7 @@ async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
         vec![Some(first.clone()), Some(second.clone())],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
@@ -250,6 +285,12 @@ async fn forbidding_cards_keeps_the_first_detail_until_a_stored_limit_resets() {
 
 #[tokio::test]
 async fn pending_final_question_at_either_stage_survives_retention_and_reopen() {
+    for caller_bearing in [false, true] {
+        restore_pending_final_answer(caller_bearing).await;
+    }
+}
+
+async fn restore_pending_final_answer(caller_bearing: bool) {
     for tried_alternate in [false, true] {
         let (subject, runner) = computer_pair().await;
         let harness = subject.harness();
@@ -260,7 +301,7 @@ async fn pending_final_question_at_either_stage_survives_retention_and_reopen() 
         let (finish, waiting) = tokio::sync::oneshot::channel();
         replies.push(Reply::Wait(waiting));
         let owner = Provider::script(&harness, strict_owner(), replies).await;
-        let params = request(ID);
+        let params = on_account_surface(request(ID), caller_bearing);
         let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
             wait_for_calls(&owner, if tried_alternate { 3 } else { 2 }).await;
             assert_eq!(record(&harness, ID).is_some(), tried_alternate);
@@ -306,6 +347,12 @@ async fn pending_final_question_at_either_stage_survives_retention_and_reopen() 
 
 #[tokio::test]
 async fn a_fenced_alternate_leaves_only_the_unstored_final_question() {
+    for caller_bearing in [false, true] {
+        fenced_alternate(caller_bearing).await;
+    }
+}
+
+async fn fenced_alternate(caller_bearing: bool) {
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, _) = computer_pair().await;
@@ -319,7 +366,7 @@ async fn a_fenced_alternate_leaves_only_the_unstored_final_question() {
         vec![Reply::Wait(waiting), Reply::Now(last.clone())],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 1).await;
         let now = crate::now_ms() as i64;
@@ -351,6 +398,12 @@ async fn a_fenced_alternate_leaves_only_the_unstored_final_question() {
 
 #[tokio::test]
 async fn settings_that_remove_a_final_target_leave_its_actual_refusal() {
+    for caller_bearing in [false, true] {
+        removed_final_target(caller_bearing).await;
+    }
+}
+
+async fn removed_final_target(caller_bearing: bool) {
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
@@ -362,7 +415,7 @@ async fn settings_that_remove_a_final_target_leave_its_actual_refusal() {
         vec![Reply::Now(first.clone()), Reply::Wait(waiting)],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 2).await;
         withdraw_credential(&subject, A);
@@ -380,6 +433,12 @@ async fn settings_that_remove_a_final_target_leave_its_actual_refusal() {
 
 #[tokio::test]
 async fn cancellation_removes_an_unanswered_search_but_waits_on_an_open_card() {
+    for caller_bearing in [false, true] {
+        cancel_search(caller_bearing).await;
+    }
+}
+
+async fn cancel_search(caller_bearing: bool) {
     for (restart, card, confirm) in [
         (false, false, false),
         (true, false, false),
@@ -401,7 +460,12 @@ async fn cancellation_removes_an_unanswered_search_but_waits_on_an_open_card() {
             replies.push(Reply::Never);
         }
         let owner = Provider::script(&harness, strict_owner(), replies).await;
-        let (ty, answer) = runner.call("route.account_for", &request(ID)).await;
+        let (ty, answer) = runner
+            .call(
+                "route.account_for",
+                &on_account_surface(request(ID), caller_bearing),
+            )
+            .await;
         assert_eq!(ty, FrameType::Error, "{answer}");
         assert_eq!(
             answer["detail"]["card_id"].as_str(),
@@ -443,6 +507,12 @@ async fn cancellation_removes_an_unanswered_search_but_waits_on_an_open_card() {
 
 #[tokio::test]
 async fn restarted_card_can_only_be_repeated_or_withdrawn_at_its_issuer() {
+    for caller_bearing in [false, true] {
+        restart_card_at_issuer(caller_bearing).await;
+    }
+}
+
+async fn restart_card_at_issuer(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
@@ -453,7 +523,7 @@ async fn restarted_card_can_only_be_repeated_or_withdrawn_at_its_issuer() {
         vec![Some(own_limit(A)), Some(own_limit(B)), Some(pending())],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, reply) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{reply}");
     assert_eq!(reply["detail"]["card_id"], "fixture-final-card");
@@ -511,6 +581,12 @@ async fn restarted_card_can_only_be_repeated_or_withdrawn_at_its_issuer() {
 
 #[tokio::test]
 async fn restart_before_the_same_key_pending_save_still_asks_strictly() {
+    for caller_bearing in [false, true] {
+        restart_before_pending_save(caller_bearing).await;
+    }
+}
+
+async fn restart_before_pending_save(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let db = rusqlite::Connection::open(harness.store_path()).unwrap();
@@ -525,7 +601,7 @@ async fn restart_before_the_same_key_pending_save_still_asks_strictly() {
         vec![Some(own_limit(B)), Some(pending())],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert!(answer["detail"]["card_id"].is_null(), "{answer}");
@@ -570,6 +646,12 @@ async fn restart_before_the_same_key_pending_save_still_asks_strictly() {
 
 #[tokio::test]
 async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search() {
+    for caller_bearing in [false, true] {
+        restart_after_repricing(caller_bearing).await;
+    }
+}
+
+async fn restart_after_repricing(caller_bearing: bool) {
     for (allow_b, increase_rate) in [(false, true), (true, false), (true, true)] {
         let (subject, runner) = computer_pair().await;
         set_key_roster(&subject, true).await;
@@ -581,7 +663,7 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
             vec![Reply::Now(own_limit(A)), Reply::Never],
         )
         .await;
-        let params = request(ID);
+        let params = on_account_surface(request(ID), caller_bearing);
         let (ty, answer) = runner.call("route.account_for", &params).await;
         assert_eq!(ty, FrameType::Error, "{answer}");
         let calls = owner.calls.lock().unwrap().clone();
@@ -657,6 +739,12 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
 
 #[tokio::test]
 async fn silent_wider_final_question_reopens_at_the_same_key_and_card_mode() {
+    for caller_bearing in [false, true] {
+        restart_silent_final_answer(caller_bearing).await;
+    }
+}
+
+async fn restart_silent_final_answer(caller_bearing: bool) {
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]).await;
@@ -670,7 +758,7 @@ async fn silent_wider_final_question_reopens_at_the_same_key_and_card_mode() {
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, answer) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["code"], "spend_check_unavailable", "{answer}");

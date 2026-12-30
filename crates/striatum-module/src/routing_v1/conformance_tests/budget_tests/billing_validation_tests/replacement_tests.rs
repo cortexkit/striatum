@@ -66,8 +66,17 @@ pub(super) fn credit(key: &str, at: u64, expiry: u64, cents: i64) {
 }
 
 async fn start(subject: &KitSubject, runner: &Route, selected: bool) -> Value {
+    start_on_surface(subject, runner, selected, false).await
+}
+
+async fn start_on_surface(
+    subject: &KitSubject,
+    runner: &Route,
+    selected: bool,
+    caller_bearing: bool,
+) -> Value {
     subject.configure_catalog(&catalog(&[A])).await.unwrap();
-    let mut admission = request(RUN);
+    let mut admission = on_account_surface(request(RUN), caller_bearing);
     if selected {
         let owner = subject
             .harness()
@@ -492,11 +501,17 @@ async fn pending_move_excludes_its_runs_key(other_run: bool) {
 
 #[tokio::test]
 async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
+    for caller_bearing in [false, true] {
+        check_billing_replacement(caller_bearing).await;
+    }
+}
+
+async fn check_billing_replacement(caller_bearing: bool) {
     let _clock = crate::InjectedClock::set(NOW);
     let ids = [A, B, C, MISSING, BLOCKED, EMPTY];
     for selected in [false, true] {
         let (subject, runner) = setup_billing(true, false, true).await;
-        let original = start(&subject, &runner, selected).await;
+        let original = start_on_surface(&subject, &runner, selected, caller_bearing).await;
         subject.configure_catalog(&catalog(&ids)).await.unwrap();
         let harness = subject.harness();
         // The conformance fixture loads vault and quota views independently.
@@ -540,7 +555,7 @@ async fn billing_replacement_follows_credit_order_and_preserves_a_used_chain() {
 
         // A separate reservation for this conversation has moved its affinity
         // since the run started. That missing balance must not win the switch.
-        let mut stale = request("fixture-stale-affinity");
+        let mut stale = on_account_surface(request("fixture-stale-affinity"), caller_bearing);
         stale["conversation_key"] = json!(RUN);
         stale["candidates"] = json!({"view_digest":"fixture-roster","accounts":[{
             "account_id":MISSING,"credential_id":MISSING

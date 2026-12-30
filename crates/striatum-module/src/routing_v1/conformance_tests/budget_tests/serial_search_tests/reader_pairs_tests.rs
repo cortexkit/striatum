@@ -124,7 +124,7 @@ fn capture_step(
     })
 }
 
-async fn capture(case: Case, consumer: &[&str], strict: bool) -> Value {
+async fn capture(case: Case, consumer: &[&str], strict: bool, caller_bearing: bool) -> Value {
     let _clock = crate::InjectedClock::set(START);
     let _ids = striatum_store::replay::Inputs::new(START as i64).install();
     let (subject, _) = final_question_tests::computer_pair().await;
@@ -156,7 +156,7 @@ async fn capture(case: Case, consumer: &[&str], strict: bool) -> Value {
     )
     .await;
     let mut steps = Vec::new();
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     // Older Trackers get a fresh ordinary check, so keep its selection decision
     // explicit rather than letting each check create a new implicit decision.
     params["decision_id"] = source["decision_id"].clone();
@@ -222,12 +222,31 @@ async fn capture(case: Case, consumer: &[&str], strict: bool) -> Value {
     }
     {
         let calls = owner.calls.lock().unwrap();
-        assert_eq!(
-            &calls[prefix.len() + first.len() - 1],
-            calls.last().unwrap(),
-            "{}: same question on retry with Tracker strict={strict} and runner {consumer:?}",
-            case.name()
-        );
+        let sent = &calls[prefix.len() + first.len() - 1];
+        let repeated = calls.last().unwrap();
+        if caller_bearing && !strict {
+            // An older Tracker gets a fresh ordinary check. The caller-bearing
+            // form names the allocator's new decision rather than its selection.
+            let without_decision = |call: &Value| {
+                let mut call = call.clone();
+                let id = call["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("decision_id");
+                (call, id.unwrap())
+            };
+            let (sent, first_id) = without_decision(sent);
+            let (repeated, next_id) = without_decision(repeated);
+            assert_ne!(first_id, next_id);
+            assert_eq!(sent, repeated);
+        } else {
+            assert_eq!(
+                sent,
+                repeated,
+                "{}: same question on retry with Tracker strict={strict} and runner {consumer:?}",
+                case.name()
+            );
+        }
     }
 
     json!({
@@ -254,12 +273,16 @@ async fn key_search_reader_pairs() {
             ] {
                 for strict in [false, true] {
                     for consumer in [&[][..], &[WAIT, FINAL_ON_RESUME, EXHAUSTED][..]] {
-                        captures.push(capture(case, consumer, strict).await);
+                        captures.push(capture(case, consumer, strict, false).await);
+                        if !matches!(case, Case::NoOtherKey) {
+                            capture(case, consumer, strict, true).await;
+                        }
                     }
                 }
             }
             for consumer in [&[WAIT][..], &[FINAL_ON_RESUME][..]] {
-                captures.push(capture(Case::MissingAlternate, consumer, true).await);
+                captures.push(capture(Case::MissingAlternate, consumer, true, false).await);
+                capture(Case::MissingAlternate, consumer, true, true).await;
             }
             captures
         })

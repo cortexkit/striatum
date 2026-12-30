@@ -233,6 +233,11 @@ async fn linked_source_refusals_precede_candidate_checks() {
     let source = source_request(&subject).await;
     let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
     answer(runner.call("route.account_for", &source).await);
+    let mixed = on_account_surface(linked(&source, ALTERNATE, json!([A])), true);
+    let (ty, refusal) = runner.call("route.account_for", &mixed).await;
+    assert_eq!(ty, FrameType::Error, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_request", "{refusal}");
+    assert_eq!(refusal["detail"]["field"], "caller", "{refusal}");
     let ask = linked(&source, ALTERNATE, json!([B]));
     let mut missing = ask.clone();
     missing["other_key"]["admission_id"] = json!("fixture-unknown");
@@ -278,6 +283,12 @@ async fn linked_source_refusals_precede_candidate_checks() {
 
 #[tokio::test]
 async fn restricted_sources_do_not_gain_paid_keys_when_a_linked_request_is_retried() {
+    for caller_bearing in [false, true] {
+        check_restricted_sources(caller_bearing).await;
+    }
+}
+
+async fn check_restricted_sources(caller_bearing: bool) {
     for kind in ["project", "panel-spare", "covered-only"] {
         let (subject, runner) = computer_pair().await;
         let harness = subject.harness();
@@ -342,7 +353,8 @@ async fn restricted_sources_do_not_gain_paid_keys_when_a_linked_request_is_retri
             );
         }
         let owner = Provider::script(&harness, strict_owner(), vec![]).await;
-        let grant = answer(runner.call("route.account_for", &source).await);
+        let source_params = on_account_surface(source.clone(), caller_bearing);
+        let grant = answer(runner.call("route.account_for", &source_params).await);
         assert_eq!(grant["account"]["credential_id"], A, "{kind}: {grant}");
         assert!(grant.get("budget_hold").is_none(), "{kind}: {grant}");
         start(&runner, SOURCE).await;
