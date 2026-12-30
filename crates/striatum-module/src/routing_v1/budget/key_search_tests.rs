@@ -106,7 +106,7 @@ fn create() -> KeySearchChange {
         request_fingerprint: "request-fingerprint".into(),
         card_permitted: true,
         own_limits: BTreeMap::from([("key-a".into(), 2_000)]),
-        first_refused: own_limit(),
+        first_refused: Some(own_limit()),
         wider_refused: None,
         issuer: "fixture-tracker".into(),
         source: None,
@@ -151,7 +151,7 @@ pub(crate) async fn writer_witness() {
     let search = key("pending");
     let initial = saved(write(&store, &search, create()).await);
     let entry = key_search::read(&store, &search).unwrap().unwrap();
-    assert_eq!(entry.record.first_refused, own_limit());
+    assert_eq!(entry.record.first_refused, Some(own_limit()));
     assert_eq!(
         serde_json::to_value(&entry.record.outstanding).unwrap(),
         json!({

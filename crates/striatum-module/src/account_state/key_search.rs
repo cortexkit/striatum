@@ -19,6 +19,13 @@ impl AccountCommand<'_> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::write_key_search");
+        if let Some(approval) = change.pending_approval() {
+            if self.card_resolved(&(&approval.key).into())? {
+                return Err(RouteStateStoreError::other(
+                    "spending card already resolved",
+                ));
+            }
+        }
         self.with_spending_records(|records, tx| {
             records.write_key_search(tx, key, allocator_key, change, now_ms)
         })

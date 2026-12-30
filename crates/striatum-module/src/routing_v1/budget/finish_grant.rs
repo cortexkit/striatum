@@ -203,7 +203,7 @@ impl Budget {
         if answer.placed(continuation) && !replayed {
             approval_check.committed();
             if search.is_some() {
-                self.clear_search_choice(&original);
+                self.forget_search(&original);
             }
         } else if let (Some(run), Some(hold)) = (recovery_run, &hold) {
             if !hold_check.as_ref().is_some_and(|check| check.rejected())
@@ -264,7 +264,9 @@ impl Budget {
             .as_ref()
             .and_then(|resolution| resolution.failed.lock().unwrap().take())
         {
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+            if let (true, Some(endpoint), Some(hold)) =
+                (search.is_none() && releasable, endpoint, hold)
+            {
                 settle_unused!(self.exclude_unused(
                     store,
                     turn,
@@ -330,6 +332,13 @@ impl Budget {
                     )));
                 }
                 self.clear_search_choice(&original);
+                if let Some(resolution) = approval_resolution {
+                    // Closing the search prevents a repeat from taking the old hold.
+                    // The approval can then be retired without waiting for the hold return.
+                    let _ = self
+                        .try_save_resolution(store, turn, resolution.resolution)
+                        .await;
+                }
                 self.return_closed_search(store, &original, endpoint).await;
                 return Attempt::Answered(R::refused(key_search::cannot_grant()));
             }

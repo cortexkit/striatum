@@ -173,6 +173,7 @@ struct State {
     approvals: approvals::Approvals,
     kept_questions: KeptQuestions,
     search_choices: HashMap<Key, key_search::WaitingChoice>,
+    search_questions: HashMap<Key, key_search::RememberedQuestion>,
     search_returns: HashMap<Key, striatum_store::SearchRevision>,
     releases: Releases,
     refused: HashMap<Key, LastRefusal>,
@@ -1538,15 +1539,20 @@ impl Budget {
         store: &striatum_store::SqliteRouteStateStore,
         original: &Key,
     ) -> Option<(Self, bool)> {
-        if !key_search::enabled(credentials)
-            || !matches!(
-                key_search::read(store, original),
-                Ok(Some(_)) | Err(AdmissionError::Refusal(_))
-            )
-        {
+        if !key_search::enabled(credentials) {
             return None;
         }
         let credentials = credentials.lock().ok()?;
+        if !matches!(
+            key_search::read(store, original),
+            Ok(Some(_)) | Err(AdmissionError::Refusal(_))
+        ) && credentials
+            .spending_tracker
+            .remembered_search(original)
+            .is_none()
+        {
+            return None;
+        }
         Some((
             credentials.spending_tracker.clone(),
             credentials.connection_file_path.is_some(),
@@ -1853,7 +1859,9 @@ impl Budget {
                 .release_run_hold(store, &turn, &original.0, Some(old.endpoint), &old.hold)
                 .await;
         }
-        self.withdraw_cards(store, &turn, &original, cards).await || returned
+        let withdrawn = self.withdraw_cards(store, &turn, &original, cards).await;
+        self.cancel_key_search(store, &turn, &original).await;
+        withdrawn || returned
     }
 
     /// Give a hold back, unless the Spending Tracker said that it was placed for
@@ -2147,21 +2155,26 @@ impl Budget {
         let search_enabled = surface == Surface::RoutingV1 && key_search::enabled(credentials);
         if search_enabled && !restarted {
             search = match key_search::read(store, &original) {
-                Ok(entry) => {
-                    entry.map(|entry| key_search::Progress::loaded(entry, crate::now_ms()))
-                }
+                Ok(entry) => entry
+                    .map(|entry| key_search::Progress::loaded(entry, crate::now_ms()))
+                    .or_else(|| self.remembered_search(&original)),
                 Err(AdmissionError::Refusal(refusal)) => {
                     return Attempt::Answered(R::refused(refusal))
                 }
                 Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
             };
         }
+        let continue_search = |progress, settings: &RequestSettings| Attempt::SettingsChanged {
+            settings: settings.replaced().unwrap_or_else(|| settings.clone()),
+            verdict: Reached {
+                original: original.clone(),
+                turn: turn.clone(),
+                allowed: None,
+                search: Some(progress),
+            },
+        };
         let search_allocation = search.as_ref().map(|progress| {
-            let only = progress
-                .outstanding
-                .as_ref()
-                .map(|question| question.body.credential_id.as_str());
-            let mut allocation = progress.allocation(None, only);
+            let mut allocation = progress.allocation(None, progress.only());
             if !advancing {
                 progress.validate(&mut allocation, card);
             }
@@ -2261,11 +2274,15 @@ impl Budget {
                     if key_search::closed_matches(allocation) {
                         self.return_closed_search(store, &original, None).await;
                     } else if key_search::matched(allocation) && answer.is_error() {
-                        return Attempt::Answered(if progress.repeating {
-                            R::refused(key_search::unavailable(caller))
-                        } else {
-                            progress.finish(caller, Some(allocation))
-                        });
+                        if progress.repeating {
+                            return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+                        }
+                        if let Some(final_question) = progress.final_question(card) {
+                            return continue_search(final_question, settings);
+                        }
+                        return Attempt::Answered(
+                            progress.finish(caller, (!progress.is_final()).then_some(allocation)),
+                        );
                     }
                 }
                 return Attempt::Answered(answer);
@@ -2300,6 +2317,7 @@ impl Budget {
         let after_search_refusal = search
             .as_ref()
             .is_some_and(key_search::Progress::after_refusal);
+        let final_search_question = search.as_ref().is_some_and(key_search::Progress::is_final);
         let saved_question = search
             .as_ref()
             .and_then(|progress| progress.outstanding.as_ref());
@@ -2311,9 +2329,9 @@ impl Budget {
             .as_ref()
             .filter(|prior| !billing && !prior.recovery);
         let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
-        let strict_card = previous
-            .as_ref()
-            .filter(|prior| !billing && prior.request.strict_placement.is_some());
+        let strict_card = previous.as_ref().filter(|prior| {
+            saved_request.is_none() && !billing && prior.request.strict_placement.is_some()
+        });
         let kept_placement =
             replay.filter(|prior| kept_generation.is_some() && prior.request.hold_id.is_none());
         if let Some(mut pass) = free_retry.filter(|_| !proposal.requires_verdict) {
@@ -2331,6 +2349,10 @@ impl Budget {
             return Attempt::Answered(reply);
         }
         let inherited = proposal.inherited.take();
+        if final_search_question && card.is_some() {
+            let progress = search.as_ref().expect("only a search has a final question");
+            return Attempt::Answered(progress.finish(caller, None));
+        }
         let (agent_id, project_id) = spending_scope(caller);
         if let Some((saved, _)) = &saved_request {
             if saved.credential_id.as_deref() != Some(proposal.credential_id.as_str())
@@ -2502,6 +2524,9 @@ impl Budget {
             )
         }) {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
+            if search.is_some() {
+                return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+            }
             return Attempt::Answered(R::refused(unavailable(&|| {
                 self.approval_owner_changed(&original, caller)
             })));
@@ -2611,6 +2636,7 @@ impl Budget {
                     echo.is_some(),
                 )
                 .await?;
+                self.remember_search(original, &search.lock().unwrap(), echo);
                 if let Some(echo) = echo {
                     self.keep_search_token(original, &search.lock().unwrap(), echo.choice.clone());
                 }
@@ -2681,6 +2707,9 @@ impl Budget {
             .is_ok_and(|owner| !check_send(owner.module()))
         {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
+            if search.is_some() {
+                return Attempt::Answered(R::refused(key_search::unavailable(caller)));
+            }
             return Attempt::Answered(R::refused(unavailable(&|| {
                 self.approval_owner_changed(&original, caller)
             })));
@@ -2940,8 +2969,10 @@ impl Budget {
                 request.agent_id = agent_id.map(str::to_owned);
                 request.project_id = project_id.map(str::to_owned);
                 request.hold_id = extended;
-                request.card = if search.is_some() {
+                request.card = if search.is_some() && !final_search_question {
                     Some(CardPolicy::Never)
+                } else if final_search_question {
+                    None
                 } else {
                     card
                 };
@@ -3437,7 +3468,11 @@ impl Budget {
             self.forget_kept(kept_scope);
             let refusal = wait_refusal(paid.as_ref(), *retry_after_ms, false, unpriced);
             if let Some(search) = &search {
-                self.keep_search_choice(&original, &search.lock().unwrap(), &refusal);
+                if after_search_refusal {
+                    self.keep_search_choice(&original, &search.lock().unwrap(), &refusal);
+                } else {
+                    self.forget_search(&original);
+                }
             }
             return Attempt::Answered(R::refused(refusal));
         }
@@ -3727,7 +3762,17 @@ impl Budget {
             .filter(|_| !continuation || change || unexpected_card)
         {
             match verdict_window
-                .save(self.save_card(store, &turn, save))
+                .save(async {
+                    if let Some(search) = search
+                        .as_ref()
+                        .filter(|_| final_search_question && !unexpected_card)
+                    {
+                        self.save_search_card(store, &turn, &original, search, save)
+                            .await
+                    } else {
+                        self.save_card(store, &turn, save).await
+                    }
+                })
                 .await
             {
                 Err(error) => {
@@ -3791,6 +3836,9 @@ impl Budget {
                     &turn,
                     approved_terms.clone(),
                 ));
+            }
+            if search.is_some() {
+                return Attempt::Answered(R::refused(key_search::unavailable(caller)));
             }
             return Attempt::Answered(R::refused(unavailable(&|| {
                 self.approval_owner_changed(&original, caller)
@@ -4059,7 +4107,7 @@ impl Budget {
         if (after_search_refusal || (search.is_some() && stale_allow)) && verdict.is_none() {
             return Attempt::Answered(R::refused(key_search::unavailable(caller)));
         }
-        if !failed_refusal_save && !change {
+        if !final_search_question && !failed_refusal_save && !change {
             if let (Some(search), Some(limit)) = (
                 &search,
                 key_search::limit_refusal(verdict.as_ref(), &proposal.credential_id),
@@ -4067,7 +4115,12 @@ impl Budget {
                 let mut progress = search.lock().unwrap();
                 match progress.refused(&proposal.credential_id, limit) {
                     Ok(true) => {}
-                    Ok(false) => return Attempt::Answered(progress.finish(caller, None)),
+                    Ok(false) => {
+                        return match progress.final_question(card) {
+                            Some(final_question) => continue_search(final_question, settings),
+                            None => Attempt::Answered(progress.finish(caller, None)),
+                        }
+                    }
                     Err(_) => {
                         return Attempt::Answered(R::refused(key_search::unavailable(caller)))
                     }
@@ -4075,15 +4128,7 @@ impl Budget {
                 drop(progress);
                 self.clear_search_choice(&original);
                 let progress = search.lock().unwrap().clone().next();
-                return Attempt::SettingsChanged {
-                    settings: settings.replaced().unwrap_or_else(|| settings.clone()),
-                    verdict: Reached {
-                        original: original.clone(),
-                        turn: turn.clone(),
-                        allowed: None,
-                        search: Some(progress),
-                    },
-                };
+                return continue_search(progress, settings);
             }
         }
         let single_placement_exhausted = if search_enabled
@@ -4437,7 +4482,18 @@ impl Budget {
                 return Attempt::Answered(reply);
             }
             let mut answer = refusal(&limit, caller);
-            if single_placement_exhausted {
+            if single_placement_exhausted
+                || (final_search_question
+                    && caller.reads_spend_keys_exhausted
+                    && search.as_ref().is_some_and(|search| {
+                        search.lock().unwrap().final_exhausted(
+                            verdict.as_ref(),
+                            &proposal,
+                            settings,
+                            &allocate_current,
+                        )
+                    }))
+            {
                 answer.detail.insert("keys_exhausted".into(), true.into());
             }
             let mut state = self.0.lock().unwrap();

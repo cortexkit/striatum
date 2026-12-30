@@ -22,7 +22,7 @@ pub struct KeySearchRecord {
     pub request_fingerprint: String,
     pub card_permitted: bool,
     pub own_limits: BTreeMap<String, u64>,
-    pub first_refused: KeySearchRefusal,
+    pub first_refused: Option<KeySearchRefusal>,
     pub wider_refused: Option<KeySearchRefusal>,
     pub issuer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,7 +177,6 @@ pub(crate) struct KeySearches(Arc<BTreeMap<SpendingRunKey, KeySearchLoad>>);
 impl KeySearchRecord {
     fn validate(&self) -> bool {
         let body = &self.outstanding.body;
-        let first = &self.first_refused;
         let own = |refusal: &KeySearchRefusal| {
             refusal.limit.scope == "sign_in"
                 && refusal.limit.id.as_deref() == Some(&refusal.credential_id)
@@ -191,8 +190,14 @@ impl KeySearchRecord {
             && (body.est_cost_nanos.is_some()
                 || (body.max_cost_nanos.is_none() && body.est_covers.is_none()))
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
-            && own(first)
-            && self.own_limits.contains_key(&first.credential_id)
+            && self.first_refused.as_ref().map_or_else(
+                || {
+                    self.own_limits.is_empty()
+                        && self.wider_refused.is_some()
+                        && body.card.is_none()
+                },
+                |first| own(first) && self.own_limits.contains_key(&first.credential_id),
+            )
             && self.own_limits.keys().all(|id| !id.is_empty())
             && self
                 .wider_refused
@@ -280,6 +285,10 @@ impl KeySearches {
 #[derive(Clone, Debug)]
 pub enum KeySearchChange {
     Create(Box<KeySearchRecord>),
+    CreatePending {
+        record: Box<KeySearchRecord>,
+        approval: ApprovalIssuer,
+    },
     Advance {
         expected: SearchRevision,
         own_limits: BTreeMap<String, u64>,
@@ -309,6 +318,21 @@ fn stale_search() -> RouteStateStoreError {
     RouteStateStoreError::other("spending key search is no longer at the expected revision")
 }
 
+impl KeySearchChange {
+    pub fn creates_search(&self) -> bool {
+        matches!(self, Self::Create(_) | Self::CreatePending { .. })
+    }
+
+    pub fn pending_approval(&self) -> Option<&ApprovalIssuer> {
+        match self {
+            Self::CreatePending { approval, .. } | Self::SavePending { approval, .. } => {
+                Some(approval)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl SpendingRecords {
     pub fn key_search(&self, key: &SpendingRunKey) -> Option<&KeySearchLoad> {
         self.searches.get(key)
@@ -324,9 +348,20 @@ impl SpendingRecords {
         change: &KeySearchChange,
         now_ms: i64,
     ) -> RouteStateResult<KeySearchWrite> {
-        if let KeySearchChange::Create(record) = change {
+        if let KeySearchChange::Create(record) | KeySearchChange::CreatePending { record, .. } =
+            change
+        {
             let allocator_key = allocator_key.ok_or_else(stale_search)?;
             if self.key_search(key).is_some() || record.outcome != KeySearchOutcome::Outstanding {
+                return Err(stale_search());
+            }
+            if let Some(approval) = change.pending_approval() {
+                self.save_search_approval(tx, key, record, approval)?;
+            } else if record
+                .first_refused
+                .as_ref()
+                .is_none_or(|first| record.outstanding.body.credential_id == first.credential_id)
+            {
                 return Err(stale_search());
             }
             let (revision, body) = KeySearches::encode(record)?;
@@ -357,7 +392,7 @@ impl SpendingRecords {
         }
 
         let expected = match change {
-            KeySearchChange::Create(_) => unreachable!(),
+            KeySearchChange::Create(_) | KeySearchChange::CreatePending { .. } => unreachable!(),
             KeySearchChange::Advance { expected, .. }
             | KeySearchChange::SavePending { expected, .. }
             | KeySearchChange::Close { expected, .. }
@@ -398,20 +433,8 @@ impl SpendingRecords {
                 record.outstanding.clone_from(outstanding);
             }
             KeySearchChange::SavePending { approval, .. } => {
-                if approval.key.issuer != record.issuer
-                    || approval.key.principal != key.0
-                    || approval.key.admission_id != key.1
-                    || approval
-                        .spending_request_id
-                        .as_ref()
-                        .is_some_and(|id| id != &record.outstanding.body.request_id)
-                    || approval.resolved
-                    || record.outstanding.body.card.is_some()
-                {
-                    return Err(stale_search());
-                }
+                self.save_search_approval(tx, key, &record, approval)?;
                 record.issuer.clone_from(&approval.key.issuer);
-                self.save_approval_issuer(tx, approval)?;
             }
             KeySearchChange::Close { hold_id, .. } => {
                 if let Some(hold_id) = hold_id {
@@ -434,7 +457,9 @@ impl SpendingRecords {
                     excluded_hold_id: hold_id.clone(),
                 };
             }
-            KeySearchChange::Create(_) | KeySearchChange::Delete { .. } => unreachable!(),
+            KeySearchChange::Create(_)
+            | KeySearchChange::CreatePending { .. }
+            | KeySearchChange::Delete { .. } => unreachable!(),
         }
 
         let (revision, body) = KeySearches::encode(&record)?;
@@ -445,6 +470,25 @@ impl SpendingRecords {
         ))?;
         self.searches.publish(key, revision, &record);
         Ok(KeySearchWrite::Saved(revision))
+    }
+
+    fn save_search_approval(
+        &mut self,
+        tx: &AccountTx<'_>,
+        key: &SpendingRunKey,
+        record: &KeySearchRecord,
+        approval: &ApprovalIssuer,
+    ) -> RouteStateResult<()> {
+        if approval.key.issuer != record.issuer
+            || approval.key.principal != key.0
+            || approval.key.admission_id != key.1
+            || approval.spending_request_id.as_deref() != Some(&record.outstanding.body.request_id)
+            || approval.resolved
+            || record.outstanding.body.card.is_some()
+        {
+            return Err(stale_search());
+        }
+        self.save_approval_issuer(tx, approval).map(|_| ())
     }
 
     /// An excluded hold of a closed search was never granted to anyone, so no

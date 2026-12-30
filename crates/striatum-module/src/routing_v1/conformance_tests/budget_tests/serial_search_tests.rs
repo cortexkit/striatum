@@ -1,6 +1,8 @@
 use super::*;
 use striatum_store::{writer_entry_trace, KeySearchEntry, KeySearchLoad, KeySearchOutcome};
 
+mod final_question_tests;
+
 const A: &str = "credential-1";
 const B: &str = "credential-2";
 const ID: &str = "serial-search-run";
@@ -19,6 +21,11 @@ impl KitSubject {
 
 async fn computer(one: bool, enabled: bool) -> (KitSubject, Route) {
     let (subject, runner) = setup(true, one).await;
+    configure_search(&subject, enabled);
+    (subject, runner)
+}
+
+fn configure_search(subject: &KitSubject, enabled: bool) {
     let harness = subject.harness();
     harness.edit_config(|config| {
         config["providers"][fixture::SUBSCRIPTION_PROVIDER]["accounts"] =
@@ -42,7 +49,6 @@ async fn computer(one: bool, enabled: bool) -> (KitSubject, Route) {
     if enabled {
         subject.enable_ordinary_key_search();
     }
-    (subject, runner)
 }
 
 fn own_limit(key: &str) -> Value {
