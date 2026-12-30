@@ -3,6 +3,9 @@ use super::{
     *,
 };
 
+#[path = "provisional_lifecycle_tests.rs"]
+mod provisional_lifecycle_tests;
+
 const SOURCE: &str = "fixture-source";
 const ALTERNATE: &str = "fixture-alternate";
 

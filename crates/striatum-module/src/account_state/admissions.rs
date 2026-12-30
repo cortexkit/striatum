@@ -1304,7 +1304,9 @@ impl AdmissionState {
             use crate::account_selection::media_admission::{
                 has_provisional_pin, provisional_lease_end,
             };
-            if has_provisional_pin(&row.reply_json) {
+            if has_provisional_pin(&row.reply_json)
+                || crate::account_selection::other_key::is_runner_grant(&row.reply_json)
+            {
                 row.lease_valid_until = provisional_lease_end(
                     row.lease_valid_until,
                     row.admission_valid_until,

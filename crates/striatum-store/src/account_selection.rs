@@ -2132,10 +2132,16 @@ impl AccountTx<'_> {
             "account_tx::account_selection::mark_admission_released",
         );
         let provisional = provisional_pin_sql("account_admission");
+        // Once the alternate key becomes the conversation's current login,
+        // later admissions can share that pin ID. Match the provisional grant
+        // itself: before start its lease exists only on its admission row.
+        let runner_grant = "CASE WHEN instr(reply_json, '_provisional_runner_pin') > 0 AND json_valid(reply_json) \
+                            THEN json_type(reply_json, '$._provisional_runner_pin') = 'object' ELSE 0 END";
         self.conn
             .execute(
                 &format!("UPDATE account_admission SET state = 'released', released_at = ?3, \
-                    lease_valid_until = CASE WHEN {provisional} THEN MIN(lease_valid_until, ?3, \
+                    lease_valid_until = CASE WHEN {provisional} OR {runner_grant} \
+                    THEN MIN(lease_valid_until, ?3, \
                     CASE WHEN started_at IS NULL THEN admission_valid_until ELSE lease_valid_until END) \
                     ELSE lease_valid_until END WHERE principal = ?1 AND admission_id = ?2 \
                     AND state IN ('reserved', 'expired')"),

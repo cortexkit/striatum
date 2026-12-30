@@ -180,6 +180,11 @@ impl State {
 }
 
 impl Budget {
+    #[cfg(test)]
+    pub(in crate::routing_v1) fn knows_hold_for_test(&self, hold: &BudgetHold) -> bool {
+        self.0.lock().unwrap().hold_known(hold)
+    }
+
     pub(crate) async fn return_lapsed(&self, store: &SqliteRouteStateStore, lapsed: LapsedGrant) {
         self.end_run(
             store,

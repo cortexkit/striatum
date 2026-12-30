@@ -66,9 +66,9 @@ pub(super) async fn handle_frame(
             else {
                 return Ok(true);
             };
-            // A cancellation must not overtake the question that it cancels,
-            // on whichever routes the two came. Only this loop knows which of
-            // them was first.
+            // Requests about the same admission can arrive on different
+            // routes. Only this loop knows which arrived first, before the
+            // admission ordering rules can decide which requests must wait.
             let arrival = Arc::new(routes.arrive(&caller.principal));
             // Data-plane request on a route channel. Spawn so a slow selection
             // never head-of-line-blocks another route, and run the handler on
