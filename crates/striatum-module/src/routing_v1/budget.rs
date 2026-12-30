@@ -378,7 +378,6 @@ struct Proposal {
 
 #[derive(Clone, Debug)]
 struct ExtensionCheck {
-    now: u64,
     nanos: Option<u64>,
     paid_credits: Arc<AtomicBool>,
 }
@@ -1411,7 +1410,7 @@ impl Pass {
                         (free
                             || !live
                                 .step_estimate(
-                                    check.now,
+                                    crate::now_ms(),
                                     task_profile_refresh::cache()
                                         .published_snapshot()
                                         .as_deref(),
@@ -4292,7 +4291,6 @@ impl Budget {
                         .map(|prior| prior.estimate)
                         .or_else(|| (billing && has_answer).then_some(quoted_estimate))
                         .map(|estimate| ExtensionCheck {
-                            now,
                             nanos: estimate.nanos,
                             paid_credits: Arc::default(),
                         }),

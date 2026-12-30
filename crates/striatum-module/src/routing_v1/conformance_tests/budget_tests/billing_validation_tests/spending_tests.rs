@@ -252,6 +252,71 @@ async fn billing_lost_reply_rechecks_the_current_credential() {
 }
 
 #[tokio::test]
+async fn billing_grant_uses_the_price_at_commit_time() {
+    use super::super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
+
+    // The weekday peak starts at 01:00 UTC, an hour before this fixture's peak timestamp.
+    let boundary = WEEKDAY_PEAK - 3_600_000;
+    let _clock = crate::InjectedClock::set(boundary - 1);
+    let (subject, _) = setup_billing(true, false, true).await;
+    let harness = subject.harness();
+    let runner = opted_in(&subject, true).await;
+    let book = Book::default();
+    let (allow_first, pending) = tokio::sync::oneshot::channel();
+    let owner = Provider::script_tracking_bindings(
+        &harness,
+        owner_capabilities(),
+        vec![
+            Reply::Now(allow_with_limits()),
+            reserve(&book, Reply::Wait(pending)),
+            reserve(&book, Reply::Now(allow_with_limits())),
+        ],
+    )
+    .await;
+    let question = start(&subject, &runner).await;
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let priced = credentials
+            .billing_catalog
+            .clone()
+            .with_test_catalog(&schedules_reply(fixture::SUBSCRIPTION_PROVIDER));
+        credentials.publish_billing_catalog(priced);
+    }
+    let update = async {
+        while owner.calls.lock().unwrap().len() < 2 {
+            owner.received.notified().await;
+        }
+        crate::routing_clock::INJECTED_NOW_MS.set(Some(boundary));
+        allow_first.send(allow_with_limits()).unwrap();
+    };
+    let mut pending = std::pin::pin!(ask(&runner, &question));
+    let (ty, refused) = tokio::select! {
+        early = pending.as_mut() => panic!("expected a pending off-peak check: {early:?}"),
+        () = update => pending.await,
+    };
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(
+        refused["code"], "account_selection_unavailable",
+        "{refused}"
+    );
+    assert_uncommitted(&harness, &question);
+    assert_eq!(trace(&owner).len(), 2, "don't release the run's hold");
+
+    assert_offer(ask(&runner, &question).await, B);
+    let calls = trace(&owner);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_extension(&calls[1], &question, B);
+    assert_extension(&calls[2], &question, B);
+    let (old, new) = (&calls[1]["params"], &calls[2]["params"]);
+    assert_ne!(old["request_id"], new["request_id"]);
+    assert_eq!(
+        new["est_cost_nanos"].as_u64().unwrap(),
+        2 * old["est_cost_nanos"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn first_billing_grant_rechecks_live_price_even_when_unpriced() {
     let _clock = crate::InjectedClock::set(NOW);
     for (before, after) in [(Some(2.0), Some(5.0)), (Some(2.0), None), (None, Some(2.0))] {
