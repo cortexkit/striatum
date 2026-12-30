@@ -676,6 +676,39 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
 }
 
 #[tokio::test]
+async fn upgrading_tracker_does_not_change_a_saved_linked_question() {
+    let (subject, runner) = computer_pair().await;
+    let harness = subject.harness();
+    let source = source_request(&subject).await;
+    let old = Provider::script(
+        &harness,
+        searching_owner(),
+        vec![Reply::Now(allow()), Reply::Never],
+    )
+    .await;
+    answer(runner.call("route.account_for", &source).await);
+    start(&runner, SOURCE).await;
+    let params = linked(&source, ALTERNATE, json!([A]));
+    assert_eq!(
+        runner.call("route.account_for", &params).await.0,
+        FrameType::Error
+    );
+    let sent = old.calls.lock().unwrap()[1].clone();
+    assert!(sent["params"].get("strict_placement").is_none());
+    assert!(record(&harness, ALTERNATE).is_some());
+    pricing_tests::set_rates(
+        &subject,
+        [Some(9.0); 2],
+        &[("rate.input", 9.0), ("rate.output", 9.0)],
+    );
+    let new = Provider::register(&harness, strict_owner(), vec![Some(own_limit(B))]).await;
+    let (ty, refused) = runner.call("route.account_for", &params).await;
+    assert_eq!(*new.calls.lock().unwrap(), [sent]);
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    no_admission(&subject, ALTERNATE);
+}
+
+#[tokio::test]
 async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge() {
     for off_pin in [false, true] {
         let (subject, runner) = computer_pair().await;

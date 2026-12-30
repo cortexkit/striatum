@@ -20,6 +20,10 @@ use super::{AllocationReply, Budget, Caller, Key, Proposal, RefusalCode, SpendLi
 mod settlement;
 pub(super) use settlement::Settlement;
 
+// The Spending Tracker contract doesn't specify a lifetime. Deployed Trackers expire unused
+// holds after 30 minutes; allow for the answer window and clock skew.
+const UNKNOWN_HOLD_LIFETIME_MS: u64 = 35 * 60_000;
+
 pub(super) fn saved_request(
     question: &KeySearchQuestion,
 ) -> RouteStateResult<(VerdictRequest, bool)> {
@@ -91,7 +95,7 @@ pub(crate) struct Allocation {
 #[derive(Clone, Debug)]
 struct Commit {
     revision: Option<SearchRevision>,
-    price_check: price_check::Check,
+    price_check: Option<price_check::Check>,
 }
 
 impl Allocation {
@@ -157,20 +161,34 @@ impl Allocation {
     ) -> Self {
         self.commit = Some(Commit {
             revision: progress.revision,
-            price_check: price_check::Check::search(
+            price_check: Some(price_check::Check::search(
                 asked,
                 omitted,
                 progress
                     .outstanding
                     .as_ref()
                     .and_then(|ask| ask.asked_rate_bits),
-            ),
+            )),
         });
         self
     }
 
     pub(super) fn price_check(&self) -> Option<&price_check::Check> {
-        Some(&self.commit.as_ref()?.price_check)
+        self.commit.as_ref()?.price_check.as_ref()
+    }
+
+    pub(crate) fn is_free_commit(&self) -> bool {
+        self.commit
+            .as_ref()
+            .is_some_and(|commit| commit.price_check.is_none())
+    }
+
+    pub(super) fn for_free(mut self, progress: &Progress) -> Self {
+        self.commit = Some(Commit {
+            revision: progress.revision,
+            price_check: None,
+        });
+        self
     }
 
     pub(crate) fn revision(&self) -> Option<SearchRevision> {
@@ -209,12 +227,39 @@ pub(super) struct Progress {
     final_key: Option<String>,
     closed: bool,
     return_needed: bool,
+    return_expires_at_ms: Option<u64>,
+    memory_return: Option<super::BudgetHold>,
     finished_refused: bool,
     // Even when the settled ask only lived in memory, its successor concerns
     // another key and must survive a restart.
     force_save: bool,
-    pub(super) repeating: bool,
+    repeating: bool,
     pub(super) expired_when_loaded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Retry {
+    Repeat,
+    Finished,
+    Resume,
+    Return,
+    ExpiredReturn,
+}
+
+fn unused_hold_expired(
+    question: Option<&KeySearchQuestion>,
+    known_expiry: Option<u64>,
+    returning: bool,
+    now: u64,
+) -> bool {
+    known_expiry
+        .map(|expiry| expiry.saturating_add(60_000))
+        .or_else(|| {
+            let question = question?;
+            (returning || question.body.strict_placement == Some(true))
+                .then(|| question.sent_at_ms.saturating_add(UNKNOWN_HOLD_LIFETIME_MS))
+        })
+        .is_some_and(|deadline| deadline <= now)
 }
 
 impl Progress {
@@ -241,6 +286,8 @@ impl Progress {
             final_key: None,
             closed: false,
             return_needed: false,
+            return_expires_at_ms: None,
+            memory_return: None,
             finished_refused: false,
             force_save: false,
             repeating: false,
@@ -284,7 +331,7 @@ impl Progress {
             source: record.source.clone(),
             strict: record.outstanding.body.strict_placement == Some(true),
             first_refused: record.first_refused.clone(),
-            last_refused: None,
+            last_refused: record.last_refused.clone(),
             wider_refused: record.wider_refused.clone(),
             own_limits: record.own_limits.clone(),
             revision: Some(entry.revision),
@@ -305,6 +352,8 @@ impl Progress {
                     excluded_hold_id: Some(_)
                 }
             ),
+            return_expires_at_ms: record.return_expires_at_ms,
+            memory_return: None,
             finished_refused: record.outcome == KeySearchOutcome::Refused,
             force_save: false,
             repeating: true,
@@ -354,10 +403,41 @@ impl Progress {
         (!self.card_permitted).then_some(CardPolicy::Never)
     }
 
-    pub(super) fn prepare_retry(&mut self, now: u64) {
-        if (self.closed && !self.return_needed)
-            || (self.finished_refused && self.own_limits.values().any(|reset| *reset <= now))
-        {
+    pub(super) fn retry(&self, now: u64, open_card: bool) -> Retry {
+        let expired = !open_card
+            && unused_hold_expired(
+                self.outstanding.as_deref(),
+                self.return_expires_at_ms,
+                self.return_needed,
+                now,
+            );
+        if self.return_needed {
+            if expired {
+                Retry::ExpiredReturn
+            } else {
+                Retry::Return
+            }
+        } else if self.closed {
+            Retry::Resume
+        } else if self.finished_refused {
+            let reset = self.wider_refused.as_ref().map_or_else(
+                || self.own_limits.values().any(|reset| *reset <= now),
+                |wider| wider.limit.resets_at_ms <= now,
+            );
+            if reset && !open_card {
+                Retry::Resume
+            } else {
+                Retry::Finished
+            }
+        } else if expired || self.outstanding.is_none() {
+            Retry::Resume
+        } else {
+            Retry::Repeat
+        }
+    }
+
+    pub(super) fn prepare_retry(&mut self, now: u64, open_card: bool) {
+        if self.retry(now, open_card) == Retry::Resume {
             self.resume(now);
         }
     }
@@ -368,10 +448,35 @@ impl Progress {
         self.repeating = false;
         self.closed = false;
         self.return_needed = false;
+        self.return_expires_at_ms = None;
+        self.memory_return = None;
         self.finished_refused = false;
-        self.wider_refused = None;
-        self.own_limits.retain(|_, reset| *reset > now);
+        self.wider_refused = self
+            .wider_refused
+            .take()
+            .filter(|wider| wider.limit.resets_at_ms > now);
+        self.trim_own_limits(now, None);
         self.expired_when_loaded = false;
+    }
+
+    fn trim_own_limits(&mut self, now: u64, keep: Option<&str>) {
+        self.own_limits
+            .retain(|key, reset| *reset > now || Some(key.as_str()) == keep);
+        if self
+            .first_refused
+            .as_ref()
+            .is_some_and(|first| !self.own_limits.contains_key(&first.credential_id))
+        {
+            self.first_refused = self
+                .last_refused
+                .clone()
+                .filter(|last| self.own_limits.contains_key(&last.credential_id));
+        }
+    }
+
+    pub(super) fn resumed(mut self, now: u64) -> Self {
+        self.resume(now);
+        self
     }
 
     pub(super) fn endpoint_matches(&self, endpoint: &super::transport::Endpoint) -> bool {
@@ -411,13 +516,26 @@ impl Progress {
         caller: &Caller,
         allocation: Option<&Allocation>,
     ) -> R {
+        R::refused(self.finish_reason(caller, allocation))
+    }
+
+    pub(super) fn finish_reason(
+        &self,
+        caller: &Caller,
+        allocation: Option<&Allocation>,
+    ) -> Refusal {
         let expired = self.has_expired_limit();
         if self.is_linked() && self.wider_refused.is_none() && !expired {
-            return R::refused(no_other_key(exhausted(allocation)));
+            return no_other_key(exhausted(allocation));
         }
         let refused = self
             .wider_refused
             .as_ref()
+            .or_else(|| {
+                (self.finished_refused && self.is_final())
+                    .then_some(self.last_refused.as_ref())
+                    .flatten()
+            })
             .or_else(|| expired.then_some(self.last_refused.as_ref()).flatten())
             .or(self.first_refused.as_ref());
         let Some(limit) = refused.and_then(|refused| {
@@ -427,7 +545,7 @@ impl Progress {
             value.as_object_mut()?.retain(|_, field| !field.is_null());
             serde_json::from_value(value).ok()
         }) else {
-            return R::refused(unavailable(caller));
+            return unavailable(caller);
         };
         let mut refusal = super::refusal(&SpendLimitReached::new(limit), caller);
         if !self.is_linked()
@@ -438,7 +556,7 @@ impl Progress {
         {
             refusal.detail.insert("keys_exhausted".into(), true.into());
         }
-        R::refused(refusal)
+        refusal
     }
 
     pub(super) fn has_expired_limit(&self) -> bool {
@@ -470,14 +588,40 @@ impl Progress {
         self.repeated_question()
             .map(|question| question.body.credential_id.as_str())
             .or(self.final_key.as_deref())
+            .or_else(|| {
+                self.wider_refused
+                    .as_ref()
+                    .map(|wider| wider.credential_id.as_str())
+            })
     }
 
     pub(super) fn repeated_question(&self) -> Option<&KeySearchQuestion> {
         self.outstanding.as_deref().filter(|_| self.repeating)
     }
 
+    pub(super) fn stamp_question(
+        &self,
+        mut question: KeySearchQuestion,
+        now: u64,
+    ) -> Result<KeySearchQuestion, &'static str> {
+        if let Some(sent) = self.repeated_question() {
+            if sent.body != question.body {
+                return Err("key_search_question_changed");
+            }
+            // A repeat may recover an allowance based on the old rates, not
+            // the rates the catalog happens to have when the answer returns.
+            question = sent.clone();
+        }
+        question.sent_at_ms = now;
+        Ok(question)
+    }
+
     pub(super) fn has_open_question(&self) -> bool {
         self.repeated_question().is_some() && !self.finished_refused && !self.closed
+    }
+
+    pub(super) fn is_finished_refused(&self) -> bool {
+        self.finished_refused
     }
 
     pub(super) fn final_exhausted<R: AllocationReply>(
@@ -528,9 +672,7 @@ impl Progress {
     pub(super) fn next(mut self) -> Self {
         if let Some(sent) = self.repeated_question() {
             let asked_key = sent.body.credential_id.clone();
-            let now = crate::now_ms();
-            self.own_limits
-                .retain(|key, reset| *reset > now || key == &asked_key);
+            self.trim_own_limits(crate::now_ms(), Some(&asked_key));
         }
         self.repeating = false;
         self
@@ -557,12 +699,16 @@ impl Progress {
 
     fn finish_refused(&mut self) -> Option<KeySearchChange> {
         self.outstanding.as_ref()?;
+        if self.finished_refused {
+            return None;
+        }
         self.finished_refused = true;
         Some(KeySearchChange::FinishRefused {
             expected: self.revision?,
             own_limits: self.own_limits.clone(),
             first_refused: self.first_refused.clone(),
             wider_refused: self.wider_refused.clone(),
+            last_refused: self.last_refused.clone(),
         })
     }
 
@@ -574,6 +720,8 @@ impl Progress {
             own_limits: self.own_limits.clone(),
             first_refused: self.first_refused.clone(),
             wider_refused: self.wider_refused.clone(),
+            last_refused: None,
+            return_expires_at_ms: None,
             issuer: self.issuer.clone(),
             chosen_tier: self.chosen_tier.clone(),
             source: self.source.clone(),
@@ -630,8 +778,8 @@ impl Pass {
             ..
         } = Arc::make_mut(&mut self.phase)
         {
-            *probe = true;
-            *key_search_probe = true;
+            *probe = !search.is_free_commit();
+            *key_search_probe = !search.is_free_commit();
             *needs_live_terms = true;
         }
         self.search = Some(search);
@@ -950,6 +1098,20 @@ impl Budget {
         original: &Key,
         previous: Option<super::transport::Endpoint>,
     ) -> RouteStateResult<bool> {
+        let now = crate::now_ms();
+        let open_card = self.approval_blocks(store, original, None, None);
+        if let Some(progress) = self.remembered_search(original) {
+            if let Some(hold) = &progress.memory_return {
+                let returned = progress.retry(now, open_card) == Retry::ExpiredReturn
+                    || self
+                        .return_excluded_search_hold(hold.owner(), &hold.hold_id, previous)
+                        .await;
+                if returned {
+                    self.forget_search(original);
+                }
+                return Ok(returned);
+            }
+        }
         let Some(records) = crate::account_state::published_spending_records(store) else {
             return Ok(false);
         };
@@ -963,17 +1125,20 @@ impl Budget {
         {
             return Ok(true);
         }
-        let Some(row) = records.key_search_return(original) else {
-            return Ok(false);
-        };
-        if !self
-            .return_excluded_search_hold(&row.issuer, &row.hold_id, previous)
-            .await
-        {
-            return Ok(false);
+        let progress = Progress::loaded(entry.clone(), now);
+        if progress.retry(now, open_card) != Retry::ExpiredReturn {
+            let Some(row) = records.key_search_return(original) else {
+                return Ok(false);
+            };
+            if !self
+                .return_excluded_search_hold(&row.issuer, &row.hold_id, previous)
+                .await
+            {
+                return Ok(false);
+            }
         }
-        // After restart the issuer may answer false to another release of the
-        // same hold. Record the acknowledgement before asking on new terms.
+        // A release can be acknowledged or become unnecessary at expiry.
+        // Record either result before asking on new terms.
         write(
             store,
             turn,
@@ -985,6 +1150,16 @@ impl Budget {
         )
         .await?;
         Ok(true)
+    }
+
+    pub(super) fn remember_search_return(&self, original: &Key, hold: super::BudgetHold) {
+        if let Some(entry) = self.0.lock().unwrap().search_questions.get_mut(original) {
+            entry.progress.closed = true;
+            entry.progress.return_needed = true;
+            entry.progress.return_expires_at_ms =
+                Some(hold.expires_at_ms).filter(|expiry| *expiry != 0);
+            entry.progress.memory_return = Some(hold);
+        }
     }
 }
 
@@ -1022,25 +1197,21 @@ pub(super) async fn save_send(
     carried_choice: bool,
     unit_rates: Option<super::estimate::TokenRates>,
 ) -> Result<(), &'static str> {
-    let mut question =
+    let question =
         capture(ask, carried_choice, unit_rates).map_err(|_| "unrecordable_key_search_question")?;
-    let change = {
+    let (question, change) = {
         let progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
             return Err("key_search_issuer_changed");
         }
-        if let Some(sent) = progress
-            .repeated_question()
-            .filter(|sent| sent.body == question.body)
-        {
-            // A repeat may recover an allowance based on the old rates, not
-            // the rates the catalog happens to have when the answer returns.
-            question.asked_rate_bits = sent.asked_rate_bits;
-        }
-        progress.change(question.clone())
+        let question = progress.stamp_question(question, crate::now_ms())?;
+        let change = progress.change(question.clone());
+        (question, change)
     };
     let Some(change) = change else {
-        progress.lock().unwrap().outstanding = Some(Arc::new(question));
+        let mut progress = progress.lock().unwrap();
+        progress.outstanding = Some(Arc::new(question));
+        progress.finished_refused = false;
         return Ok(());
     };
     let Ok(KeySearchWrite::Saved(revision)) = write(
@@ -1056,6 +1227,7 @@ pub(super) async fn save_send(
     };
     let mut progress = progress.lock().unwrap();
     progress.revision = Some(revision);
+    progress.finished_refused = false;
     progress.outstanding = Some(Arc::new(question));
     Ok(())
 }
@@ -1118,6 +1290,7 @@ pub(super) fn capture(
         body: serde_json::from_value(body)
             .map_err(|error| RouteStateStoreError::other(error.to_string()))?,
         carried_choice,
+        sent_at_ms: 0,
         asked_rate_bits,
     })
 }

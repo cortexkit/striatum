@@ -2002,6 +2002,11 @@ fn prepare_and_admit(
                 result => result?,
             };
             check_plan_reply(&reply, &writer_params)?;
+            if search_probe && reply.code().is_none() {
+                // This allocation will roll back. Only an admission read from
+                // the ledger or one committed by the writer can grant a key.
+                return Err(crate::routing_v1::accounts::AdmissionError::Budget);
+            }
             if writer_params.budget.as_ref().is_some_and(|pass| {
                 // An empty search is not a request refusal. Roll the command
                 // back too: the capacity gate may have queued a waiter.

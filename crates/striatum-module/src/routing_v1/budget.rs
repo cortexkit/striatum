@@ -1378,15 +1378,10 @@ impl Pass {
                 let explicitly_free = credit_at_ms.is_none()
                     && normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free);
-                if let Some(retry) = approval_retry.as_ref().filter(|retry| {
-                    retry.offline
-                        && !choice_probe
-                        && self
-                            .search
-                            .as_deref()
-                            .and_then(key_search::Allocation::source)
-                            .is_none()
-                }) {
+                if let Some(retry) = approval_retry
+                    .as_ref()
+                    .filter(|retry| retry.offline && !choice_probe && self.search.is_none())
+                {
                     retry
                         .paid
                         .store(pays && !explicitly_free, Ordering::Relaxed);
@@ -1897,7 +1892,10 @@ impl Budget {
                 Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
             };
             if let Some(progress) = &mut search {
-                progress.prepare_retry(crate::now_ms());
+                progress.prepare_retry(
+                    crate::now_ms(),
+                    self.approval_blocks(store, &original, None, None),
+                );
             }
         }
         let card = search
@@ -1931,6 +1929,20 @@ impl Budget {
                 None => pass,
             };
             allocate_current(settings, pass)
+        };
+        let settle = |progress, stop_after, for_free| {
+            Box::pin(self.settle_unavailable_key(key_search::Settlement {
+                store,
+                turn: &turn,
+                original: &original,
+                caller,
+                connected,
+                spending_unsettled,
+                stop_after,
+                for_free,
+                echo,
+                progress,
+            }))
         };
         macro_rules! settle_unused {
             ($cleanup:expr) => {
@@ -1989,6 +2001,7 @@ impl Budget {
             inheritance,
             dispatch_probe,
             free_retry,
+            free_search,
             approval_retry,
         } = match self
             .probe_admission(
@@ -2031,32 +2044,41 @@ impl Budget {
                     search.as_ref().zip(search_allocation.as_deref())
                 {
                     if key_search::closed_matches(allocation) {
-                        settle_unused!(Box::pin(
-                            self.return_closed_search(store, &turn, &original, None)
-                        ));
+                        let expired = progress
+                            .retry(now, self.approval_blocks(store, &original, None, None))
+                            == key_search::Retry::ExpiredReturn;
+                        let returned = match Box::pin(
+                            self.return_closed_search(store, &turn, &original, None),
+                        )
+                        .await
+                        {
+                            Ok(returned) => returned,
+                            Err(error) => {
+                                return Attempt::Answered(R::refused(self.release_refusal(
+                                    &original,
+                                    caller,
+                                    Some(error),
+                                )))
+                            }
+                        };
+                        if expired && returned {
+                            let restored = key_search::read(store, &original)
+                                .ok()
+                                .flatten()
+                                .map(|entry| key_search::Progress::loaded(entry, now));
+                            if let Some(resumed) = restored
+                                .or_else(|| progress.revision.is_none().then(|| progress.clone()))
+                            {
+                                return continue_search(resumed.resumed(now), settings);
+                            }
+                        }
                     } else if key_search::matched(allocation) && answer.is_error() {
                         let source_ineligible = allocation.source_ineligible();
                         if source_ineligible && !progress.has_open_question() {
                             return Attempt::Answered(R::refused(key_search::no_other_key(false)));
                         }
-                        if progress.repeating {
-                            // Keep the settlement transport off the ordinary
-                            // admission future's stack, even when it isn't polled.
-                            return match Box::pin(self.settle_unavailable_key(
-                                key_search::Settlement {
-                                    store,
-                                    turn: &turn,
-                                    original: &original,
-                                    caller,
-                                    connected,
-                                    spending_unsettled,
-                                    stop_after: source_ineligible,
-                                    echo,
-                                    progress: progress.clone(),
-                                },
-                            ))
-                            .await
-                            {
+                        if progress.has_open_question() {
+                            return match settle(progress.clone(), source_ineligible, false).await {
                                 Ok(_) if source_ineligible => {
                                     Attempt::Answered(R::refused(key_search::no_other_key(false)))
                                 }
@@ -2064,8 +2086,10 @@ impl Budget {
                                 Err(refusal) => Attempt::Answered(R::refused(refusal)),
                             };
                         }
-                        if let Some(final_question) = progress.final_question(card) {
-                            return continue_search(final_question, settings);
+                        if !progress.is_finished_refused() {
+                            if let Some(final_question) = progress.final_question(card) {
+                                return continue_search(final_question, settings);
+                            }
                         }
                         settle_resolution!(Box::pin(self.finish_refused_search(
                             store,
@@ -2082,6 +2106,30 @@ impl Budget {
                 return Attempt::Answered(answer);
             }
         };
+        if let Some((pass, progress)) = free_search.zip(search.as_ref()) {
+            let settled = if progress.has_open_question() {
+                match settle(progress.clone(), false, true).await {
+                    Ok(progress) => progress,
+                    Err(refusal) => return Attempt::Answered(R::refused(refusal)),
+                }
+            } else {
+                progress.clone()
+            };
+            if let Some(echo) = echo {
+                return Attempt::Answered(R::refused(echo.retry()));
+            }
+            // A paid limit on the saved key doesn't rule out using that same
+            // key without charge. The writer checks it is still free.
+            let allocation = settled
+                .allocation(None, Some(&proposal.credential_id))
+                .for_free(&settled);
+            let reply = allocate_current(settings, pass.with_search(Arc::new(allocation)));
+            if reply.placed(continuation) {
+                approval_retry.grant_check(None).committed();
+                self.forget_search(&original);
+            }
+            return Attempt::Answered(reply);
+        }
         if linked && search.is_none() {
             search = self.linked_progress(
                 &proposal,
@@ -3166,6 +3214,7 @@ impl Budget {
 
         let places = replay.is_none() && recovered.is_none() && request.hold_id.is_none();
         if places
+            && saved_request.is_none()
             && !renews
             // Compare an answer that is already here with the question it got.
             && allowed.as_ref().map_or(strict, |allowed| {
@@ -4467,7 +4516,9 @@ impl Budget {
         // gets: it is the run's, also when the move fails.
         let releasable = hold
             .as_ref()
-            .is_some_and(|hold| request.hold_id.as_ref() != Some(&hold.hold_id))
+            .map(|hold| &hold.hold_id)
+            .or_else(|| search.as_ref().and(returned_hold_id.as_ref()))
+            .is_some_and(|id| request.hold_id.as_ref() != Some(id))
             && run_key.is_none()
             && moving.is_none();
         let recovery_run = watched_run.filter(|_| recovery_flight.is_some());

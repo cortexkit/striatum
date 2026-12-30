@@ -26,6 +26,10 @@ pub struct KeySearchRecord {
     pub own_limits: BTreeMap<String, u64>,
     pub first_refused: Option<KeySearchRefusal>,
     pub wider_refused: Option<KeySearchRefusal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refused: Option<KeySearchRefusal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_expires_at_ms: Option<u64>,
     pub issuer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_tier: Option<String>,
@@ -99,6 +103,8 @@ pub struct KeySearchPin {
 pub struct KeySearchQuestion {
     pub body: KeySearchQuestionBody,
     pub carried_choice: bool,
+    /// The last dispatch attempt, independent of subsequent writes to the row.
+    pub sent_at_ms: u64,
     /// The input and output rates used for the whole-run price check. Keep
     /// their exact bits outside the wire body so a repeat sends the same ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,8 +163,8 @@ pub enum KeySearchEstimateCoverage {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KeySearchOutcome {
     Outstanding,
-    // Keep the final ask for an exact retry, but a reset limit can now make a
-    // different ask safe. An unanswered ask cannot be skipped on a reset.
+    // Keep the final ask for an exact retry. Unlike an unanswered ask, it can
+    // be skipped if its placement is no longer available or a limit resets.
     Refused,
     AccountSelectionUnavailable {
         // A reference to the exclusion in the spending records, not another
@@ -205,10 +211,7 @@ impl KeySearchRecord {
             })
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
             && !(self.card_permitted && self.stated_card_never)
-            && self
-                .first_refused
-                .as_ref()
-                .map_or_else(|| self.own_limits.is_empty(), own)
+            && self.first_refused.as_ref().is_none_or(own)
             && self.own_limits.keys().all(|id| !id.is_empty())
             && self
                 .wider_refused
@@ -314,6 +317,7 @@ pub enum KeySearchChange {
         own_limits: BTreeMap<String, u64>,
         first_refused: Option<KeySearchRefusal>,
         wider_refused: Option<KeySearchRefusal>,
+        last_refused: Option<KeySearchRefusal>,
     },
     SavePending {
         expected: SearchRevision,
@@ -464,12 +468,15 @@ impl SpendingRecords {
                 record.first_refused.clone_from(first_refused);
                 record.wider_refused.clone_from(wider_refused);
                 record.outstanding.clone_from(outstanding);
+                record.last_refused = None;
+                record.return_expires_at_ms = None;
                 record.outcome = KeySearchOutcome::Outstanding;
             }
             KeySearchChange::FinishRefused {
                 own_limits,
                 first_refused,
                 wider_refused,
+                last_refused,
                 ..
             } => {
                 if record.outcome != KeySearchOutcome::Outstanding
@@ -480,6 +487,7 @@ impl SpendingRecords {
                 record.own_limits.clone_from(own_limits);
                 record.first_refused.clone_from(first_refused);
                 record.wider_refused.clone_from(wider_refused);
+                record.last_refused.clone_from(last_refused);
                 record.outcome = KeySearchOutcome::Refused;
             }
             KeySearchChange::SavePending { approval, .. } => {
@@ -525,14 +533,21 @@ impl SpendingRecords {
                 record.outcome = KeySearchOutcome::AccountSelectionUnavailable {
                     excluded_hold_id: hold_id.clone(),
                 };
+                record.return_expires_at_ms = hold_expires_at_ms.filter(|expiry| *expiry != 0);
             }
             KeySearchChange::ConfirmReturn { .. } => {
-                if self.key_search_return(key).is_none() {
+                if !matches!(
+                    record.outcome,
+                    KeySearchOutcome::AccountSelectionUnavailable {
+                        excluded_hold_id: Some(_)
+                    }
+                ) {
                     return Err(stale_search());
                 }
                 record.outcome = KeySearchOutcome::AccountSelectionUnavailable {
                     excluded_hold_id: None,
                 };
+                record.return_expires_at_ms = None;
             }
             KeySearchChange::Create(_)
             | KeySearchChange::CreatePending { .. }

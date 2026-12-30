@@ -628,9 +628,9 @@ pub(super) fn commit_admission(
         .budget
         .as_ref()
         .and_then(|pass| pass.search_allocation())
-        .and_then(|search| search.revision())
+        .and_then(|search| Some((search.revision()?, search.is_free_commit())))
     {
-        Some(revision) => tx.insert_key_search_grant(&row, revision)?,
+        Some((revision, free)) => tx.insert_key_search_grant(&row, revision, free)?,
         None => tx.insert_admission(&row)?,
     }
     if let Some(owner) = &media_renewal.owner {

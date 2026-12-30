@@ -109,6 +109,15 @@ impl Budget {
         let owner = endpoint
             .as_ref()
             .map(|endpoint| endpoint.module().to_owned());
+        // A Tracker can return an id without an expiry. That isn't a hold we
+        // can publish to the runner, but an unused id still needs returning.
+        let unused_search_hold = if search.is_some() && releasable {
+            hold.clone().or_else(|| {
+                Some(BudgetHold::new(returned_hold_id.as_ref()?, 0).with_owner(owner.as_deref()?))
+            })
+        } else {
+            None
+        };
         let changed = Arc::new(Mutex::new(None));
         let live_run: Arc<Mutex<Option<ServedRun>>> = Arc::default();
         let hold_issuer = owner
@@ -322,9 +331,8 @@ impl Budget {
                 return Attempt::Answered(answer);
             }
             if let Some(expected) = search.revision() {
-                let unused = hold
+                let unused = unused_search_hold
                     .as_ref()
-                    .filter(|_| releasable)
                     .map(|hold| (hold, Some(approved_terms)));
                 if let Err(error) = self
                     .close_search(store, turn, &original, expected, unused)
@@ -394,16 +402,34 @@ impl Budget {
                     state.forget_standing(&original);
                 }
             }
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
-                settle_unused!(self.exclude_unused(
-                    store,
-                    turn,
-                    &original,
-                    &request.request_id,
-                    Some(endpoint),
-                    hold,
-                    Some(approved_terms)
-                ));
+            if let (true, Some(endpoint), Some(hold)) =
+                (releasable, endpoint, hold.or(unused_search_hold))
+            {
+                let receipt = self
+                    .exclude_unused(
+                        store,
+                        turn,
+                        &original,
+                        &request.request_id,
+                        Some(endpoint),
+                        hold.clone(),
+                        Some(approved_terms),
+                    )
+                    .await;
+                let receipt = match receipt {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        return Attempt::Answered(unavailable_for(&|| {
+                            self.release_refusal(&original, caller, Some(error.clone()))
+                        }))
+                    }
+                };
+                if let Some(receipt) = receipt.filter(|_| search.is_some()) {
+                    self.remember_search_return(&original, hold);
+                    if !receipt.await.unwrap_or(false) {
+                        return Attempt::Answered(R::refused(key_search::cannot_grant()));
+                    }
+                }
             }
             if search.is_some() {
                 self.forget_search(&original);

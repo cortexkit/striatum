@@ -9,6 +9,7 @@ pub(in crate::routing_v1::budget) struct Settlement<'a> {
     pub(in crate::routing_v1::budget) connected: bool,
     pub(in crate::routing_v1::budget) spending_unsettled: bool,
     pub(in crate::routing_v1::budget) stop_after: bool,
+    pub(in crate::routing_v1::budget) for_free: bool,
     pub(in crate::routing_v1::budget) echo: Option<choice_attempt::Echo<'a>>,
     pub(in crate::routing_v1::budget) progress: Progress,
 }
@@ -28,8 +29,9 @@ impl Budget {
             connected,
             spending_unsettled,
             stop_after,
+            for_free,
             echo,
-            mut progress,
+            progress,
         } = settlement;
         let waiting = || unavailable(caller);
         let question = progress.repeated_question().ok_or_else(waiting)?;
@@ -50,6 +52,32 @@ impl Budget {
             return Err(waiting());
         }
 
+        let progress = Mutex::new(progress);
+        let before_send: &transport::SaveQuestion<'_> = &|endpoint, ask| {
+            let progress = &progress;
+            Box::pin(async move {
+                save_send(
+                    progress,
+                    store,
+                    turn,
+                    original,
+                    &endpoint,
+                    &ask,
+                    echo.is_some(),
+                    None,
+                )
+                .await?;
+                self.remember_search(original, &progress.lock().unwrap(), echo);
+                if let Some(echo) = echo {
+                    self.keep_search_token(
+                        original,
+                        &progress.lock().unwrap(),
+                        echo.choice.clone(),
+                    );
+                }
+                Ok(())
+            })
+        };
         let deadline = transport::verdict_deadline();
         let (owner, reply, mut observation) = Box::pin(self.1.guarded_verdict(
             Ok(endpoint),
@@ -60,7 +88,7 @@ impl Budget {
             generation,
             transport::VerdictHooks {
                 spending_unsettled,
-                before_send: None,
+                before_send: Some(before_send),
                 check_choice: None,
                 can_send: &|issuer, _| !self.approval_blocks(store, original, None, Some(issuer)),
                 stamp_approval: &|issuer, request| {
@@ -86,6 +114,7 @@ impl Budget {
             },
         ))
         .await;
+        let mut progress = progress.into_inner().unwrap();
         observation.wait_for_final_save(deadline).await;
         if let Some(pending) = observation.approval.as_ref() {
             if progress.is_final() {
@@ -113,15 +142,25 @@ impl Budget {
         }
         match reply.map(|reply| reply.verdict) {
             Some(verdict @ Verdict::Refuse { .. }) => {
-                if let Some(limit) = limit_refusal(Some(&verdict), &credential) {
-                    progress
-                        .refused(&credential, limit)
-                        .map_err(|_| waiting())?;
+                let Some(limit) = limit_refusal(Some(&verdict), &credential) else {
+                    return Err(waiting());
+                };
+                let own = progress
+                    .refused(&credential, limit)
+                    .map_err(|_| waiting())?;
+                if !own && !stop_after && !for_free {
+                    if let Some(final_question) = progress.final_question(progress.card_policy()) {
+                        self.clear_search_choice(original);
+                        return Ok(final_question);
+                    }
                 }
-                if stop_after {
+                if stop_after || (!own && !for_free) {
                     self.finish_refused_search(store, turn, original, progress.clone(), echo)
                         .await
                         .map_err(|_| waiting())?;
+                }
+                if !own && !stop_after && !for_free {
+                    return Err(progress.finish_reason(caller, None));
                 }
                 progress = progress.next();
                 progress.final_key = None;
@@ -171,6 +210,7 @@ impl Budget {
                         )
                         .await
                         .map_err(|_| waiting())?;
+                    self.remember_search_return(original, hold.clone());
                     let returned = if let Some(receipt) = receipt {
                         receipt.await.unwrap_or(false)
                     } else if crate::account_state::published_spending_records(store).is_some_and(

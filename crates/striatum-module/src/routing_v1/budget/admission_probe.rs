@@ -12,6 +12,7 @@ pub(super) struct Probed {
     pub(super) inheritance: Option<Inheritance>,
     pub(super) dispatch_probe: Option<Pass>,
     pub(super) free_retry: Option<Pass>,
+    pub(super) free_search: Option<Pass>,
     pub(super) approval_retry: approvals::Retry,
 }
 
@@ -259,7 +260,7 @@ impl Budget {
                     )))
                 }
             }
-            reply = allocate(pass);
+            reply = allocate(pass.clone());
             if approval_retry.requested.lock().unwrap().is_some() {
                 return Err(R::refused(self.release_refusal(original, caller, None)));
             }
@@ -284,6 +285,7 @@ impl Budget {
             return Err(reply);
         };
         Ok(Probed {
+            free_search: (searching && !proposal.requires_verdict).then_some(pass),
             previous,
             card_owner,
             own_card,

@@ -19,6 +19,8 @@ async fn recv(mut replies: mpsc::Receiver<Frame>) -> (FrameType, Value) {
 
 #[tokio::test]
 async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_refusal() {
+    let now = crate::now_ms();
+    let _clock = crate::InjectedClock::set(now);
     let (subject, _) = computer(false, true).await;
     let harness = subject.harness();
     let reader = || bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]);
@@ -69,12 +71,15 @@ async fn overlapping_stored_repeats_charge_only_the_winner_and_ignore_a_late_ref
     assert_eq!(record(&harness, ID), Some(saved.clone()));
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
 
+    let _retry_clock = crate::InjectedClock::set(now + 1_000);
     let repeated = harness
         .dispatch(first.request_frame("route.account_for", &params))
         .await;
     wait_for_calls(&owner, 3).await;
     let durable_repeat = record(&harness, ID).unwrap();
-    assert_eq!(durable_repeat.record, saved.record);
+    let mut repeated_record = (*saved.record).clone();
+    repeated_record.outstanding.sent_at_ms = now + 1_000;
+    assert_eq!(*durable_repeat.record, repeated_record);
     assert_eq!(search_writes(&trace), 2);
 
     let exact = harness

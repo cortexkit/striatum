@@ -81,6 +81,7 @@ fn question(credential_id: &str) -> KeySearchQuestion {
             run_id: Some("fixture-run".into()),
         },
         carried_choice: true,
+        sent_at_ms: 1_000,
         asked_rate_bits: None,
     }
 }
@@ -110,11 +111,156 @@ fn create() -> KeySearchChange {
         own_limits: BTreeMap::from([("key-a".into(), 2_000)]),
         first_refused: Some(own_limit()),
         wider_refused: None,
+        last_refused: None,
+        return_expires_at_ms: None,
         issuer: "fixture-tracker".into(),
         source: None,
         outstanding: question("key-b"),
         outcome: KeySearchOutcome::Outstanding,
     }))
+}
+
+#[test]
+fn key_search_repeat_preserves_the_saved_run_rates() {
+    let KeySearchChange::Create(mut record) = create() else {
+        unreachable!()
+    };
+    record.outstanding.asked_rate_bits = Some([2.0_f64.to_bits(), 3.0_f64.to_bits()]);
+    let mut expected = record.outstanding.clone();
+    expected.sent_at_ms = 9_000;
+    let progress = key_search::Progress::loaded(
+        striatum_store::KeySearchEntry {
+            revision: [0; 16],
+            record: record.into(),
+        },
+        9_000,
+    );
+    let mut live = question("key-b");
+    live.asked_rate_bits = Some([5.0_f64.to_bits(), 7.0_f64.to_bits()]);
+    assert_eq!(progress.stamp_question(live.clone(), 9_000), Ok(expected));
+
+    live.body.est_cost_nanos = Some(99);
+    assert_eq!(
+        progress.stamp_question(live, 9_000),
+        Err("key_search_question_changed")
+    );
+}
+
+#[test]
+fn key_search_retry_state_table() {
+    use super::key_search::{Progress, Retry};
+    use std::sync::Arc;
+    use striatum_store::{KeySearchEntry, KeySearchPin, KeySearchSource};
+    use KeySearchOutcome::{AccountSelectionUnavailable as Closed, Outstanding, Refused};
+    use Retry::{ExpiredReturn, Finished, Repeat, Resume, Return};
+
+    let KeySearchChange::Create(base) = create() else {
+        unreachable!()
+    };
+    let now = 3_000_000;
+    for (outcome, held, card, legacy, expected) in [
+        (Outstanding, false, false, false, Resume),
+        (Outstanding, false, true, false, Repeat),
+        (Outstanding, false, false, true, Repeat),
+        (
+            Closed {
+                excluded_hold_id: None,
+            },
+            false,
+            false,
+            false,
+            Resume,
+        ),
+        (
+            Closed {
+                excluded_hold_id: Some("fixture-hold".into()),
+            },
+            true,
+            false,
+            false,
+            Return,
+        ),
+        (
+            Closed {
+                excluded_hold_id: Some("fixture-hold".into()),
+            },
+            false,
+            false,
+            false,
+            ExpiredReturn,
+        ),
+    ] {
+        for linked in [false, true] {
+            if legacy && !linked {
+                continue;
+            }
+            let mut record = (*base).clone();
+            record.outcome = outcome.clone();
+            record.return_expires_at_ms = held.then_some(now);
+            if legacy {
+                record.outstanding.body.strict_placement = None;
+            }
+            record.source = linked.then(|| KeySearchSource {
+                admission_id: "fixture-source".into(),
+                conversation_hash: "fixture-conversation".into(),
+                provider: "fixture-provider".into(),
+                model: "fixture-model".into(),
+                tier: "standard".into(),
+                decision_id: "fixture-decision".into(),
+                payer: None,
+                project: None,
+                payment_class: "fixture-payment".into(),
+                requested_account: None,
+                candidates: None,
+                limited_keys: vec!["key-a".into()],
+                baseline: KeySearchPin {
+                    id: "fixture-pin".into(),
+                    generation: 1,
+                    credential_id: "key-a".into(),
+                },
+            });
+            let progress = Progress::loaded(
+                KeySearchEntry {
+                    revision: [0; 16],
+                    record: Arc::new(record),
+                },
+                now,
+            );
+            assert_eq!(
+                progress.retry(now, card),
+                expected,
+                "{outcome:?}, linked={linked}, card={card}, legacy={legacy}"
+            );
+        }
+    }
+    for (own_reset, wide_reset, expected) in [
+        (now, None, Resume),
+        (now + 1, None, Finished),
+        (now, Some(now + 1), Finished),
+        (now + 1, Some(now), Resume),
+    ] {
+        let mut record = (*base).clone();
+        record.outcome = Refused;
+        record.own_limits.insert("key-a".into(), own_reset);
+        record.wider_refused = wide_reset.map(|reset| {
+            let mut refusal = own_limit();
+            refusal.limit.scope = "project".into();
+            refusal.limit.resets_at_ms = reset;
+            refusal
+        });
+        let progress = Progress::loaded(
+            KeySearchEntry {
+                revision: [0; 16],
+                record: Arc::new(record),
+            },
+            now,
+        );
+        assert_eq!(
+            progress.retry(now, false),
+            expected,
+            "own={own_reset}, wider={wide_reset:?}"
+        );
+    }
 }
 
 fn parity(store: &SqliteRouteStateStore) -> SpendingRecords {
@@ -158,6 +304,7 @@ pub(crate) async fn writer_witness() {
         serde_json::to_value(&entry.record.outstanding).unwrap(),
         json!({
             "carried_choice": true,
+            "sent_at_ms": 1_000,
             "body": {
                 "request_id": "spending-request", "kind": "model", "est_cost_nanos": 12,
                 "max_cost_nanos": 20, "agent_id": "fixture-agent", "project_id": "fixture-project",
@@ -312,7 +459,7 @@ pub(crate) async fn writer_witness() {
     );
     account_writer::execute(&store, AccountCommandKind::Admit, move |tx| {
         tx.insert_pin(&pin)?;
-        tx.insert_key_search_grant(&row, rev)
+        tx.insert_key_search_grant(&row, rev, false)
     })
     .unwrap();
     assert!(parity(&store).key_search(&granted).is_none());
@@ -410,7 +557,7 @@ async fn key_search_failed_close_or_grant_leaves_outstanding_question() {
     );
     let result = account_writer::execute(&store, AccountCommandKind::Admit, move |tx| {
         tx.insert_pin(&pin)?;
-        tx.insert_key_search_grant(&row, revision)
+        tx.insert_key_search_grant(&row, revision, false)
     });
     assert!(result.unwrap_err().text.contains("fixture rejected grant"));
     assert_eq!(

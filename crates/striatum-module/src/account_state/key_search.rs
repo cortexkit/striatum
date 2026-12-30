@@ -73,6 +73,7 @@ impl AccountCommand<'_> {
         &mut self,
         row: &AccountAdmissionRow,
         expected: SearchRevision,
+        free: bool,
     ) -> RouteStateResult<()> {
         #[cfg(test)]
         let _writer_entry =
@@ -83,7 +84,20 @@ impl AccountCommand<'_> {
         ))
         .ok_or_else(|| RouteStateStoreError::other("invalid spending key search identity"))?;
         self.with_spending_records(|records, tx| {
-            records.remove_key_search_for_grant(tx, &key, expected, &row.credential_id)
+            if free {
+                // The paid question was settled before the free placement was
+                // tried. Still require the same revision and no open card.
+                records.write_key_search(
+                    tx,
+                    &key,
+                    None,
+                    &KeySearchChange::Delete { expected },
+                    row.committed_at,
+                )?;
+                Ok(())
+            } else {
+                records.remove_key_search_for_grant(tx, &key, expected, &row.credential_id)
+            }
         })?;
         self.insert_admission(row)
     }
