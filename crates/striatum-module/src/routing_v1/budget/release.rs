@@ -224,6 +224,22 @@ impl Budget {
             )
         };
         if excluded {
+            // A committed exclusion is not proof of delivery. The same issuer
+            // reoffering the unused hold for the same request can be answered
+            // with another return, but the hold still cannot authorize a grant.
+            if unused
+                && request.hold_id.is_none()
+                && crate::account_state::published_spending_records(store).is_some_and(|records| {
+                    records
+                        .exclusions()
+                        .get(&key(hold.owner(), &hold.hold_id))
+                        .is_some_and(|row| {
+                            row.principal == original.0 && row.request_id == request.request_id
+                        })
+                })
+            {
+                self.give_back(Some(endpoint.clone()), hold).await;
+            }
             return Some(self.release_refusal(original, caller, None));
         }
         if obsolete {

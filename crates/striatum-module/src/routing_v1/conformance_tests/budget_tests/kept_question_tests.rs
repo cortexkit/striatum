@@ -283,7 +283,11 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
         FirstRelease::Unconfirmed => Reply::Now(json!({"released":false})),
         FirstRelease::Timeout => Reply::Never,
     });
-    replies.extend([Reply::Now(allow()), Reply::Now(fresh_hold.clone())]);
+    replies.extend([
+        Reply::Now(allow()),
+        Reply::Now(json!({"released":true})),
+        Reply::Now(fresh_hold.clone()),
+    ]);
     let owner = older_tracker(&subject, replies).await;
     let id = "fixture-obsolete-placement";
     let params = request(id);
@@ -376,8 +380,9 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
     no_admission(&subject, id);
     {
         let calls = owner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls.len(), 5, "{calls:?}");
         changed_terms(&calls[3]);
+        assert_eq!(calls[4], release);
     }
 
     let (ty, answer) = runner.call("route.account_for", &params).await;
@@ -387,7 +392,7 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
         fresh_hold["hold_id"]
     );
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
     let last = calls.last().unwrap();
     changed_terms(last);
     if changed_login {
@@ -409,7 +414,7 @@ async fn unconfirmed_release_does_not_let_a_higher_price_take_the_obsolete_hold(
 }
 
 #[tokio::test]
-async fn timed_out_release_is_never_retried() {
+async fn a_timed_out_release_retries_only_after_the_hold_is_reoffered() {
     obsolete_hold_does_not_authorize_changed_terms(false, FirstRelease::Timeout).await;
 }
 
