@@ -94,11 +94,23 @@ async fn simulated(harness: &Arc<Harness>, task: &str) -> Value {
 }
 
 async fn admit(harness: &Arc<Harness>, id: &str, selected: Option<&Value>) -> (FrameType, Value) {
+    admit_on_surface(harness, id, selected, false).await
+}
+
+async fn admit_on_surface(
+    harness: &Arc<Harness>,
+    id: &str,
+    selected: Option<&Value>,
+    caller_bearing: bool,
+) -> (FrameType, Value) {
     let runner = harness.bind(reserved(RUNNER), None).await;
     let mut request = json!({"provider":PROVIDER, "model":MODEL, "conversation_key":id,
         "admission_id":id, "initial_input_bytes":4096});
     if let Some(selected) = selected {
         request["decision_id"] = selected["result"]["decision_id"].clone();
+    }
+    if caller_bearing {
+        request["caller"] = json!({"runner":RUNNER});
     }
     runner.call("route.account_for", &request).await
 }
@@ -303,6 +315,12 @@ async fn a_plans_key_never_spends_bought_credit_unasked() {
 /// has no such mark, also where a plan pays for the key's other work.
 #[tokio::test]
 async fn a_keys_bought_credit_is_not_marked_as_an_extra() {
+    for caller_bearing in [false, true] {
+        check_bought_credit(caller_bearing).await;
+    }
+}
+
+async fn check_bought_credit(caller_bearing: bool) {
     let _clock = crate::InjectedClock::set(NOW);
     for customer in [&METERED_KEY, &PLAN_KEY] {
         let harness = computer(
@@ -311,7 +329,8 @@ async fn a_keys_bought_credit_is_not_marked_as_an_extra() {
             json!([pool("granted", 0), pool("purchased", 1_300)]),
         );
         let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
-        let (ty, admitted) = admit(&harness, "prepaid-unmarked", None).await;
+        let (ty, admitted) =
+            admit_on_surface(&harness, "prepaid-unmarked", None, caller_bearing).await;
         assert_eq!(ty, FrameType::Response, "{admitted}");
         assert_eq!(admitted["result"]["budget_hold"]["hold_id"], HOLD);
         assert!(

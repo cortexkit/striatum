@@ -7,6 +7,12 @@ const NEW_HOLD: &str = "fixture-retry-new-hold";
 
 #[tokio::test]
 async fn restarted_unanswered_search_cannot_grant_without_tracker() {
+    for caller_bearing in [false, true] {
+        restart_without_tracker(caller_bearing).await;
+    }
+}
+
+async fn restart_without_tracker(caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     let owner = Provider::script(
@@ -15,7 +21,7 @@ async fn restarted_unanswered_search_cannot_grant_without_tracker() {
         vec![Reply::Now(own_limit(A)), Reply::Never],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, waiting) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{waiting}");
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
@@ -43,6 +49,12 @@ async fn restarted_unanswered_search_cannot_grant_without_tracker() {
 
 #[tokio::test]
 async fn damaged_tracker_leaves_the_saved_key_question_open() {
+    for caller_bearing in [false, true] {
+        keep_damaged_question_open(caller_bearing).await;
+    }
+}
+
+async fn keep_damaged_question_open(caller_bearing: bool) {
     let (subject, _) = final_question_tests::computer_pair().await;
     final_question_tests::set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -62,7 +74,7 @@ async fn damaged_tracker_leaves_the_saved_key_question_open() {
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     for (count, removed) in [(2, false), (3, true)] {
         if removed {
             // Routing still has to resolve the old question before it can ask
@@ -98,7 +110,7 @@ fn rates(subject: &KitSubject, rate: f64) {
     );
 }
 
-async fn vetoed_retry(key: &str) {
+async fn vetoed_retry(key: &str, caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -113,7 +125,7 @@ async fn vetoed_retry(key: &str) {
         Reply::Now(new_allow()),
     ]);
     let owner = Provider::script(&harness, strict_owner(), replies).await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let count = if key == A { 1 } else { 2 };
     let ((ty, refused), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, count).await;
@@ -153,15 +165,19 @@ async fn vetoed_retry(key: &str) {
 
 #[tokio::test]
 async fn a_first_key_veto_can_retry_at_the_live_price() {
-    vetoed_retry(A).await;
+    for caller_bearing in [false, true] {
+        vetoed_retry(A, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn an_alternate_key_veto_can_retry_without_asking_the_limited_first_key() {
-    vetoed_retry(B).await;
+    for caller_bearing in [false, true] {
+        vetoed_retry(B, caller_bearing).await;
+    }
 }
 
-async fn withdraw_unanswered_key(allowed: bool) {
+async fn withdraw_unanswered_key(allowed: bool, caller_bearing: bool) {
     let (subject, _) = final_question_tests::computer_pair().await;
     final_question_tests::set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -174,7 +190,7 @@ async fn withdraw_unanswered_key(allowed: bool) {
     }
     replies.push(Reply::Now(new_allow()));
     let owner = Provider::script(&harness, strict_owner(), replies).await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, waiting) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{waiting}");
     assert_eq!(waiting["code"], "spend_check_unavailable", "{waiting}");
@@ -200,12 +216,16 @@ async fn withdraw_unanswered_key(allowed: bool) {
 
 #[tokio::test]
 async fn a_removed_unanswered_key_must_refuse_before_search_resumes() {
-    withdraw_unanswered_key(false).await;
+    for caller_bearing in [false, true] {
+        withdraw_unanswered_key(false, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn a_removed_unanswered_keys_hold_is_returned_before_search_resumes() {
-    withdraw_unanswered_key(true).await;
+    for caller_bearing in [false, true] {
+        withdraw_unanswered_key(true, caller_bearing).await;
+    }
 }
 
 fn wider_limit(reset: u64) -> Value {
@@ -218,6 +238,12 @@ fn wider_limit(reset: u64) -> Value {
 
 #[tokio::test]
 async fn a_removed_finished_key_never_reopens_a_settled_question() {
+    for caller_bearing in [false, true] {
+        removed_finished_key(caller_bearing).await;
+    }
+}
+
+async fn removed_finished_key(caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     let first = own_limit(A);
@@ -227,7 +253,7 @@ async fn a_removed_finished_key_never_reopens_a_settled_question() {
         vec![Some(first.clone()), Some(own_limit(B)), Some(new_allow())],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let (_, refused) = runner.call("route.account_for", &params).await;
     assert_eq!(refused["detail"]["limit"], first["limit"]);
@@ -246,6 +272,12 @@ async fn a_removed_finished_key_never_reopens_a_settled_question() {
 
 #[tokio::test]
 async fn the_same_key_can_be_asked_after_its_memory_limit_resets() {
+    for caller_bearing in [false, true] {
+        same_key_after_reset(caller_bearing).await;
+    }
+}
+
+async fn same_key_after_reset(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -257,7 +289,7 @@ async fn the_same_key_can_be_asked_after_its_memory_limit_resets() {
         vec![Reply::Wait(waiting), Reply::Now(new_allow())],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let ((ty, refused), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 1).await;
@@ -279,6 +311,12 @@ async fn the_same_key_can_be_asked_after_its_memory_limit_resets() {
 
 #[tokio::test]
 async fn a_finished_wider_limit_outlives_the_first_keys_reset() {
+    for caller_bearing in [false, true] {
+        wider_limit_after_reset(caller_bearing).await;
+    }
+}
+
+async fn wider_limit_after_reset(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -295,7 +333,7 @@ async fn a_finished_wider_limit_outlives_the_first_keys_reset() {
         ],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let (_, refused) = runner.call("route.account_for", &params).await;
     assert_eq!(refused["detail"]["limit"], wider["limit"]);
@@ -315,6 +353,12 @@ async fn a_finished_wider_limit_outlives_the_first_keys_reset() {
 
 #[tokio::test]
 async fn a_wider_refusal_when_settling_a_removed_key_does_not_try_another() {
+    for caller_bearing in [false, true] {
+        settle_wider_refusal(caller_bearing).await;
+    }
+}
+
+async fn settle_wider_refusal(caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     final_question_tests::set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -330,7 +374,7 @@ async fn a_wider_refusal_when_settling_a_removed_key_does_not_try_another() {
         ],
     )
     .await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     let (ty, _) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error);
@@ -347,6 +391,12 @@ async fn a_wider_refusal_when_settling_a_removed_key_does_not_try_another() {
 
 #[tokio::test]
 async fn first_key_veto_blocks_new_asks_until_the_hold_is_returned() {
+    for caller_bearing in [false, true] {
+        first_veto_blocks_new_asks(caller_bearing).await;
+    }
+}
+
+async fn first_veto_blocks_new_asks(caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -357,7 +407,7 @@ async fn first_key_veto_blocks_new_asks_until_the_hold_is_returned() {
         vec![Reply::Wait(waiting), Reply::Now(json!({"released":false}))],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, refused), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 1).await;
         rates(&subject, 7.0);
@@ -387,6 +437,12 @@ async fn first_key_veto_blocks_new_asks_until_the_hold_is_returned() {
 
 #[tokio::test]
 async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
+    for caller_bearing in [false, true] {
+        known_hold_expiry(caller_bearing).await;
+    }
+}
+
+async fn known_hold_expiry(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -405,7 +461,7 @@ async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
         ],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let ((ty, refused), ()) = tokio::join!(runner.call("route.account_for", &params), async {
         wait_for_calls(&owner, 2).await;
         rates(&subject, 7.0);
@@ -440,11 +496,17 @@ async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
 
 #[tokio::test]
 async fn an_unanswered_question_expires_from_its_last_send_across_restart() {
+    for caller_bearing in [false, true] {
+        expire_unanswered_question(caller_bearing).await;
+    }
+}
+
+async fn expire_unanswered_question(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let owner = Provider::script(
         &harness,
         strict_owner(),
@@ -483,7 +545,7 @@ async fn an_unanswered_question_expires_from_its_last_send_across_restart() {
     verify_question(&owner.calls.lock().unwrap()[0]["params"], ID, A);
 }
 
-async fn settle_now_free_key(allowed: bool) {
+async fn settle_now_free_key(allowed: bool, caller_bearing: bool) {
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -494,7 +556,7 @@ async fn settle_now_free_key(allowed: bool) {
         replies.push(Reply::Now(own_limit(B)));
     }
     let owner = Provider::script(&harness, strict_owner(), replies).await;
-    let mut params = request(ID);
+    let mut params = on_account_surface(request(ID), caller_bearing);
     params["card"] = json!("never");
     assert_eq!(
         runner.call("route.account_for", &params).await.0,
@@ -524,16 +586,26 @@ async fn settle_now_free_key(allowed: bool) {
 
 #[tokio::test]
 async fn a_question_for_a_now_free_key_is_settled_before_the_free_grant() {
-    settle_now_free_key(true).await;
+    for caller_bearing in [false, true] {
+        settle_now_free_key(true, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn a_paid_refusal_does_not_block_the_now_free_key() {
-    settle_now_free_key(false).await;
+    for caller_bearing in [false, true] {
+        settle_now_free_key(false, caller_bearing).await;
+    }
 }
 
 #[tokio::test]
 async fn a_finished_card_search_asks_the_reset_key_before_repeating_the_final_question() {
+    for caller_bearing in [false, true] {
+        ask_reset_key(caller_bearing).await;
+    }
+}
+
+async fn ask_reset_key(caller_bearing: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -546,7 +618,7 @@ async fn a_finished_card_search_asks_the_reset_key_before_repeating_the_final_qu
         vec![Some(own_limit(A)), Some(longer), Some(own_limit(A))],
     )
     .await;
-    let params = request(ID);
+    let params = on_account_surface(request(ID), caller_bearing);
     let (ty, refused) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{refused}");
     assert_eq!(refused["code"], "spend_limit_reached", "{refused}");
@@ -570,6 +642,12 @@ async fn a_finished_card_search_asks_the_reset_key_before_repeating_the_final_qu
 
 #[tokio::test]
 async fn a_card_setting_change_does_not_conflict_with_an_unchanged_request() {
+    for caller_bearing in [false, true] {
+        card_setting_change(caller_bearing).await;
+    }
+}
+
+async fn card_setting_change(caller_bearing: bool) {
     let (subject, _) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -583,7 +661,7 @@ async fn a_card_setting_change_does_not_conflict_with_an_unchanged_request() {
         ],
     )
     .await;
-    let params = linked_run_request(&harness, ID).await;
+    let params = on_account_surface(linked_run_request(&harness, ID).await, caller_bearing);
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]).await;
     let (ty, waiting) = runner.call("route.account_for", &params).await;
     assert_eq!(ty, FrameType::Error, "{waiting}");

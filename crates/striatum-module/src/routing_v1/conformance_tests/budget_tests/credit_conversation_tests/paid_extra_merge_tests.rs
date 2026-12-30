@@ -3,10 +3,16 @@ use cortexkit_role_routing::capabilities::COST_NOTHING_EXTRA;
 
 #[tokio::test]
 async fn nothing_extra_uses_the_login_only_while_the_plan_pays() {
+    for caller_bearing in [false, true] {
+        check_nothing_extra(caller_bearing).await;
+    }
+}
+
+async fn check_nothing_extra(caller_bearing: bool) {
     let (subject, runner) = setup(false, false).await;
     let tracker =
         Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
-    let mut restricted = request("fixture-covered");
+    let mut restricted = on_account_surface(request("fixture-covered"), caller_bearing);
     restricted["cost"] = json!("nothing_extra");
     let admit = || async {
         crate::routing_v1::describe::with_candidate_capabilities(
@@ -17,9 +23,12 @@ async fn nothing_extra_uses_the_login_only_while_the_plan_pays() {
     };
 
     readings(100.0);
-    let paid = placed(&runner, "fixture-extra-control").await;
+    let control = on_account_surface(request("fixture-extra-control"), caller_bearing);
+    let (kind, reply) = runner.call("route.account_for", &control).await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    let paid = &reply["result"];
     assert_eq!(paid["account"]["account_id"], CREDIT_ACCOUNT, "{paid}");
-    assert!(is_marked(&paid));
+    assert!(is_marked(paid));
     let refused = admit().await;
     assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
     assert_eq!(refused.1["code"], "account_pool_exhausted", "{}", refused.1);
@@ -37,6 +46,12 @@ async fn nothing_extra_uses_the_login_only_while_the_plan_pays() {
 
 #[tokio::test]
 async fn a_paid_extra_choice_cannot_grant_the_same_login_after_its_plan_resets() {
+    for caller_bearing in [false, true] {
+        check_paid_extra_choice_after_plan_reset(caller_bearing).await;
+    }
+}
+
+async fn check_paid_extra_choice_after_plan_reset(caller_bearing: bool) {
     use first_wait_tests::{choice, opted_in, wait};
 
     let (subject, _) = setup(false, false).await;
@@ -53,7 +68,7 @@ async fn a_paid_extra_choice_cannot_grant_the_same_login_after_its_plan_resets()
     .await;
     readings(100.0);
     let id = "fixture-extra-choice";
-    let mut params = request(id);
+    let mut params = on_account_surface(request(id), caller_bearing);
     let issued = choice(runner.call("route.account_for", &params).await, Some(613));
     assert_eq!(
         tracker.calls.lock().unwrap()[0]["params"]["credential_id"],
