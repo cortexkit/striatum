@@ -9,9 +9,9 @@ use subc_protocol::config::Layer;
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ModelLimits {
-    /// Apply these rules first to calls attributed to the named Alfonso.
+    /// These rules go first for the work of the named Fonso.
     #[serde(default)]
-    #[schemars(title = "Alfonso overrides")]
+    #[schemars(title = "Fonso overrides")]
     alfonsos: BTreeMap<String, BTreeMap<String, ModelLimitRule>>,
     #[serde(flatten)]
     rules: BTreeMap<String, ModelLimitRule>,
@@ -26,9 +26,9 @@ struct ModelLimitRule {
     /// Cap generated output in tokens without raising a known catalog limit.
     #[schemars(title = "Output tokens")]
     output_tokens: Option<NonZeroU64>,
-    /// Apply more specific limits to these consumers and their dotted descendants.
+    /// More specific limits for these tasks and their subtasks.
     #[serde(default)]
-    #[schemars(title = "Workload overrides")]
+    #[schemars(title = "Limits per task")]
     workloads: BTreeMap<String, TokenLimits>,
     #[serde(skip)]
     layers: LeafLayers,
@@ -37,10 +37,10 @@ struct ModelLimitRule {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TokenLimits {
-    /// Cap the total context window in tokens for this workload.
+    /// Cap the total context window in tokens for this task.
     #[schemars(title = "Context tokens")]
     context_tokens: Option<NonZeroU64>,
-    /// Cap generated output in tokens for this workload.
+    /// Cap generated output in tokens for this task.
     #[schemars(title = "Output tokens")]
     output_tokens: Option<NonZeroU64>,
     #[serde(skip)]

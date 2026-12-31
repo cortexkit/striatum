@@ -1734,9 +1734,9 @@ mod live_snapshot_tests {
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Routing")]
 struct RoutingConfigFile {
-    /// Set scheduling priority for each consumer, using the most specific dotted name.
+    /// Priority of each task for scheduling. The most specific dotted name counts.
     #[serde(default)]
-    #[schemars(title = "Consumer priorities")]
+    #[schemars(title = "Which tasks go first")]
     consumer_priorities: BTreeMap<String, crate::config_policy::PriorityClass>,
     /// Limits on the number of requests running at once.
     #[serde(default)]
@@ -1755,9 +1755,9 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Providers")]
     providers: BTreeMap<String, ProviderPolicy>,
-    /// Routing preferences by consumer name.
+    /// Preferences for each task that asks for a model, by task name.
     #[serde(default)]
-    #[schemars(title = "Consumers")]
+    #[schemars(title = "Tasks")]
     consumers: BTreeMap<String, ConsumerPolicy>,
     /// Limit delegated work to these providers for this project; an empty list blocks all providers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1767,21 +1767,23 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
     runners: Vec<RunnerPolicy>,
-    /// Allow these callers to mark a model as explicitly chosen. The job can then use the weekly quota kept free for agents, whether a person or an agent chose the model.
+    /// These programs may mark a model as chosen by name. The job can then use the weekly reserve
+    /// for your chats, whether you or a Fonso chose the model.
     #[serde(default = "default_pin_origin_callers")]
-    #[schemars(title = "Callers allowed to mark user choices")]
+    #[schemars(title = "Programs that may mark a model as your choice")]
     pin_origin_callers: Vec<String>,
-    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.
+    /// Names of the agents you chat with that may use the weekly reserve. Capital letters don't
+    /// matter. A list here replaces the built-in names; an empty list means no agent.
     #[serde(default = "default_head_agents")]
-    #[schemars(title = "Agents allowed to use reserved quota")]
+    #[schemars(title = "Agents that may use the weekly reserve")]
     head_agents: Vec<String>,
     /// Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task. With an entry, a key whose balances Usage Limits can't read counts as one that spends bought credit.
     #[serde(default)]
     #[schemars(title = "Tasks allowed to spend bought API credit")]
     purchased_credit_for: BTreeMap<String, Vec<String>>,
-    /// Additional quota pools that apply only to models with a matching name prefix.
+    /// Extra limits of a plan that count only for models whose name begins in a certain way.
     #[serde(default)]
-    #[schemars(title = "Additional model quota pools")]
+    #[schemars(title = "Limits for certain models")]
     quota_model_pools: Vec<QuotaModelPoolConfig>,
     /// Settings for refreshing the model catalog.
     #[serde(default)]
@@ -2107,7 +2109,7 @@ struct RetentionSection {
     #[schemars(with = "Option<u64>", range(min = 1))]
     #[schemars(title = "Routing decision summaries (days)")]
     model_route_decisions_days: Option<serde_json::Value>,
-    /// Set how many days to keep full scores and quota details for routing decisions.
+    /// Set how many days to keep full scores and details of the limits for routing decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 1))]
     #[schemars(title = "Full routing decision details (days)")]
@@ -2127,11 +2129,11 @@ struct RetentionSection {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QuotaModelPoolConfig {
-    /// Beginning of the model name that this quota rule matches.
-    #[schemars(title = "Model name prefix")]
+    /// The limit is for models whose name begins with this.
+    #[schemars(title = "Beginning of the model name")]
     model_prefix: String,
-    /// Name of the additional quota pool used by matching models.
-    #[schemars(title = "Additional quota pool")]
+    /// Name of the limit that these models use.
+    #[schemars(title = "Name of the extra limit")]
     pool: String,
 }
 
@@ -2174,7 +2176,7 @@ struct ModelRoutingSection {
     paid_keys: PaidKeys,
     /// How much to discourage using a stronger model than a request needs.
     #[serde(default)]
-    #[schemars(title = "Penalty for using stronger models")]
+    #[schemars(title = "Extra weight against stronger models")]
     overqualification: OverqualificationSection,
     /// Set the minimum fit score, from 0 to 1, for a fallback model when none meets the quality target.
     #[serde(default)]
@@ -2233,25 +2235,27 @@ impl Default for ModelRoutingSection {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
-    /// Add a penalty or multiply the estimated cost. If you leave this unset, Routing multiplies the cost unless you set a starting penalty or either extra reasoning score. Then it adds a penalty.
+    /// Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing
+    /// multiplies the cost unless you set a starting weight or either extra reasoning score. Then
+    /// it adds the weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         with = "OverqualificationMode",
         default = "default_overqualification_mode"
     )]
-    #[schemars(title = "Penalty method")]
+    #[schemars(title = "How the weight counts")]
     mode: Option<OverqualificationMode>,
-    /// Allow this much reasoning quality above the target before adding a penalty.
+    /// Allow this much reasoning quality above the target before any weight counts.
     #[schemars(range(min = 0))]
-    #[schemars(title = "Extra reasoning score allowed without penalty")]
+    #[schemars(title = "Extra reasoning score without extra weight")]
     threshold: Option<f64>,
-    /// Set how much extra reasoning quality doubles the penalty.
+    /// Set how much extra reasoning quality doubles the weight.
     #[schemars(transform = positive_number)]
-    #[schemars(title = "Extra reasoning score to double the penalty")]
+    #[schemars(title = "Extra reasoning score that doubles the weight")]
     doubling: Option<f64>,
-    /// Set the starting penalty for reasoning quality above the request's target.
+    /// Extra weight as soon as a model's reasoning score is above the request's target.
     #[schemars(range(min = 0))]
-    #[schemars(title = "Starting penalty")]
+    #[schemars(title = "Starting weight")]
     base: Option<f64>,
 }
 

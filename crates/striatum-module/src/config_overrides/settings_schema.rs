@@ -410,8 +410,8 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
         annotate(&mut child, Some(description), false);
         if let Some(title) = match (owner, field) {
             ("ModelLimits", "" | "*") => Some("Provider or model limit"),
-            ("ModelLimits", "alfonsos") => Some("Alfonso limits"),
-            ("ModelLimitRule", "workloads") => Some("Workload limit"),
+            ("ModelLimits", "alfonsos") => Some("Fonso limits"),
+            ("ModelLimitRule", "workloads") => Some("Limit for this task"),
             _ => None,
         } {
             child["title"] = json!(title);
@@ -462,18 +462,18 @@ fn account_field(node: &mut Map<String, Value>, owner: &str, field: &str) {
         "strategy" => &[
             (
                 "sticky",
-                "Keep conversations on their account",
-                "Keep each conversation on its account and start new conversations on the account with the most headroom.",
+                "Keep chats on their account",
+                "Keep each chat on its account and start new chats on the account with the most room.",
             ),
             (
                 "hybrid",
-                "Keep conversations, spread new ones",
-                "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
+                "Keep chats, spread new ones",
+                "Keep each chat on its account and start new ones on the account with the fewest runs in progress.",
             ),
             (
                 "round_robin",
                 "Spread every run",
-                "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+                "Put each run on the account with the fewest runs in progress, without keeping chats together.",
             ),
             (
                 "ordered",
@@ -586,8 +586,8 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
         r"alfo[^n/\s][^/\s]{3}|alfon[^s/\s][^/\s]{2}|alfons[^o/\s][^/\s]|alfonso[^s/\s])$"
     );
     match (owner, field) {
-        ("", "consumer_priorities") => (NAME, "Scheduling priority for this consumer."),
-        ("", "consumers") => (NAME, "Routing preferences for this consumer."),
+        ("", "consumer_priorities") => (NAME, "Priority of this task."),
+        ("", "consumers") => (NAME, "Preferences for this task."),
         ("", "providers") => (PROVIDER, "Settings for this provider."),
         ("", "models") => (
             r"^[^/]*[^/\s][^/]*(?:/[^/]*[^/\s][^/]*)+$",
@@ -604,10 +604,10 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
         ("ConsumerPolicy", "projects") => (r"^.+$", "Model preference in this project."),
         ("ConsumerPolicy", "service_tiers") => (NAME, "Service speed for this provider or model."),
         ("ModelLimits", "" | "*") => (LIMIT_KEY, "Token limits for this provider or model."),
-        ("ModelLimits", "alfonsos") => (NAME, "Limits for calls attributed to this Alfonso."),
+        ("ModelLimits", "alfonsos") => (NAME, "Limits for the work of this Fonso."),
         ("ModelLimitRule", "workloads") => (
             r"^[^.\s]+(?:\.[^.\s]+)*$",
-            "Token limits for this consumer and its dotted descendants.",
+            "Token limits for this task and its subtasks.",
         ),
         ("CapSettings", "providers") => (PROVIDER, "Request limit for this provider."),
         ("CapSettings", "plans") => (PROVIDER_AND_ID, "Request limit for this plan."),
@@ -625,26 +625,22 @@ fn item_description(owner: &str, field: &str) -> &'static str {
             "The models to try for one background task, in order."
         }
         ("", "delegated_providers") => "Exact serving provider ID, with no slash or whitespace.",
-        ("", "pin_origin_callers") => "Full identity of one trusted caller.",
-        ("", "head_agents") => "Name of one agent allowed to use reserved quota.",
+        ("", "pin_origin_callers") => "Full identity of one trusted program.",
+        ("", "head_agents") => "Name of one agent that may use the weekly reserve.",
         // The items of a root map's entries: today only `purchased_credit_for`
         // has list-valued entries.
-        ("", "*") => "One task name, matched exactly; its dotted subgroups are not included.",
-        ("", "quota_model_pools") => {
-            "One additional quota pool and the model prefix it applies to."
-        }
+        ("", "*") => "One task name, matched exactly; its subtasks are not included.",
+        ("", "quota_model_pools") => "One extra limit and the models it is for.",
         ("" | "ConsumerPolicy", "runners") => "One module that can run the selected model.",
         ("ProviderAccountsPolicy" | "DefaultAccountsPolicy", "order") => {
             "One account ID in preference order."
         }
-        ("ProviderAccountsPolicy" | "DefaultAccountsPolicy", "floors") => {
-            "Minimum remaining quota for one pool or window."
-        }
+        ("ProviderAccountsPolicy" | "DefaultAccountsPolicy", "floors") => "Reserve for one limit.",
         ("ProviderPolicy", "models") => "One model this provider may serve.",
         (
             "ProviderPolicy" | "ModelFactOverride",
             "only_for" | "not_for" | "pin_only_for" | "automatic_for",
-        ) => "One consumer name, including its dotted subgroups.",
+        ) => "One task name, including its subtasks.",
         ("ConsumerPolicy", "ladder") => "Choose a model and optionally set its reasoning effort.",
         ("RunnerPolicy", "routes") => {
             "One route or group of routes, as provider, provider/model, or provider/model/variant."

@@ -239,8 +239,8 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 How routing chooses which of your accounts serves each conversation:
 
-- **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations where quota would otherwise run out unused first: routing weighs what an account has left against the time until its limit resets.
-- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
+- **Keep chats on their account** (`sticky`): Keep each conversation on its account, and start new conversations where quota would otherwise run out unused first: routing weighs what an account has left against the time until its limit resets.
+- **Keep chats, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
 - **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
 - **Fixed order** (`ordered`): Start new conversations on the first usable account in the order set by `/accounts/order` and `/accounts/ordered`. An existing conversation stays on its account while it can still serve the chat, even if an earlier account recovers or you reorder the list. A brief transient pause can make the chat wait on its account, but when a confirmed quota limit blocks the account, routing looks for another usable account in order instead of waiting for the reset. Keeping the same account lets the provider reuse its prompt cache.
 

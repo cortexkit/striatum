@@ -4,8 +4,8 @@
       "additionalProperties": false,
       "properties": {
         "model": {
-          "description": "Model this floor applies to. Omit to apply it to every model using the pool.",
-          "title": "Model covered by this minimum",
+          "description": "The model this reserve is for. Leave it out for every model that uses the limit.",
+          "title": "Model that this reserve is for",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -14,8 +14,8 @@
           "x-ck-required": false
         },
         "pool": {
-          "description": "Name of the quota pool. Provide a pool name, a window length, or both.",
-          "title": "Quota pool",
+          "description": "Name of the plan's limit. Give a name, a length, or both.",
+          "title": "Name of the limit",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -24,8 +24,8 @@
           "x-ck-required": false
         },
         "remaining_percent": {
-          "description": "Minimum quota that must remain in the pool, from 0 to 100 percent.",
-          "title": "Minimum remaining quota (%)",
+          "description": "Share of the limit that has to stay free, from 0 to 100.",
+          "title": "Reserve to keep (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -34,9 +34,9 @@
           "x-ck-required": true
         },
         "window_minutes": {
-          "description": "Length of the quota window in minutes. Provide a window length, a pool name, or both.",
+          "description": "Time after which the limit resets, in minutes, for example 300 for five hours. Give a\nlength, a name, or both.",
           "minimum": 0,
-          "title": "Quota window (minutes)",
+          "title": "Length of the limit (minutes)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -78,12 +78,12 @@
         },
         "workloads": {
           "default": {},
-          "description": "Apply more specific limits to these consumers and their dotted descendants.",
+          "description": "More specific limits for these tasks and their subtasks.",
           "patternProperties": {
             "^[^.\\s]+(?:\\.[^.\\s]+)*$": {
               "$ref": "#/$defs/AlfonsoTokenLimits",
-              "description": "Token limits for this consumer and its dotted descendants.",
-              "title": "Workload limit",
+              "description": "Token limits for this task and its subtasks.",
+              "title": "Limit for this task",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -91,7 +91,7 @@
               "x-ck-required": false
             }
           },
-          "title": "Workload overrides",
+          "title": "Limits per task",
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "live",
@@ -107,7 +107,7 @@
       "additionalProperties": false,
       "properties": {
         "context_tokens": {
-          "description": "Cap the total context window in tokens for this workload.",
+          "description": "Cap the total context window in tokens for this task.",
           "minimum": 1,
           "title": "Context tokens",
           "type": "integer",
@@ -118,7 +118,7 @@
           "x-ck-required": false
         },
         "output_tokens": {
-          "description": "Cap generated output in tokens for this workload.",
+          "description": "Cap generated output in tokens for this task.",
           "minimum": 1,
           "title": "Output tokens",
           "type": "integer",
@@ -395,7 +395,7 @@
           "x-ck-required": false
         },
         "owner": {
-          "description": "Module responsible for this consumer. Omit to use the consumer's declared owner.",
+          "description": "Module responsible for this task. Leave it out to use the module that declares the task.",
           "title": "Responsible module",
           "type": "string",
           "x-ck-apply": "live",
@@ -405,7 +405,7 @@
           "x-ck-required": false
         },
         "pay_per_token": {
-          "description": "Limit this consumer to routes priced per token.",
+          "description": "Limit this task to routes priced per token.",
           "title": "Only use pay-per-token routes",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -416,7 +416,7 @@
         },
         "pin": {
           "$ref": "#/$defs/SynthesizerPin",
-          "description": "Always use this model for this consumer, with an optional variant. Requests are refused while it can't serve.",
+          "description": "Always use this model for this task, with an optional variant. Requests are refused while it\ncan't serve.",
           "title": "Fixed model",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -426,7 +426,7 @@
         },
         "projects": {
           "default": {},
-          "description": "Project-specific model preferences for this consumer.",
+          "description": "Model preferences for this task in single projects.",
           "patternProperties": {
             "^.+$": {
               "$ref": "#/$defs/ProjectPolicy",
@@ -447,7 +447,7 @@
           ]
         },
         "runner": {
-          "description": "Name of the preferred module that runs this consumer's models.",
+          "description": "Name of the preferred module that runs this task's models.",
           "title": "Preferred runner",
           "type": "string",
           "x-ck-apply": "live",
@@ -469,7 +469,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Runner list override",
+          "title": "Runners for this task",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -480,7 +480,7 @@
           "x-ck-required": false
         },
         "service_tier": {
-          "description": "Service speed to request for this consumer. Omit to follow the broader routing policy.",
+          "description": "Service speed to request for this task. Omit to follow the broader routing policy.",
           "enum": [
             "standard",
             "fast",
@@ -547,7 +547,7 @@
           "x-ck-required": false
         },
         "workload": {
-          "description": "Name of the workload this consumer serves. Omit when it does not declare a workload.",
+          "description": "Name of the workload this task belongs to. Omit when it does not declare a workload.",
           "title": "Workload name",
           "type": "string",
           "x-ck-apply": "live",
@@ -570,8 +570,8 @@
       "description": "Configure a module that can run selected models; earlier runners are preferred when available.",
       "properties": {
         "harness": {
-          "description": "Restrict this entry to one of the runner's named execution environments.",
-          "title": "Harness",
+          "description": "Use this entry only for one of the apps that the runner can run.",
+          "title": "App",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -664,17 +664,17 @@
       "properties": {
         "floors": {
           "default": [],
-          "description": "Minimum remaining quota for individual quota pools.",
+          "description": "Share that has to stay free in single limits of a plan.",
           "items": {
             "$ref": "#/$defs/AccountPoolFloor",
-            "description": "Minimum remaining quota for one pool or window.",
+            "description": "Reserve for one limit.",
             "x-ck-apply": "live",
             "x-ck-layers": [
               "user"
             ],
             "x-ck-required": false
           },
-          "title": "Minimum quotas by pool",
+          "title": "Reserve per limit",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -683,9 +683,9 @@
           "x-ck-level": "expert"
         },
         "hold_when_reset_within": {
-          "description": "Wait for an account only when its quota will reset within this time.",
+          "description": "Wait for an account only when its limit resets within this time.",
           "pattern": "^\\+?[0-9]+[smh]$",
-          "title": "Longest time to wait for a quota reset",
+          "title": "Longest time to wait for a limit's reset",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-kind": "duration",
@@ -753,7 +753,7 @@
         },
         "paid_credits": {
           "default": true,
-          "description": "Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset.",
+          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses\nthem leaves the account at its next run, or waits for the plan's reset.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -763,8 +763,8 @@
           "x-ck-level": "simple"
         },
         "soft_quota_remaining_percent": {
-          "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100.",
-          "title": "Preferred remaining quota (%)",
+          "description": "Prefer accounts that have at least this share of their limits left, from 0 to 100.",
+          "title": "Prefer accounts with this much left (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -775,21 +775,21 @@
         },
         "strategy": {
           "default": "sticky",
-          "description": "How routing chooses which of your accounts serves each conversation.",
+          "description": "How routing chooses which of your accounts serves each chat.",
           "oneOf": [
             {
               "const": "sticky",
-              "description": "Keep each conversation on its account and start new conversations on the account with the most headroom.",
-              "title": "Keep conversations on their account"
+              "description": "Keep each chat on its account and start new chats on the account with the most room.",
+              "title": "Keep chats on their account"
             },
             {
               "const": "hybrid",
-              "description": "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
-              "title": "Keep conversations, spread new ones"
+              "description": "Keep each chat on its account and start new ones on the account with the fewest runs in progress.",
+              "title": "Keep chats, spread new ones"
             },
             {
               "const": "round_robin",
-              "description": "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+              "description": "Put each run on the account with the fewest runs in progress, without keeping chats together.",
               "title": "Spread every run"
             },
             {
@@ -808,7 +808,7 @@
         },
         "unknown_reset_retry": {
           "deprecated": true,
-          "description": "This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.",
+          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried\nagain after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
@@ -822,10 +822,10 @@
         },
         "weekly_reserve_percent": {
           "default": 1.0,
-          "description": "Share of each weekly quota that new conversations leave free.",
+          "description": "Share of each weekly limit that new chats leave free.",
           "maximum": 100,
           "minimum": 0,
-          "title": "Weekly quota kept from new conversations (%)",
+          "title": "Weekly reserve, not for new chats (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -867,9 +867,9 @@
       "description": "Customize catalog details and routing rules for one model; omitted fields keep their usual values.",
       "properties": {
         "automatic_for": {
-          "description": "Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.",
+          "description": "These tasks and their subtasks may choose this provider or model automatically, although it\notherwise has to be named.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -877,7 +877,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Consumers that may choose automatically",
+          "title": "Tasks that may choose it automatically",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -919,9 +919,9 @@
           "x-ck-required": false
         },
         "not_for": {
-          "description": "Block these consumers and their dotted subgroups. Omit to inherit the broader block list.",
+          "description": "These tasks and their subtasks can't use it. Leave it out to keep the broader list.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -929,7 +929,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Blocked consumers",
+          "title": "Blocked tasks",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -938,9 +938,9 @@
           "x-ck-required": false
         },
         "only_for": {
-          "description": "Allow only these consumers and their dotted subgroups. Omit to inherit the broader allow list.",
+          "description": "Only these tasks and their subtasks can use it. Leave it out to keep the broader list.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -948,7 +948,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Allowed consumers",
+          "title": "Allowed tasks",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -978,9 +978,9 @@
           "x-ck-required": false
         },
         "pin_only_for": {
-          "description": "Require an explicitly named model only for these consumers and their dotted subgroups.",
+          "description": "Only these tasks and their subtasks have to name the model.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -988,7 +988,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Consumers that must name a model",
+          "title": "Tasks that must name a model",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1088,12 +1088,12 @@
         },
         "workloads": {
           "default": {},
-          "description": "Apply more specific limits to these consumers and their dotted descendants.",
+          "description": "More specific limits for these tasks and their subtasks.",
           "patternProperties": {
             "^[^.\\s]+(?:\\.[^.\\s]+)*$": {
               "$ref": "#/$defs/TokenLimits",
-              "description": "Token limits for this consumer and its dotted descendants.",
-              "title": "Workload limit",
+              "description": "Token limits for this task and its subtasks.",
+              "title": "Limit for this task",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -1103,7 +1103,7 @@
               "x-ck-required": false
             }
           },
-          "title": "Workload overrides",
+          "title": "Limits per task",
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "live",
@@ -1140,10 +1140,10 @@
       "properties": {
         "alfonsos": {
           "default": {},
-          "description": "Apply these rules first to calls attributed to the named Alfonso.",
+          "description": "These rules go first for the work of the named Fonso.",
           "patternProperties": {
             "^\\S+$": {
-              "description": "Limits for calls attributed to this Alfonso.",
+              "description": "Limits for the work of this Fonso.",
               "patternProperties": {
                 "^(?:[^/\\s]+/\\S+|[^/\\s]{1,7}|[^/\\s]{9,}|[^a/\\s][^/\\s]{7}|a[^l/\\s][^/\\s]{6}|al[^f/\\s][^/\\s]{5}|alf[^o/\\s][^/\\s]{4}|alfo[^n/\\s][^/\\s]{3}|alfon[^s/\\s][^/\\s]{2}|alfons[^o/\\s][^/\\s]|alfonso[^s/\\s])$": {
                   "$ref": "#/$defs/AlfonsoModelLimitRule",
@@ -1156,7 +1156,7 @@
                   "x-ck-required": false
                 }
               },
-              "title": "Alfonso limits",
+              "title": "Fonso limits",
               "type": "object",
               "unevaluatedProperties": false,
               "x-ck-apply": "live",
@@ -1166,7 +1166,7 @@
               "x-ck-required": false
             }
           },
-          "title": "Alfonso overrides",
+          "title": "Fonso overrides",
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "live",
@@ -1188,9 +1188,9 @@
       "description": "Discourage models with more reasoning quality than the request needs.",
       "properties": {
         "base": {
-          "description": "Set the starting penalty for reasoning quality above the request's target.",
+          "description": "Extra weight as soon as a model's reasoning score is above the request's target.",
           "minimum": 0,
-          "title": "Starting penalty",
+          "title": "Starting weight",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1199,9 +1199,9 @@
           "x-ck-required": false
         },
         "doubling": {
-          "description": "Set how much extra reasoning quality doubles the penalty.",
+          "description": "Set how much extra reasoning quality doubles the weight.",
           "exclusiveMinimum": 0,
-          "title": "Extra reasoning score to double the penalty",
+          "title": "Extra reasoning score that doubles the weight",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1211,12 +1211,12 @@
         },
         "mode": {
           "default": "cost_scaled",
-          "description": "Add a penalty or multiply the estimated cost. If you leave this unset, Routing multiplies the cost unless you set a starting penalty or either extra reasoning score. Then it adds a penalty.",
+          "description": "Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing\nmultiplies the cost unless you set a starting weight or either extra reasoning score. Then\nit adds the weight.",
           "enum": [
             "additive",
             "cost_scaled"
           ],
-          "title": "Penalty method",
+          "title": "How the weight counts",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1224,9 +1224,9 @@
           ]
         },
         "threshold": {
-          "description": "Allow this much reasoning quality above the target before adding a penalty.",
+          "description": "Allow this much reasoning quality above the target before any weight counts.",
           "minimum": 0,
-          "title": "Extra reasoning score allowed without penalty",
+          "title": "Extra reasoning score without extra weight",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1365,10 +1365,10 @@
           "x-ck-required": false
         },
         "floor": {
-          "description": "Set the minimum quality score for a panel seat, or omit it to use the request's quality rules.",
+          "description": "Set the lowest quality score that each model on the panel must have, or omit it to use the\nrequest's quality rules.",
           "maximum": 100,
           "minimum": 0,
-          "title": "Minimum panel quality score",
+          "title": "Lowest quality score of a panel's models",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1735,17 +1735,17 @@
       "description": "Per-provider account controls. Metered fallback requires explicit opt-in.",
       "properties": {
         "floors": {
-          "description": "Minimum remaining quota for individual quota pools. Leave unset to use the default account setting.",
+          "description": "Share that has to stay free in single limits of a plan. Leave unset to use the default account setting.",
           "items": {
             "$ref": "#/$defs/AccountPoolFloor",
-            "description": "Minimum remaining quota for one pool or window.",
+            "description": "Reserve for one limit.",
             "x-ck-apply": "live",
             "x-ck-layers": [
               "user"
             ],
             "x-ck-required": false
           },
-          "title": "Minimum quotas by pool",
+          "title": "Reserve per limit",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/floors",
@@ -1755,9 +1755,9 @@
           "x-ck-required": false
         },
         "hold_when_reset_within": {
-          "description": "Wait for an account only when its quota will reset within this time. Leave unset to use the default account setting.",
+          "description": "Wait for an account only when its limit resets within this time. Leave unset to use the default account setting.",
           "pattern": "^\\+?[0-9]+[smh]$",
-          "title": "Longest time to wait for a quota reset",
+          "title": "Longest time to wait for a limit's reset",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/hold_when_reset_within",
@@ -1834,7 +1834,7 @@
           "x-ck-required": false
         },
         "paid_credits": {
-          "description": "Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset. Leave unset to use the default account setting.",
+          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses\nthem leaves the account at its next run, or waits for the plan's reset. Leave unset to use the default account setting.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -1845,8 +1845,8 @@
           "x-ck-required": false
         },
         "soft_quota_remaining_percent": {
-          "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Leave unset to use the default account setting.",
-          "title": "Preferred remaining quota (%)",
+          "description": "Prefer accounts that have at least this share of their limits left, from 0 to 100. Leave unset to use the default account setting.",
+          "title": "Prefer accounts with this much left (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/soft_quota_remaining_percent",
@@ -1856,21 +1856,21 @@
           "x-ck-required": false
         },
         "strategy": {
-          "description": "How routing chooses which of your accounts serves each conversation. Leave unset to use the default account setting.",
+          "description": "How routing chooses which of your accounts serves each chat. Leave unset to use the default account setting.",
           "oneOf": [
             {
               "const": "sticky",
-              "description": "Keep each conversation on its account and start new conversations on the account with the most headroom.",
-              "title": "Keep conversations on their account"
+              "description": "Keep each chat on its account and start new chats on the account with the most room.",
+              "title": "Keep chats on their account"
             },
             {
               "const": "hybrid",
-              "description": "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
-              "title": "Keep conversations, spread new ones"
+              "description": "Keep each chat on its account and start new ones on the account with the fewest runs in progress.",
+              "title": "Keep chats, spread new ones"
             },
             {
               "const": "round_robin",
-              "description": "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+              "description": "Put each run on the account with the fewest runs in progress, without keeping chats together.",
               "title": "Spread every run"
             },
             {
@@ -1890,7 +1890,7 @@
         },
         "unknown_reset_retry": {
           "deprecated": true,
-          "description": "This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.",
+          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried\nagain after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
@@ -1903,10 +1903,10 @@
           "x-ck-required": false
         },
         "weekly_reserve_percent": {
-          "description": "Share of each weekly quota that new conversations leave free. Leave unset to use the default account setting.",
+          "description": "Share of each weekly limit that new chats leave free. Leave unset to use the default account setting.",
           "maximum": 100,
           "minimum": 0,
-          "title": "Weekly quota kept from new conversations (%)",
+          "title": "Weekly reserve, not for new chats (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/weekly_reserve_percent",
@@ -1935,9 +1935,9 @@
           ]
         },
         "automatic_for": {
-          "description": "Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.",
+          "description": "These tasks and their subtasks may choose this provider or model automatically, although it\notherwise has to be named.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -1945,7 +1945,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Consumers that may choose automatically",
+          "title": "Tasks that may choose it automatically",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1955,12 +1955,12 @@
         },
         "banked_resets": {
           "default": "automatic",
-          "description": "Count saved resets as extra weekly quota either always or only when Usage Limits can use a reset automatically to keep work going.",
+          "description": "Count saved resets as extra room in the weekly limit, either always or only when Usage\nLimits can use one by itself to keep work going.",
           "enum": [
             "automatic",
             "capacity"
           ],
-          "title": "When to count saved quota resets",
+          "title": "When to count saved resets",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1969,8 +1969,8 @@
         },
         "keep_free_percent": {
           "default": 0.0,
-          "description": "Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the share, also when an agent named it.",
-          "title": "Weekly quota kept free for agents (%)",
+          "description": "Keeps this share of each account's weekly limit free for your chats, from 0 to 100.\nBackground work whose model routing chooses doesn't start on an account that has no more\nthan this left. Work that has already started may finish there, and a job that names its\nmodel may use the reserve, also when a Fonso named it.",
+          "title": "Weekly reserve for your chats (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1997,9 +1997,9 @@
           "x-ck-required": false
         },
         "not_for": {
-          "description": "Block these consumers and their dotted subgroups. Omit to inherit the broader block list.",
+          "description": "These tasks and their subtasks can't use it. Leave it out to keep the broader list.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -2007,7 +2007,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Blocked consumers",
+          "title": "Blocked tasks",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2016,9 +2016,9 @@
           "x-ck-required": false
         },
         "only_for": {
-          "description": "Allow only these consumers and their dotted subgroups. Omit to inherit the broader allow list.",
+          "description": "Only these tasks and their subtasks can use it. Leave it out to keep the broader list.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -2026,7 +2026,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Allowed consumers",
+          "title": "Allowed tasks",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2045,9 +2045,9 @@
           "x-ck-required": false
         },
         "pin_only_for": {
-          "description": "Require an explicitly named model only for these consumers and their dotted subgroups.",
+          "description": "Only these tasks and their subtasks have to name the model.",
           "items": {
-            "description": "One consumer name, including its dotted subgroups.",
+            "description": "One task name, including its subtasks.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -2055,7 +2055,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Consumers that must name a model",
+          "title": "Tasks that must name a model",
           "type": "array",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2116,8 +2116,8 @@
       "additionalProperties": false,
       "properties": {
         "model_prefix": {
-          "description": "Beginning of the model name that this quota rule matches.",
-          "title": "Model name prefix",
+          "description": "The limit is for models whose name begins with this.",
+          "title": "Beginning of the model name",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2126,8 +2126,8 @@
           "x-ck-required": true
         },
         "pool": {
-          "description": "Name of the additional quota pool used by matching models.",
-          "title": "Additional quota pool",
+          "description": "Name of the limit that these models use.",
+          "title": "Name of the extra limit",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2181,7 +2181,7 @@
         },
         "model_route_decisions_full_detail_days": {
           "default": 2,
-          "description": "Set how many days to keep full scores and quota details for routing decisions.",
+          "description": "Set how many days to keep full scores and details of the limits for routing decisions.",
           "minimum": 1,
           "title": "Full routing decision details (days)",
           "type": "integer",
@@ -2223,8 +2223,8 @@
       "description": "Configure a module that can run selected models; earlier runners are preferred when available.",
       "properties": {
         "harness": {
-          "description": "Restrict this entry to one of the runner's named execution environments.",
-          "title": "Harness",
+          "description": "Use this entry only for one of the apps that the runner can run.",
+          "title": "App",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2335,7 +2335,7 @@
       "additionalProperties": false,
       "properties": {
         "context_tokens": {
-          "description": "Cap the total context window in tokens for this workload.",
+          "description": "Cap the total context window in tokens for this task.",
           "minimum": 1,
           "title": "Context tokens",
           "type": "integer",
@@ -2348,7 +2348,7 @@
           "x-ck-required": false
         },
         "output_tokens": {
-          "description": "Cap generated output in tokens for this workload.",
+          "description": "Cap generated output in tokens for this task.",
           "minimum": 1,
           "title": "Output tokens",
           "type": "integer",
@@ -2438,10 +2438,10 @@
     },
     "consumer_priorities": {
       "default": {},
-      "description": "Set scheduling priority for each consumer, using the most specific dotted name.",
+      "description": "Priority of each task for scheduling. The most specific dotted name counts.",
       "patternProperties": {
         "^\\S+$": {
-          "description": "Scheduling priority for this consumer.",
+          "description": "Priority of this task.",
           "enum": [
             "interactive",
             "blocking",
@@ -2456,7 +2456,7 @@
           "x-ck-required": false
         }
       },
-      "title": "Consumer priorities",
+      "title": "Which tasks go first",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
@@ -2468,11 +2468,11 @@
     },
     "consumers": {
       "default": {},
-      "description": "Routing preferences by consumer name.",
+      "description": "Preferences for each task that asks for a model, by task name.",
       "patternProperties": {
         "^\\S+$": {
           "$ref": "#/$defs/ConsumerPolicy",
-          "description": "Routing preferences for this consumer.",
+          "description": "Preferences for this task.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -2482,7 +2482,7 @@
           "x-ck-required": false
         }
       },
-      "title": "Consumers",
+      "title": "Tasks",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
@@ -2536,9 +2536,9 @@
         "pi",
         "claude-code"
       ],
-      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.",
+      "description": "Names of the agents you chat with that may use the weekly reserve. Capital letters don't\nmatter. A list here replaces the built-in names; an empty list means no agent.",
       "items": {
-        "description": "Name of one agent allowed to use reserved quota.",
+        "description": "Name of one agent that may use the weekly reserve.",
         "type": "string",
         "x-ck-apply": "live",
         "x-ck-layers": [
@@ -2546,7 +2546,7 @@
         ],
         "x-ck-required": false
       },
-      "title": "Agents allowed to use reserved quota",
+      "title": "Agents that may use the weekly reserve",
       "type": "array",
       "x-ck-apply": "live",
       "x-ck-fleet": true,
@@ -2614,7 +2614,7 @@
         "mode": "cost_scaled"
       },
       "description": "How much to discourage using a stronger model than a request needs.",
-      "title": "Penalty for using stronger models",
+      "title": "Extra weight against stronger models",
       "x-ck-apply": "live",
       "x-ck-fleet": true,
       "x-ck-layers": [
@@ -2675,9 +2675,9 @@
       "default": [
         "reserved:prefrontal"
       ],
-      "description": "Allow these callers to mark a model as explicitly chosen. The job can then use the weekly quota kept free for agents, whether a person or an agent chose the model.",
+      "description": "These programs may mark a model as chosen by name. The job can then use the weekly reserve\nfor your chats, whether you or a Fonso chose the model.",
       "items": {
-        "description": "Full identity of one trusted caller.",
+        "description": "Full identity of one trusted program.",
         "type": "string",
         "x-ck-apply": "live",
         "x-ck-layers": [
@@ -2685,7 +2685,7 @@
         ],
         "x-ck-required": false
       },
-      "title": "Callers allowed to mark user choices",
+      "title": "Programs that may mark a model as your choice",
       "type": "array",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -2724,7 +2724,7 @@
         "^[^/\\s]+$": {
           "description": "The only tasks that may spend this provider's bought API credit, on runs that name its model. An empty list means no task.",
           "items": {
-            "description": "One task name, matched exactly; its dotted subgroups are not included.",
+            "description": "One task name, matched exactly; its subtasks are not included.",
             "type": "string",
             "x-ck-apply": "live",
             "x-ck-layers": [
@@ -2764,17 +2764,17 @@
     },
     "quota_model_pools": {
       "default": [],
-      "description": "Additional quota pools that apply only to models with a matching name prefix.",
+      "description": "Extra limits of a plan that count only for models whose name begins in a certain way.",
       "items": {
         "$ref": "#/$defs/QuotaModelPoolConfig",
-        "description": "One additional quota pool and the model prefix it applies to.",
+        "description": "One extra limit and the models it is for.",
         "x-ck-apply": "live",
         "x-ck-layers": [
           "user"
         ],
         "x-ck-required": false
       },
-      "title": "Additional model quota pools",
+      "title": "Limits for certain models",
       "type": "array",
       "x-ck-apply": "live",
       "x-ck-fleet": true,

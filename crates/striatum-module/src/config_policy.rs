@@ -87,14 +87,15 @@ pub struct PanelPolicy {
     )]
     #[schemars(title = "Selection of additional models")]
     pub extra_by: Option<ExtraRanking>,
-    /// Set the minimum quality score for a panel seat, or omit it to use the request's quality rules.
+    /// Set the lowest quality score that each model on the panel must have, or omit it to use the
+    /// request's quality rules.
     #[serde(
         default,
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
     #[schemars(range(min = 0, max = 100))]
-    #[schemars(title = "Minimum panel quality score")]
+    #[schemars(title = "Lowest quality score of a panel's models")]
     pub floor: Option<u8>,
 }
 
@@ -329,9 +330,9 @@ pub struct RunnerPolicy {
     #[schemars(regex(pattern = r"^\S+$"))]
     #[schemars(title = "Runner module")]
     pub module: String,
-    /// Restrict this entry to one of the runner's named execution environments.
+    /// Use this entry only for one of the apps that the runner can run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Harness")]
+    #[schemars(title = "App")]
     pub harness: Option<String>,
     /// Choose the providers, models, or variants this runner may use, or omit this setting to allow every route it supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,21 +374,22 @@ pub struct EntityPolicy {
     /// Service speed to request for this provider or model. Omit to follow the broader routing policy.
     #[schemars(title = "Service speed")]
     pub service_tier: Option<crate::tier_settings::Tier>,
-    /// Allow only these consumers and their dotted subgroups. Omit to inherit the broader allow list.
-    #[schemars(title = "Allowed consumers")]
+    /// Only these tasks and their subtasks can use it. Leave it out to keep the broader list.
+    #[schemars(title = "Allowed tasks")]
     pub only_for: Option<Vec<String>>,
-    /// Block these consumers and their dotted subgroups. Omit to inherit the broader block list.
-    #[schemars(title = "Blocked consumers")]
+    /// These tasks and their subtasks can't use it. Leave it out to keep the broader list.
+    #[schemars(title = "Blocked tasks")]
     pub not_for: Option<Vec<String>>,
     /// Require an explicitly named model instead of choosing it automatically. Omit to follow the provider or billing policy.
     #[schemars(title = "Require an explicitly named model")]
     pub pin_only: Option<bool>,
-    /// Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.
+    /// These tasks and their subtasks may choose this provider or model automatically, although it
+    /// otherwise has to be named.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Consumers that may choose automatically")]
+    #[schemars(title = "Tasks that may choose it automatically")]
     pub automatic_for: Option<Vec<String>>,
-    /// Require an explicitly named model only for these consumers and their dotted subgroups.
-    #[schemars(title = "Consumers that must name a model")]
+    /// Only these tasks and their subtasks have to name the model.
+    #[schemars(title = "Tasks that must name a model")]
     pub pin_only_for: Option<Vec<String>>,
     /// Set true for a flat-rate subscription or false for pay-per-use, overriding each key's own cost setting.
     #[schemars(title = "Treat as a flat-rate subscription")]
@@ -405,11 +407,15 @@ pub struct ProviderPolicy {
     /// Divide the estimated cost of using a subscription by this number. Use a number greater than 0.
     #[schemars(title = "Subscription cost divisor")]
     pub subscription_multiplier: Option<f64>,
-    /// Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the share, also when an agent named it.
-    #[schemars(title = "Weekly quota kept free for agents (%)")]
+    /// Keeps this share of each account's weekly limit free for your chats, from 0 to 100.
+    /// Background work whose model routing chooses doesn't start on an account that has no more
+    /// than this left. Work that has already started may finish there, and a job that names its
+    /// model may use the reserve, also when a Fonso named it.
+    #[schemars(title = "Weekly reserve for your chats (%)")]
     pub keep_free_percent: Option<f64>,
-    /// Count saved resets as extra weekly quota either always or only when Usage Limits can use a reset automatically to keep work going.
-    #[schemars(title = "When to count saved quota resets")]
+    /// Count saved resets as extra room in the weekly limit, either always or only when Usage
+    /// Limits can use one by itself to keep work going.
+    #[schemars(title = "When to count saved resets")]
     pub banked_resets: BankedResets,
     /// Models this provider may serve. Omit to allow every model offered by the provider.
     #[schemars(title = "Allowed models")]
@@ -442,7 +448,7 @@ pub struct ProviderAccountsPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultAccountsPolicy {
-    /// How routing chooses which of your accounts serves each conversation.
+    /// How routing chooses which of your accounts serves each chat.
     #[schemars(title = "Account selection")]
     pub strategy: Option<String>,
     /// Fixed order uses this list for new chats and when a chat must change accounts.
@@ -451,31 +457,33 @@ pub struct DefaultAccountsPolicy {
     /// For the ordered strategy, whether your preferred account order is tried from the first account or from the last.
     #[schemars(title = "Main or fallback accounts first")]
     pub ordered: Option<String>,
-    /// Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
-    #[schemars(title = "Preferred remaining quota (%)")]
+    /// Prefer accounts that have at least this share of their limits left, from 0 to 100.
+    #[schemars(title = "Prefer accounts with this much left (%)")]
     pub soft_quota_remaining_percent: Option<f64>,
-    /// Minimum remaining quota for individual quota pools.
-    #[schemars(title = "Minimum quotas by pool")]
+    /// Share that has to stay free in single limits of a plan.
+    #[schemars(title = "Reserve per limit")]
     pub floors: Option<Vec<AccountPoolFloor>>,
-    /// Share of each weekly quota that new conversations leave free.
+    /// Share of each weekly limit that new chats leave free.
     #[schemars(
-        title = "Weekly quota kept from new conversations (%)",
+        title = "Weekly reserve, not for new chats (%)",
         range(min = 0, max = 100)
     )]
     pub weekly_reserve_percent: Option<f64>,
     /// Set the longest time a request may wait for an account.
     #[schemars(title = "Maximum wait for an account")]
     pub max_hold: Option<AccountDuration>,
-    /// Wait for an account only when its quota will reset within this time.
-    #[schemars(title = "Longest time to wait for a quota reset")]
+    /// Wait for an account only when its limit resets within this time.
+    #[schemars(title = "Longest time to wait for a limit's reset")]
     pub hold_when_reset_within: Option<AccountDuration>,
-    /// This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.
+    /// This setting has no effect any more: an account whose limit has no known reset time is tried
+    /// again after 15 minutes. You can remove it.
     #[schemars(
         title = "Retry delay when reset time is unknown (no longer used)",
         extend("deprecated" = true)
     )]
     pub unknown_reset_retry: Option<AccountDuration>,
-    /// Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset.
+    /// Allow requests to draw on the account's paid credits. When off, a chat that already uses
+    /// them leaves the account at its next run, or waits for the plan's reset.
     #[schemars(title = "Allow paid credits")]
     pub paid_credits: Option<bool>,
 }
@@ -507,17 +515,18 @@ impl AccountDuration {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccountPoolFloor {
-    /// Name of the quota pool. Provide a pool name, a window length, or both.
-    #[schemars(title = "Quota pool")]
+    /// Name of the plan's limit. Give a name, a length, or both.
+    #[schemars(title = "Name of the limit")]
     pub pool: Option<String>,
-    /// Length of the quota window in minutes. Provide a window length, a pool name, or both.
-    #[schemars(title = "Quota window (minutes)")]
+    /// Time after which the limit resets, in minutes, for example 300 for five hours. Give a
+    /// length, a name, or both.
+    #[schemars(title = "Length of the limit (minutes)")]
     pub window_minutes: Option<u32>,
-    /// Model this floor applies to. Omit to apply it to every model using the pool.
-    #[schemars(title = "Model covered by this minimum")]
+    /// The model this reserve is for. Leave it out for every model that uses the limit.
+    #[schemars(title = "Model that this reserve is for")]
     pub model: Option<String>,
-    /// Minimum quota that must remain in the pool, from 0 to 100 percent.
-    #[schemars(title = "Minimum remaining quota (%)")]
+    /// Share of the limit that has to stay free, from 0 to 100.
+    #[schemars(title = "Reserve to keep (%)")]
     pub remaining_percent: f64,
 }
 
@@ -547,11 +556,11 @@ pub struct ProjectPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConsumerPolicy {
-    /// Name of the workload this consumer serves. Omit when it does not declare a workload.
+    /// Name of the workload this task belongs to. Omit when it does not declare a workload.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Workload name")]
     pub workload: Option<String>,
-    /// Service speed to request for this consumer. Omit to follow the broader routing policy.
+    /// Service speed to request for this task. Omit to follow the broader routing policy.
     #[schemars(title = "Service speed")]
     pub service_tier: Option<crate::tier_settings::Tier>,
     /// Service speed to request for particular model or provider IDs.
@@ -570,20 +579,21 @@ pub struct ConsumerPolicy {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) ladder_source: Option<ConsumerLadderSource>,
-    /// Name of the preferred module that runs this consumer's models.
+    /// Name of the preferred module that runs this task's models.
     #[schemars(title = "Preferred runner")]
     pub runner: Option<String>,
     /// Replace the list of runners for this task and its subtasks. An empty list disables all runners. Workspace and project settings can only narrow the list.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Runner list override")]
+    #[schemars(title = "Runners for this task")]
     pub runners: Option<Vec<RunnerPolicy>>,
-    /// Module responsible for this consumer. Omit to use the consumer's declared owner.
+    /// Module responsible for this task. Leave it out to use the module that declares the task.
     #[schemars(title = "Responsible module")]
     pub owner: Option<String>,
-    /// Limit this consumer to routes priced per token.
+    /// Limit this task to routes priced per token.
     #[schemars(title = "Only use pay-per-token routes")]
     pub pay_per_token: Option<bool>,
-    /// Always use this model for this consumer, with an optional variant. Requests are refused while it can't serve.
+    /// Always use this model for this task, with an optional variant. Requests are refused while it
+    /// can't serve.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -591,7 +601,7 @@ pub struct ConsumerPolicy {
     )]
     #[schemars(title = "Fixed model")]
     pub pin: Option<SynthesizerPin>,
-    /// Project-specific model preferences for this consumer.
+    /// Model preferences for this task in single projects.
     #[schemars(title = "Model preferences by project")]
     pub projects: BTreeMap<String, ProjectPolicy>,
     /// Minimum reasoning quality requested, from 0 to 100.

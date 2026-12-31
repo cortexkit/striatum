@@ -610,8 +610,8 @@ fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
             (
                 "strategy",
                 &[
-                    ("sticky", "Keep conversations on their account"),
-                    ("hybrid", "Keep conversations, spread new ones"),
+                    ("sticky", "Keep chats on their account"),
+                    ("hybrid", "Keep chats, spread new ones"),
                     ("round_robin", "Spread every run"),
                     ("ordered", "Fixed order"),
                 ][..],
