@@ -78,7 +78,6 @@ async fn published_owner_verdict_replies_are_unwrapped_by_account_for() {
 
 #[tokio::test]
 async fn published_owner_release_reply_completes_a_rolled_back_account_for() {
-    let _held_replies = HeldReplyTimeout::extend();
     let _clock = crate::InjectedClock::set(CAPTURE_TIME);
     let (subject, runner) = setup(true, false).await;
     let (verdict_ready, ready) = tokio::sync::oneshot::channel();

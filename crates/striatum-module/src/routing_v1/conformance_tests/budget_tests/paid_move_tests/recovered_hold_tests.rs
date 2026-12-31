@@ -91,7 +91,6 @@ pub(super) fn assert_issuer((ty, body): (FrameType, Value), wait: bool) {
 
 #[tokio::test]
 async fn recovery_commits_before_the_extension_and_pins_the_issuer_across_two_reopens() {
-    let _held_replies = HeldReplyTimeout::extend();
     for form in FORMS {
         for wait in [false, true] {
             let (subject, legacy) = setup(true, false).await;
@@ -396,7 +395,6 @@ async fn a_vetoed_grant_of_another_runner_leaves_the_runs_hold_usable_at_a_new_p
 
 #[tokio::test]
 async fn changed_proposal_does_not_lose_the_hold_named_by_a_paid_allow() {
-    let _held_replies = HeldReplyTimeout::extend();
     for renew in [false, true] {
         let (subject, _) = setup(true, false).await;
         let runner = opted_in(&subject, true).await;

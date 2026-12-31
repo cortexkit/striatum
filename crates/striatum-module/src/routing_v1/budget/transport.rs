@@ -32,7 +32,7 @@ const WARM_DEADLINE: Duration = Duration::from_secs(2);
 #[inline(always)]
 fn reply_timeout() -> Duration {
     #[cfg(test)]
-    if crate::test_thread_state::waiting_for_held_replies() {
+    if !crate::test_thread_state::keeping_real_verdict_deadline() {
         return Duration::from_secs(30);
     }
     DEADLINE

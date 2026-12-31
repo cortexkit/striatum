@@ -133,6 +133,7 @@ async fn first_wider_limit_and_silence_replay_the_same_unstored_final_question()
 }
 
 async fn retry_unstored_final_answer(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, _) = computer_pair().await;
@@ -174,7 +175,6 @@ async fn replayed_final_refusal_counts_after_the_sweep_and_requires_the_exhausti
 }
 
 async fn refuse_after_final_answer(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let last = different_limit(A, 300);
@@ -301,7 +301,6 @@ async fn pending_final_question_at_either_stage_survives_retention_and_reopen() 
 }
 
 async fn restore_pending_final_answer(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     for tried_alternate in [false, true] {
         let (subject, runner) = computer_pair().await;
         let harness = subject.harness();
@@ -364,7 +363,6 @@ async fn a_fenced_alternate_leaves_only_the_unstored_final_question() {
 }
 
 async fn fenced_alternate(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, _) = computer_pair().await;
@@ -416,7 +414,6 @@ async fn settings_that_remove_a_final_target_leave_its_actual_refusal() {
 }
 
 async fn removed_final_target(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;
@@ -473,12 +470,15 @@ async fn cancel_search(caller_bearing: bool) {
             replies.push(Reply::Never);
         }
         let owner = Provider::script(&harness, strict_owner(), replies).await;
-        let (ty, answer) = runner
-            .call(
-                "route.account_for",
-                &on_account_surface(request(ID), caller_bearing),
-            )
-            .await;
+        let (ty, answer) = {
+            let _deadline = (!card).then(RealVerdictDeadline::keep);
+            runner
+                .call(
+                    "route.account_for",
+                    &on_account_surface(request(ID), caller_bearing),
+                )
+                .await
+        };
         assert_eq!(ty, FrameType::Error, "{answer}");
         assert_eq!(
             answer["detail"]["card_id"].as_str(),
@@ -665,6 +665,7 @@ async fn reordered_and_repriced_restart_repeats_b_before_grant_return_or_search(
 }
 
 async fn restart_after_repricing(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     for (allow_b, increase_rate) in [(false, true), (true, false), (true, true)] {
         let (subject, runner) = computer_pair().await;
         set_key_roster(&subject, true).await;
@@ -758,6 +759,7 @@ async fn silent_wider_final_question_reopens_at_the_same_key_and_card_mode() {
 }
 
 async fn restart_silent_final_answer(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]).await;

@@ -172,7 +172,6 @@ async fn pending_card_stays_with_its_owner_but_an_unanswered_question_does_not_b
 
 #[tokio::test]
 async fn replacement_confirmed_during_settings_change_neither_reasks_nor_withdraws_card() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
     let (respond, in_flight) = tokio::sync::oneshot::channel();
@@ -200,7 +199,7 @@ async fn replacement_confirmed_during_settings_change_neither_reasks_nor_withdra
 #[tokio::test]
 async fn only_a_confirmed_withdrawal_lets_new_settings_ask_another_owner() {
     for withdrawal in [Some(false), None, Some(true)] {
-        let mut held_replies = Some(HeldReplyTimeout::extend());
+        let mut _withdrawal_deadline = None;
         let (subject, _) = setup(true, true).await;
         let runner = opted_in(&subject, true).await;
         let (respond, in_flight) = tokio::sync::oneshot::channel();
@@ -222,8 +221,8 @@ async fn only_a_confirmed_withdrawal_lets_new_settings_ask_another_owner() {
                 settings["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens": 4000});
             });
             if withdrawal.is_none() {
-                // The verdict has its deadline already. Let the unanswered withdrawal time out normally.
-                drop(held_replies.take());
+                // The verdict already has its deadline. Only the unanswered withdrawal needs the real one.
+                _withdrawal_deadline = Some(RealVerdictDeadline::keep());
             }
             respond.send(card()).unwrap();
             a.received.notified().await;

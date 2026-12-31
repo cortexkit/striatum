@@ -78,7 +78,6 @@ async fn vetoed_offer(
 
 #[tokio::test]
 async fn ending_a_restored_run_does_not_return_its_recovered_paid_allow() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, false).await;
     let (allow_paid, waiting) = tokio::sync::oneshot::channel();
     let (runner, owner) = strict_pair(
@@ -105,7 +104,6 @@ async fn ending_a_restored_run_does_not_return_its_recovered_paid_allow() {
 
 #[tokio::test]
 async fn returning_a_run_hold_blocks_a_reoffer_to_another_runner() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, false).await;
     let (allow_paid, waiting) = tokio::sync::oneshot::channel();
     let (reoffer, asked_again) = tokio::sync::oneshot::channel();

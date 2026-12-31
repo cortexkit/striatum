@@ -20,7 +20,7 @@ pub(in super::super) struct Fixture {
 
 #[derive(Default)]
 struct Verdicts {
-    silent: bool,
+    outage_deadline: Option<RealVerdictDeadline>,
     deny_extension: bool,
     issued_holds: BTreeSet<String>,
     delay: Option<i64>,
@@ -48,7 +48,7 @@ impl Verdicts {
             ask["credential_id"].as_str().unwrap_or_default(),
             accepts_wait,
         ));
-        if self.silent {
+        if self.outage_deadline.is_some() {
             return None;
         }
         if let Some(delay) = self.delay.filter(|_| accepts_wait) {
@@ -187,12 +187,16 @@ impl Fixture {
             return false;
         }
         let mut verdicts = self.verdicts.lock().unwrap();
-        if verdicts.silent && !away {
+        if away {
+            // The kit leaves the owner connected but deliberately unanswered.
+            verdicts
+                .outage_deadline
+                .get_or_insert_with(RealVerdictDeadline::keep);
+        } else if verdicts.outage_deadline.take().is_some() {
             // The outage continuation already has a hold. Its recovery must
             // extend that hold rather than place another one.
             verdicts.expected_extension = verdicts.last_allowed_hold.clone();
         }
-        verdicts.silent = away;
         true
     }
 

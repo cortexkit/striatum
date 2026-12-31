@@ -38,6 +38,7 @@ async fn a_granted_spending_choice_replays_after_reopen_but_changed_cost_conflic
 
 #[tokio::test]
 async fn only_the_ordinary_quota_refusal_has_a_pool_reset_on_the_spending_wait_route() {
+    let _deadline = RealVerdictDeadline::keep();
     const NOW: u64 = 1_800_000_000_000;
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, _) = setup(true, true).await;

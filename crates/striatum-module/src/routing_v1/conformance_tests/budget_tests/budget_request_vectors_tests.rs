@@ -590,7 +590,6 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
 }
 
 async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
-    let _held_replies = HeldReplyTimeout::extend();
     let _guards = install_deterministic_clocks();
     let (subject, _) = setup(true, false).await;
     let runner = bind_sample_head(&subject.harness()).await;
@@ -1142,6 +1141,7 @@ async fn no_hold_renewal_prices_the_current_step_even_after_an_owner_upgrade() {
 
 #[tokio::test]
 async fn renewal_after_a_lost_whole_run_reply_sends_the_current_step_under_the_run_id() {
+    let _deadline = RealVerdictDeadline::keep();
     let _guards = install_deterministic_clocks();
     let (subject, runner) = setup(true, true).await;
     let harness = subject.harness();

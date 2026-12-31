@@ -741,6 +741,7 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
 
 #[tokio::test]
 async fn upgrading_tracker_does_not_change_a_saved_linked_question() {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let source = source_request(&subject).await;

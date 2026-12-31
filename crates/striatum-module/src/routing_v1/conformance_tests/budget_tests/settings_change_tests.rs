@@ -19,7 +19,6 @@ async fn admit_across_a_change(
     verdict: Value,
     then: Vec<Value>,
 ) -> ((FrameType, Value), Vec<Value>) {
-    let _held_replies = HeldReplyTimeout::extend();
     let harness = subject.harness();
     let expects_release = then.iter().any(|answer| answer.get("released").is_some());
     let (answer, waiting) = tokio::sync::oneshot::channel();
@@ -180,7 +179,6 @@ async fn new_settings_that_choose_another_login_end_the_admission() {
 
 #[tokio::test]
 async fn a_reoffered_unused_hold_retries_its_lost_return() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let order = |config: &mut Value, accounts: [&str; 2]| {
         config["providers"][PROVIDER]["accounts"] = json!({"strategy":"ordered", "order":accounts});
@@ -268,7 +266,6 @@ async fn an_admission_without_a_hold_asks_again_under_the_new_settings() {
 
 #[tokio::test]
 async fn unused_release_marks_discarded_strict_allows_but_not_plain_reoffers() {
-    let _held_replies = HeldReplyTimeout::extend();
     for caller_bearing in [false, true] {
         for strict in [true, false] {
             let (subject, _) = setup(true, false).await;

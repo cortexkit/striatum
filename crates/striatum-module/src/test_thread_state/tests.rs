@@ -47,7 +47,7 @@ pub(crate) fn hold_request(at: HeldAt, corr: u64) {
 
 thread_local! {
     pub(crate) static LIFECYCLE_PROBE: std::cell::RefCell<Option<Arc<LifecycleProbe>>> = const { std::cell::RefCell::new(None) };
-    static HELD_REPLIES: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    static REAL_VERDICT_DEADLINES: RefCell<Arc<AtomicUsize>> = RefCell::new(Arc::new(AtomicUsize::new(0)));
 }
 
 pub(crate) fn lifecycle_probe(f: impl FnOnce(&LifecycleProbe)) {
@@ -58,51 +58,35 @@ pub(crate) fn lifecycle_probe(f: impl FnOnce(&LifecycleProbe)) {
     });
 }
 
-/// Extends the wait for spending replies this test holds on purpose. The
-/// handler shares the guard count so later calls on its blocking thread can
-/// go back to the normal wait as soon as the test drops the last guard.
+/// Keeps the production deadline for tests that exercise spending timeouts.
+/// A handler shares the test's guard count even if it starts before the first
+/// guard is installed: the verdict and a later withdrawal can need different
+/// waits within the same request.
 #[must_use]
-pub(crate) struct HeldReplyTimeout(Arc<AtomicUsize>);
+pub(crate) struct RealVerdictDeadline(Arc<AtomicUsize>);
 
-impl HeldReplyTimeout {
-    pub(crate) fn extend() -> Self {
-        HELD_REPLIES.with(|state| {
-            let mut state = state.borrow_mut();
-            // Do not reactivate the state of a handler left over from an earlier scope.
-            let count = match state
-                .as_ref()
-                .filter(|count| count.load(Ordering::Relaxed) != 0)
-            {
-                Some(count) => Arc::clone(count),
-                None => {
-                    let count = Arc::new(AtomicUsize::new(0));
-                    *state = Some(Arc::clone(&count));
-                    count
-                }
-            };
+impl RealVerdictDeadline {
+    pub(crate) fn keep() -> Self {
+        REAL_VERDICT_DEADLINES.with(|state| {
+            let count = Arc::clone(&state.borrow());
             count.fetch_add(1, Ordering::Relaxed);
             Self(count)
         })
     }
 }
 
-impl Drop for HeldReplyTimeout {
+impl Drop for RealVerdictDeadline {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-pub(crate) fn waiting_for_held_replies() -> bool {
-    HELD_REPLIES.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .is_some_and(|count| count.load(Ordering::Relaxed) != 0)
-    })
+pub(crate) fn keeping_real_verdict_deadline() -> bool {
+    REAL_VERDICT_DEADLINES.with(|state| state.borrow().load(Ordering::Relaxed) != 0)
 }
 
 /// A route handler's test state: the injected clocks, ID sequence, diagnostics
-/// buffer, and held-reply scope. The handler runs on a blocking thread (see
+/// buffer, and verdict deadline scope. The handler runs on a blocking thread (see
 /// [`super::run_route_handler_off_async_workers`]), so it inherits the state
 /// of the thread that dispatched it.
 #[derive(Clone)]
@@ -113,7 +97,7 @@ pub(super) struct TestThreadState {
     replay: Option<striatum_store::replay::Inputs>,
     writer_trace: Option<striatum_store::writer_entry_trace::Trace>,
     lifecycle: Option<Arc<LifecycleProbe>>,
-    held_replies: Option<Arc<AtomicUsize>>,
+    real_verdict_deadlines: Arc<AtomicUsize>,
 }
 
 impl TestThreadState {
@@ -125,7 +109,8 @@ impl TestThreadState {
             replay: striatum_store::replay::current(),
             writer_trace: striatum_store::writer_entry_trace::current(),
             lifecycle: LIFECYCLE_PROBE.with(|probe| probe.borrow().clone()),
-            held_replies: HELD_REPLIES.with(|state| state.borrow().clone()),
+            real_verdict_deadlines: REAL_VERDICT_DEADLINES
+                .with(|state| Arc::clone(&state.borrow())),
         }
     }
 
@@ -143,7 +128,8 @@ impl TestThreadState {
                 replay: None,
                 writer_trace: None,
                 lifecycle: LIFECYCLE_PROBE.with(|probe| probe.replace(self.lifecycle)),
-                held_replies: HELD_REPLIES.with(|state| state.replace(self.held_replies)),
+                real_verdict_deadlines: REAL_VERDICT_DEADLINES
+                    .with(|state| state.replace(self.real_verdict_deadlines)),
             }),
             _replay: replay,
             _writer_trace: writer_trace,
@@ -165,7 +151,7 @@ impl Drop for InstalledTestThreadState {
             OPERATOR_WARNINGS.with(|sink| *sink.borrow_mut() = previous.warnings);
             OPERATOR_INFOS.with(|sink| *sink.borrow_mut() = previous.infos);
             LIFECYCLE_PROBE.with(|probe| probe.replace(previous.lifecycle));
-            HELD_REPLIES.with(|state| state.replace(previous.held_replies));
+            REAL_VERDICT_DEADLINES.with(|state| state.replace(previous.real_verdict_deadlines));
         }
     }
 }

@@ -34,6 +34,7 @@ async fn silent(
 
 #[tokio::test]
 async fn billing_silence_never_reuses_an_earlier_denial() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     for key in [B, C] {
         let (subject, _) = setup_billing(true, false, true).await;
@@ -93,6 +94,7 @@ async fn billing_silence_never_reuses_an_earlier_denial() {
 
 #[tokio::test]
 async fn billing_silence_neither_answers_for_nor_withdraws_an_open_card() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, _) = setup_billing(true, false, true).await;
     let harness = subject.harness();
@@ -166,6 +168,7 @@ async fn billing_silence_neither_answers_for_nor_withdraws_an_open_card() {
 
 #[tokio::test]
 async fn billing_silence_does_not_offer_an_unchecked_key_to_a_legacy_route() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, _) = setup_billing(true, false, true).await;
     let harness = subject.harness();
@@ -202,6 +205,7 @@ async fn billing_silence_does_not_offer_an_unchecked_key_to_a_legacy_route() {
 
 #[tokio::test]
 async fn billing_silence_preserves_the_independent_refusal_through_pruning_and_reopen() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     let (subject, _) = setup_billing(true, false, true).await;
     let harness = subject.harness();

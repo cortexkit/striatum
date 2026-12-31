@@ -157,6 +157,7 @@ async fn a_new_selection_neither_repeats_nor_retires_an_unanswered_extension() {
 
 #[tokio::test]
 async fn a_lost_placement_releases_the_old_hold_before_asking_with_a_new_login_or_price() {
+    let _deadline = RealVerdictDeadline::keep();
     for changed_login in [true, false] {
         let (subject, _) = setup(true, !changed_login).await;
         let runner = opted_in(&subject, true).await;
@@ -272,6 +273,7 @@ async fn obsolete_hold_does_not_authorize_changed_terms(
     changed_login: bool,
     first_release: FirstRelease,
 ) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, _) = setup(true, !changed_login).await;
     let runner = opted_in(&subject, true).await;
     price(&subject, 2.0);

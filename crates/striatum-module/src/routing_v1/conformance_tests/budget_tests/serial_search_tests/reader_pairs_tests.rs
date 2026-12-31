@@ -197,7 +197,10 @@ async fn capture(case: Case, consumer: &[&str], strict: bool, caller_bearing: bo
                 strict && !matches!(case, Case::WiderLimit) && consumer.contains(&EXHAUSTED),
             )
         };
-        let reply = runner.call("route.account_for", &params).await;
+        let reply = {
+            let _deadline = is_missing.then(RealVerdictDeadline::keep);
+            runner.call("route.account_for", &params).await
+        };
         assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
         assert_eq!(reply.1["code"], code, "{}", reply.1);
         assert_eq!(

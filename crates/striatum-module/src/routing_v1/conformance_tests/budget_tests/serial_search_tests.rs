@@ -463,7 +463,10 @@ async fn unreadable_alternate(caller_bearing: bool) {
         )
         .await;
         let params = on_account_surface(request(ID), caller_bearing);
-        let (ty, answer) = runner.call("route.account_for", &params).await;
+        let (ty, answer) = {
+            let _deadline = missing.then(RealVerdictDeadline::keep);
+            runner.call("route.account_for", &params).await
+        };
         assert_eq!(ty, FrameType::Error, "{answer}");
         assert_eq!(answer["code"], expected, "{answer}");
         assert!(answer["detail"].get("limit").is_none());
@@ -540,7 +543,6 @@ async fn a_costlier_live_alternate_also_closes_without_granting() {
 }
 
 async fn closes_on_live_change(price_rise: bool, caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     if price_rise {
@@ -625,7 +627,6 @@ async fn reloaded_settings_do_not_restart_the_first_key_or_reselect_an_allowed_a
 }
 
 async fn check_reloaded_settings(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     let (refuse, first_waits) = tokio::sync::oneshot::channel();

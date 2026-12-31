@@ -528,6 +528,7 @@ async fn a_catalog_read_failure_after_open_does_not_send_the_echo() {
 
 #[tokio::test]
 async fn an_echo_whose_open_used_the_verdict_deadline_sends_no_frame() {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject).await;
     let modules = wait_answer_tests::capable();

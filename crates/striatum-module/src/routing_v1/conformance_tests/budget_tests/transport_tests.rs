@@ -1,26 +1,26 @@
 use super::*;
 
 #[tokio::test]
-async fn held_reply_timeout_follows_a_handler_until_the_test_drops_it() {
-    use crate::test_thread_state::waiting_for_held_replies;
+async fn real_verdict_deadline_follows_a_handler_until_the_test_drops_it() {
+    use crate::test_thread_state::keeping_real_verdict_deadline;
 
-    let guard = HeldReplyTimeout::extend();
+    let guard = RealVerdictDeadline::keep();
     let (observed, on_handler) = tokio::sync::oneshot::channel();
     let (resume, after_drop) = tokio::sync::oneshot::channel();
     let handler = crate::run_route_handler_off_async_workers(async move {
-        observed.send(waiting_for_held_replies()).unwrap();
+        observed.send(keeping_real_verdict_deadline()).unwrap();
         after_drop.await.unwrap();
-        Ok(waiting_for_held_replies())
+        Ok(keeping_real_verdict_deadline())
     });
-    let (still_extended, was_extended) = tokio::join!(handler, async {
-        let was_extended = on_handler.await.unwrap();
+    let (still_kept, was_kept) = tokio::join!(handler, async {
+        let was_kept = on_handler.await.unwrap();
         drop(guard);
         resume.send(()).unwrap();
-        was_extended
+        was_kept
     });
-    assert!(was_extended);
-    assert!(!still_extended.unwrap());
-    assert!(!waiting_for_held_replies());
+    assert!(was_kept);
+    assert!(!still_kept.unwrap());
+    assert!(!keeping_real_verdict_deadline());
 }
 
 pub(super) async fn wait_for_warm_ups(owner: &Provider, count: usize) {
@@ -125,7 +125,6 @@ async fn same_owner_gaining_limits_known_warms_and_uses_a_new_binding() {
 
 #[tokio::test]
 async fn reply_learns_only_from_the_declaration_on_its_own_send() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, true).await;
     let trace = BindingTrace::default();
     let capable = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
@@ -312,7 +311,6 @@ async fn a_stalled_then_failed_checkpoint_does_not_discard_a_final_held_allow() 
 
 #[tokio::test]
 async fn recovery_lookup_sends_the_extension_while_its_checkpoint_is_stalled() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (budget, saving, release) = stall_first_tightening(&subject);
     let mut none = allow();
@@ -367,6 +365,7 @@ async fn recovery_lookup_sends_the_extension_while_its_checkpoint_is_stalled() {
 
 #[tokio::test]
 async fn timed_out_verdict_warns_with_reason_and_warms_again() {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = setup(true, true).await;
     let owner = Provider::register(
         &subject.harness(),

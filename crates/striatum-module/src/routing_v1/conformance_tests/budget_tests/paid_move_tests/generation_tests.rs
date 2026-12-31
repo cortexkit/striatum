@@ -71,7 +71,6 @@ enum SwitchAt {
 #[tokio::test]
 async fn delayed_allows_do_not_cross_owner_installations() {
     use SwitchAt::*;
-    let _held_replies = HeldReplyTimeout::extend();
     for when in [Placement, Lookup, BeforeExtension] {
         for return_to_a in [false, true] {
             let (subject, _) = setup(true, false).await;
@@ -210,7 +209,6 @@ async fn delayed_allows_do_not_cross_owner_installations() {
 
 #[tokio::test]
 async fn only_loss_of_limits_capability_ends_the_installation() {
-    let _held_replies = HeldReplyTimeout::extend();
     use cortexkit_role_budget::{BUDGET_STRICT_PLACEMENT_CAPABILITY, LIMITS_KNOWN_CAPABILITY};
 
     for changed in [LIMITS_KNOWN_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY] {

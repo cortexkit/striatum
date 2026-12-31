@@ -456,6 +456,7 @@ async fn a_credit_wait_does_not_move_to_a_plan_with_room() {
 
 #[tokio::test]
 async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
+    let _deadline = RealVerdictDeadline::keep();
     use super::wait_answer_tests::{assert_wait, capable, opted_in, tracked};
 
     #[derive(Clone, Copy)]
@@ -530,7 +531,6 @@ async fn credit_outage_tries_plans_even_after_the_verdict_deadline() {
 async fn credit_outage_does_not_try_plans_during_a_continuation() {
     use super::wait_answer_tests::{assert_wait, capable, opted_in};
 
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(false, false).await;
     let runner = opted_in(&subject, true).await;
     let (owner_replies, pending) = tokio::sync::oneshot::channel();

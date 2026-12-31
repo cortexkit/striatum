@@ -187,8 +187,32 @@ async fn an_obsolete_endpoint_is_not_sent_a_verdict_at_the_same_generation() {
     assert!(observation.question.is_none());
 }
 
+#[tokio::test]
+async fn spending_tests_default_to_a_hang_watchdog() {
+    use crate::test_thread_state::RealVerdictDeadline;
+
+    let (before, started) = tokio::sync::oneshot::channel();
+    let (resume, opted_in) = tokio::sync::oneshot::channel();
+    let (after, switched) = tokio::sync::oneshot::channel();
+    let handler = crate::run_route_handler_off_async_workers(async move {
+        before.send(reply_timeout()).unwrap();
+        opted_in.await.unwrap();
+        after.send(reply_timeout()).unwrap();
+        Ok(())
+    });
+    let (result, ()) = tokio::join!(handler, async {
+        assert_eq!(started.await.unwrap(), Duration::from_secs(30));
+        let _deadline = RealVerdictDeadline::keep();
+        resume.send(()).unwrap();
+        assert_eq!(switched.await.unwrap(), DEADLINE);
+    });
+    result.unwrap();
+    assert_eq!(reply_timeout(), Duration::from_secs(30));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_save_can_exhaust_a_verdict_window_but_not_its_settings_restart() {
+    let _deadline = crate::test_thread_state::RealVerdictDeadline::keep();
     let mut attempt = VerdictWindow::start();
     let deadline = attempt.deadline;
     let before = Observation {
@@ -239,6 +263,7 @@ async fn a_save_can_exhaust_a_verdict_window_but_not_its_settings_restart() {
 
 #[tokio::test(start_paused = true)]
 async fn final_tightening_wait_uses_the_original_attempt_deadline() {
+    let _deadline = crate::test_thread_state::RealVerdictDeadline::keep();
     let initial = ModelSpendState {
         catalog: Some(ModelSpendCatalog::LimitsKnown),
         owner_module_id: Some(A.into()),
