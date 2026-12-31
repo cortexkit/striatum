@@ -42,6 +42,7 @@ pub(super) fn saved_request(
             request.hold_id = body.hold_id;
             request.card = body.card;
             request.strict_placement = body.strict_placement;
+            request.run = body.run;
             Ok((request, true))
         }
         _ => Err(RouteStateStoreError::other(
@@ -224,6 +225,8 @@ pub(super) struct Progress {
     own_limits: BTreeMap<String, u64>,
     pub(super) revision: Option<SearchRevision>,
     outstanding: Option<Arc<KeySearchQuestion>>,
+    // Keep the first question's run form across advances and finished searches.
+    placement_run: Option<Option<cortexkit_role_budget::PlacementRun>>,
     final_key: Option<String>,
     retry_final: Option<Arc<KeySearchQuestion>>,
     closed: bool,
@@ -285,6 +288,7 @@ impl Progress {
             own_limits: BTreeMap::new(),
             revision: None,
             outstanding: None,
+            placement_run: None,
             final_key: None,
             retry_final: None,
             closed: false,
@@ -339,6 +343,7 @@ impl Progress {
             own_limits: record.own_limits.clone(),
             revision: Some(entry.revision),
             outstanding: Some(Arc::new(record.outstanding.clone())),
+            placement_run: Some(placement_run(&record.outstanding)),
             final_key: record
                 .outstanding
                 .body
@@ -497,6 +502,10 @@ impl Progress {
         self.issuer == endpoint.module() && (!self.strict || endpoint.accepts_strict_placement())
     }
 
+    pub(super) fn placement_run_form(&self) -> Option<Option<cortexkit_role_budget::PlacementRun>> {
+        self.placement_run.clone()
+    }
+
     pub(super) fn refused(
         &mut self,
         credential: &str,
@@ -630,6 +639,13 @@ impl Progress {
         mut question: KeySearchQuestion,
         now: u64,
     ) -> Result<KeySearchQuestion, &'static str> {
+        if self
+            .placement_run
+            .as_ref()
+            .is_some_and(|run| *run != placement_run(&question))
+        {
+            return Err("key_search_placement_run_changed");
+        }
         if let Some(sent) = self.repeated_question() {
             if sent.body != question.body {
                 return Err("key_search_question_changed");
@@ -1244,9 +1260,10 @@ pub(super) async fn save_send(
     ask: &VerdictAsk,
     carried_choice: bool,
     unit_rates: Option<super::estimate::TokenRates>,
+    first_step_nanos: Option<u64>,
 ) -> Result<(), &'static str> {
-    let question =
-        capture(ask, carried_choice, unit_rates).map_err(|_| "unrecordable_key_search_question")?;
+    let question = capture(ask, carried_choice, unit_rates, first_step_nanos)
+        .map_err(|_| "unrecordable_key_search_question")?;
     let (question, change) = {
         let mut progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
@@ -1264,6 +1281,9 @@ pub(super) async fn save_send(
     };
     let Some(change) = change else {
         let mut progress = progress.lock().unwrap();
+        progress
+            .placement_run
+            .get_or_insert_with(|| placement_run(&question));
         progress.outstanding = Some(Arc::new(question));
         progress.finished_refused = false;
         return Ok(());
@@ -1282,8 +1302,19 @@ pub(super) async fn save_send(
     let mut progress = progress.lock().unwrap();
     progress.revision = Some(revision);
     progress.finished_refused = false;
+    progress
+        .placement_run
+        .get_or_insert_with(|| placement_run(&question));
     progress.outstanding = Some(Arc::new(question));
     Ok(())
+}
+
+fn placement_run(question: &KeySearchQuestion) -> Option<cortexkit_role_budget::PlacementRun> {
+    let run = question.body.run.as_ref()?;
+    Some(cortexkit_role_budget::PlacementRun::new(
+        &run.runner,
+        &run.run_id,
+    ))
 }
 
 #[allow(dead_code)]
@@ -1323,6 +1354,7 @@ pub(super) fn capture(
     ask: &VerdictAsk,
     carried_choice: bool,
     unit_rates: Option<super::estimate::TokenRates>,
+    first_step_nanos: Option<u64>,
 ) -> RouteStateResult<KeySearchQuestion> {
     let asked_rate_bits = match ask {
         VerdictAsk::Priced(body) if body.est_covers == Some(super::EstCovers::Run) => {
@@ -1330,6 +1362,9 @@ pub(super) fn capture(
         }
         _ => None,
     };
+    let first_step_nanos = first_step_nanos.filter(|nanos| {
+        matches!(ask, VerdictAsk::Priced(body) if body.est_covers.is_none() && body.est_cost_nanos == *nanos)
+    });
     let body = match ask {
         VerdictAsk::Priced(body) => serde_json::to_value(body),
         VerdictAsk::Unpriced(body) => serde_json::to_value(body),
@@ -1346,6 +1381,7 @@ pub(super) fn capture(
         carried_choice,
         sent_at_ms: 0,
         asked_rate_bits,
+        first_step_nanos,
     })
 }
 

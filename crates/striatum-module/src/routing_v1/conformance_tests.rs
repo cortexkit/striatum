@@ -2658,6 +2658,7 @@ impl KitSubject {
 /// model-input hook is absent here; classifier handler tests cover question
 /// limits and input-spend caps against the catalog and provider description.
 const NOT_APPLICABLE: &[&str] = &[
+    "account_first_step_undeclared",
     "fork_of_undeclared_refused",
     "account_observe_success_undeclared",
     "undeclared_pin_slot_refused",
@@ -2820,6 +2821,12 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
     eprintln!("{}", report.render());
     assert_eq!(report.checks.len(), CHECKS.len());
     for check in [
+        "account_first_step_price",
+        "account_first_step_repeat",
+        "account_first_step_run",
+        "account_first_step_whole_run",
+        "account_first_step_unpriced",
+        "key_search_raised_second",
         "select_harness_capabilities_matched",
         "select_pin_origin_enrolled",
         "select_pin_origin_unenrolled",

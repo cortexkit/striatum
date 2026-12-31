@@ -48,6 +48,7 @@ pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
 pub(super) struct TokenRates {
     pub(super) input: f64,
     pub(super) output: f64,
+    pub(super) cache_read: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -68,10 +69,26 @@ struct StandardRates {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CreditStep {
     pub(super) at_ms: u64,
-    pub(super) rates: Option<(f64, f64)>,
+    pub(super) rates: Option<(f64, f64, Option<f64>)>,
 }
 
 impl Proposal {
+    fn step_cost(&self, rates: TokenRates, output: f64) -> f64 {
+        // Charge all input at the input rate when no separate cache-read rate is needed.
+        if let (Some(cached @ 1..), Some(cache_read)) = (
+            self.first_step
+                .as_ref()
+                .and_then(|step| step.expected_cache_read_tokens),
+            rates.cache_read,
+        ) {
+            rates.input * (self.input_tokens - cached) as f64
+                + cache_read * cached as f64
+                + rates.output * output
+        } else {
+            rates.input * self.input_tokens as f64 + rates.output * output
+        }
+    }
+
     fn price_multiplier(&self, now_ms: u64) -> f64 {
         self.time_windows
             .multiplier_at(i64::try_from(now_ms).unwrap_or(i64::MAX))
@@ -134,9 +151,11 @@ impl Proposal {
         let fact = self.fact.as_deref();
         let (output, output_rule) = output_reserve(fact, profiles);
         if let Some(step) = self.credit_step {
-            let rates = step
-                .rates
-                .map(|(input, output)| TokenRates { input, output });
+            let rates = step.rates.map(|(input, output, cache_read)| TokenRates {
+                input,
+                output,
+                cache_read,
+            });
             if rates.is_none() {
                 warn_unpriced_rates();
             }
@@ -148,7 +167,7 @@ impl Proposal {
                         "unpriced"
                     },
                     nanos: rates.map(|rates| {
-                        let cost = rates.input * self.input_tokens as f64 + rates.output * output;
+                        let cost = self.step_cost(rates, output);
                         nanos(cost * self.price_multiplier(step.at_ms) / 1_000_000.0)
                     }),
                 },
@@ -177,6 +196,7 @@ impl Proposal {
             .map(|rates| TokenRates {
                 input: rates.input,
                 output: rates.output,
+                cache_read: rates.cache_read,
             })
         };
         // Flex and Spot need their own quote, but reserve Standard until the
@@ -212,7 +232,7 @@ impl Proposal {
             estimate: Estimate {
                 rule,
                 nanos: reserved.map(|rates| {
-                    let cost = rates.input * self.input_tokens as f64 + rates.output * output;
+                    let cost = self.step_cost(rates, output);
                     nanos(cost * multiplier / 1_000_000.0)
                 }),
             },
@@ -229,9 +249,15 @@ impl Proposal {
         let rate = |key: &str| plane_rate(plane?, key, None, self.input_tokens as f64);
         let input_rate = rate("rate.input");
         let output_rate = rate("rate.output");
+        let cache_read = rate("rate.cache_read")
+            .or_else(|| plane.is_none().then(|| fact?.cache_read_rate).flatten());
         if let (Some(input), Some(output)) = (input_rate, output_rate) {
             return StandardRates {
-                rates: Some(TokenRates { input, output }),
+                rates: Some(TokenRates {
+                    input,
+                    output,
+                    cache_read,
+                }),
                 fallback: false,
                 warn: false,
             };
@@ -250,6 +276,7 @@ impl Proposal {
             rates: highest_rate.map(|fallback| TokenRates {
                 input: input_rate.unwrap_or(fallback),
                 output: output_rate.unwrap_or(fallback),
+                cache_read,
             }),
             fallback: true,
             warn: input_rate.is_none() && output_rate.is_none(),

@@ -44,7 +44,7 @@ fn publish_accounts(accounts: &[(&str, [f64; 4])]) {
 
 fn request(model: &str, id: &str, bytes: u64) -> Value {
     json!({"provider":"google", "model":model, "admission_id":id, "conversation_key":id,
-        "initial_input_bytes":bytes, "request_input_tokens":bytes.div_ceil(4), "hold_wait_max_s":0})
+        "initial_input_bytes":bytes, "hold_wait_max_s":0})
 }
 
 fn only_open(request: &mut Value) {

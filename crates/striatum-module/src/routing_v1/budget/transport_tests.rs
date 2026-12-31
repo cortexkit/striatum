@@ -44,6 +44,49 @@ pub(in crate::routing_v1::budget) async fn silent_consumer(
 }
 
 #[tokio::test]
+async fn first_step_run_is_not_sent_if_the_owner_drops_support_during_placement() {
+    use cortexkit_role_budget::{
+        PlacementRun, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
+    };
+
+    let scratch = ScratchDir::new("budget-placement-run-capability");
+    let (consumer, _stream) = silent_consumer(&scratch).await;
+    let transport = Transport::default();
+    transport.0.lock().unwrap().warming = true;
+    let mut supported = provider(A, "running");
+    supported["capabilities"]["provides"] = json!([
+        CONTRACT,
+        BUDGET_RUN_APPROVAL_CAPABILITY,
+        BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
+    ]);
+    transport.replace_catalog(&json!([supported]), Some(true), &consumer);
+    let endpoint = transport.endpoint();
+    assert!(endpoint.as_ref().unwrap().accepts_placement_run());
+
+    let mut older = provider(A, "running");
+    older["capabilities"]["provides"] = json!([CONTRACT]);
+    transport.replace_catalog(&json!([older]), Some(true), &consumer);
+    let mut request = VerdictRequest::new("fixture-placement", Kind::Model, 1);
+    request.credential_id = Some("fixture-key".into());
+    request.run = Some(PlacementRun::new("fixture-runner", "fixture-run"));
+    let (_, reply, observation) = transport
+        .verdict(
+            endpoint,
+            &request,
+            &mut false,
+            verdict_deadline(),
+            false,
+            None,
+        )
+        .await;
+    assert!(reply.is_none());
+    assert!(
+        observation.question.is_none(),
+        "a request naming the run was sent to an older owner"
+    );
+}
+
+#[tokio::test]
 async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
     let scratch = ScratchDir::new("budget-verdict-send-generation");
     let (consumer, _stream) = silent_consumer(&scratch).await;
@@ -61,7 +104,7 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
     assert!(generation.is_some());
     assert!(
         transport
-            .send_context(endpoint.as_ref().unwrap(), generation, false, None)
+            .send_context(endpoint.as_ref().unwrap(), generation, false, None, None)
             .unwrap()
             .declares_limits
     );
@@ -76,7 +119,7 @@ async fn the_send_stamp_rejects_an_attempt_after_a_to_b_to_a() {
         .still_routes_to(endpoint.as_ref().unwrap()));
     assert!(
         transport
-            .send_context(endpoint.as_ref().unwrap(), generation, false, None)
+            .send_context(endpoint.as_ref().unwrap(), generation, false, None, None)
             .is_err(),
         "a preflight before owner replacement cannot authorize a later send"
     );
@@ -116,7 +159,7 @@ async fn an_obsolete_endpoint_is_not_sent_a_verdict_at_the_same_generation() {
     assert_eq!(replacement.unwrap().module(), B);
     assert_eq!(current_generation, generation, "A is still installed");
     let legacy = transport
-        .send_context(endpoint.as_ref().unwrap(), None, false, None)
+        .send_context(endpoint.as_ref().unwrap(), None, false, None, None)
         .unwrap();
     assert!(
         !legacy.declares_limits,

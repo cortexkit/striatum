@@ -79,7 +79,7 @@ impl Verdicts {
 impl Fixture {
     fn owner_modules(&self) -> Value {
         let verdicts = self.verdicts.lock().unwrap();
-        if verdicts
+        let mut modules = if verdicts
             .key_search
             .as_ref()
             .is_some_and(|search| !search.strict_placement())
@@ -87,7 +87,18 @@ impl Fixture {
             running_owner()
         } else {
             wait_answer_tests::capable()
+        };
+        if let Some(search) = &verdicts.key_search {
+            let provides = modules[0]["capabilities"]["provides"]
+                .as_array_mut()
+                .unwrap();
+            for name in search.capabilities() {
+                if !provides.iter().any(|value| value == name) {
+                    provides.push(json!(name));
+                }
+            }
         }
+        modules
     }
 
     pub(in super::super) fn remember_catalog(&self, catalog: &Catalog) {

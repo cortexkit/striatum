@@ -8,7 +8,7 @@ use super::CatalogSnapshot;
 #[cfg(test)]
 mod credit_billing_tests;
 
-pub(crate) fn step_rates(
+pub(crate) fn step_quote_rates(
     timeline: &[CreditBillingWire],
     catalog: &CatalogSnapshot,
     route: &str,
@@ -16,7 +16,7 @@ pub(crate) fn step_rates(
     tier: Option<&str>,
     input_tokens: u64,
     at_ms: i64,
-) -> Option<(f64, f64)> {
+) -> Option<(f64, f64, Option<f64>)> {
     let (provider, _) = route.split_once('/')?;
     let rule = CreditBillingWire::in_force(timeline, provider, method, at_ms)?;
     // Login-filtered rates describe included usage, not the cost of extras.
@@ -33,7 +33,25 @@ pub(crate) fn step_rates(
             },
         )
     };
-    Some((price("rate.input")?, price("rate.output")?))
+    Some((
+        price("rate.input")?,
+        price("rate.output")?,
+        price("rate.cache_read"),
+    ))
+}
+
+#[cfg(test)]
+fn step_rates(
+    timeline: &[CreditBillingWire],
+    catalog: &CatalogSnapshot,
+    route: &str,
+    method: &str,
+    tier: Option<&str>,
+    input_tokens: u64,
+    at_ms: i64,
+) -> Option<(f64, f64)> {
+    step_quote_rates(timeline, catalog, route, method, tier, input_tokens, at_ms)
+        .map(|(input, output, _)| (input, output))
 }
 
 /// A kept quote cannot cross a start or end of the login's dated price rule

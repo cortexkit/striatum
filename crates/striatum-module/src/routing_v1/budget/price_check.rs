@@ -71,6 +71,7 @@ impl Check {
                 unit_rates: asked_rate_bits.map(|[input, output]| estimate::TokenRates {
                     input: f64::from_bits(input),
                     output: f64::from_bits(output),
+                    cache_read: None,
                 }),
                 // The search allocator makes the default tier explicit on
                 // commit, even if the original proposal omitted it.
@@ -118,6 +119,7 @@ impl Check {
             time_windows,
             catalog,
             credit_rates,
+            first_step,
         } = price_inputs(credit_at_ms);
         if let (None, Some(tier), Some(fact), Some(catalog)) =
             (credit_at_ms, live.tier, &mut fact, catalog)
@@ -139,6 +141,7 @@ impl Check {
             fact: fact.map(std::sync::Arc::new),
             time_windows,
             input_tokens: live.input_tokens,
+            first_step,
             select_task_usd: live.select_task_usd,
             chosen_tier: live.tier.map(str::to_owned),
             route,

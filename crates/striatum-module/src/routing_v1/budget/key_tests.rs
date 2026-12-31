@@ -186,7 +186,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
     // At 100 no credit price is available. Rechecking an earlier
     // proposal should still ask for the price at 99.
     let prices = |at_ms| PriceInputs {
-        credit_rates: (at_ms == Some(99)).then_some((2.0, 0.0)),
+        credit_rates: (at_ms == Some(99)).then_some((2.0, 0.0, None)),
         ..Default::default()
     };
     pass.note_paid_credits(true);
@@ -441,7 +441,16 @@ fn an_open_card_covers_no_other_source_of_payment() {
             recovery: false,
         };
         let live = credit_proposal(now);
-        let answer = live.covered_quote(&card, None, None, 0, None, None, None);
+        let answer = live.covered_quote(
+            &card,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &crate::routing_v1::Caller::for_event("fixture-runner"),
+        );
         assert_eq!(answer.unwrap().is_some(), covered, "{asked} to {now}");
     }
 }

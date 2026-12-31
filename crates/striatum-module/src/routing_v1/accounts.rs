@@ -92,6 +92,8 @@ const FOR_MEMBERS: &[&str] = &[
     "pool",
     "hold_ok",
     "request_input_tokens",
+    "expected_cache_read_tokens",
+    "run_id",
     "service_tier",
     "head_turn",
 ];
@@ -499,6 +501,7 @@ fn parse_admission_request(
     params: &Value,
     capabilities: &[&str],
 ) -> Result<AccountForRequest, Refusal> {
+    account_selection::admission::first_step::refuse_with_other_key(params, capabilities)?;
     check_other_key_group(params, capabilities)?;
     account_selection::admission::cost::check_member(params, capabilities)?;
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
@@ -940,6 +943,7 @@ fn account_for_inner(
     }
     validate_fork_shape(params)?;
     if params["mode"] == "continue" {
+        account_selection::admission::first_step::refuse_on_continuation(params, &capabilities)?;
         let authority = authority.map_or_else(|| account_caller(caller, deps), Ok)?;
         if super::consumers::is_media_provider(authority.module) {
             return Err(Refusal::invalid_request(

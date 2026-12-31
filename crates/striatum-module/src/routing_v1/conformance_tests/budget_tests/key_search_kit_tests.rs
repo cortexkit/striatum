@@ -17,6 +17,10 @@ impl SearchBudget {
         self.script.strict_placement
     }
 
+    pub(super) fn capabilities(&self) -> &[String] {
+        &self.script.capabilities
+    }
+
     pub(super) fn answer(&mut self, call: &Value) -> Option<Value> {
         assert_eq!(call["method"], "budget.verdict", "{call}");
         let ask = &call["params"];
@@ -125,6 +129,27 @@ pub(in crate::routing_v1) async fn configure_key_search(
             .ok_or("missing key search fixture catalog")?;
         nothing_extra_kit_tests::canonicalize_fixture_families(&mut catalog)?;
         install_panel_families(&harness, &catalog);
+        if script
+            .capabilities
+            .iter()
+            .any(|name| name == cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY)
+        {
+            // This script supplies its own pricing facts. Drop the fixture's
+            // synthetic paid-model rate so that no supplied price means unpriced.
+            for mut fact in harness
+                .store()
+                .get_facts()
+                .map_err(|error| error.to_string())?
+            {
+                if fact.provider_id == fixture::PRICED_PROVIDER {
+                    fact.cost_per_m_tok_out = None;
+                    harness
+                        .store()
+                        .upsert_fact(&fact, FactSource::Override)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
         harness.edit_config(|config| {
             let accounts: Vec<_> = catalog
                 .accounts
@@ -188,6 +213,7 @@ async fn published_key_search_outcomes_match_served_capabilities() {
         "key_search_full_list",
         "key_search_provisional",
         "key_search_repeat_after_prior_end",
+        "key_search_raised_second",
     ] {
         assert_eq!(
             report.outcome(name),

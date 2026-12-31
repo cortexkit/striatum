@@ -375,6 +375,7 @@ struct Proposal {
     /// make a fallback estimate from an earlier snapshot safe to compare.
     login_prices_loaded: bool,
     input_tokens: u64,
+    first_step: Option<crate::account_selection::admission::first_step::FirstStep>,
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
     run: Option<ServedRun>,
@@ -392,7 +393,8 @@ pub(crate) struct PriceInputs<'a> {
     pub(crate) fact: Option<ModelFact>,
     pub(crate) time_windows: RouteTimeWindows,
     pub(crate) catalog: Option<&'a PlaneCatalog>,
-    pub(crate) credit_rates: Option<(f64, f64)>,
+    pub(crate) credit_rates: Option<(f64, f64, Option<f64>)>,
+    pub(crate) first_step: Option<crate::account_selection::admission::first_step::FirstStep>,
 }
 
 #[derive(Clone, Debug)]
@@ -514,6 +516,22 @@ impl Proposal {
     fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.admission_id.as_str())
     }
+
+    fn placement_run(&self, caller: &Caller) -> Option<cortexkit_role_budget::PlacementRun> {
+        Some(cortexkit_role_budget::PlacementRun::new(
+            caller.attested_module()?,
+            self.first_step.as_ref()?.run_id.as_deref()?,
+        ))
+    }
+
+    fn asked_first_step(&self, request: &VerdictRequest, estimate: Estimate) -> Option<u64> {
+        self.first_step.as_ref()?;
+        (request.est_covers.is_none()
+            && request.hold_id.is_none()
+            && estimate.rule != estimate::UNPRICED_MINIMUM_RULE
+            && estimate.nanos == Some(request.est_cost_nanos))
+        .then_some(request.est_cost_nanos)
+    }
 }
 
 impl Proposal {
@@ -529,6 +547,7 @@ impl Proposal {
         choice_form: Option<bool>,
         whole_run: Option<estimate::Quote>,
         profiles: Option<&ProfileSnapshot>,
+        caller: &Caller,
     ) -> Result<Option<estimate::Quote>, &str> {
         if self.paid_extra != card.proposal.paid_extra {
             return Ok(None);
@@ -553,6 +572,8 @@ impl Proposal {
         .with_strict_placement();
         if covers_run {
             request = request.with_est_covers(EstCovers::Run);
+        } else if card.request.run.is_some() {
+            request.run = self.placement_run(caller);
         }
         request.credential_id = Some(self.credential_id.clone());
         request.agent_id = agent_id.map(str::to_owned);
@@ -1362,6 +1383,7 @@ impl Pass {
                     time_windows,
                     catalog,
                     credit_rates,
+                    first_step,
                 } = price_inputs(credit_at_ms);
                 let (provider, model, requested_model) = route_terms;
                 let explicitly_free = credit_at_ms.is_none()
@@ -1398,6 +1420,7 @@ impl Pass {
                     fact: fact.map(Arc::new),
                     login_prices_loaded: catalog.is_some_and(PlaneCatalog::is_loaded),
                     input_tokens,
+                    first_step,
                     time_windows,
                     run: run.lock().unwrap().clone(),
                     inherited: inheritance
@@ -2133,10 +2156,23 @@ impl Budget {
                 return Attempt::Answered(R::refused(key_search::unavailable(caller)));
             }
         }
+        // After restart an ordinary card can see a newly advertised capability; the owner then rejects the changed terms just like any other change.
+        let reconstructing_placement = search.is_none()
+            && previous.is_none()
+            && proposal
+                .first_step
+                .as_ref()
+                .is_some_and(|step| step.run_id.is_some())
+            && crate::account_state::published_spending_records(store).is_some_and(|records| {
+                records
+                    .approvals_for_work(&original, None)
+                    .any(|row| !row.resolved)
+            });
         if search.is_none()
             && search_enabled
             && !on_pin
             && previous.is_none()
+            && !reconstructing_placement
             && proposal.requires_verdict
             && !proposal.on_credit
             && proposal.run.is_none()
@@ -2170,6 +2206,10 @@ impl Budget {
         let saved_question = search
             .as_ref()
             .and_then(key_search::Progress::repeated_question);
+        let search_run_form = search
+            .as_ref()
+            .and_then(key_search::Progress::placement_run_form);
+        let saved_first_step = saved_question.and_then(|question| question.first_step_nanos);
         let saved_request = match saved_question.map(key_search::saved_request).transpose() {
             Ok(saved) => saved,
             Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
@@ -2338,6 +2378,13 @@ impl Budget {
         let (endpoint, mut attempt_generation) = self
             .1
             .verdict_endpoint(caller.spend_check_wait || search.is_some());
+        if reconstructing_placement
+            && !endpoint
+                .as_ref()
+                .is_ok_and(|owner| self.1.has_complete_description(owner))
+        {
+            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
+        }
         if let Some(progress) = &search {
             if !endpoint
                 .as_ref()
@@ -2488,9 +2535,11 @@ impl Budget {
         let unit_rates = search
             .as_ref()
             .and_then(|_| proposal.standard_token_rates());
+        let sent_first_step = std::sync::OnceLock::<Option<u64>>::new();
         let save_question: &transport::SaveQuestion<'_> = &|endpoint, ask| {
             let search = search.as_ref().expect("only a search saves its questions");
             let (turn, original) = (&turn, &original);
+            let first_step_nanos = sent_first_step.get().copied().flatten();
             Box::pin(async move {
                 key_search::save_send(
                     search,
@@ -2501,6 +2550,7 @@ impl Budget {
                     &ask,
                     echo.is_some(),
                     unit_rates,
+                    first_step_nanos,
                 )
                 .await?;
                 self.remember_search(original, &search.lock().unwrap(), echo);
@@ -2513,6 +2563,8 @@ impl Budget {
         let hooks = transport::VerdictHooks {
             before_send: search.as_ref().map(|_| save_question),
             spending_unsettled,
+            reconstructing_placement,
+            search_run_is_bound: search_run_form.is_some(),
             check_choice: echo
                 .filter(|_| saved_request.is_none())
                 .map(|_| &check_choice as &_),
@@ -2696,6 +2748,7 @@ impl Budget {
         });
         let quote_run = replay.is_none()
             && extended.is_none()
+            && !search_run_form.as_ref().is_some_and(Option::is_some)
             && allowed.as_ref().map_or_else(
                 || {
                     !continuation
@@ -2750,6 +2803,7 @@ impl Budget {
                     choice_form,
                     card_quote,
                     profiles.as_deref(),
+                    caller,
                 ) {
                     Ok(Some(quote)) => {
                         // The hold stays under the id of the run that was asked about.
@@ -2837,6 +2891,18 @@ impl Budget {
                 request.agent_id = agent_id.map(str::to_owned);
                 request.project_id = project_id.map(str::to_owned);
                 request.hold_id = extended;
+                if !whole_run && request.hold_id.is_none() {
+                    request.run = search_run_form.clone().unwrap_or_else(|| {
+                        if endpoint
+                            .as_ref()
+                            .is_ok_and(|owner| owner.accepts_placement_run())
+                        {
+                            proposal.placement_run(caller)
+                        } else {
+                            None
+                        }
+                    });
+                }
                 request.card = if search.is_some() && !final_search_question {
                     Some(CardPolicy::Never)
                 } else if final_search_question {
@@ -3228,6 +3294,12 @@ impl Budget {
             );
         }
         let quoted_estimate = estimate;
+        let mut first_step_nanos = if saved_request.is_some() {
+            saved_first_step
+        } else {
+            proposal.asked_first_step(&request, quoted_estimate)
+        };
+        let _ = sent_first_step.set(first_step_nanos);
         let asked_unpriced = unpriced;
         let carried_generation = allowed.as_ref().and_then(|allowed| allowed.generation);
         let carried_binding = allowed.as_ref().map(|allowed| allowed.binding.clone());
@@ -3278,6 +3350,7 @@ impl Budget {
                 carried_resolution = allowed.resolution;
                 unpriced = allowed.unpriced;
                 estimate = allowed.estimate;
+                first_step_nanos = allowed.hold.first_step_nanos;
                 let hold = Verdict::Allow {
                     hold_id: Some(allowed.hold.hold_id),
                     hold_expires_at_ms: Some(allowed.hold.expires_at_ms),
@@ -3311,7 +3384,9 @@ impl Budget {
                         || echo.is_some()
                         || kept_placement.is_some()
                         || extension_replay.is_some()
-                        || replay.is_some_and(|prior| prior.request.strict_placement.is_some()),
+                        || replay.is_some_and(|prior| {
+                            prior.request.strict_placement.is_some() || prior.request.run.is_some()
+                        }),
                     attempt_generation,
                     hooks,
                 ))
@@ -3354,6 +3429,9 @@ impl Budget {
                 caller,
                 damage_causes.as_ref(),
             )));
+        }
+        if observation.unavailable.as_deref() == Some(transport::PLACEMENT_DESCRIPTION_CHANGED) {
+            return Attempt::Answered(R::refused(spending_owner_changed(caller.spend_check_wait)));
         }
         if observation.requires_tracker_update() {
             return self.wait_for_update(
@@ -4504,7 +4582,13 @@ impl Budget {
                     hold_expires_at_ms: Some(expires),
                 }),
                 Some(endpoint),
-            ) => Some(BudgetHold::new(id, expires).with_owner(endpoint.module())),
+            ) => {
+                let mut hold = BudgetHold::new(id, expires).with_owner(endpoint.module());
+                if let Some(nanos) = first_step_nanos.filter(|_| !unpriced) {
+                    hold = hold.with_first_step_nanos(nanos);
+                }
+                Some(hold)
+            }
             _ => None,
         };
         // Releasing an extension of the still-running original hold would close

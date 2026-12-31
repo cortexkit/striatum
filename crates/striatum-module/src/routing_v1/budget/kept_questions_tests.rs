@@ -23,6 +23,7 @@ fn terms(id: &str) -> QuestionTerms {
             fact: None,
             login_prices_loaded: true,
             input_tokens: 0,
+            first_step: None,
             time_windows: Default::default(),
             run: None,
             inherited: None,

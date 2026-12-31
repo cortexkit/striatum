@@ -77,6 +77,7 @@ impl std::fmt::Debug for Transport {
 struct State {
     outage: bool,
     owner: Option<Owner>,
+    catalog_complete: bool,
     consumer: Option<Arc<SubcConsumer>>,
     choice_revision: u64,
     warming: bool,
@@ -100,6 +101,7 @@ struct Owner {
     /// It also accepts such a request for a hold that is already open.
     unpriced_extend: bool,
     run_estimate: bool,
+    run_approval_placement: bool,
     /// It compares a repeated placement with the earlier one when asked to.
     strict_placement: bool,
     limits_known: bool,
@@ -164,11 +166,14 @@ pub(super) struct Observation {
     pub(super) approval_stamp: Option<super::approval_resolution::Stamp>,
     pub(super) explicit_card: Option<String>,
     expected_generation: Option<u64>,
+    placement_run: Option<PlacementRunGuard>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct VerdictHooks<'a> {
     pub(super) spending_unsettled: bool,
+    pub(super) reconstructing_placement: bool,
+    pub(super) search_run_is_bound: bool,
     pub(super) before_send: Option<&'a SaveQuestion<'a>>,
     pub(super) check_choice: Option<&'a ChoiceGuard<'a>>,
     pub(super) can_send: &'a (dyn Fn(&str, &VerdictRequest) -> bool + Sync),
@@ -193,10 +198,17 @@ type ChoiceGuard<'a> =
     dyn Fn(&Endpoint, &VerdictRequest, &VerdictAsk) -> Result<(), &'static str> + Sync + 'a;
 
 pub(super) const CHOICE_CHANGED: &str = "choice_terms_changed";
+pub(super) const PLACEMENT_DESCRIPTION_CHANGED: &str = "placement_description_changed";
 
 enum QuestionGuard<'a> {
     Choice(&'a VerdictRequest, bool),
     KeySearch(&'a VerdictRequest, bool),
+}
+
+#[derive(Clone, Copy)]
+enum PlacementRunGuard {
+    New,
+    Reconstructed { named: Option<bool> },
 }
 
 /// A question may have reached the owner even when Routing has no readable answer.
@@ -259,6 +271,7 @@ fn without_estimate(request: &VerdictRequest) -> UnpricedVerdictRequest {
     unpriced.hold_id.clone_from(&request.hold_id);
     unpriced.card = request.card;
     unpriced.strict_placement = request.strict_placement;
+    unpriced.run.clone_from(&request.run);
     unpriced
 }
 
@@ -280,6 +293,10 @@ impl Endpoint {
     /// id alone, so a search for the hold can't change what the id stands for.
     pub(super) fn accepts_run_estimate(&self) -> bool {
         self.owner.run_estimate
+    }
+
+    pub(super) fn accepts_placement_run(&self) -> bool {
+        self.owner.run_approval_placement
     }
 
     pub(super) fn accepts_strict_placement(&self) -> bool {
@@ -534,15 +551,15 @@ impl Endpoint {
                         request,
                         matches!(ask, VerdictAsk::Unpriced(_)),
                     ))
+                } else if hooks.check_choice.is_some() {
+                    Some(QuestionGuard::Choice(
+                        request,
+                        matches!(ask, VerdictAsk::Unpriced(_)),
+                    ))
                 } else {
-                    hooks
-                        .check_choice
-                        .is_some()
-                        .then_some(QuestionGuard::Choice(
-                            request,
-                            matches!(ask, VerdictAsk::Unpriced(_)),
-                        ))
+                    None
                 },
+                observation.placement_run,
             )
             .map_err(|reason| {
                 observation.superseded_before_send = reason == "selected_owner_changed";
@@ -617,6 +634,9 @@ impl Owner {
             unpriced: provides(BUDGET_UNPRICED_CAPABILITY),
             unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
             run_estimate: provides(BUDGET_RUN_ESTIMATE_CAPABILITY),
+            run_approval_placement: provides(
+                cortexkit_role_budget::BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
+            ),
             strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
             limits_known: model_spend::provides_limits(module),
         })
@@ -698,6 +718,11 @@ impl Transport {
         )
     }
 
+    pub(super) fn has_complete_description(&self, endpoint: &Endpoint) -> bool {
+        let state = self.0.lock().unwrap();
+        state.catalog_complete && state.still_routes_to(endpoint)
+    }
+
     fn limits_known(&self, endpoint: &Endpoint) -> bool {
         let state = self.0.lock().unwrap();
         if state.still_routes_to(endpoint) {
@@ -713,12 +738,28 @@ impl Transport {
         expected_generation: Option<u64>,
         requires_consistent_limits: bool,
         guard: Option<QuestionGuard<'_>>,
+        placement_run: Option<PlacementRunGuard>,
     ) -> Result<Question, &'static str> {
         // A catalog refresh can land between a hold lookup and an extension.
         // Check the selected route and generation when stamping the send.
         // Reachability can move to another module while both remain installed.
         let state = self.0.lock().unwrap();
         let current = state.still_routes_to(endpoint);
+        if let Some(guard) = placement_run {
+            let supported = state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.run_approval_placement);
+            let readable = match guard {
+                PlacementRunGuard::New => supported,
+                PlacementRunGuard::Reconstructed { named } => {
+                    state.catalog_complete && named.is_none_or(|named| named == supported)
+                }
+            };
+            if !current || !readable {
+                return Err(PLACEMENT_DESCRIPTION_CHANGED);
+            }
+        }
         if expected_generation.is_some() && !current {
             return Err("selected_owner_changed");
         }
@@ -759,6 +800,7 @@ impl Transport {
         consumer: &Arc<SubcConsumer>,
     ) {
         let mut state = self.0.lock().unwrap();
+        state.catalog_complete = complete != Some(false);
         state.model_spend.observe_catalog(modules, complete);
         let owner = catalog_owner(modules);
         let binding = |owner: &Option<Owner>| {
@@ -857,6 +899,8 @@ impl Transport {
             VerdictHooks {
                 before_send: None,
                 spending_unsettled: false,
+                reconstructing_placement: false,
+                search_run_is_bound: false,
                 check_choice: None,
                 can_send: &|_, _| true,
                 stamp_approval: &|_, _| None,
@@ -880,6 +924,18 @@ impl Transport {
         // can declare different capabilities even under the same module id.
         let mut observation = Observation {
             expected_generation,
+            // An exact repeat already belongs to this issuer. A catalog
+            // refresh cannot change the run the issuer expects on that id.
+            placement_run: if hooks.reconstructing_placement {
+                Some(PlacementRunGuard::Reconstructed {
+                    named: (request.est_covers.is_none() && request.hold_id.is_none())
+                        .then_some(request.run.is_some()),
+                })
+            } else if !unchanged && !hooks.search_run_is_bound && request.run.is_some() {
+                Some(PlacementRunGuard::New)
+            } else {
+                None
+            },
             ..Observation::default()
         };
         let answered = match &endpoint {

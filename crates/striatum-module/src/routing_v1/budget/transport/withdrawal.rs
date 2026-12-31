@@ -32,7 +32,9 @@ impl Issuers {
 
 impl Transport {
     pub(in super::super) fn forget_withdrawal_issuers(&self) {
-        self.0.lock().unwrap().withdrawal_issuers = Issuers::default();
+        let mut state = self.0.lock().unwrap();
+        state.withdrawal_issuers = Issuers::default();
+        state.catalog_complete = false;
     }
 
     pub(in super::super) async fn withdraw(

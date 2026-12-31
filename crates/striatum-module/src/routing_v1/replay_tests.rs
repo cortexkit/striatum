@@ -753,7 +753,7 @@ fn project_additive_shape_members(value: &mut Value, live: bool) {
                     .and_then(|reply| reply.get_mut("result"))
                 {
                     if live {
-                        super::describe::project_account_for_other_key_for_history(
+                        super::describe::project_later_groups_for_history(
                             result["capabilities"].as_array_mut().unwrap(),
                         );
                     }

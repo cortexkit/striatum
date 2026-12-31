@@ -120,11 +120,11 @@ impl BrocaCredentials {
         tier: Option<&str>,
         input_tokens: u64,
         at_ms: u64,
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, Option<f64>)> {
         if method.is_empty() || method == "unknown" {
             return None;
         }
-        crate::fusiform_catalog::credit_billing::step_rates(
+        crate::fusiform_catalog::credit_billing::step_quote_rates(
             &self.credit_billing,
             self.catalog_snapshot.as_deref()?,
             &self.catalog_route_key(fact),

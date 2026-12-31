@@ -44,6 +44,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     cortexkit_role_routing::capabilities::POOL_BLOCK,
     cortexkit_role_routing::capabilities::POOL_BLOCK_RUNNER,
     cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD,
+    cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP,
     cortexkit_role_routing::capabilities::ACCOUNT_RELEASE,
     "head_choices",
     "report_outcomes",
@@ -89,19 +90,17 @@ pub(crate) fn capabilities() -> std::borrow::Cow<'static, [&'static str]> {
     std::borrow::Cow::Borrowed(CAPABILITIES)
 }
 
-/// Historical replies predate `account_for_other_key`. Check that the live
-/// reply agrees with the serving list before removing only that capability.
+/// Historical replies predate the other-key and first-step groups. Check that
+/// the live reply advertises them before comparing the historical fields.
 #[cfg(test)]
-pub(super) fn project_account_for_other_key_for_history(groups: &mut Vec<Value>) {
-    use cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY;
-
-    let advertised = capabilities().contains(&ACCOUNT_FOR_OTHER_KEY);
-    let count = groups
-        .iter()
-        .filter(|group| *group == ACCOUNT_FOR_OTHER_KEY)
-        .count();
-    assert_eq!(count, usize::from(advertised), "{groups:?}");
-    groups.retain(|group| group != ACCOUNT_FOR_OTHER_KEY);
+pub(super) fn project_later_groups_for_history(groups: &mut Vec<Value>) {
+    use cortexkit_role_routing::capabilities::{ACCOUNT_FIRST_STEP, ACCOUNT_FOR_OTHER_KEY};
+    for later_group in [ACCOUNT_FOR_OTHER_KEY, ACCOUNT_FIRST_STEP] {
+        let advertised = capabilities().contains(&later_group);
+        let count = groups.iter().filter(|group| *group == later_group).count();
+        assert_eq!(count, usize::from(advertised), "{groups:?}");
+        groups.retain(|group| group != later_group);
+    }
 }
 
 #[cfg(test)]

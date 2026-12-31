@@ -111,6 +111,9 @@ pub struct KeySearchQuestion {
     /// their exact bits outside the wire body so a repeat sends the same ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_rate_bits: Option<[u64; 2]>,
+    /// A known step price, as opposed to the minimum sent when no price was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step_nanos: Option<u64>,
 }
 
 /// The model question's wire fields. No raw params or caller-supplied choice
@@ -141,6 +144,15 @@ pub struct KeySearchQuestionBody {
     pub strict_placement: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<KeySearchPlacementRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeySearchPlacementRun {
+    pub runner: String,
+    pub run_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +223,10 @@ impl KeySearchRecord {
                 body.est_covers == Some(KeySearchEstimateCoverage::Run)
                     && rates.into_iter().map(f64::from_bits).all(f64::is_finite)
             })
+            && self
+                .outstanding
+                .first_step_nanos
+                .is_none_or(|nanos| body.est_covers.is_none() && body.est_cost_nanos == Some(nanos))
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
             && !(self.card_permitted && self.stated_card_never)
             && self.first_refused.as_ref().is_none_or(own)

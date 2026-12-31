@@ -37,6 +37,7 @@ impl Budget {
         let question = progress.repeated_question().ok_or_else(waiting)?;
         let credential = question.body.credential_id.clone();
         let (request, mut omitted) = saved_request(question).map_err(|_| waiting())?;
+        let first_step_nanos = question.first_step_nanos;
         if !self.matches_search_choice(original, &progress, echo) {
             return Err(echo.map_or_else(waiting, |echo| echo.retry()));
         }
@@ -65,6 +66,7 @@ impl Budget {
                     &ask,
                     echo.is_some(),
                     None,
+                    first_step_nanos,
                 )
                 .await?;
                 self.remember_search(original, &progress.lock().unwrap(), echo);
@@ -88,6 +90,8 @@ impl Budget {
             generation,
             transport::VerdictHooks {
                 spending_unsettled,
+                reconstructing_placement: false,
+                search_run_is_bound: true,
                 before_send: Some(before_send),
                 check_choice: None,
                 can_send: &|issuer, _| !self.approval_blocks(store, original, None, Some(issuer)),

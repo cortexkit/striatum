@@ -48,6 +48,7 @@ fn proposal() -> Proposal {
         fact: None,
         login_prices_loaded: true,
         input_tokens: 1,
+        first_step: None,
         time_windows: Default::default(),
         run: Some(ServedRun {
             admission_id: "first-admission".into(),

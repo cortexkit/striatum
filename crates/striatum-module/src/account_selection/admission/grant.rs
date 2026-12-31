@@ -107,6 +107,7 @@ fn budget_checked(
                     .as_ref()
                     .map(|classes| &classes.credentials.billing_catalog),
                 credit_rates,
+                first_step: params.first_step.clone(),
             }
         },
     )?;
@@ -402,6 +403,11 @@ pub(super) fn check_admission(
         reply[crate::routing_v1::budget::PAID_CREDITS] = json!(true);
     }
     if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
+        let mut hold = hold.clone();
+        if params.first_step.is_none() {
+            // Sharing a reservation doesn't make the new grant the first step.
+            hold.first_step_nanos = None;
+        }
         reply["budget_hold"] = json!(hold);
         if params.mode != RequestMode::Admit
             && params

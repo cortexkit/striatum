@@ -28,7 +28,7 @@ const SAMPLES_ENV: &str = "UPDATE_ROUTE_CONSUMER_DESCRIPTIONS_VECTORS";
 /// byte comparison with the published samples.
 pub(super) fn consumer_sample_capabilities(reply: &Value) -> Vec<Value> {
     let mut groups = reply["result"]["capabilities"].as_array().unwrap().clone();
-    super::describe::project_account_for_other_key_for_history(&mut groups);
+    super::describe::project_later_groups_for_history(&mut groups);
     for name in [
         cortexkit_role_routing::capabilities::PINNABLE_MODELS,
         MEDIA_OTHER_KEY,

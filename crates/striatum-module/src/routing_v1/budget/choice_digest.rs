@@ -147,6 +147,23 @@ pub(super) fn choice(
         text(&mut hash, "plan-extra");
     }
     number(&mut hash, proposal.input_tokens);
+    if let Some(step) = &proposal.first_step {
+        text(&mut hash, "first-step");
+        optional_number(&mut hash, step.expected_cache_read_tokens);
+        optional_text(&mut hash, step.run_id.as_deref());
+        if quote.task_usd.is_none()
+            && step
+                .expected_cache_read_tokens
+                .is_some_and(|tokens| tokens > 0)
+        {
+            for rates in [quote.chosen, quote.reserved] {
+                optional_number(
+                    &mut hash,
+                    rates.and_then(|rates| rates.cache_read).map(float_bits),
+                );
+            }
+        }
+    }
 
     text(
         &mut hash,
