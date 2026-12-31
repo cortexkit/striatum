@@ -22,7 +22,8 @@ pub(super) use settlement::Settlement;
 
 // The Spending Tracker contract doesn't specify a lifetime. Deployed Trackers expire unused
 // holds after 30 minutes; allow for the answer window and clock skew.
-const UNKNOWN_HOLD_LIFETIME_MS: u64 = 35 * 60_000;
+pub(super) const UNKNOWN_HOLD_LIFETIME_MS: u64 = 35 * 60_000;
+pub(super) const RETURN_EXPIRY_GRACE_MS: u64 = 60_000;
 
 pub(super) fn saved_request(
     question: &KeySearchQuestion,
@@ -257,7 +258,7 @@ fn unused_hold_expired(
     now: u64,
 ) -> bool {
     known_expiry
-        .map(|expiry| expiry.saturating_add(60_000))
+        .map(|expiry| expiry.saturating_add(RETURN_EXPIRY_GRACE_MS))
         .or_else(|| {
             let question = question?;
             (returning || question.body.strict_placement == Some(true))

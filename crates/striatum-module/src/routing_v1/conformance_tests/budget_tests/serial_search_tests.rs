@@ -95,7 +95,7 @@ fn search_writes(trace: &writer_entry_trace::Trace) -> usize {
         .count()
 }
 
-async fn wait_for_calls(owner: &Provider, count: usize) {
+pub(super) async fn wait_for_calls(owner: &Provider, count: usize) {
     tokio::time::timeout(Duration::from_secs(30), async {
         while owner.calls.lock().unwrap().len() < count {
             owner.received.notified().await;

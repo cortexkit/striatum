@@ -25,7 +25,7 @@ impl Issuers {
         Self(issuers)
     }
 
-    fn get(&self, module: &str) -> Option<&Arc<Owner>> {
+    pub(super) fn get(&self, module: &str) -> Option<&Arc<Owner>> {
         self.0.get(module)?.as_ref()
     }
 }

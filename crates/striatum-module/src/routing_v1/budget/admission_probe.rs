@@ -152,7 +152,7 @@ impl Budget {
             };
             let changed = allowed
                 .as_ref()
-                .is_some_and(|prior| differs(prior.hold.owner()))
+                .is_some_and(|prior| differs(prior.hold.hold.owner()))
                 || self.0.lock().unwrap().has_other_owner(
                     original,
                     now,

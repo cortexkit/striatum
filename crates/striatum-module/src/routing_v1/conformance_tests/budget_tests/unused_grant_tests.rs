@@ -61,12 +61,44 @@ fn excluded_holds(subject: &KitSubject) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn unused_release_marks_a_strict_grant_that_could_not_commit() {
+    for caller_bearing in [false, true] {
+        let (subject, _) = setup(true, true).await;
+        let runner = strict_runner(&subject).await;
+        let harness = subject.harness();
+        let owner = Provider::register(
+            &harness,
+            unused_release_owner(strict_owner()),
+            vec![Some(allow()), Some(json!({"released":true}))],
+        )
+        .await;
+        harness
+            .store()
+            .with_writer_for_test(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_test_grant BEFORE INSERT ON account_admission
+                BEGIN SELECT RAISE(FAIL, 'fixture grant failure'); END;",
+                )
+            })
+            .unwrap();
+        let id = "fixture-grant-write-fails";
+        let params = on(caller_bearing, request(id));
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        no_admission(&subject, id);
+        serial_search_tests::wait_for_calls(&owner, 2).await;
+        assert_eq!(releases(&owner), [unused_release_body(true)]);
+        assert_eq!(excluded_holds(&subject), [HOLD]);
+    }
+}
+
+#[tokio::test]
 async fn an_admission_that_ends_unstarted_gives_its_hold_back_once() {
     for caller_bearing in [false, true] {
         let (subject, runner) = setup(true, true).await;
         let owner = Provider::register(
             &subject.harness(),
-            running_owner(),
+            unused_release_owner(running_owner()),
             vec![Some(allow()), Some(json!({"released":true}))],
         )
         .await;
@@ -453,7 +485,7 @@ async fn a_release_before_the_question_can_be_repeated_after_the_grant() {
     let (subject, runner) = setup(true, true).await;
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
+        unused_release_owner(running_owner()),
         vec![Some(allow()), Some(json!({"released":true}))],
     )
     .await;
@@ -512,7 +544,7 @@ async fn a_later_admissions_own_hold_is_given_back_after_a_restart() {
         let later = json!({"decision":"allow","hold_id":LATER_HOLD,"hold_expires_at_ms":EXPIRES});
         let owner = Provider::register(
             &subject.harness(),
-            running_owner(),
+            unused_release_owner(running_owner()),
             vec![Some(allow()), Some(later), Some(json!({"released":true}))],
         )
         .await;
@@ -583,7 +615,7 @@ async fn the_last_unused_admission_on_a_shared_hold_gives_it_back() {
         let (subject, runner) = setup(true, true).await;
         let owner = Provider::register(
             &subject.harness(),
-            running_owner(),
+            unused_release_owner(running_owner()),
             vec![Some(allow()), Some(allow()), Some(json!({"released":true}))],
         )
         .await;

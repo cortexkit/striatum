@@ -238,7 +238,7 @@ async fn retry_hold_return_after_close(caller_bearing: bool) {
 
     let restored = Provider::register(
         &harness,
-        strict_owner(),
+        unused_release_owner(strict_owner()),
         vec![Some(json!({"released":true})), Some(json!({"decision":"allow", "hold_id":"fixture-return-confirmed-hold", "hold_expires_at_ms":EXPIRES}))],
     )
     .await;

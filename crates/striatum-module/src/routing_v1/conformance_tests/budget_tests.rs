@@ -450,6 +450,24 @@ fn strict_owner() -> Value {
     ])
 }
 
+fn unused_release_owner(mut modules: Value) -> Value {
+    modules[0]["capabilities"]["provides"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(
+            cortexkit_role_budget::BUDGET_RELEASE_UNUSED_CAPABILITY
+        ));
+    modules
+}
+
+fn unused_release_body(marked: bool) -> Value {
+    let mut body = json!({"method":"budget.release", "params":{"hold_id":HOLD}});
+    if marked {
+        body["params"]["nothing_sent"] = json!(true);
+    }
+    body
+}
+
 const FINAL_ON_RESUME: &str = "account-final-on-resume/v1";
 
 /// A route of `module` whose program says what it can read when it opens it.

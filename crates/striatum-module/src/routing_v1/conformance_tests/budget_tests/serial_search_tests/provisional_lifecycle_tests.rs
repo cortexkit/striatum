@@ -570,7 +570,7 @@ async fn provisional_lapse_commits_before_tracker_return_and_late_start_cannot_r
     let witness = fresh.clone();
     let fresh_owner = Provider::script(
         &fresh,
-        strict_owner(),
+        unused_release_owner(strict_owner()),
         vec![Reply::Apply(Box::new(move |call| {
             assert_eq!(
                 call,

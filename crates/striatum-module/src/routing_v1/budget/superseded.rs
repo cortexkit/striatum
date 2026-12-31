@@ -6,7 +6,7 @@ use striatum_store::SqliteRouteStateStore;
 
 use super::{
     same_hold, transport, ApprovedTerms, Budget, BudgetHold, Caller, End, EndWatch, Key,
-    VerdictRequest, MAX_REFUSED,
+    ReturnHold, VerdictRequest, MAX_REFUSED,
 };
 
 pub(super) struct Hold {
@@ -94,7 +94,7 @@ impl Budget {
         &self,
         store: &SqliteRouteStateStore,
         endpoint: &transport::Endpoint,
-        hold: BudgetHold,
+        returning: ReturnHold,
         original: &Key,
         request: &VerdictRequest,
         run: Option<&Key>,
@@ -102,6 +102,7 @@ impl Budget {
         turn: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         terms: ApprovedTerms,
     ) -> RouteStateResult<()> {
+        let hold = &returning.hold;
         // An extension can name or change an existing hold. A stale answer
         // doesn't give routing permission to release it or change its owner.
         if request.hold_id.is_some() {
@@ -122,20 +123,22 @@ impl Budget {
             // found still belongs to this run at the module that answered it.
             use crate::account_state::RecoveryWrite;
             if matches!(
-                self.save_run_hold(store, turn, run, original, &hold, watch)
+                self.save_run_hold(store, turn, run, original, hold, watch)
                     .await?,
                 RecoveryWrite::Saved | RecoveryWrite::Recorded
             ) {
                 let mut state = self.0.lock().unwrap();
-                if state.check_arriving_hold(store, run, &hold, watch).is_ok() {
+                if state.check_arriving_hold(store, run, hold, watch).is_ok() {
                     if let Some(known) = state
                         .holds
                         .get_mut(run)
-                        .filter(|known| same_hold(&known.hold, &hold))
+                        .filter(|known| same_hold(&known.hold, hold))
                     {
                         known.run_owned = true;
                     } else {
-                        state.superseded_holds.remember(run, endpoint, hold);
+                        state
+                            .superseded_holds
+                            .remember(run, endpoint, returning.hold);
                     }
                 }
             }
@@ -156,7 +159,7 @@ impl Budget {
             original,
             &request.request_id,
             Some(endpoint.clone()),
-            hold,
+            returning,
             Some(terms),
         )
         .await?;
