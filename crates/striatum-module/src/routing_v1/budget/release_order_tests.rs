@@ -10,7 +10,10 @@ use striatum_store::{
     SqliteRouteStateStore, STATE_DIVERGED,
 };
 
-use super::{release::CommitHoldCheck, spending_records_tests::fixture, Budget, BudgetHold, Key};
+use super::{
+    release::CommitHoldCheck, spending_records_tests::fixture, Budget, BudgetHold, Exposure, Key,
+    ReturnHold,
+};
 use crate::account_state::{AccountCommand, ReleaseWrite};
 
 const PRINCIPAL: &str = "runner:fixture";
@@ -23,6 +26,10 @@ fn key(principal: &str, id: &str) -> Key {
 
 fn hold() -> BudgetHold {
     BudgetHold::new(HOLD, crate::now_ms() + 60_000).with_owner(OWNER)
+}
+
+fn returning() -> ReturnHold {
+    ReturnHold::new(hold(), Exposure::MayHaveBeenSent)
 }
 
 fn excluded(store: &SqliteRouteStateStore) -> bool {
@@ -131,7 +138,15 @@ async fn release_exclusion_order_follows_the_writer_queue_when_a_batch_runs_agai
             let (store, budget, turn) = (store.clone(), budget.clone(), turn.clone());
             async move {
                 budget
-                    .exclude_unused(&store, &turn, &admission, "cleanup", None, hold(), None)
+                    .exclude_unused(
+                        &store,
+                        &turn,
+                        &admission,
+                        "cleanup",
+                        None,
+                        returning(),
+                        None,
+                    )
                     .await
             }
         });
@@ -204,7 +219,15 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
         .keep_for_run(&store, &run, &hold(), None, None)
         .is_ok());
     assert!(budget
-        .exclude_unused(&store, &turn, &admission, "cleanup", None, hold(), None)
+        .exclude_unused(
+            &store,
+            &turn,
+            &admission,
+            "cleanup",
+            None,
+            returning(),
+            None
+        )
         .await
         .unwrap()
         .is_none());
@@ -212,7 +235,15 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
     budget.0.lock().unwrap().holds.remove(&run);
     let extension = budget.pin_extension(&store, OWNER, HOLD).unwrap();
     assert!(budget
-        .exclude_unused(&store, &turn, &admission, "cleanup", None, hold(), None)
+        .exclude_unused(
+            &store,
+            &turn,
+            &admission,
+            "cleanup",
+            None,
+            returning(),
+            None
+        )
         .await
         .unwrap()
         .is_none());
@@ -233,7 +264,15 @@ async fn release_exclusion_order_prevents_adopting_a_marked_hold() {
         let (store, budget, turn) = (store.clone(), budget.clone(), turn.clone());
         async move {
             budget
-                .exclude_unused(&store, &turn, &admission, "cleanup", None, hold(), None)
+                .exclude_unused(
+                    &store,
+                    &turn,
+                    &admission,
+                    "cleanup",
+                    None,
+                    returning(),
+                    None,
+                )
                 .await
         }
     });

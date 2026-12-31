@@ -1,4 +1,4 @@
-use super::super::{choice_attempt, spending_scope, transport, BudgetHold};
+use super::super::{choice_attempt, spending_scope, transport, BudgetHold, Exposure, ReturnHold};
 use super::*;
 
 pub(in crate::routing_v1::budget) struct Settlement<'a> {
@@ -179,7 +179,11 @@ impl Budget {
                     .map(transport::Endpoint::module)
                     .ok_or_else(waiting)?;
                 let hold = hold_id.map(|id| {
-                    BudgetHold::new(id, hold_expires_at_ms.unwrap_or_default()).with_owner(issuer)
+                    ReturnHold::new(
+                        BudgetHold::new(id, hold_expires_at_ms.unwrap_or_default())
+                            .with_owner(issuer),
+                        Exposure::placement(&request, original, true, progress.revision.is_some()),
+                    )
                 });
                 if let Some(revision) = progress.revision {
                     self.close_search(
@@ -215,6 +219,7 @@ impl Budget {
                         )
                         .await
                         .map_err(|_| waiting())?;
+                    let hold = hold.hold;
                     self.remember_search_return(original, hold.clone());
                     let returned = if let Some(receipt) = receipt {
                         receipt.await.unwrap_or(false)

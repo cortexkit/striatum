@@ -263,3 +263,63 @@ async fn an_admission_without_a_hold_asks_again_under_the_new_settings() {
         answer["result"]["reason"]["decision_id"]
     );
 }
+
+#[tokio::test]
+async fn unused_release_marks_discarded_strict_allows_but_not_plain_reoffers() {
+    for caller_bearing in [false, true] {
+        for strict in [true, false] {
+            let (subject, _) = setup(true, false).await;
+            let runner = strict_runner(&subject).await;
+            let harness = subject.harness();
+            let order = |config: &mut Value, accounts: [&str; 2]| {
+                config["providers"][PROVIDER]["accounts"] =
+                    json!({"strategy":"ordered", "order":accounts});
+            };
+            harness.edit_config(|config| order(config, ["account-1", "account-2"]));
+            let (verdict, waiting) = tokio::sync::oneshot::channel();
+            let mut replies = vec![Reply::Wait(waiting), Reply::Now(json!({"released":strict}))];
+            if !strict {
+                replies.extend([Reply::Now(allow()), Reply::Now(json!({"released":true}))]);
+            }
+            let owner = Provider::script(
+                &harness,
+                unused_release_owner(if strict {
+                    strict_owner()
+                } else {
+                    running_owner()
+                }),
+                replies,
+            )
+            .await;
+            let id = "fixture-discarded-placement";
+            let params = on_account_surface(request(id), caller_bearing);
+            let ((ty, answer), ()) =
+                tokio::join!(runner.call("route.account_for", &params), async {
+                    serial_search_tests::wait_for_calls(&owner, 1).await;
+                    harness.replace_settings(|config| order(config, ["account-2", "account-1"]));
+                    verdict.send(allow()).unwrap();
+                });
+            assert_eq!(ty, FrameType::Error, "{answer}");
+            no_admission(&subject, id);
+            serial_search_tests::wait_for_calls(&owner, 2).await;
+            if !strict {
+                let (ty, answer) = runner.call("route.account_for", &params).await;
+                assert_eq!(ty, FrameType::Error, "{answer}");
+                no_admission(&subject, id);
+            }
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), if strict { 2 } else { 4 }, "{calls:?}");
+            assert_eq!(
+                calls[0]["params"].get("strict_placement"),
+                strict.then_some(&Value::Bool(true))
+            );
+            assert_eq!(calls[0]["params"]["credential_id"], "credential-1");
+            assert_eq!(calls[1], unused_release_body(strict));
+            if !strict {
+                assert_eq!(calls[2]["params"]["credential_id"], "credential-2");
+                assert_eq!(calls[2]["params"]["request_id"], id);
+                assert_eq!(calls[3], unused_release_body(false));
+            }
+        }
+    }
+}

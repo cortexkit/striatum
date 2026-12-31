@@ -110,7 +110,7 @@ async fn returning_a_run_hold_blocks_a_reoffer_to_another_runner() {
     let (release, releasing) = tokio::sync::oneshot::channel();
     let owner = Provider::script_tracking_bindings(
         &subject.harness(),
-        strict_owner(),
+        unused_release_owner(strict_owner()),
         vec![
             Reply::Now(no_hold()),
             Reply::Now(no_hold()),

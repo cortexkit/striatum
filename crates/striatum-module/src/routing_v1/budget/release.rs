@@ -13,8 +13,12 @@ use tokio::sync::{oneshot, OwnedMutexGuard};
 use crate::account_state::ReleaseWrite;
 
 use super::{
-    key_search, pending_cards::PendingCard, record_writer, same_hold, transport, Allowed, Budget,
-    BudgetHold, Caller, End, Key, Proposal, Reached, Refusal, State, VerdictRequest,
+    key_search,
+    pending_cards::PendingCard,
+    record_writer,
+    return_hold::{Exposure, ReturnHold},
+    same_hold, transport, Allowed, Budget, BudgetHold, Caller, End, Key, Proposal, Reached,
+    Refusal, State, VerdictRequest,
 };
 
 // An unused Tracker reservation expires after 30 minutes. A retained question
@@ -33,6 +37,42 @@ pub(super) struct Releases {
     // A hold returned on the old terms is not proof of permission for new
     // ones, even if cleanup couldn't commit its exclusion.
     approved: HashMap<Key, ApprovedTerms>,
+    never_sent: HashMap<Key, u64>,
+    prune_proofs_at_ms: u64,
+}
+
+impl Releases {
+    fn remember_proof(&mut self, identity: &Key, hold: &ReturnHold) {
+        if hold.exposure != Exposure::NeverSent {
+            return;
+        }
+        let now = crate::now_ms();
+        if now >= self.prune_proofs_at_ms {
+            self.never_sent.retain(|_, expiry| *expiry > now);
+            self.prune_proofs_at_ms = now.saturating_add(60_000);
+        }
+        // Exclusion records don't store this proof. Keep it for retries in
+        // this process, for at least as long as an undated hold can be open.
+        let expiry = hold
+            .hold
+            .expires_at_ms
+            .saturating_add(key_search::RETURN_EXPIRY_GRACE_MS)
+            .max(now.saturating_add(key_search::UNKNOWN_HOLD_LIFETIME_MS));
+        self.never_sent.insert(identity.clone(), expiry);
+    }
+
+    fn retry(&self, hold: BudgetHold) -> ReturnHold {
+        let exposure = if self
+            .never_sent
+            .get(&key(hold.owner(), &hold.hold_id))
+            .is_some_and(|expiry| *expiry > crate::now_ms())
+        {
+            Exposure::NeverSent
+        } else {
+            Exposure::MayHaveBeenSent
+        };
+        ReturnHold::new(hold, exposure)
+    }
 }
 
 /// A managed verdict can open a channel or resend before returning. Without
@@ -420,7 +460,15 @@ impl Budget {
                     .await
             } else {
                 match self
-                    .exclude_unused(store, &turn, &original, &original.1, endpoint, hold, None)
+                    .exclude_unused(
+                        store,
+                        &turn,
+                        &original,
+                        &original.1,
+                        endpoint,
+                        ReturnHold::new(hold, Exposure::MayHaveBeenSent),
+                        None,
+                    )
                     .await
                 {
                     Ok(Some(receipt)) => receipt.await.unwrap_or(false),
@@ -440,22 +488,23 @@ impl Budget {
 
     /// Give a hold back, unless the Spending Tracker said that it was placed for
     /// other terms than routing asked for.
-    async fn give_back(&self, previous: Option<transport::Endpoint>, hold: &BudgetHold) -> bool {
+    async fn give_back(&self, previous: Option<transport::Endpoint>, hold: &ReturnHold) -> bool {
+        let owner = hold.hold.owner();
         if self
             .0
             .lock()
             .unwrap()
             .disputes
-            .covers_hold(hold.owner(), &hold.hold_id)
+            .covers_hold(owner, &hold.hold.hold_id)
         {
             return false;
         }
         let endpoint = self
             .1
-            .endpoint_for(hold.owner())
-            .or_else(|| previous.filter(|endpoint| endpoint.module() == hold.owner()));
+            .endpoint_for(owner)
+            .or_else(|| previous.filter(|endpoint| endpoint.module() == owner));
         match endpoint {
-            Some(endpoint) => self.1.release(endpoint, &hold.hold_id).await,
+            Some(endpoint) => self.1.release(endpoint, hold).await,
             None => false,
         }
     }
@@ -466,9 +515,11 @@ impl Budget {
         turn: &Arc<OwnedMutexGuard<()>>,
         original: &Key,
         expected: SearchRevision,
-        unused: Option<(&BudgetHold, Option<ApprovedTerms>)>,
+        unused: Option<(&ReturnHold, Option<ApprovedTerms>)>,
     ) -> RouteStateResult<()> {
-        let returning = unused.and_then(|(hold, terms)| {
+        let returning = unused.and_then(|(return_hold, terms)| {
+            let return_hold = return_hold.clone().checked(store, original);
+            let hold = &return_hold.hold;
             let identity = key(hold.owner(), &hold.hold_id);
             let mut state = self.0.lock().unwrap();
             if state.hold_known(hold)
@@ -491,14 +542,16 @@ impl Budget {
                     budget: self.clone(),
                     identity,
                 },
-                hold,
+                return_hold,
             ))
         });
         // Close the question and exclude its unused hold in one writer command.
         let change = KeySearchChange::Close {
             expected,
-            hold_id: returning.as_ref().map(|(_, hold)| hold.hold_id.clone()),
-            hold_expires_at_ms: returning.as_ref().map(|(_, hold)| hold.expires_at_ms),
+            hold_id: returning
+                .as_ref()
+                .map(|(_, hold)| hold.hold.hold_id.clone()),
+            hold_expires_at_ms: returning.as_ref().map(|(_, hold)| hold.hold.expires_at_ms),
         };
         key_search::write(
             store,
@@ -508,13 +561,19 @@ impl Budget {
             crate::now_ms() as i64,
         )
         .await?;
-        if let Some((guard, _)) = &returning {
-            self.0
-                .lock()
-                .unwrap()
-                .releases
-                .approved
-                .remove(&guard.identity);
+        if let Some((guard, hold)) = &returning {
+            let saved = crate::account_state::published_spending_records(store)
+                .and_then(|records| {
+                    records.key_search_return(original).map(|row| {
+                        row.issuer == guard.identity.0 && row.hold_id == guard.identity.1
+                    })
+                })
+                .unwrap_or(false);
+            let mut state = self.0.lock().unwrap();
+            state.releases.approved.remove(&guard.identity);
+            if saved {
+                state.releases.remember_proof(&guard.identity, hold);
+            }
         }
         Ok(())
     }
@@ -540,7 +599,12 @@ impl Budget {
             budget: self.clone(),
             identity,
         };
-        let hold = BudgetHold::new(id.to_owned(), 0).with_owner(issuer);
+        let hold = self
+            .0
+            .lock()
+            .unwrap()
+            .releases
+            .retry(BudgetHold::new(id.to_owned(), 0).with_owner(issuer));
         self.give_back(previous, &hold).await
     }
 
@@ -631,7 +695,7 @@ impl Budget {
                         turn,
                         run,
                         original,
-                        &allowed.hold,
+                        &allowed.hold.hold,
                         allowed.watch.as_ref(),
                     )
                     .await?;
@@ -723,7 +787,8 @@ impl Budget {
                         })
                 })
             {
-                self.give_back(Some(endpoint.clone()), hold).await;
+                let retry = self.0.lock().unwrap().releases.retry(hold.clone());
+                self.give_back(Some(endpoint.clone()), &retry).await;
             }
             return Some(self.release_refusal(original, caller, None));
         }
@@ -732,6 +797,7 @@ impl Budget {
             if !unused {
                 return Some(self.release_refusal(original, caller, None));
             }
+            let retry = self.0.lock().unwrap().releases.retry(hold.clone());
             let error = self
                 .exclude_unused(
                     store,
@@ -739,7 +805,7 @@ impl Budget {
                     original,
                     &request.request_id,
                     Some(endpoint.clone()),
-                    hold.clone(),
+                    retry,
                     None,
                 )
                 .await
@@ -756,12 +822,13 @@ impl Budget {
         original: &Key,
         request_id: &str,
         endpoint: Option<transport::Endpoint>,
-        hold: BudgetHold,
+        hold: ReturnHold,
         terms: Option<ApprovedTerms>,
     ) -> RouteStateResult<Option<oneshot::Receiver<bool>>> {
-        let identity = key(hold.owner(), &hold.hold_id);
+        let identity = key(hold.hold.owner(), &hold.hold.hold_id);
         let initialized = crate::account_state::initialize(store);
-        let hold_expiry = i64::try_from(hold.expires_at_ms).unwrap_or(i64::MAX);
+        let hold = hold.checked(store, original);
+        let hold_expiry = i64::try_from(hold.hold.expires_at_ms).unwrap_or(i64::MAX);
         let mut row = ReleaseExclusion {
             issuer: identity.0.clone(),
             hold_id: identity.1.clone(),
@@ -780,7 +847,7 @@ impl Budget {
             if state.release_excluded(store, &identity.0, &identity.1) {
                 return Ok(None);
             }
-            if state.hold_known(&hold)
+            if state.hold_known(&hold.hold)
                 || state.releases.extending.contains_key(&identity)
                 || state.disputes.covers_hold(&identity.0, &identity.1)
             {
@@ -796,6 +863,7 @@ impl Budget {
                     .or_insert(terms);
             }
             initialized?;
+            state.releases.remember_proof(&identity, &hold);
             state.releases.queued.insert(identity.clone());
             let job = record_writer::queue(
                 store,
@@ -814,6 +882,9 @@ impl Budget {
                     // ahead of cleanup. In that case the hold isn't unused.
                     if result.is_ok() {
                         state.releases.approved.remove(&settled_identity);
+                    }
+                    if matches!(result, Ok(ReleaseWrite::InUse)) {
+                        state.releases.never_sent.remove(&settled_identity);
                     }
                     drop(state);
                     if matches!(result, Ok(ReleaseWrite::Saved)) {
@@ -881,7 +952,12 @@ impl Budget {
                     "return-run-hold:{}",
                     hold.hold_id,
                 ));
-                return self.give_back(endpoint, hold).await;
+                return self
+                    .give_back(
+                        endpoint,
+                        &ReturnHold::new(hold.clone(), Exposure::MayHaveBeenSent),
+                    )
+                    .await;
             }
         }
         false

@@ -37,6 +37,7 @@ mod release;
 pub(crate) use release::LapsedGrant;
 #[cfg(test)]
 mod release_order_tests;
+mod return_hold;
 #[cfg(test)]
 mod spending_records_tests;
 mod superseded;
@@ -56,6 +57,7 @@ use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueRefusal, ContinueRequest,
 };
 use cortexkit_role_routing::errors::{AccountUnservableReason, Refusal, RefusalCode};
+use return_hold::{Exposure, ReturnHold};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -498,7 +500,7 @@ struct Allowed {
     run_hold_pin: Option<Arc<release::ExtensionPin>>,
     endpoint: transport::Endpoint,
     generation: Option<u64>,
-    hold: BudgetHold,
+    hold: ReturnHold,
     /// Releasing it closes no hold that another admission needs.
     releasable: bool,
     recovery_run: Option<Key>,
@@ -2438,7 +2440,7 @@ impl Budget {
         if endpoint.as_ref().is_ok_and(|owner| {
             owner_changed(
                 owner.module(),
-                allowed.as_ref().map(|prior| prior.hold.owner()),
+                allowed.as_ref().map(|prior| prior.hold.hold.owner()),
             )
         }) {
             settle_unused!(self.release_unused(store, &turn, &original, allowed));
@@ -3146,7 +3148,10 @@ impl Budget {
                         settle_unused!(self.discard_superseded_hold(
                             store,
                             endpoint,
-                            BudgetHold::new(id, *expires).with_owner(endpoint.module()),
+                            ReturnHold::new(
+                                BudgetHold::new(id, *expires).with_owner(endpoint.module()),
+                                Exposure::MayHaveBeenSent
+                            ),
                             &original,
                             &question,
                             Some(run),
@@ -3366,6 +3371,24 @@ impl Budget {
             .and_then(|allowed| allowed.recovery_flight.clone());
 
         let carried_unused = allowed.as_ref().is_some_and(|allowed| allowed.releasable);
+        let exposure = allowed.as_ref().map_or_else(
+            || {
+                Exposure::placement(
+                    &request,
+                    &original,
+                    !continuation && !renews && watched_run.is_none() && echo.is_none(),
+                    (saved_request.is_none()
+                        && replay.is_none()
+                        && !open_ordinary_card
+                        && !reconstructing_placement)
+                        || (saved_request.is_some()
+                            && search
+                                .as_ref()
+                                .is_some_and(|search| search.lock().unwrap().revision.is_some())),
+                )
+            },
+            |allowed| allowed.hold.exposure,
+        );
         let mut carried_resolution = None;
         let checks_with_tracker = endpoint.is_ok();
         let (endpoint, mut reply, mut observation) = match (allowed, recovered) {
@@ -3379,7 +3402,7 @@ impl Budget {
                         caller,
                         &allowed.endpoint,
                         &allowed.asked,
-                        &allowed.hold,
+                        &allowed.hold.hold,
                         &terms,
                         allowed.releasable,
                     )
@@ -3398,10 +3421,10 @@ impl Budget {
                 carried_resolution = allowed.resolution;
                 unpriced = allowed.unpriced;
                 estimate = allowed.estimate;
-                first_step_nanos = allowed.hold.first_step_nanos;
+                first_step_nanos = allowed.hold.hold.first_step_nanos;
                 let hold = Verdict::Allow {
-                    hold_id: Some(allowed.hold.hold_id),
-                    hold_expires_at_ms: Some(allowed.hold.expires_at_ms),
+                    hold_id: Some(allowed.hold.hold.hold_id),
+                    hold_expires_at_ms: Some(allowed.hold.hold.expires_at_ms),
                 };
                 (
                     Some(allowed.endpoint),
@@ -3694,7 +3717,10 @@ impl Budget {
                     settle_unused!(self.discard_superseded_hold(
                         store,
                         endpoint,
-                        BudgetHold::new(id, expires).with_owner(endpoint.module()),
+                        ReturnHold::new(
+                            BudgetHold::new(id, expires).with_owner(endpoint.module()),
+                            exposure
+                        ),
                         &original,
                         carried_ask.as_ref().unwrap_or(&request),
                         if carried_allow {
@@ -3830,7 +3856,10 @@ impl Budget {
                 settle_unused!(self.discard_superseded_hold(
                     store,
                     endpoint,
-                    BudgetHold::new(id, *expires).with_owner(endpoint.module()),
+                    ReturnHold::new(
+                        BudgetHold::new(id, *expires).with_owner(endpoint.module()),
+                        exposure
+                    ),
                     &original,
                     carried_ask.as_ref().unwrap_or(&request),
                     moving.as_ref().map(|(run, _)| run).or(run_key.as_ref()),
@@ -4036,7 +4065,11 @@ impl Budget {
                                 &original,
                                 &request.request_id,
                                 Some(endpoint.clone()),
-                                BudgetHold::new(hold_id, *expires).with_owner(endpoint.module()),
+                                ReturnHold::new(
+                                    BudgetHold::new(hold_id, *expires)
+                                        .with_owner(endpoint.module()),
+                                    exposure
+                                ),
                                 Some(approved_terms.clone())
                             ));
                         }
@@ -4666,7 +4699,7 @@ impl Budget {
                     run_hold_pin,
                     endpoint,
                     generation: accepted_generation,
-                    hold,
+                    hold: ReturnHold::new(hold, exposure),
                     releasable,
                     recovery_run: recovery_run.cloned(),
                     recovery_flight,
@@ -4697,6 +4730,13 @@ impl Budget {
             progress
                 .allocation(None, Some(&proposal.credential_id))
                 .for_commit(&progress, &request, unpriced)
+        });
+        let returned_hold = returned_hold_id.zip(endpoint.as_ref()).map(|(id, issuer)| {
+            ReturnHold::new(
+                hold.clone()
+                    .unwrap_or_else(|| BudgetHold::new(id, 0).with_owner(issuer.module())),
+                exposure,
+            )
         });
         self.finish_grant(
             finish_grant::Grant {
@@ -4744,8 +4784,8 @@ impl Budget {
                     }),
                 proposal,
                 request,
+                returned_hold,
                 hold,
-                returned_hold_id,
                 estimate,
                 run_hold,
                 existing_hold,

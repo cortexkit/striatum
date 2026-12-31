@@ -437,6 +437,74 @@ async fn first_veto_blocks_new_asks(caller_bearing: bool) {
 }
 
 #[tokio::test]
+async fn unused_release_marks_the_first_key_and_negotiates_each_retry() {
+    for caller_bearing in [false, true] {
+        for (first_capable, retry_capable) in [(true, true), (true, false), (false, false)] {
+            let (subject, runner) = final_question_tests::computer_pair().await;
+            let harness = subject.harness();
+            rates(&subject, 1.0);
+            let catalog = |capable| {
+                if capable {
+                    unused_release_owner(strict_owner())
+                } else {
+                    strict_owner()
+                }
+            };
+            let (allow_answer, waiting) = tokio::sync::oneshot::channel();
+            let owner = Provider::script(
+                &harness,
+                catalog(first_capable),
+                vec![
+                    Reply::Wait(waiting),
+                    Reply::Now(json!({"released":false})),
+                    Reply::Now(json!({"released":true})),
+                    Reply::Now(new_allow()),
+                ],
+            )
+            .await;
+            let params = on_account_surface(request(ID), caller_bearing);
+            let ((ty, refused), ()) =
+                tokio::join!(runner.call("route.account_for", &params), async {
+                    wait_for_calls(&owner, 1).await;
+                    rates(&subject, 7.0);
+                    allow_answer.send(allow()).unwrap();
+                });
+            assert_eq!(ty, FrameType::Error, "{refused}");
+            wait_for_release_dispatch(&owner.received, &owner.calls).await;
+            withdraw_credential(&subject, A);
+            harness
+                .credentials()
+                .lock()
+                .unwrap()
+                .spending_tracker
+                .replace_catalog(&catalog(retry_capable), &owner.consumer);
+
+            let (ty, refused) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Error, "{refused}");
+            no_admission(&subject, ID);
+            let (ty, granted) = runner.call("route.account_for", &params).await;
+            assert_eq!(ty, FrameType::Response, "{granted}");
+            assert_eq!(granted["result"]["account"]["credential_id"], B);
+
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4, "{calls:?}");
+            verify_question(&calls[0]["params"], ID, A);
+            // After A disappears there is no other key to search after B.
+            assert_eq!(calls[3]["method"], "budget.verdict");
+            assert_eq!(calls[3]["params"]["request_id"], ID);
+            assert_eq!(calls[3]["params"]["credential_id"], B);
+            for (call, capable) in [(1, first_capable), (2, retry_capable)] {
+                assert_eq!(
+                    calls[call],
+                    unused_release_body(capable),
+                    "call {call}: {calls:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
     for caller_bearing in [false, true] {
         known_hold_expiry(caller_bearing).await;

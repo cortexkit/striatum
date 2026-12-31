@@ -419,7 +419,7 @@ async fn billing_open_card_cannot_answer_for_a_different_key() {
     let card = json!({"decision":"pending", "limit":limit(), "card_id":"fixture-card"});
     let owner = Provider::script_tracking_bindings(
         &harness,
-        owner_capabilities(),
+        unused_release_owner(owner_capabilities()),
         vec![
             Reply::Now(allow_with_limits()),
             Reply::Now(card.clone()),
@@ -461,7 +461,8 @@ async fn billing_open_card_cannot_answer_for_a_different_key() {
     let stranger = Provider::script_tracking_bindings(&harness, different_issuer, vec![]).await;
     assert_wait(ask(&runner, &third).await);
     assert!(trace(&stranger).is_empty());
-    wait_answer_tests::tracked(&subject).replace_catalog(&owner_capabilities(), &owner.consumer);
+    wait_answer_tests::tracked(&subject)
+        .replace_catalog(&unused_release_owner(owner_capabilities()), &owner.consumer);
 
     assert_offer(ask(&runner, &third).await, C);
     assert_eq!(

@@ -13,7 +13,7 @@ pub(super) struct Grant<'a> {
     pub(super) proposal: Proposal,
     pub(super) request: VerdictRequest,
     pub(super) hold: Option<BudgetHold>,
-    pub(super) returned_hold_id: Option<String>,
+    pub(super) returned_hold: Option<ReturnHold>,
     pub(super) estimate: Estimate,
     pub(super) price_check: Option<price_check::Check>,
     pub(super) run_hold: Option<RunHold>,
@@ -63,7 +63,7 @@ impl Budget {
             proposal,
             request,
             hold,
-            returned_hold_id,
+            returned_hold,
             estimate,
             price_check,
             run_hold,
@@ -111,13 +111,12 @@ impl Budget {
             .map(|endpoint| endpoint.module().to_owned());
         // A Tracker can return an id without an expiry. That isn't a hold we
         // can publish to the runner, but an unused id still needs returning.
-        let unused_search_hold = if search.is_some() && releasable {
-            hold.clone().or_else(|| {
-                Some(BudgetHold::new(returned_hold_id.as_ref()?, 0).with_owner(owner.as_deref()?))
-            })
-        } else {
-            None
-        };
+        let releasable_hold = returned_hold
+            .as_ref()
+            .filter(|_| releasable && hold.is_some());
+        let unused_search_hold = returned_hold
+            .as_ref()
+            .filter(|_| search.is_some() && releasable);
         let changed = Arc::new(Mutex::new(None));
         let live_run: Arc<Mutex<Option<ServedRun>>> = Arc::default();
         let hold_issuer = owner
@@ -133,7 +132,9 @@ impl Budget {
         let hold_check = hold_issuer.and_then(|owner| {
             release::CommitHoldCheck::new(
                 owner,
-                returned_hold_id.as_deref(),
+                returned_hold
+                    .as_ref()
+                    .map(|hold| hold.hold.hold_id.as_str()),
                 request.hold_id.as_deref(),
                 caller.spend_check_wait,
             )
@@ -262,7 +263,7 @@ impl Budget {
                     .try_save_resolution(store, turn, resolution.resolution)
                     .await;
             }
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+            if let (Some(endpoint), Some(hold)) = (endpoint, hold.filter(|_| releasable)) {
                 if !answer.names_hold(&hold) {
                     let _ = self
                         .exclude_unused(
@@ -271,7 +272,7 @@ impl Budget {
                             &original,
                             &request.request_id,
                             Some(endpoint),
-                            hold,
+                            ReturnHold::new(hold, Exposure::MayHaveBeenSent),
                             Some(approved_terms),
                         )
                         .await;
@@ -283,8 +284,8 @@ impl Budget {
             .as_ref()
             .and_then(|resolution| resolution.failed.lock().unwrap().take())
         {
-            if let (true, Some(endpoint), Some(hold)) =
-                (search.is_none() && releasable, endpoint, hold)
+            if let (Some(endpoint), Some(hold)) =
+                (endpoint, releasable_hold.filter(|_| search.is_none()))
             {
                 settle_unused!(self.exclude_unused(
                     store,
@@ -292,7 +293,7 @@ impl Budget {
                     &original,
                     &request.request_id,
                     Some(endpoint),
-                    hold,
+                    hold.clone(),
                     Some(approved_terms)
                 ));
             }
@@ -301,14 +302,14 @@ impl Budget {
             }));
         }
         if approval_check.rejected.load(Ordering::Relaxed) {
-            if let (true, Some(endpoint), Some(hold)) = (releasable, endpoint, hold) {
+            if let (Some(endpoint), Some(hold)) = (endpoint, releasable_hold) {
                 settle_unused!(self.exclude_unused(
                     store,
                     turn,
                     &original,
                     &request.request_id,
                     Some(endpoint),
-                    hold,
+                    hold.clone(),
                     Some(approved_terms),
                 ));
             }
@@ -331,9 +332,7 @@ impl Budget {
                 return Attempt::Answered(answer);
             }
             if let Some(expected) = search.revision() {
-                let unused = unused_search_hold
-                    .as_ref()
-                    .map(|hold| (hold, Some(approved_terms)));
+                let unused = unused_search_hold.map(|hold| (hold, Some(approved_terms)));
                 if let Err(error) = self
                     .close_search(store, turn, &original, expected, unused)
                     .await
@@ -402,8 +401,7 @@ impl Budget {
                     state.forget_standing(&original);
                 }
             }
-            if let (true, Some(endpoint), Some(hold)) =
-                (releasable, endpoint, hold.or(unused_search_hold))
+            if let (Some(endpoint), Some(hold)) = (endpoint, releasable_hold.or(unused_search_hold))
             {
                 let receipt = self
                     .exclude_unused(
@@ -425,7 +423,7 @@ impl Budget {
                     }
                 };
                 if let Some(receipt) = receipt.filter(|_| search.is_some()) {
-                    self.remember_search_return(&original, hold);
+                    self.remember_search_return(&original, hold.hold.clone());
                     if !receipt.await.unwrap_or(false) {
                         return Attempt::Answered(R::refused(key_search::cannot_grant()));
                     }

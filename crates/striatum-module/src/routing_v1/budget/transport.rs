@@ -11,11 +11,14 @@ use cortexkit_role_budget::{
     OPEN_SPEND_LIMIT_CONSUMER,
 };
 use serde_json::{json, Value};
-use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
+use subc_client_rs::{
+    CallError, CallOptions, NotSentCause, OutcomeUnknownCause, RequestBody, SubcConsumer,
+};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::model_spend::{self, Learning, ModelSpend, Question};
+use super::return_hold::{Exposure, ReturnHold};
 
 mod unsettled_channel;
 mod withdrawal;
@@ -104,6 +107,7 @@ struct Owner {
     run_approval_placement: bool,
     /// It compares a repeated placement with the earlier one when asked to.
     strict_placement: bool,
+    release_unused: bool,
     limits_known: bool,
 }
 
@@ -638,6 +642,7 @@ impl Owner {
                 cortexkit_role_budget::BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
             ),
             strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
+            release_unused: provides(cortexkit_role_budget::BUDGET_RELEASE_UNUSED_CAPABILITY),
             limits_known: model_spend::provides_limits(module),
         })
     }
@@ -1034,11 +1039,12 @@ impl Transport {
         state.still_routes_to(endpoint) && generation == Some(state.model_spend.generation())
     }
 
-    pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
+    pub(super) async fn release(&self, endpoint: Endpoint, hold: &ReturnHold) -> bool {
         // A release may have happened even if its response was lost. Don't
         // use the managed call, which can reopen and retry based on reply code.
         let options = Endpoint::call_options(DEADLINE, self.limits_known(&endpoint));
-        timeout(DEADLINE, async {
+        let deadline = verdict_deadline();
+        timeout_at(deadline, async {
             let target = RouteTarget::ManagementSurface {
                 module_id: endpoint.owner.module.clone(),
             };
@@ -1050,11 +1056,30 @@ impl Transport {
                     options.clone(),
                 )
                 .await?;
-            let body = call_body("budget.release", ReleaseRequest::new(hold_id));
-            let (_cancel, reply) = endpoint
-                .consumer
-                .request_cancellable_with_reply(&route, body, false, options);
-            let reply = reply.await?.into_body();
+            let slot = endpoint.consumer.reserve(&route, deadline).await?;
+            let (_cancel, reply) = {
+                // Route opening and writer capacity can outlast a catalog entry.
+                // Check the issuer's current description at the queue handoff.
+                let state = self.0.lock().unwrap();
+                let mut request = ReleaseRequest::new(&hold.hold.hold_id);
+                if hold.exposure == Exposure::NeverSent
+                    && state
+                        .consumer
+                        .as_ref()
+                        .is_some_and(|consumer| Arc::ptr_eq(consumer, &endpoint.consumer))
+                    && state
+                        .withdrawal_issuers
+                        .get(endpoint.module())
+                        .is_some_and(|owner| owner.release_unused)
+                {
+                    request = request.with_nothing_sent();
+                }
+                slot.send(
+                    RequestBody::new(call_body("budget.release", request))?,
+                    options,
+                )
+            };
+            let reply = reply.await?;
             Ok::<_, CallError>(
                 cortexkit_role_budget::decode_release_reply(&reply)
                     .is_ok_and(|reply| reply.released),
