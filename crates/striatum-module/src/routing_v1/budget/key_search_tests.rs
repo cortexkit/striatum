@@ -85,6 +85,7 @@ fn question(credential_id: &str) -> KeySearchQuestion {
         sent_at_ms: 1_000,
         asked_rate_bits: None,
         first_step_nanos: None,
+        asked_output_bits: None,
     }
 }
 
@@ -147,6 +148,40 @@ fn key_search_repeat_preserves_the_saved_run_rates() {
         progress.stamp_question(live, 9_000),
         Err("key_search_question_changed")
     );
+}
+
+#[test]
+fn key_search_step_output_round_trips_and_repeats_keep_the_original_count() {
+    let KeySearchChange::Create(mut record) = create() else {
+        unreachable!()
+    };
+    record.outstanding.body.est_covers = None;
+    record.outstanding.body.run_id = None;
+    let legacy = serde_json::to_value(&record.outstanding).unwrap();
+    assert!(legacy.get("asked_output_bits").is_none());
+    assert_eq!(
+        serde_json::from_value::<KeySearchQuestion>(legacy)
+            .unwrap()
+            .asked_output(),
+        None
+    );
+
+    // Fractional output from a profile is part of the exact quote too.
+    record.outstanding.asked_output_bits = Some(64_000.125_f64.to_bits());
+    let encoded = serde_json::to_vec(&record.outstanding).unwrap();
+    let saved: KeySearchQuestion = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(saved, record.outstanding);
+    let progress = key_search::Progress::loaded(
+        striatum_store::KeySearchEntry {
+            revision: [0; 16],
+            record: record.into(),
+        },
+        9_000,
+    );
+    let mut repeated = saved.clone();
+    repeated.asked_output_bits = Some(65_000.0_f64.to_bits());
+    let repeated = progress.stamp_question(repeated, 9_000).unwrap();
+    assert_eq!(repeated.asked_output_bits, saved.asked_output_bits);
 }
 
 #[test]
@@ -553,7 +588,7 @@ fn key_search_captures_both_wire_forms_without_the_choice() {
         .with_card(CardPolicy::Never);
     for unpriced in [false, true] {
         let ask = transport::as_sent(&request, unpriced);
-        let saved = key_search::capture(&ask, true, None, None).unwrap();
+        let saved = key_search::capture(&ask, true, Default::default()).unwrap();
         assert_eq!(key_search::restore(&saved).unwrap(), ask);
         assert_eq!(saved.body.est_cost_nanos, (!unpriced).then_some(42));
         assert!(saved.carried_choice);

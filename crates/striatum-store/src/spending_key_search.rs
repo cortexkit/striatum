@@ -114,6 +114,21 @@ pub struct KeySearchQuestion {
     /// A known step price, as opposed to the minimum sent when no price was known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_step_nanos: Option<u64>,
+    /// The exact output count used for the step quote, independent of later profile refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_output_bits: Option<u64>,
+}
+
+impl KeySearchQuestion {
+    pub fn asked_output(&self) -> Option<f64> {
+        self.asked_output_bits.map(f64::from_bits)
+    }
+
+    fn valid_output(&self) -> bool {
+        self.asked_output().is_none_or(|output| {
+            self.body.est_covers.is_none() && output.is_finite() && output > 0.0
+        })
+    }
 }
 
 /// The model question's wire fields. No raw params or caller-supplied choice
@@ -227,6 +242,7 @@ impl KeySearchRecord {
                 .outstanding
                 .first_step_nanos
                 .is_none_or(|nanos| body.est_covers.is_none() && body.est_cost_nanos == Some(nanos))
+            && self.outstanding.valid_output()
             && (self.card_permitted || body.card == Some(KeySearchCard::Never))
             && !(self.card_permitted && self.stated_card_never)
             && self.first_refused.as_ref().is_none_or(own)
@@ -242,6 +258,7 @@ impl KeySearchRecord {
                 self.card_permitted
                     && final_question.body.card.is_none()
                     && final_question.body.request_id == body.request_id
+                    && final_question.valid_output()
             })
     }
 }

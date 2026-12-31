@@ -130,6 +130,7 @@ impl Proposal {
     /// `now_ms` is the admission instant. A provider that charges a multiple
     /// of its base rates during peak hours is held at that multiple: the
     /// catalog rates are base prices.
+    #[cfg(test)]
     pub(super) fn step_estimate(
         &self,
         now_ms: u64,

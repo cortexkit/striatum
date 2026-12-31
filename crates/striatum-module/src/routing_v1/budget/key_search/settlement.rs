@@ -37,7 +37,6 @@ impl Budget {
         let question = progress.repeated_question().ok_or_else(waiting)?;
         let credential = question.body.credential_id.clone();
         let (request, mut omitted) = saved_request(question).map_err(|_| waiting())?;
-        let first_step_nanos = question.first_step_nanos;
         if !self.matches_search_choice(original, &progress, echo) {
             return Err(echo.map_or_else(waiting, |echo| echo.retry()));
         }
@@ -65,8 +64,8 @@ impl Budget {
                     &endpoint,
                     &ask,
                     echo.is_some(),
-                    None,
-                    first_step_nanos,
+                    // This is an exact repeat; stamping keeps the saved quote terms.
+                    QuoteTerms::default(),
                 )
                 .await?;
                 self.remember_search(original, &progress.lock().unwrap(), echo);

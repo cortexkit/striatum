@@ -160,15 +160,14 @@ impl Allocation {
         asked: &VerdictRequest,
         omitted: bool,
     ) -> Self {
+        let question = progress.outstanding.as_deref();
         self.commit = Some(Commit {
             revision: progress.revision,
             price_check: Some(price_check::Check::search(
                 asked,
                 omitted,
-                progress
-                    .outstanding
-                    .as_ref()
-                    .and_then(|ask| ask.asked_rate_bits),
+                question.and_then(|ask| ask.asked_rate_bits),
+                question.and_then(KeySearchQuestion::asked_output),
             )),
         });
         self
@@ -650,8 +649,8 @@ impl Progress {
             if sent.body != question.body {
                 return Err("key_search_question_changed");
             }
-            // A repeat may recover an allowance based on the old rates, not
-            // the rates the catalog happens to have when the answer returns.
+            // A repeat may recover an allowance for the original quote, not
+            // today's catalog rates or usual output count.
             question = sent.clone();
         }
         question.sent_at_ms = now;
@@ -1259,11 +1258,10 @@ pub(super) async fn save_send(
     endpoint: &super::transport::Endpoint,
     ask: &VerdictAsk,
     carried_choice: bool,
-    unit_rates: Option<super::estimate::TokenRates>,
-    first_step_nanos: Option<u64>,
+    pricing: QuoteTerms,
 ) -> Result<(), &'static str> {
-    let question = capture(ask, carried_choice, unit_rates, first_step_nanos)
-        .map_err(|_| "unrecordable_key_search_question")?;
+    let question =
+        capture(ask, carried_choice, pricing).map_err(|_| "unrecordable_key_search_question")?;
     let (question, change) = {
         let mut progress = progress.lock().unwrap();
         if !progress.endpoint_matches(endpoint) {
@@ -1346,6 +1344,13 @@ pub(super) fn limit_refusal<'a>(
     )
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct QuoteTerms {
+    pub(super) unit_rates: Option<super::estimate::TokenRates>,
+    pub(super) first_step_nanos: Option<u64>,
+    pub(super) output_tokens: Option<f64>,
+}
+
 /// Capture the transport's final priced or unpriced body, not the proposal
 /// used to build it. The opaque token supplied to resume a spending wait is
 /// carried separately; only its presence belongs in the search record.
@@ -1353,16 +1358,15 @@ pub(super) fn limit_refusal<'a>(
 pub(super) fn capture(
     ask: &VerdictAsk,
     carried_choice: bool,
-    unit_rates: Option<super::estimate::TokenRates>,
-    first_step_nanos: Option<u64>,
+    pricing: QuoteTerms,
 ) -> RouteStateResult<KeySearchQuestion> {
     let asked_rate_bits = match ask {
-        VerdictAsk::Priced(body) if body.est_covers == Some(super::EstCovers::Run) => {
-            unit_rates.map(|rates| [rates.input.to_bits(), rates.output.to_bits()])
-        }
+        VerdictAsk::Priced(body) if body.est_covers == Some(super::EstCovers::Run) => pricing
+            .unit_rates
+            .map(|rates| [rates.input.to_bits(), rates.output.to_bits()]),
         _ => None,
     };
-    let first_step_nanos = first_step_nanos.filter(|nanos| {
+    let first_step_nanos = pricing.first_step_nanos.filter(|nanos| {
         matches!(ask, VerdictAsk::Priced(body) if body.est_covers.is_none() && body.est_cost_nanos == *nanos)
     });
     let body = match ask {
@@ -1375,13 +1379,19 @@ pub(super) fn capture(
         }
     }
     .map_err(|error| RouteStateStoreError::other(error.to_string()))?;
+    let body: striatum_store::KeySearchQuestionBody = serde_json::from_value(body)
+        .map_err(|error| RouteStateStoreError::other(error.to_string()))?;
+    let asked_output_bits = pricing
+        .output_tokens
+        .filter(|_| body.est_covers.is_none())
+        .map(f64::to_bits);
     Ok(KeySearchQuestion {
-        body: serde_json::from_value(body)
-            .map_err(|error| RouteStateStoreError::other(error.to_string()))?,
+        body,
         carried_choice,
         sent_at_ms: 0,
         asked_rate_bits,
         first_step_nanos,
+        asked_output_bits,
     })
 }
 

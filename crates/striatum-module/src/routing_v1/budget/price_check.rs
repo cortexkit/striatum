@@ -74,6 +74,7 @@ impl Check {
         asked: &VerdictRequest,
         omitted: bool,
         asked_rate_bits: Option<[u64; 2]>,
+        asked_output: Option<f64>,
     ) -> Self {
         let limit = if asked.est_covers == Some(EstCovers::Run) {
             Limit::Run {
@@ -92,7 +93,7 @@ impl Check {
         };
         Self {
             limit,
-            asked_output: None,
+            asked_output,
         }
     }
 
@@ -187,8 +188,8 @@ impl Check {
             Limit::SearchStep(nanos) => {
                 let profiles = crate::task_profile_refresh::cache().published_snapshot();
                 repriced
-                    .step_estimate(now, profiles.as_deref(), || {})
-                    .is_ok_and(|estimate| match (estimate.nanos, nanos) {
+                    .step_quote_with_output(now, profiles.as_deref(), self.asked_output, || {})
+                    .is_ok_and(|quote| match (quote.estimate.nanos, nanos) {
                         (Some(live), Some(asked)) => live <= asked,
                         (None, None) => true,
                         (None, Some(asked)) => asked == estimate::UNPRICED_MINIMUM_NANOS,

@@ -2214,6 +2214,7 @@ impl Budget {
             .as_ref()
             .and_then(key_search::Progress::placement_run_form);
         let saved_first_step = saved_question.and_then(|question| question.first_step_nanos);
+        let saved_output = saved_question.and_then(|question| question.asked_output());
         let saved_request = match saved_question.map(key_search::saved_request).transpose() {
             Ok(saved) => saved,
             Err(_) => return Attempt::Answered(R::refused(key_search::unavailable(caller))),
@@ -2547,11 +2548,11 @@ impl Budget {
         let unit_rates = search
             .as_ref()
             .and_then(|_| proposal.standard_token_rates());
-        let sent_first_step = std::sync::OnceLock::<Option<u64>>::new();
+        let sent_terms = std::sync::OnceLock::<key_search::QuoteTerms>::new();
         let save_question: &transport::SaveQuestion<'_> = &|endpoint, ask| {
             let search = search.as_ref().expect("only a search saves its questions");
             let (turn, original) = (&turn, &original);
-            let first_step_nanos = sent_first_step.get().copied().flatten();
+            let pricing = sent_terms.get().copied().unwrap_or_default();
             Box::pin(async move {
                 key_search::save_send(
                     search,
@@ -2561,8 +2562,7 @@ impl Budget {
                     &endpoint,
                     &ask,
                     echo.is_some(),
-                    unit_rates,
-                    first_step_nanos,
+                    pricing,
                 )
                 .await?;
                 self.remember_search(original, &search.lock().unwrap(), echo);
@@ -2845,16 +2845,20 @@ impl Budget {
                 None
             };
         let prior_question = (saved_request.clone(), replay);
-        let asked_output = replay
-            .map(|prior| prior.estimate)
-            .or_else(|| allowed.as_ref().map(|prior| prior.estimate))
-            .and_then(|estimate| estimate.output_tokens);
+        let asked_output = if saved_request.is_some() {
+            saved_output
+        } else {
+            replay
+                .map(|prior| prior.estimate)
+                .or_else(|| allowed.as_ref().map(|prior| prior.estimate))
+                .and_then(|estimate| estimate.output_tokens)
+        };
         let (mut request, mut unpriced, mut estimate, new_quote) = match prior_question {
             (Some((request, unpriced)), _) => {
                 let estimate = Estimate {
                     rule: estimate::UNPRICED_MINIMUM_RULE,
                     nanos: (!unpriced).then_some(request.est_cost_nanos),
-                    output_tokens: None,
+                    output_tokens: saved_output,
                 };
                 (request, unpriced, estimate, None)
             }
@@ -3339,7 +3343,11 @@ impl Budget {
         } else {
             proposal.asked_first_step(&request, quoted_estimate)
         };
-        let _ = sent_first_step.set(first_step_nanos);
+        let _ = sent_terms.set(key_search::QuoteTerms {
+            unit_rates,
+            first_step_nanos,
+            output_tokens: quoted_estimate.output_tokens,
+        });
         let asked_unpriced = unpriced;
         let carried_generation = allowed.as_ref().and_then(|allowed| allowed.generation);
         let carried_binding = allowed.as_ref().map(|allowed| allowed.binding.clone());
