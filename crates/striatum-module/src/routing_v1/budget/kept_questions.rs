@@ -202,14 +202,15 @@ impl QuestionTerms {
             && self.request.agent_id.as_deref() == agent
             && self.request.project_id.as_deref() == project
             && live
-                .step_estimate(
+                .step_quote_with_output(
                     now,
                     crate::task_profile_refresh::cache()
                         .published_snapshot()
                         .as_deref(),
+                    self.estimate.output_tokens,
                     || {},
                 )
-                .is_ok_and(|estimate| estimate.nanos == self.estimate.nanos)
+                .is_ok_and(|quote| quote.estimate.nanos == self.estimate.nanos)
     }
 
     pub(super) fn placement_moved(
@@ -233,14 +234,16 @@ impl QuestionTerms {
         let estimate = if self.request.est_covers.is_some() {
             live.whole_run_estimate(now)
         } else {
-            live.step_estimate(
+            live.step_quote_with_output(
                 now,
                 crate::task_profile_refresh::cache()
                     .published_snapshot()
                     .as_deref(),
+                self.estimate.output_tokens,
                 || {},
             )
             .ok()
+            .map(|quote| quote.estimate)
         };
         (self.proposal.paid_extra != live.paid_extra
             || self.request.agent_id.as_deref() != agent

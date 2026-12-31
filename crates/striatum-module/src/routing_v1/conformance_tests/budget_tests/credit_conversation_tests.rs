@@ -224,6 +224,98 @@ async fn paid_extras_use_the_list_price_not_the_free_plan_or_linked_task() {
 }
 
 #[tokio::test]
+async fn first_step_paid_credit_uses_the_cache_read_rate_of_the_chosen_tier() {
+    use crate::fusiform_catalog::{decode_catalog_get, PlaneCatalog};
+    use cortexkit_role_routing::service_tier::ServiceTier;
+
+    const WIRE: &str = "openai.responses";
+    for caller_bearing in [false, true] {
+        let (subject, _) = setup(false, false).await;
+        subject
+            .configure_service_tiers(&BTreeMap::from([(
+                CREDIT_ACCOUNT.into(),
+                vec![ServiceTier::Fast],
+            )]))
+            .await
+            .unwrap();
+        let harness = subject.harness();
+        let mut fact = harness
+            .store()
+            .get_facts()
+            .unwrap()
+            .into_iter()
+            .find(|fact| format!("{}/{}", fact.provider_id, fact.model_id) == fixture::HOLD_FIRST)
+            .unwrap();
+        fact.max_output_tokens = Some(64);
+        harness
+            .store()
+            .upsert_fact(&fact, FactSource::Override)
+            .unwrap();
+        let price =
+            |units: u64| json!({"state":"priced","currency":"USD","units":units,"exponent":0});
+        let list = serde_json::to_vec(&json!({"catalog_version":1,"resolved_at_ms":1,"models":{
+            (fixture::HOLD_FIRST):{"existence":"present",
+                "rate.input":price(4),"rate.output":price(8),"rate.cache_read":price(1),
+                "rate.input.mode.fast":price(6),"rate.output.mode.fast":price(12),
+                "rate.cache_read.mode.fast":price(2)}
+        }}))
+        .unwrap();
+        let plan = serde_json::to_vec(&json!({
+            "plane":{"provider_id":fact.provider_id,"auth_method":"oauth","kind":"quota_proxy"},
+            "models":{(fixture::HOLD_FIRST):{"existence":"present","rate.input":price(0),"rate.output":price(0),
+                "rate.input.mode.fast":price(0),"rate.output.mode.fast":price(0)}}
+        })).unwrap();
+        {
+            let shared = harness.credentials();
+            let mut credentials = shared.lock().unwrap();
+            credentials
+                .wire_apis
+                .insert(fixture::HOLD_FIRST.into(), WIRE.into());
+            credentials.runner_service_tiers.insert(
+                fixture::RUNNER_ONE.into(),
+                super::super::super::runners::service_tiers_from_describe(&json!({
+                    "capabilities":["service_tier"], "service_tiers":{
+                        (WIRE):{"levels":["fast"],"served":"reported"}
+                    }
+                }))
+                .unwrap(),
+            );
+            publish_fixture_models(&mut credentials, fixture::RUNNER_ONE, &[fact.clone()], true);
+            let plane = PlaneCatalog::ordinary_test_catalog(&[fact.clone()])
+                .with_test_plane(&plan)
+                .with_test_catalog(&list)
+                .with_wire_apis(&credentials.wire_apis);
+            credentials.publish_billing_catalog(plane);
+            credentials.catalog_snapshot = Some(decode_catalog_get(&list).unwrap());
+            let mut prices = credentials.plan_prices.clone();
+            prices["credit_billing"] = json!([{
+                "provider_id":fact.provider_id,"auth_method":"oauth","basis":"list_price",
+                "established_at_ms":1,"source":{"ref":"fixture","quote":"Uses list prices."}
+            }]);
+            credentials.publish_plan_prices(&prices);
+        }
+        readings(100.0);
+        let runner = strict_runner(&subject).await;
+        let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
+        let mut params = on_account_surface(request("fixture-tier-on-credit"), caller_bearing);
+        params["request_input_tokens"] = json!(1_024);
+        params["expected_cache_read_tokens"] = json!(768);
+        params["service_tier"] = json!("fast");
+        let (frame, grant) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Response, "{grant}");
+        assert_eq!(grant["result"]["account"]["account_id"], CREDIT_ACCOUNT);
+        assert_eq!(grant["result"]["service_tier_chosen"], "fast");
+        // 256 × $6 + 768 × $2 + 64 × $12 per million tokens.
+        let nanos = 3_840_000;
+        assert_eq!(
+            owner.calls.lock().unwrap()[0]["params"]["est_cost_nanos"],
+            nanos
+        );
+        assert_eq!(grant["result"]["budget_hold"]["first_step_nanos"], nanos);
+    }
+}
+
+#[tokio::test]
 async fn every_request_of_a_running_conversation_on_credit_is_checked() {
     let (_subject, runner, owner) = on_credit(vec![Some(allow()), Some(allow())]).await;
     readings(10.0);

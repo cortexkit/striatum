@@ -37,6 +37,7 @@ fn terms(id: &str) -> QuestionTerms {
         estimate: Estimate {
             rule: "fixture-test",
             nanos: Some(1),
+            output_tokens: None,
         },
         paid: None,
         recovery: false,

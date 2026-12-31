@@ -6,6 +6,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub(super) struct Check {
     limit: Limit,
+    asked_output: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,13 +31,18 @@ pub(super) struct Live<'a> {
 }
 
 impl Check {
-    pub(super) fn extension(nanos: Option<u64>) -> Self {
+    pub(super) fn extension(nanos: Option<u64>, asked_output: Option<f64>) -> Self {
         Self {
             limit: Limit::Extension(nanos),
+            asked_output,
         }
     }
 
-    pub(super) fn priced(proposal: &Proposal, asked: &VerdictRequest) -> Self {
+    pub(super) fn priced(
+        proposal: &Proposal,
+        asked: &VerdictRequest,
+        asked_output: Option<f64>,
+    ) -> Self {
         let nanos = asked.est_cost_nanos;
         let limit = if asked.est_covers.is_some() {
             // A whole-run question uses a task total saved by route.select.
@@ -49,7 +55,10 @@ impl Check {
         } else {
             Limit::Step(Some(nanos))
         };
-        Self { limit }
+        Self {
+            limit,
+            asked_output,
+        }
     }
 
     /// For a question asked while no price was known. It covers only work
@@ -57,6 +66,7 @@ impl Check {
     pub(super) fn unpriced() -> Self {
         Self {
             limit: Limit::Step(None),
+            asked_output: None,
         }
     }
 
@@ -80,7 +90,10 @@ impl Check {
         } else {
             Limit::SearchStep((!omitted).then_some(asked.est_cost_nanos))
         };
-        Self { limit }
+        Self {
+            limit,
+            asked_output: None,
+        }
     }
 
     pub(super) fn normalizes_tier(&self) -> bool {
@@ -168,7 +181,9 @@ impl Check {
                         _ => false,
                     }
             }
-            Limit::Step(nanos) | Limit::Extension(nanos) => step_is_covered(&repriced, now, nanos),
+            Limit::Step(nanos) | Limit::Extension(nanos) => {
+                step_is_covered(&repriced, now, nanos, self.asked_output)
+            }
             Limit::SearchStep(nanos) => {
                 let profiles = crate::task_profile_refresh::cache().published_snapshot();
                 repriced
@@ -184,10 +199,15 @@ impl Check {
     }
 }
 
-fn step_is_covered(live: &Proposal, now: u64, asked: Option<u64>) -> bool {
+fn step_is_covered(
+    live: &Proposal,
+    now: u64,
+    asked: Option<u64>,
+    asked_output: Option<f64>,
+) -> bool {
     let profiles = crate::task_profile_refresh::cache().published_snapshot();
-    live.step_estimate(now, profiles.as_deref(), || {})
-        .is_ok_and(|estimate| match (estimate.nanos, asked) {
+    live.step_quote_with_output(now, profiles.as_deref(), asked_output, || {})
+        .is_ok_and(|quote| match (quote.estimate.nanos, asked) {
             (Some(live), Some(asked)) => live <= asked,
             (None, None) => true,
             _ => false,

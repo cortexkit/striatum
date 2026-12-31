@@ -12,6 +12,7 @@ pub(super) struct PaidTerms {
     agent: Option<String>,
     project: Option<String>,
     lookup_omits: bool,
+    placement_run: bool,
 }
 
 impl std::fmt::Debug for PaidTerms {
@@ -35,7 +36,13 @@ impl PaidTerms {
             agent: scope.agent.map(str::to_owned),
             project: scope.project.map(str::to_owned),
             lookup_omits: lookup_omits && quote.estimate.nanos.is_none(),
+            placement_run: false,
         }
+    }
+
+    pub(super) fn with_placement_run(mut self, named: bool) -> Self {
+        self.placement_run = named;
+        self
     }
 
     pub(super) fn refusal(
@@ -83,6 +90,7 @@ impl PaidTerms {
             self.quote,
             form,
             &self.window,
+            self.placement_run,
         ))
     }
 

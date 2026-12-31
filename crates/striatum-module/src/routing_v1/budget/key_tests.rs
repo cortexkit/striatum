@@ -216,7 +216,7 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             hold: None,
             places_hold: false,
             estimate,
-            price_check: Some(super::price_check::Check::extension(estimate.nanos)),
+            price_check: Some(super::price_check::Check::extension(estimate.nanos, None)),
             hold_check: None,
             approval_check: None,
             approval_resolution: None,
@@ -296,6 +296,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             estimate: Estimate {
                 rule: "fixture",
                 nanos: Some(1),
+                output_tokens: None,
             },
             price_check: None,
             hold_check: None,
@@ -377,9 +378,40 @@ fn credit_proposal(method: &str) -> Proposal {
     proposal.unwrap()
 }
 
+#[test]
+fn first_step_and_legacy_requests_price_the_two_model_rates_without_a_billing_plane() {
+    let mut fact = crate::tests::fact("fixture-provider", "fixture-model");
+    fact.billing_plane = None;
+    fact.input_rate = Some(5.0);
+    fact.cost_per_m_tok_out = Some(25.0);
+    fact.max_output_tokens = Some(2_000);
+    let mut proposal = credit_proposal("apikey");
+    proposal.credit_step = None;
+    proposal.fact = Some(Arc::new(fact));
+    for (input, first_step, nanos) in [(1_024, false, 55_120_000), (300_000, true, 1_550_000_000)] {
+        proposal.input_tokens = input;
+        proposal.first_step =
+            first_step.then_some(crate::account_selection::admission::first_step::FirstStep {
+                request_input_tokens: input,
+                expected_cache_read_tokens: Some(290_000),
+                run_id: None,
+            });
+        // Charge input at $5 (no cache rate) and output at $25 per million tokens.
+        let estimate = proposal.step_estimate(99, None, || {}).unwrap();
+        assert_eq!(estimate.nanos, Some(nanos));
+        let question =
+            VerdictRequest::new("fixture-step", Kind::Model, nanos).with_strict_placement();
+        assert_eq!(
+            proposal.asked_first_step(&question, estimate),
+            first_step.then_some(nanos)
+        );
+    }
+}
+
 const UNPRICED: Estimate = Estimate {
     rule: "fixture",
     nanos: None,
+    output_tokens: None,
 };
 
 /// A login whose kind was unknown can turn out to be a plan's that charges
@@ -508,6 +540,7 @@ fn an_answer_about_an_unknown_price_does_not_cover_a_new_payer() {
             estimate: Estimate {
                 rule: "unpriced",
                 nanos: None,
+                output_tokens: None,
             },
             price_check: Some(super::price_check::Check::unpriced()),
             hold_check: None,

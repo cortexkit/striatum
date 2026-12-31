@@ -431,6 +431,7 @@ pub(crate) struct Estimate {
     /// Absent when the Spending Tracker was asked without an amount, because no
     /// price is known.
     pub(crate) nanos: Option<u64>,
+    output_tokens: Option<f64>,
 }
 
 pub(crate) fn proposal_input_tokens(tokens: Option<u64>, bytes: u64) -> u64 {
@@ -526,9 +527,11 @@ impl Proposal {
 
     fn asked_first_step(&self, request: &VerdictRequest, estimate: Estimate) -> Option<u64> {
         self.first_step.as_ref()?;
-        (request.est_covers.is_none()
+        (request.strict_placement == Some(true)
+            && request.est_covers.is_none()
             && request.hold_id.is_none()
             && estimate.rule != estimate::UNPRICED_MINIMUM_RULE
+            && estimate.rule != estimate::FALLBACK_CATALOG_RATE_RULE
             && estimate.nanos == Some(request.est_cost_nanos))
         .then_some(request.est_cost_nanos)
     }
@@ -555,7 +558,9 @@ impl Proposal {
         let covers_run = whole_run.is_some();
         let quote = match whole_run {
             Some(quote) => quote,
-            None => self.step_quote(now, profiles, || {})?,
+            None => {
+                self.step_quote_with_output(now, profiles, card.estimate.output_tokens, || {})?
+            }
         };
         let nanos = quote.estimate.nanos;
         // A tracker that needs an amount was sent the minimum in place of an
@@ -2156,23 +2161,22 @@ impl Budget {
                 return Attempt::Answered(R::refused(key_search::unavailable(caller)));
             }
         }
-        // After restart an ordinary card can see a newly advertised capability; the owner then rejects the changed terms just like any other change.
-        let reconstructing_placement = search.is_none()
+        // An open card takes precedence over a newly available alternate key.
+        let open_ordinary_card = search.is_none()
             && previous.is_none()
-            && proposal
-                .first_step
-                .as_ref()
-                .is_some_and(|step| step.run_id.is_some())
             && crate::account_state::published_spending_records(store).is_some_and(|records| {
                 records
                     .approvals_for_work(&original, None)
                     .any(|row| !row.resolved)
             });
+        // If the card might have named a run, wait for the issuer's description.
+        let reconstructing_placement =
+            open_ordinary_card && proposal.placement_run(caller).is_some();
         if search.is_none()
             && search_enabled
             && !on_pin
             && previous.is_none()
-            && !reconstructing_placement
+            && !open_ordinary_card
             && proposal.requires_verdict
             && !proposal.on_credit
             && proposal.run.is_none()
@@ -2282,11 +2286,11 @@ impl Budget {
                     now,
                 )
         });
-        let choice_form = if let Some((_, omitted)) = &saved_request {
+        let choice_form = if let Some((request, omitted)) = &saved_request {
             if !self.matches_search_choice(&original, search.as_ref().unwrap(), echo) {
                 return Attempt::Answered(R::refused(key_search::unavailable(caller)));
             }
-            echo.map(|_| *omitted)
+            echo.map(|_| choice_attempt::Form::sent(request, *omitted))
         } else if let Some(echo) = echo {
             match Box::pin(self.prepare_choice(
                 store,
@@ -2324,6 +2328,10 @@ impl Budget {
         } else {
             None
         };
+        let choice_omits = choice_form.map(|form| form.omitted);
+        let prior_output = previous
+            .filter(|prior| !prior.recovery)
+            .and_then(|prior| prior.estimate.output_tokens);
 
         let live_on_credit = proposal.on_credit;
         let live = (strict_card.is_some() || kept_placement.is_some()).then(|| proposal.clone());
@@ -2503,11 +2511,15 @@ impl Budget {
                     }
                     return Err(transport::CHOICE_CHANGED);
                 };
-                let matched = echo.live_form(&live, Some(owner), crate::now_ms());
+                let matched = echo.live_form(&live, Some(owner), crate::now_ms(), prior_output);
                 if matched != choice_form
                     || current.replaced().is_some()
                     || (!only_looks_for_hold(request)
-                        && matched != Some(matches!(ask, VerdictAsk::Unpriced(_))))
+                        && matched
+                            != Some(choice_attempt::Form::sent(
+                                request,
+                                matches!(ask, VerdictAsk::Unpriced(_)),
+                            )))
                 {
                     return Err(transport::CHOICE_CHANGED);
                 }
@@ -2800,7 +2812,7 @@ impl Budget {
                     agent_id,
                     project_id,
                     now,
-                    choice_form,
+                    choice_omits,
                     card_quote,
                     profiles.as_deref(),
                     caller,
@@ -2833,11 +2845,16 @@ impl Budget {
                 None
             };
         let prior_question = (saved_request.clone(), replay);
+        let asked_output = replay
+            .map(|prior| prior.estimate)
+            .or_else(|| allowed.as_ref().map(|prior| prior.estimate))
+            .and_then(|estimate| estimate.output_tokens);
         let (mut request, mut unpriced, mut estimate, new_quote) = match prior_question {
             (Some((request, unpriced)), _) => {
                 let estimate = Estimate {
                     rule: estimate::UNPRICED_MINIMUM_RULE,
                     nanos: (!unpriced).then_some(request.est_cost_nanos),
+                    output_tokens: None,
                 };
                 (request, unpriced, estimate, None)
             }
@@ -2864,14 +2881,18 @@ impl Budget {
                 }
                 let (quote, whole_run) = match run_quote {
                     Some(quote) => (quote, true),
-                    None => match self.step_quote(&proposal, now, profiles.as_deref()) {
-                        Ok(quote) => (quote, false),
-                        Err(tier) => {
-                            let refusal = missing_quote(tier);
-                            settle_unused!(self.release_unused(store, &turn, &original, allowed));
-                            return Attempt::Answered(R::refused(refusal));
+                    None => {
+                        match self.step_quote(&proposal, now, profiles.as_deref(), asked_output) {
+                            Ok(quote) => (quote, false),
+                            Err(tier) => {
+                                let refusal = missing_quote(tier);
+                                settle_unused!(
+                                    self.release_unused(store, &turn, &original, allowed)
+                                );
+                                return Attempt::Answered(R::refused(refusal));
+                            }
                         }
-                    },
+                    }
                 };
                 let estimate = quote.estimate;
                 let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
@@ -2892,16 +2913,23 @@ impl Budget {
                 request.project_id = project_id.map(str::to_owned);
                 request.hold_id = extended;
                 if !whole_run && request.hold_id.is_none() {
-                    request.run = search_run_form.clone().unwrap_or_else(|| {
-                        if endpoint
-                            .as_ref()
-                            .is_ok_and(|owner| owner.accepts_placement_run())
-                        {
-                            proposal.placement_run(caller)
-                        } else {
-                            None
-                        }
-                    });
+                    request.run = search_run_form
+                        .clone()
+                        .or_else(|| allowed.as_ref().map(|prior| prior.asked.run.clone()))
+                        .unwrap_or_else(|| {
+                            if choice_form
+                                .map(|form| form.placement_run)
+                                .unwrap_or_else(|| {
+                                    endpoint
+                                        .as_ref()
+                                        .is_ok_and(|owner| owner.accepts_placement_run())
+                                })
+                            {
+                                proposal.placement_run(caller)
+                            } else {
+                                None
+                            }
+                        });
                 }
                 request.card = if search.is_some() && !final_search_question {
                     Some(CardPolicy::Never)
@@ -2919,7 +2947,7 @@ impl Budget {
         if continuation && kept_generation.is_some() && replay.is_some() {
             request.card = card;
         }
-        if let Some(omitted) = choice_form {
+        if let Some(omitted) = choice_omits {
             unpriced = omitted;
         }
         // A replay can come back on a route with a different declaration set.
@@ -2933,22 +2961,34 @@ impl Budget {
                         .est_covers
                         .as_ref()
                         .and_then(|_| proposal.whole_run_quote(now))
-                        .or_else(|| proposal.step_quote(now, profiles.as_deref(), || {}).ok())
+                        .or_else(|| {
+                            proposal
+                                .step_quote_with_output(
+                                    now,
+                                    profiles.as_deref(),
+                                    asked_output,
+                                    || {},
+                                )
+                                .ok()
+                        })
                 })?;
-                Some(first_wait::PaidTerms::new(
-                    &proposal,
-                    quote,
-                    now,
-                    choice_digest::Scope {
-                        agent: request.agent_id.as_deref(),
-                        project: request.project_id.as_deref(),
-                    },
-                    endpoint
-                        .as_ref()
-                        .is_ok_and(transport::Endpoint::omits_estimate_for_all_placements),
-                ))
+                Some(
+                    first_wait::PaidTerms::new(
+                        &proposal,
+                        quote,
+                        now,
+                        choice_digest::Scope {
+                            agent: request.agent_id.as_deref(),
+                            project: request.project_id.as_deref(),
+                        },
+                        endpoint
+                            .as_ref()
+                            .is_ok_and(transport::Endpoint::omits_estimate_for_all_placements),
+                    )
+                    .with_placement_run(request.run.is_some()),
+                )
             });
-        if let (Some(terms), Some(omitted)) = (&mut paid, choice_form) {
+        if let (Some(terms), Some(omitted)) = (&mut paid, choice_omits) {
             terms.keep_lookup_form(omitted);
         }
         let wait_refusal =
@@ -4043,6 +4083,7 @@ impl Budget {
             estimate = Estimate {
                 rule: estimate::UNPRICED_MINIMUM_RULE,
                 nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
+                ..estimate
             };
         }
         if let (Some((run, _)), Some(reply), Some(owner)) = (&moving, &reply, answered_owner) {
@@ -4584,7 +4625,9 @@ impl Budget {
                 Some(endpoint),
             ) => {
                 let mut hold = BudgetHold::new(id, expires).with_owner(endpoint.module());
-                if let Some(nanos) = first_step_nanos.filter(|_| !unpriced) {
+                if let Some(nanos) =
+                    first_step_nanos.filter(|_| !unpriced && request.strict_placement == Some(true))
+                {
                     hold = hold.with_first_step_nanos(nanos);
                 }
                 Some(hold)
@@ -4658,6 +4701,7 @@ impl Budget {
                         credentials,
                         generation: accepted_generation,
                         omitted: unpriced,
+                        asked_output,
                     }
                 }),
                 turn: &turn,
@@ -4668,13 +4712,17 @@ impl Budget {
                 price_check: extension_replay
                     .map(|prior| prior.estimate)
                     .or_else(|| (billing && has_answer).then_some(quoted_estimate))
-                    .map(|estimate| price_check::Check::extension(estimate.nanos))
+                    .map(|estimate| price_check::Check::extension(estimate.nanos, asked_output))
                     .or_else(|| {
                         if !allowed {
                             return None;
                         }
                         if !unpriced && estimate.rule != estimate::UNPRICED_MINIMUM_RULE {
-                            return Some(price_check::Check::priced(&proposal, &request));
+                            return Some(price_check::Check::priced(
+                                &proposal,
+                                &request,
+                                asked_output,
+                            ));
                         }
                         // The Tracker allowed a question that had no price,
                         // even if it sent the minimum amount instead. Compare

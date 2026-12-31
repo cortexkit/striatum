@@ -278,6 +278,31 @@ async fn premium_service_levels_hold_the_chosen_published_rates() {
 }
 
 #[tokio::test]
+async fn first_step_peak_multiplier_applies_to_cached_input_too() {
+    let _clock = crate::InjectedClock::set(WEEKDAY_PEAK);
+    let mut served = rates("standard", 4, 8);
+    served.insert("rate.cache_read".into(), price(1));
+    for caller_bearing in [false, true] {
+        let (subject, _) = tier_setup(served.clone(), Map::new(), true).await;
+        let runner = strict_runner(&subject).await;
+        let owner =
+            Provider::register(&subject.harness(), strict_owner(), vec![Some(allow())]).await;
+        let mut params = on_account_surface(request("fixture-peak-first-step"), caller_bearing);
+        params["request_input_tokens"] = json!(1_024);
+        params["expected_cache_read_tokens"] = json!(768);
+        let (frame, grant) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Response, "{grant}");
+        // 2 × (256 × $4 + 768 × $1 + 64 × $8) per million tokens.
+        let nanos = 4_608_000;
+        assert_eq!(
+            owner.calls.lock().unwrap()[0]["params"]["est_cost_nanos"],
+            nanos
+        );
+        assert_eq!(grant["result"]["budget_hold"]["first_step_nanos"], nanos);
+    }
+}
+
+#[tokio::test]
 async fn long_context_service_level_hold_keeps_the_peak_multiplier() {
     let _clock = crate::InjectedClock::set(WEEKDAY_PEAK);
     let mut served = rates("standard", 4, 8);

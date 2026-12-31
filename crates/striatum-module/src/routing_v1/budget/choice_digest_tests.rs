@@ -30,6 +30,7 @@ fn choice(
         quote,
         form,
         &PriceWindow::at(proposal, at_ms),
+        false,
     )
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use cortexkit_role_budget::{
     BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
-    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
+    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
 };
 use cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP;
 use cortexkit_role_routing_conformance::CheckOutcome;
@@ -11,6 +11,17 @@ const APPROVAL: &[&str] = &[
     BUDGET_RUN_APPROVAL_CAPABILITY,
     BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
 ];
+
+fn step_owner(strict: bool, names_run: bool) -> Value {
+    let mut capabilities = Vec::new();
+    if strict {
+        capabilities.push(BUDGET_STRICT_PLACEMENT_CAPABILITY);
+    }
+    if names_run {
+        capabilities.extend(APPROVAL);
+    }
+    unpriced_tests::owner_with(&capabilities)
+}
 
 async fn admit(runner: &Route, params: &Value) -> Value {
     let (frame, answer) = runner.call("route.account_for", params).await;
@@ -50,10 +61,223 @@ fn rates(subject: &KitSubject, rates: &[(&str, f64)]) {
 }
 
 #[tokio::test]
+async fn first_step_requires_a_strict_question_even_when_the_owner_returns_a_hold() {
+    for caller_bearing in [false, true] {
+        for owner_strict in [false, true] {
+            let (subject, ordinary_runner) = setup(true, true).await;
+            let runner = if owner_strict {
+                ordinary_runner
+            } else {
+                strict_runner(&subject).await
+            };
+            rates(&subject, &[("rate.input", 5.0), ("rate.output", 25.0)]);
+            let owner = Provider::register(
+                &subject.harness(),
+                step_owner(owner_strict, true),
+                vec![Some(allow())],
+            )
+            .await;
+            let params = sized(on_account_surface(
+                request("fixture-ordinary-step"),
+                caller_bearing,
+            ));
+            let grant = admit(&runner, &params).await;
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0]["params"].get("strict_placement").is_none());
+            assert_eq!(calls[0]["params"]["est_cost_nanos"], 1_550_000_000);
+            assert_eq!(grant["budget_hold"]["hold_id"], HOLD);
+            assert!(
+                grant["budget_hold"].get("first_step_nanos").is_none(),
+                "{grant}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_step_does_not_cover_a_guessed_catalog_rate() {
+    for caller_bearing in [false, true] {
+        for available in ["rate.input", "rate.output"] {
+            let (subject, _) = setup(true, true).await;
+            let runner = strict_runner(&subject).await;
+            rates(&subject, &[(available, 5.0)]);
+            let owner = Provider::register(
+                &subject.harness(),
+                step_owner(true, false),
+                vec![Some(allow())],
+            )
+            .await;
+            let params = sized(on_account_surface(
+                request("fixture-guessed-step"),
+                caller_bearing,
+            ));
+            let grant = admit(&runner, &params).await;
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["params"]["strict_placement"], true);
+            assert!(calls[0]["params"]["est_cost_nanos"].is_u64());
+            assert_eq!(grant["budget_hold"]["hold_id"], HOLD);
+            assert!(
+                grant["budget_hold"].get("first_step_nanos").is_none(),
+                "{grant}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_step_continuation_does_not_mistake_its_run_id_for_a_pricing_member() {
+    let (_subject, runner) = setup(false, false).await;
+    for caller_bearing in [false, true] {
+        let params = on_account_surface(
+            json!({
+                "admission_id":"fixture-continuing-step", "mode":"continue", "run_id":RUN,
+                "other_key":{"admission_id":"fixture-origin","limited_keys":["fixture-limited"]},
+            }),
+            caller_bearing,
+        );
+        let answer = refusal(&runner, &params, "invalid_request").await;
+        let old_field = if caller_bearing {
+            "caller"
+        } else {
+            "other_key"
+        };
+        assert_eq!(answer["detail"]["field"], old_field, "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn first_step_choice_echo_keeps_the_original_run_form() {
+    use super::first_wait_tests::{choice, opted_in, wait};
+    for caller_bearing in [false, true] {
+        for sends_run in [false, true] {
+            let (subject, _) = setup(true, true).await;
+            let runner = opted_in(&subject).await;
+            rates(&subject, &[("rate.input", 5.0), ("rate.output", 25.0)]);
+            let owner = Provider::script_tracking_bindings(
+                &subject.harness(),
+                step_owner(true, sends_run),
+                vec![Reply::Now(wait(json!(1731))), Reply::Now(allow())],
+            )
+            .await;
+            let mut params = sized(on_account_surface(
+                request("fixture-choice-step"),
+                caller_bearing,
+            ));
+            params["choice"] = choice(runner.call("route.account_for", &params).await, Some(1731));
+            wait_answer_tests::tracked(&subject).observe_catalog(
+                &step_owner(true, !sends_run),
+                Some(false),
+                &owner.consumer,
+            );
+            admit(&runner, &params).await;
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let run = sends_run.then(|| json!({"runner":fixture::RUNNER_ONE,"run_id":RUN}));
+            for call in &*calls {
+                assert_eq!(call["params"].get("run"), run.as_ref(), "{call}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_step_carried_allow_keeps_the_original_run_form() {
+    for caller_bearing in [false, true] {
+        for sends_run in [false, true] {
+            let (subject, _) = setup(true, true).await;
+            let runner = strict_runner(&subject).await;
+            rates(&subject, &[("rate.input", 5.0), ("rate.output", 25.0)]);
+            let harness = subject.harness();
+            let (permit, waiting) = tokio::sync::oneshot::channel();
+            let owner = Provider::script_tracking_bindings(
+                &harness,
+                step_owner(true, sends_run),
+                vec![Reply::Wait(waiting), Reply::Now(json!({"released":true}))],
+            )
+            .await;
+            let params = sized(on_account_surface(
+                request("fixture-carried-step"),
+                caller_bearing,
+            ));
+            let (grant, ()) = tokio::join!(admit(&runner, &params), async {
+                owner.received.notified().await;
+                harness.replace_settings(|config| {
+                    config["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens":1_000});
+                });
+                wait_answer_tests::tracked(&subject).observe_catalog(
+                    &step_owner(true, !sends_run),
+                    Some(false),
+                    &owner.consumer,
+                );
+                permit.send(allow()).unwrap();
+            });
+            assert_eq!(grant["budget_hold"]["hold_id"], HOLD);
+            assert_eq!(grant["limits"]["output_tokens"], 1_000);
+            let calls = owner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let run = sends_run.then(|| json!({"runner":fixture::RUNNER_ONE,"run_id":RUN}));
+            assert_eq!(calls[0]["params"].get("run"), run.as_ref());
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_step_fork_prices_the_child_and_does_not_inherit_the_parents_cover() {
+    for caller_bearing in [false, true] {
+        let (subject, _) = setup(true, true).await;
+        let runner = strict_runner(&subject).await;
+        rates(&subject, &[("rate.input", 5.0), ("rate.output", 25.0)]);
+        let mut child_allow = allow();
+        child_allow["hold_id"] = json!("fixture-child-hold");
+        let owner = Provider::register(
+            &subject.harness(),
+            step_owner(true, true),
+            vec![Some(allow()), Some(child_allow)],
+        )
+        .await;
+        let parent = sized(on_account_surface(
+            request("fixture-parent-step"),
+            caller_bearing,
+        ));
+        let parent = admit(&runner, &parent).await;
+        let (frame, started) = runner
+            .call(
+                "route.account_observe",
+                &json!({
+                    "kind":"admission_started", "event_id":"fixture-start-parent",
+                    "admission_id":"fixture-parent-step", "run_id":RUN,
+                }),
+            )
+            .await;
+        assert_eq!(frame, FrameType::Response, "{started}");
+        let mut child = on_account_surface(request("fixture-child-step"), caller_bearing);
+        child["fork_of"] = json!({"admission_id":"fixture-parent-step"});
+        child["request_input_tokens"] = json!(10_000);
+        child["expected_cache_read_tokens"] = json!(9_000);
+        child["run_id"] = json!("fixture-child-run");
+        child["hold_wait_max_s"] = json!(0);
+        let grant = admit(&runner, &child).await;
+        assert_eq!(grant["account"], parent["account"]);
+        assert_eq!(parent["budget_hold"]["first_step_nanos"], 1_550_000_000);
+        assert_eq!(grant["budget_hold"]["hold_id"], "fixture-child-hold");
+        assert_eq!(grant["budget_hold"]["first_step_nanos"], 100_000_000);
+        assert_eq!(admit(&runner, &child).await, grant);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]["params"].get("hold_id").is_none());
+        assert_eq!(calls[1]["params"]["run"]["run_id"], "fixture-child-run");
+        assert_eq!(calls[1]["params"]["est_cost_nanos"], 100_000_000);
+    }
+}
+
+#[tokio::test]
 async fn first_step_worked_example_prices_all_tokens_and_replays_the_committed_hold() {
     const NANOS: u64 = 245_000_000;
     for caller_bearing in [false, true] {
-        let (subject, runner) = setup(true, true).await;
+        let (subject, _) = setup(true, true).await;
+        let runner = strict_runner(&subject).await;
         rates(
             &subject,
             &[
@@ -65,7 +289,7 @@ async fn first_step_worked_example_prices_all_tokens_and_replays_the_committed_h
                 ("rate.output.above_context.200000", 25.0),
             ],
         );
-        let modules = unpriced_tests::owner_with(APPROVAL);
+        let modules = step_owner(true, true);
         let owner =
             Provider::register(&subject.harness(), modules.clone(), vec![Some(allow())]).await;
         let mut params = sized(on_account_surface(
@@ -90,7 +314,8 @@ async fn first_step_worked_example_prices_all_tokens_and_replays_the_committed_h
         // Discard the first route's answer and reopen storage under a fresh
         // router. The same admission must not be re-priced or asked again.
         let harness = spend_kit_tests::reopen_checkpoint(&subject.harness(), "first-step-reopen");
-        let (fresh, runner) = setup_with_harness(harness.clone(), true, true).await;
+        let (fresh, _) = setup_with_harness(harness.clone(), true, true).await;
+        let runner = strict_runner(&fresh).await;
         harness
             .credentials()
             .lock()
@@ -251,9 +476,15 @@ async fn first_step_undeclared_published_check_passes() {
 #[tokio::test]
 async fn first_step_is_not_on_a_renewal_using_the_same_hold() {
     for caller_bearing in [false, true] {
-        let (subject, runner) = setup(true, true).await;
-        let _owner =
-            Provider::register(&subject.harness(), running_owner(), vec![Some(allow()); 2]).await;
+        let (subject, _) = setup(true, true).await;
+        let runner = strict_runner(&subject).await;
+        rates(&subject, &[("rate.input", 5.0), ("rate.output", 25.0)]);
+        let _owner = Provider::register(
+            &subject.harness(),
+            step_owner(true, false),
+            vec![Some(allow()); 2],
+        )
+        .await;
         let params = sized(on_account_surface(request("fixture-run"), caller_bearing));
         let initial = admit(&runner, &params).await;
         assert!(

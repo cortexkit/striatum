@@ -67,7 +67,6 @@ pub(crate) fn refuse_with_other_key(params: &Value, groups: &[&str]) -> Result<(
 }
 
 pub(crate) fn refuse_on_continuation(params: &Value, groups: &[&str]) -> Result<(), Refusal> {
-    refuse_with_other_key(params, groups)?;
     // A continuation already has its own required `run_id`, independently of pricing.
     let field = ["request_input_tokens", "expected_cache_read_tokens"]
         .into_iter()
@@ -75,6 +74,7 @@ pub(crate) fn refuse_on_continuation(params: &Value, groups: &[&str]) -> Result<
     let Some(field) = field else {
         return Ok(());
     };
+    refuse_with_other_key(params, groups)?;
     let (field, message) = if !groups.contains(&ACCOUNT_FIRST_STEP) {
         (field, "account_first_step is not declared")
     } else {

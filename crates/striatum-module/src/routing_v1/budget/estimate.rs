@@ -39,6 +39,7 @@ fn nanos(dollars: f64) -> u64 {
 
 /// The rule of an estimate that is [`UNPRICED_MINIMUM_NANOS`].
 pub(super) const UNPRICED_MINIMUM_RULE: &str = "unpriced_minimum";
+pub(super) const FALLBACK_CATALOG_RATE_RULE: &str = "fallback_catalog_rate";
 
 /// The amount named to a Spending Tracker that refuses a request without one,
 /// when no price is known.
@@ -56,7 +57,6 @@ pub(super) struct Quote {
     pub(super) estimate: Estimate,
     pub(super) chosen: Option<TokenRates>,
     pub(super) reserved: Option<TokenRates>,
-    pub(super) output_tokens: Option<f64>,
     pub(super) task_usd: Option<f64>,
 }
 
@@ -105,6 +105,7 @@ impl Proposal {
         Some(Estimate {
             rule: "linked_select_price",
             nanos: Some(nanos(self.select_task_usd? * self.price_multiplier(now_ms))),
+            output_tokens: None,
         })
     }
 
@@ -115,7 +116,6 @@ impl Proposal {
             estimate,
             chosen: rates,
             reserved: rates,
-            output_tokens: None,
             task_usd: self.select_task_usd,
         })
     }
@@ -148,8 +148,21 @@ impl Proposal {
         profiles: Option<&ProfileSnapshot>,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Quote, &str> {
+        self.step_quote_with_output(now_ms, profiles, None, warn_unpriced_rates)
+    }
+
+    pub(super) fn step_quote_with_output(
+        &self,
+        now_ms: u64,
+        profiles: Option<&ProfileSnapshot>,
+        asked_output: Option<f64>,
+        warn_unpriced_rates: impl FnOnce(),
+    ) -> Result<Quote, &str> {
         let fact = self.fact.as_deref();
-        let (output, output_rule) = output_reserve(fact, profiles);
+        let (output, output_rule) = asked_output.map_or_else(
+            || output_reserve(fact, profiles),
+            |output| (output, "catalog_rate_with_quoted_output"),
+        );
         if let Some(step) = self.credit_step {
             let rates = step.rates.map(|(input, output, cache_read)| TokenRates {
                 input,
@@ -170,10 +183,10 @@ impl Proposal {
                         let cost = self.step_cost(rates, output);
                         nanos(cost * self.price_multiplier(step.at_ms) / 1_000_000.0)
                     }),
+                    output_tokens: Some(output),
                 },
                 chosen: rates,
                 reserved: rates,
-                output_tokens: Some(output),
                 task_usd: None,
             });
         }
@@ -222,7 +235,7 @@ impl Proposal {
                 warn_unpriced_rates();
             }
             let rule = match (standard.rates, standard.fallback) {
-                (Some(_), true) => "fallback_catalog_rate",
+                (Some(_), true) => FALLBACK_CATALOG_RATE_RULE,
                 (Some(_), false) => output_rule,
                 (None, _) => "unpriced",
             };
@@ -235,10 +248,10 @@ impl Proposal {
                     let cost = self.step_cost(rates, output);
                     nanos(cost * multiplier / 1_000_000.0)
                 }),
+                output_tokens: Some(output),
             },
             chosen,
             reserved,
-            output_tokens: Some(output),
             task_usd: None,
         })
     }
@@ -247,8 +260,15 @@ impl Proposal {
         let fact = self.fact.as_deref();
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
         let rate = |key: &str| plane_rate(plane?, key, None, self.input_tokens as f64);
-        let input_rate = rate("rate.input");
-        let output_rate = rate("rate.output");
+        let legacy = |get: fn(&ModelFact) -> Option<f64>| {
+            plane
+                .is_none()
+                .then(|| get(fact?))
+                .flatten()
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+        };
+        let input_rate = rate("rate.input").or_else(|| legacy(|fact| fact.input_rate));
+        let output_rate = rate("rate.output").or_else(|| legacy(|fact| fact.cost_per_m_tok_out));
         let cache_read = rate("rate.cache_read")
             .or_else(|| plane.is_none().then(|| fact?.cache_read_rate).flatten());
         if let (Some(input), Some(output)) = (input_rate, output_rate) {
@@ -311,8 +331,9 @@ impl Budget {
         proposal: &'a Proposal,
         now_ms: u64,
         profiles: Option<&ProfileSnapshot>,
+        asked_output: Option<f64>,
     ) -> Result<Quote, &'a str> {
-        proposal.step_quote(now_ms, profiles, || {
+        proposal.step_quote_with_output(now_ms, profiles, asked_output, || {
             let route = proposal.fact.as_ref().map_or_else(
                 || ("unknown".into(), "unknown".into()),
                 |fact| (fact.provider_id.clone(), fact.model_id.clone()),

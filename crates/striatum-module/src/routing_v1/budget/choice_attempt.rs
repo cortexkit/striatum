@@ -119,6 +119,21 @@ pub(super) struct Echo<'a> {
     pub(super) caller: &'a Caller,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Form {
+    pub(super) omitted: bool,
+    pub(super) placement_run: bool,
+}
+
+impl Form {
+    pub(super) fn sent(request: &VerdictRequest, omitted: bool) -> Self {
+        Self {
+            omitted,
+            placement_run: request.run.is_some(),
+        }
+    }
+}
+
 impl Echo<'_> {
     pub(super) fn retry(self) -> Refusal {
         super::super::spending_choice::retry(self.choice)
@@ -151,7 +166,8 @@ impl Echo<'_> {
         proposal: &Proposal,
         endpoint: Option<&transport::Endpoint>,
         now: u64,
-    ) -> Option<bool> {
+        asked_output: Option<f64>,
+    ) -> Option<Form> {
         if !proposal.requires_verdict
             || self
                 .caller
@@ -167,15 +183,30 @@ impl Echo<'_> {
         let step = (whole.is_none() || endpoint.is_none())
             .then(|| {
                 let profiles = crate::task_profile_refresh::cache().published_snapshot();
-                proposal.step_quote(now, profiles.as_deref(), || {}).ok()
+                proposal
+                    .step_quote_with_output(now, profiles.as_deref(), asked_output, || {})
+                    .ok()
             })
             .flatten();
         let (agent, project) = spending_scope(self.caller);
         whole.into_iter().chain(step).find_map(|quote| {
             let terms = PaidTerms::new(proposal, quote, now, Scope { agent, project }, false);
+            // The token binds what was sent, not what the issuer advertises now.
+            let can_name_run =
+                quote.task_usd.is_none() && proposal.placement_run(self.caller).is_some();
             [false, true]
                 .into_iter()
-                .find(|omitted| self.matches(&terms, *omitted))
+                .filter(|named| !named || can_name_run)
+                .find_map(|placement_run| {
+                    let terms = terms.clone().with_placement_run(placement_run);
+                    [false, true]
+                        .into_iter()
+                        .find(|omitted| self.matches(&terms, *omitted))
+                        .map(|omitted| Form {
+                            omitted,
+                            placement_run,
+                        })
+                })
         })
     }
 
@@ -239,7 +270,7 @@ impl Budget {
         own_card: Option<&(String, String)>,
         card_owner: Option<&str>,
         previous: Option<&QuestionTerms>,
-    ) -> Result<bool, ChoiceBlocked> {
+    ) -> Result<Form, ChoiceBlocked> {
         use ChoiceBlocked::Refused;
 
         let original = echo.original;
@@ -264,8 +295,15 @@ impl Budget {
         {
             return Err(Refused(prices_pending("login prices")));
         }
-        let omitted = echo
-            .live_form(proposal, endpoint, now)
+        let form = echo
+            .live_form(
+                proposal,
+                endpoint,
+                now,
+                previous
+                    .filter(|prior| !prior.recovery)
+                    .and_then(|prior| prior.estimate.output_tokens),
+            )
             .ok_or_else(|| Refused(echo.retry()))?;
         if !matches!(
             self.retry_approvals(store, turn, original, run.as_ref())
@@ -316,7 +354,7 @@ impl Budget {
         {
             return Err(Refused(admission_conflict()));
         }
-        Ok(omitted)
+        Ok(form)
     }
 
     fn older_choice_cards(

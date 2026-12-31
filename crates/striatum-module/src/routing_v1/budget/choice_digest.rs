@@ -90,6 +90,7 @@ pub(super) fn choice(
     quote: Quote,
     form: AmountForm,
     window: &PriceWindow,
+    placement_run: bool,
 ) -> SpendingChoice {
     let mut hash = Sha256::new();
     text(&mut hash, "striatum/spending-choice/v1");
@@ -151,6 +152,9 @@ pub(super) fn choice(
         text(&mut hash, "first-step");
         optional_number(&mut hash, step.expected_cache_read_tokens);
         optional_text(&mut hash, step.run_id.as_deref());
+        if step.run_id.is_some() {
+            frame(&mut hash, &[u8::from(placement_run)]);
+        }
         if quote.task_usd.is_none()
             && step
                 .expected_cache_read_tokens
@@ -184,7 +188,7 @@ pub(super) fn choice(
     );
     token_rates(&mut hash, quote.chosen);
     token_rates(&mut hash, quote.reserved);
-    optional_number(&mut hash, quote.output_tokens.map(float_bits));
+    optional_number(&mut hash, quote.estimate.output_tokens.map(float_bits));
     optional_number(&mut hash, quote.task_usd.map(float_bits));
 
     optional_number(&mut hash, window.multiplier.map(float_bits));

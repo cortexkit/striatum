@@ -5,6 +5,103 @@ use cortexkit_role_budget::{
 };
 
 #[tokio::test]
+async fn first_step_open_card_without_run_survives_a_new_alternate_after_restart() {
+    let modules =
+        unpriced_tests::owner_with(&[BUDGET_STRICT_PLACEMENT_CAPABILITY, LIMITS_KNOWN_CAPABILITY]);
+    for caller_bearing in [false, true] {
+        let (subject, _) = setup(true, true).await;
+        let harness = subject.harness();
+        let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]).await;
+        let owner = Provider::script_tracking_bindings(
+            &harness,
+            modules.clone(),
+            vec![Reply::Now(json!({"decision":"pending", "limit":own_limit(A)["limit"], "card_id":"fixture-ordinary-card"}))],
+        ).await;
+        let mut params = on_account_surface(request(ID), caller_bearing);
+        params["request_input_tokens"] = json!(300_000);
+        let (frame, pending) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Error, "{pending}");
+        assert_eq!(pending["detail"]["card_id"], "fixture-ordinary-card");
+        let sent = owner.calls.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["params"].get("card").is_none());
+
+        let (fresh, _) = final_question_tests::reopen(&harness).await;
+        let runner = bind_reader(
+            &fresh.harness(),
+            fixture::RUNNER_ONE,
+            &[WAIT, FINAL_ON_RESUME],
+        )
+        .await;
+        let owner = Provider::script_tracking_bindings(
+            &fresh.harness(),
+            modules.clone(),
+            vec![Reply::Now(allow())],
+        )
+        .await;
+        let (frame, grant) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Response, "{grant}");
+        assert_eq!(grant["result"]["account"]["credential_id"], A);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["params"].get("card").is_none(), "{calls:?}");
+        assert!(calls[0]["params"].get("run").is_none());
+    }
+}
+
+#[tokio::test]
+async fn first_step_move_to_another_key_covers_the_alternates_question() {
+    let modules = unpriced_tests::owner_with(&[
+        BUDGET_STRICT_PLACEMENT_CAPABILITY,
+        BUDGET_RUN_APPROVAL_CAPABILITY,
+        BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY,
+        LIMITS_KNOWN_CAPABILITY,
+    ]);
+    for caller_bearing in [false, true] {
+        let (subject, _) = final_question_tests::computer_pair().await;
+        let harness = subject.harness();
+        let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[WAIT, FINAL_ON_RESUME]).await;
+        pricing_tests::set_rates(
+            &subject,
+            [Some(5.0), Some(0.0)],
+            &[
+                ("rate.input", 5.0),
+                ("rate.cache_read", 1.0),
+                ("rate.output", 0.0),
+            ],
+        );
+        let owner = Provider::script_tracking_bindings(
+            &harness,
+            modules.clone(),
+            vec![Reply::Now(own_limit(A)), Reply::Now(allow())],
+        )
+        .await;
+        let mut params = on_account_surface(request(ID), caller_bearing);
+        params["request_input_tokens"] = json!(300_000);
+        params["expected_cache_read_tokens"] = json!(290_000);
+        params["run_id"] = json!("fixture-alternate-run");
+        let (frame, grant) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Response, "{grant}");
+        assert_eq!(grant["result"]["account"]["credential_id"], B);
+        assert_eq!(
+            grant["result"]["budget_hold"]["first_step_nanos"],
+            340_000_000
+        );
+        assert_eq!(
+            runner.call("route.account_for", &params).await,
+            (frame, grant)
+        );
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (call, key) in calls.iter().zip([A, B]) {
+            verify_question(&call["params"], ID, key);
+            assert_eq!(call["params"]["est_cost_nanos"], 340_000_000);
+            assert_eq!(call["params"]["run"]["run_id"], "fixture-alternate-run");
+        }
+    }
+}
+
+#[tokio::test]
 async fn first_step_search_keeps_one_run_form_across_keys_and_never_grants_on_malformed() {
     let older =
         unpriced_tests::owner_with(&[BUDGET_STRICT_PLACEMENT_CAPABILITY, LIMITS_KNOWN_CAPABILITY]);

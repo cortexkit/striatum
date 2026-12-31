@@ -10,6 +10,7 @@ pub(super) struct Request<'a> {
     pub(super) credentials: &'a SharedBrocaCredentials,
     pub(super) generation: Option<u64>,
     pub(super) omitted: bool,
+    pub(super) asked_output: Option<f64>,
 }
 
 /// A choice checks the paid terms off the writer. Inside the command it only
@@ -23,6 +24,8 @@ pub(super) struct Check {
     project: Option<String>,
     whole_run: bool,
     omitted: bool,
+    placement_run: bool,
+    asked_output: Option<f64>,
     settings: RequestSettings,
     credentials: SharedBrocaCredentials,
     credential_view: Option<BrocaCredentials>,
@@ -67,6 +70,8 @@ impl Check {
             project: ask.project_id.clone(),
             whole_run: ask.est_covers.is_some(),
             omitted: choice.omitted,
+            placement_run: ask.run.is_some(),
+            asked_output: choice.asked_output,
             settings: settings.clone(),
             credentials: Arc::clone(choice.credentials),
             credential_view: choice
@@ -144,8 +149,11 @@ impl Check {
         let quote = if self.whole_run {
             proposal.whole_run_quote(now)?
         } else {
+            if self.profile.is_none() && self.asked_output.is_none() {
+                return None;
+            }
             proposal
-                .step_quote(now, Some(self.profile.as_deref()?), || {})
+                .step_quote_with_output(now, self.profile.as_deref(), self.asked_output, || {})
                 .ok()?
         };
         let terms = PaidTerms::new(
@@ -157,7 +165,8 @@ impl Check {
                 project: self.project.as_deref(),
             },
             false,
-        );
+        )
+        .with_placement_run(self.placement_run);
         if terms
             .choice(
                 &self.original,
@@ -207,11 +216,12 @@ impl Check {
                     .try_lock()
                     .is_ok_and(|current| current.same_snapshot(expected))
             })
-            && self
-                .profile
-                .as_ref()
-                .zip(cache().try_snapshot())
-                .is_some_and(|(expected, current)| Arc::ptr_eq(expected, &current))
+            && (self.asked_output.is_some()
+                || self
+                    .profile
+                    .as_ref()
+                    .zip(cache().try_snapshot())
+                    .is_some_and(|(expected, current)| Arc::ptr_eq(expected, &current)))
             && self
                 .owner
                 .as_ref()

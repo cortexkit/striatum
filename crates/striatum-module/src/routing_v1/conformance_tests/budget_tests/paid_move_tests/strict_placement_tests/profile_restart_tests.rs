@@ -20,6 +20,10 @@ impl Drop for ClearProfiles {
 }
 
 fn seed_closed_history(harness: &Harness) {
+    seed_output_history(harness, 10_000.0);
+}
+
+fn seed_output_history(harness: &Harness, output: f64) {
     // Close the tasks well before either refresh so the same usage is eligible in both.
     let observed_at = (NOW - 2 * 86_400_000) as f64;
     for index in 0..20 {
@@ -52,7 +56,7 @@ fn seed_closed_history(harness: &Harness) {
                     input_tokens: Some(2_000.0),
                     cached_read_tokens: Some(0.0),
                     cache_write_tokens: Some(0.0),
-                    output_tokens: 10_000.0,
+                    output_tokens: output,
                     reasoning_tokens: Some(0.0),
                     account_key: None,
                     observed_at,
@@ -65,6 +69,76 @@ fn seed_closed_history(harness: &Harness) {
         harness.store().closed_task_usage(NOW as i64).unwrap().len(),
         20
     );
+}
+
+#[tokio::test]
+async fn first_step_output_refresh_does_not_invalidate_cards_or_kept_questions() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let _profiles = ClearProfiles;
+    for caller_bearing in [false, true] {
+        for pending in [false, true] {
+            let (subject, _) = setup_with_rates(true, [Some(5.0), Some(25.0)], &PRICES).await;
+            let harness = subject.harness();
+            let runner = opted_in(&subject).await;
+            let owner = Provider::script_tracking_bindings(
+                &harness,
+                super::super::super::wait_answer_tests::capable(),
+                vec![
+                    if pending {
+                        Reply::Now(card())
+                    } else {
+                        Reply::Refuse("unavailable")
+                    },
+                    Reply::Now(allow()),
+                ],
+            )
+            .await;
+            publish_snapshot_for_test(Default::default());
+            let mut params = request("fixture-step-refresh");
+            if caller_bearing {
+                params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+            }
+            params["request_input_tokens"] = json!(1024);
+            let (frame, refused) = runner.call("route.account_for", &params).await;
+            assert_eq!(frame, FrameType::Error, "{refused}");
+            if pending {
+                assert_eq!(refused["detail"]["card_id"], "fixture-card");
+            } else {
+                assert_eq!(refused["code"], "spend_check_unavailable");
+            }
+            let original = calls(&owner);
+            assert_eq!(original.len(), 1);
+            assert!(is_strict(&original[0]));
+            assert_eq!(original[0]["params"]["est_cost_nanos"], STEP_WITH_RESERVE);
+            seed_output_history(&harness, 65_000.0);
+            refresh_cache(
+                cache(),
+                harness.store(),
+                &harness.config_path_for_test(),
+                NOW as i64,
+                Some(&harness.credentials()),
+            )
+            .unwrap();
+            let fact = harness
+                .store()
+                .get_facts()
+                .unwrap()
+                .into_iter()
+                .find(|fact| {
+                    fact.provider_id == fixture::SUBSCRIPTION_PROVIDER && fact.model_id == "model-c"
+                })
+                .unwrap();
+            assert_eq!(cache().snapshot().typical_output(&fact), Some(65_000.0));
+
+            let (frame, grant) = runner.call("route.account_for", &params).await;
+            assert_eq!(frame, FrameType::Response, "{grant}");
+            assert_eq!(
+                grant["result"]["budget_hold"]["first_step_nanos"],
+                STEP_WITH_RESERVE
+            );
+            assert_eq!(calls(&owner), [original[0].clone(), original[0].clone()]);
+        }
+    }
 }
 
 fn publish_history(harness: &Harness, fact: &ModelFact) {
