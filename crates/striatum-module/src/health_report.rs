@@ -7,6 +7,7 @@
 
 use cortexkit_causes::Cause;
 use serde_json::Value;
+use std::time::Duration;
 use subc_protocol::session::{HealthAnswer, HealthReport, HealthStatus};
 
 /// What a concern is about, the most important first: a person hears only about
@@ -51,6 +52,14 @@ impl Health {
 
     pub(crate) fn add(&mut self, concern: Concern) {
         self.add_with_additional_causes(concern, []);
+    }
+
+    pub(crate) fn add_pending(&mut self, concern: Concern, elapsed: Duration) {
+        if elapsed < Duration::from_secs(60) {
+            self.note(&concern.note);
+        } else {
+            self.add(concern);
+        }
     }
 
     pub(crate) fn fail(&mut self, concern: Concern) {

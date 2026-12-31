@@ -1003,6 +1003,8 @@ Run `ck health striatum`. It asks routing at that moment and shows its status, `
 6. The prices from the Model Catalog haven't arrived yet.
 7. Routing has had no new readings from Usage Limits for over 15 minutes, or the last try to get them failed.
 
+During routing's first minute serving, an unreceived login list or prices, an unanswered check of model-list validity, and a failed usage refresh before any reading has arrived are operator notes rather than problems.
+
 Two values follow the sentence: `pricingReady` says whether the prices have arrived, and `serving` is `false` while routing still starts or can't use its database at startup.
 
 `ck health striatum --verbose` adds routing's notes for operators, which name every problem that is present, with ages and error texts. It also shows all measured values, such as whether the Model Catalog has been reached, how many active logins routing knows, and when it last got readings from Usage Limits. A note can also be there while routing is `ok`: "no model sign-ins in the vault yet" on a new computer, or "no quota module" when Usage Limits isn't running.

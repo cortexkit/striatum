@@ -498,7 +498,7 @@ impl CatalogTrust {
 
     /// The state for the health report, and why requests are refused. Health
     /// neither asks Model Catalog nor starts a refresh.
-    pub(crate) fn health(&self, loaded: &Loaded) -> (Value, Option<Concern>) {
+    pub(crate) fn health(&self, loaded: &Loaded) -> (Value, Option<Concern>, bool) {
         let finding = self
             .recent()
             .or_else(|| self.read().map(Finding::Recorded))
@@ -526,6 +526,7 @@ impl CatalogTrust {
         (
             json!({ "state": state, "refusing": refused.is_some() }),
             refused.map(Refused::concern),
+            refused == Some(Refused::Unchecked),
         )
     }
 }

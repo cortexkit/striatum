@@ -525,6 +525,7 @@ where
         mut held,
         routes,
     } = wait.finish();
+    routes.started_serving();
     let mut pending_frame = Some(next);
     let mut read_half = None;
 

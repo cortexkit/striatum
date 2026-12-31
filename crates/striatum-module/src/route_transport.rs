@@ -574,13 +574,18 @@ pub(super) async fn handle_control_request_with_readiness(
             Ok(())
         }
         ModuleControlRequest::HealthCheck {} => {
+            let elapsed = if not_ready.is_some() {
+                std::time::Duration::ZERO
+            } else {
+                routes.serving_elapsed()
+            };
             // Unknown Broca reachability and stale quota snapshots can coexist.
             // Unmapped credential IDs remain in metrics without affecting status.
             let ((mut health, broca_metrics), pricing_ready, trust) = broca_credentials
                 .lock()
                 .map(|credentials| {
                     (
-                        credentials.health(now_ms()),
+                        credentials.health_since_start(now_ms(), elapsed),
                         credentials.billing_catalog.is_loaded(),
                         Some((
                             Arc::clone(&credentials.catalog_trust),
@@ -597,34 +602,56 @@ pub(super) async fn handle_control_request_with_readiness(
                 } else {
                     &causes::health::LOGIN_CHECK_FAILED
                 };
-                health.add(Concern {
+                let concern = Concern {
                     area: Area::Prices,
                     note: "routing pricing not ready: awaiting first billing-plane load".into(),
                     summary: "AI Model Routing has no prices from the Model Catalog yet; new requests have to wait until they arrive, and it keeps asking by itself.",
                     cause: causes::local_cause(definition, []),
-                });
+                };
+                if trust.is_some() {
+                    health.add_pending(concern, elapsed);
+                } else {
+                    health.add(concern);
+                }
             }
-            let (trust, distrust) = match trust {
+            let (trust, distrust, unchecked) = match trust {
                 Some((trust, loaded)) => trust.blocking(move |trust| trust.health(&loaded)).await,
-                None => (json!({ "state": "unchecked" }), None),
+                None => (json!({ "state": "unchecked" }), None, false),
             };
             if let Some(concern) = distrust {
-                health.add(concern);
+                if unchecked {
+                    health.add_pending(concern, elapsed);
+                } else {
+                    health.add(concern);
+                }
             }
-            let (usage, quota_metrics) = match quota_cache.lock() {
+            let (usage, quota_metrics, usage_pending) = match quota_cache.lock() {
                 Ok(cache) => {
                     if cache.quota_module_absent() {
                         health.note("no quota module");
                     }
-                    quota_health(&cache, now_ms())
+                    let (usage, metrics) = quota_health(&cache, now_ms());
+                    (
+                        usage,
+                        metrics,
+                        cache.refreshed_at_ms == 0 && !cache.available,
+                    )
                 }
                 Err(_) => (
                     Some(quota_cache::lost_quota()),
                     json!({ "lastError": "cache poisoned" }),
+                    false,
                 ),
             };
             let serving = not_ready.is_none();
-            for concern in usage.into_iter().chain(problems) {
+            if let Some(concern) = usage {
+                if usage_pending {
+                    health.add_pending(concern, elapsed);
+                } else {
+                    health.add(concern);
+                }
+            }
+            for concern in problems {
                 health.add(concern);
             }
             match not_ready {

@@ -2018,7 +2018,16 @@ impl CredentialData {
         Some((unknown_reach(reason, summary, cause), additional_causes))
     }
 
+    #[cfg(test)]
     pub(crate) fn health(&self, now_ms: u64) -> (Health, serde_json::Value) {
+        self.health_since_start(now_ms, std::time::Duration::from_secs(61))
+    }
+
+    pub(crate) fn health_since_start(
+        &self,
+        now_ms: u64,
+        elapsed: std::time::Duration,
+    ) -> (Health, serde_json::Value) {
         let mut health = Health::default();
         // A fresh computer has no sign-ins yet: the vault answered and listed
         // nothing. That is the normal first start, not a fault, so it stays
@@ -2027,7 +2036,11 @@ impl CredentialData {
         if self.listing_is_fresh(now_ms) && self.listed.is_empty() && self.unreadable == 0 {
             health.note("no model sign-ins in the vault yet");
         } else if let Some((concern, additional_causes)) = self.fallback_reason(now_ms) {
-            health.add_with_additional_causes(concern, additional_causes);
+            if self.reached_at_ms.is_none() {
+                health.add_pending(concern, elapsed);
+            } else {
+                health.add_with_additional_causes(concern, additional_causes);
+            }
         } else if self.unreadable > 0 {
             health.add(Concern {
                 area: Area::Logins,

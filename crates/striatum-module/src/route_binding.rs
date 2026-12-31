@@ -196,9 +196,28 @@ impl ScopeAuthority {
 /// The order of the requests is kept here too, because it holds across all
 /// routes of the connection.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BoundRoutes(Arc<Mutex<HashMap<u16, Arc<BoundRoute>>>>, ArrivalOrder);
+pub(crate) struct BoundRoutes(
+    Arc<Mutex<HashMap<u16, Arc<BoundRoute>>>>,
+    ArrivalOrder,
+    Arc<std::sync::OnceLock<std::time::Instant>>,
+);
 
 impl BoundRoutes {
+    pub(crate) fn started_serving(&self) {
+        let _ = self.2.set(std::time::Instant::now());
+    }
+
+    pub(crate) fn serving_elapsed(&self) -> std::time::Duration {
+        self.2
+            .get()
+            .map_or(std::time::Duration::MAX, |start| start.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started_ago(&self, elapsed: std::time::Duration) {
+        self.2.set(std::time::Instant::now() - elapsed).unwrap();
+    }
+
     /// Replaces whatever the channel was bound to.
     pub(crate) fn bind(&self, channel: u16, route: BoundRoute) {
         self.0.lock().unwrap().insert(channel, Arc::new(route));

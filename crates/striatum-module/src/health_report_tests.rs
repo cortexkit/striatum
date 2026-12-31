@@ -214,6 +214,23 @@ async fn health_check(
     not_ready: Option<Concern>,
     problems: Vec<Concern>,
 ) -> Value {
+    health_check_elapsed(
+        credentials,
+        quota,
+        not_ready,
+        problems,
+        std::time::Duration::from_secs(61),
+    )
+    .await
+}
+
+async fn health_check_elapsed(
+    credentials: &SharedBrocaCredentials,
+    quota: &Arc<Mutex<QuotaCache>>,
+    not_ready: Option<Concern>,
+    problems: Vec<Concern>,
+    elapsed: std::time::Duration,
+) -> Value {
     let (writer, mut replies) = tokio::sync::mpsc::channel(1);
     let frame = crate::Frame::build(
         crate::FrameType::Request,
@@ -224,10 +241,12 @@ async fn health_check(
         serde_json::to_vec(&json!({"op": "health.check"})).unwrap(),
     )
     .unwrap();
+    let routes = crate::route_binding::BoundRoutes::default();
+    routes.started_ago(elapsed);
     crate::route_transport::handle_control_request_with_readiness(
         frame,
         &writer,
-        &Default::default(),
+        &routes,
         &Arc::new(Mutex::new(crate::CatalogReachHealth::new(600_000))),
         credentials,
         quota,
@@ -242,6 +261,74 @@ async fn health_check(
     assert_eq!(response.header.epoch, 0);
     assert_eq!(response.header.corr, 1);
     serde_json::from_slice(&response.body).unwrap()
+}
+
+#[tokio::test]
+async fn startup_pending_states_are_notes_for_only_the_first_minute() {
+    use crate::catalog_trust::{page_finding, CatalogTrust, Finding};
+    use std::time::Duration;
+
+    let quota = Arc::new(Mutex::new(QuotaCache::default()));
+    let logins = Arc::new(Mutex::new(BrocaCredentials::api_test_credentials(&[])));
+    let mut prices = BrocaCredentials::default();
+    prices.apply_listing(&Default::default(), crate::now_ms());
+    let prices = Arc::new(Mutex::new(prices));
+
+    let catalog = crate::tests::mapped_broca_credentials("example");
+    let scratch = cortexkit_test_support::ScratchDir::new("startup-health-catalog");
+    let trust = CatalogTrust::in_test_folder(scratch.path());
+    {
+        let mut credentials = catalog.lock().unwrap();
+        credentials.catalog_trust = trust;
+        credentials.stamp_trust(Some("fixture-id"));
+    }
+    assert_eq!(page_finding(&catalog).await, Finding::Unanswered);
+
+    let usage = crate::tests::mapped_broca_credentials("example");
+    let failed_quota = Arc::new(Mutex::new(QuotaCache {
+        source: crate::quota_cache::QuotaSource::for_test(Some(true)),
+        ..Default::default()
+    }));
+    crate::quota_cache::record_quota_refresh_failure(
+        &mut failed_quota.lock().unwrap(),
+        "usage.get",
+        "unavailable",
+    );
+
+    for (credentials, cache, note, summary, causes) in [
+        (&logins, &quota, "broca reachability unknown: credential listing unavailable", "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.", json!([{"code":"logins_loading","group":"wait"}])),
+        (&prices, &quota, "routing pricing not ready: awaiting first billing-plane load", "AI Model Routing has no prices from the Model Catalog yet; new requests have to wait until they arrive, and it keeps asking by itself.", json!([{"code":"prices_pending","group":"wait"}])),
+        (&catalog, &quota, "model list trust can't be checked", "AI Model Routing can't check yet whether its model list is still valid because the Model Catalog doesn't answer; new requests work again by themselves once it does.", json!([{"code":"catalog_unreachable","group":"connection"}])),
+        (&usage, &failed_quota, "quota refresh failed:", "The last try to get readings from Usage Limits failed; AI Model Routing still chooses models but may not know how much of your limits is left, and tries again by itself.", json!([{"code":"usage_unreachable","group":"connection"}])),
+    ] {
+        let quiet = health_check_elapsed(credentials, cache, None, vec![], Duration::from_secs(59)).await;
+        assert_eq!(quiet["status"], "ok", "{quiet}");
+        assert!(quiet["detail"].as_str().unwrap().contains(note), "{quiet}");
+        assert!(quiet.get("summary").is_none(), "{quiet}");
+        assert!(quiet.get("causes").is_none(), "{quiet}");
+        let late = health_check_elapsed(credentials, cache, None, vec![], Duration::from_secs(61)).await;
+        assert_eq!(late["status"], "degraded", "{late}");
+        assert_eq!(late["summary"], summary);
+        assert_eq!(late["causes"], causes);
+        assert!(late["detail"].as_str().unwrap().contains(note), "{late}");
+    }
+
+    let immediate = storage_answers::while_serving(StorageFault::Locked, None);
+    let expected = immediate.summary;
+    let mixed = health_check_elapsed(
+        &logins,
+        &quota,
+        None,
+        vec![immediate],
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(mixed["status"], "degraded");
+    assert_eq!(mixed["summary"], expected);
+    assert!(mixed["detail"]
+        .as_str()
+        .unwrap()
+        .contains("credential listing unavailable"));
 }
 
 async fn mixed_fault_reply() -> Value {
