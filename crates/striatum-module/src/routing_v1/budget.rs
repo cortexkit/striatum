@@ -625,6 +625,7 @@ impl Allowed {
 
 const CODE: &str = "spend_limit_reached";
 const MESSAGE: &str = "The configured spending limit was reached.";
+const DECLINED_MESSAGE: &str = "The cost of this request was not allowed.";
 
 /// Whether work on a login of this kind can cost money for each use. The kind is
 /// `unknown` for a login that has just left the vault's list, and that can have
@@ -670,9 +671,10 @@ fn for_reader(mut detail: SpendLimitReached, caller: &Caller) -> Value {
 }
 
 fn refusal(detail: &SpendLimitReached, caller: &Caller) -> Refusal {
+    let declined = detail.limit.reason == Some(cortexkit_role_budget::RefuseReason::Declined);
     Refusal::with(
         RefusalCode::parse(CODE),
-        MESSAGE,
+        if declined { DECLINED_MESSAGE } else { MESSAGE },
         &for_reader(detail.clone(), caller),
     )
 }

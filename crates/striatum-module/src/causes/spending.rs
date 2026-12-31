@@ -15,6 +15,11 @@ const CHECK_REFUSED: StaticCauseDefinition = StaticCauseDefinition::new(
     "other",
     "The spending check refused the request for a reason this version cannot identify. Check the spending settings.",
 );
+const DECLINED: StaticCauseDefinition = StaticCauseDefinition::new(
+    "spending_declined",
+    "permission",
+    "You didn't allow the cost of this request.",
+);
 const LIMIT: StaticCauseDefinition = StaticCauseDefinition::new(
     "spending_limit",
     "limit",
@@ -27,8 +32,13 @@ const TOTALS_UNAVAILABLE: StaticCauseDefinition = StaticCauseDefinition::new(
     "Spending on other computers could not be checked. This does not mean the spending limit has been reached.",
 );
 
-pub(super) const DEFINITIONS: &[StaticCauseDefinition] =
-    &[APPROVAL_PENDING, CHECK_REFUSED, LIMIT, TOTALS_UNAVAILABLE];
+pub(super) const DEFINITIONS: &[StaticCauseDefinition] = &[
+    APPROVAL_PENDING,
+    CHECK_REFUSED,
+    DECLINED,
+    LIMIT,
+    TOTALS_UNAVAILABLE,
+];
 
 // Account readers accept extra fields when the spending terms change or a
 // program needs an update. Only spend_limit_reached requires an opt-in.
@@ -63,6 +73,7 @@ pub(crate) fn for_limit(detail: &SpendLimitReached) -> Option<Cause> {
     }
     match &detail.limit.reason {
         Some(RefuseReason::TotalsUnsynced) => local_cause(&TOTALS_UNAVAILABLE, []),
+        Some(RefuseReason::Declined) => local_cause(&DECLINED, []),
         None | Some(RefuseReason::LimitReached) => {
             // This is the period boundary, not a promise to resume. A hold
             // might end sooner, or a replay might outlive the period.

@@ -117,6 +117,12 @@ fn spending_entries_keep_their_canonical_bytes_and_drop_only_the_oversize_time()
             r#"[{"code":"spending_totals_unavailable","group":"connection"}]"#,
         ),
         (
+            Some("declined"),
+            None,
+            42,
+            r#"[{"code":"spending_declined","group":"permission"}]"#,
+        ),
+        (
             Some("future_reason"),
             None,
             42,

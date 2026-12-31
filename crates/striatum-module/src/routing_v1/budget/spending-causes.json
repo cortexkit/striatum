@@ -13,6 +13,11 @@
       "about": "The spending check refused the request for a reason this version cannot identify. Check the spending settings."
     },
     {
+      "code": "spending_declined",
+      "group": "permission",
+      "about": "You didn't allow the cost of this request."
+    },
+    {
       "code": "spending_limit",
       "group": "limit",
       "about": "A spending limit stopped this request. Money on hold may become available before the next period.",

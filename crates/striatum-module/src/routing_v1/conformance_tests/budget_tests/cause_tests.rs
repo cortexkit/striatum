@@ -60,6 +60,12 @@ async fn spending_legacy_refusals_and_holds_keep_their_full_wire_shape() {
             r#"[{"code":"spending_totals_unavailable","group":"connection"}]"#,
         ),
         (
+            "declined",
+            Some("declined"),
+            None,
+            r#"[{"code":"spending_declined","group":"permission"}]"#,
+        ),
+        (
             "unknown",
             Some("future_reason"),
             None,
@@ -97,10 +103,15 @@ async fn spending_legacy_refusals_and_holds_keep_their_full_wire_shape() {
         let (ty, direct_old) = old.call_raw("route.account_for", &direct_params).await;
         let direct: Value = serde_json::from_slice(&direct_old).unwrap();
         assert_eq!(ty, FrameType::Error, "{name}: {direct}");
+        let message = if name == "declined" {
+            "The cost of this request was not allowed."
+        } else {
+            "The configured spending limit was reached."
+        };
         assert_eq!(
             direct,
             json!({"code":"spend_limit_reached",
-                "message":"The configured spending limit was reached.", "detail":detail}),
+                "message":message, "detail":detail}),
             "{name}"
         );
         let (ty, direct_new) = reader.call_raw("route.account_for", &direct_params).await;
@@ -569,6 +580,13 @@ async fn only_a_confirmed_spending_limit_names_a_future_period() {
             true,
         ),
         ("limit_reached", 1 << 53, "spending_limit", "limit", false),
+        (
+            "declined",
+            EXPIRES,
+            "spending_declined",
+            "permission",
+            false,
+        ),
         (
             "future_reason",
             EXPIRES,
