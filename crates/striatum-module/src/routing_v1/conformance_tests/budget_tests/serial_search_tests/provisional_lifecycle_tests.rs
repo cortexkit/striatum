@@ -757,6 +757,7 @@ async fn runner_crash_after_hold_return_and_lapse_settle_only_the_alternate_hold
 
 #[tokio::test]
 async fn release_while_linked_question_is_open_leaves_the_later_grant_reserved() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let source = source_request(&subject).await;

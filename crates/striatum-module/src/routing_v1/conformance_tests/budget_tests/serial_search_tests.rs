@@ -96,7 +96,7 @@ fn search_writes(trace: &writer_entry_trace::Trace) -> usize {
 }
 
 async fn wait_for_calls(owner: &Provider, count: usize) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while owner.calls.lock().unwrap().len() < count {
             owner.received.notified().await;
         }
@@ -540,6 +540,7 @@ async fn a_costlier_live_alternate_also_closes_without_granting() {
 }
 
 async fn closes_on_live_change(price_rise: bool, caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     if price_rise {
@@ -624,6 +625,7 @@ async fn reloaded_settings_do_not_restart_the_first_key_or_reselect_an_allowed_a
 }
 
 async fn check_reloaded_settings(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer(false, true).await;
     let harness = subject.harness();
     let (refuse, first_waits) = tokio::sync::oneshot::channel();

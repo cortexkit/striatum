@@ -184,6 +184,7 @@ async fn first_step_choice_echo_keeps_the_original_run_form() {
 
 #[tokio::test]
 async fn first_step_carried_allow_keeps_the_original_run_form() {
+    let _held_replies = HeldReplyTimeout::extend();
     for caller_bearing in [false, true] {
         for sends_run in [false, true] {
             let (subject, _) = setup(true, true).await;

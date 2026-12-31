@@ -77,6 +77,7 @@ async fn overlapping_repeats(caller_bearing: bool) {
     assert_eq!(record(&harness, ID), Some(saved.clone()));
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
 
+    let _held_replies = HeldReplyTimeout::extend();
     let _retry_clock = crate::InjectedClock::set(now + 1_000);
     let repeated = harness
         .dispatch(first.request_frame("route.account_for", &params))
@@ -185,6 +186,7 @@ async fn restart_after_close_retries_only_the_saved_hold_return_at_its_issuer() 
 }
 
 async fn retry_hold_return_after_close(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     let (ready, waiting) = tokio::sync::oneshot::channel();

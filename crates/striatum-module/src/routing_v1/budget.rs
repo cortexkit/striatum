@@ -42,6 +42,8 @@ mod spending_records_tests;
 mod superseded;
 mod tracker_damage;
 mod transport;
+#[cfg(test)]
+pub(super) use transport::HeldReplyTimeout;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -111,6 +111,7 @@ fn rates(subject: &KitSubject, rate: f64) {
 }
 
 async fn vetoed_retry(key: &str, caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -279,6 +280,7 @@ async fn the_same_key_can_be_asked_after_its_memory_limit_resets() {
 }
 
 async fn same_key_after_reset(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -398,6 +400,7 @@ async fn first_key_veto_blocks_new_asks_until_the_hold_is_returned() {
 }
 
 async fn first_veto_blocks_new_asks(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -444,6 +447,7 @@ async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
 }
 
 async fn known_hold_expiry(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;

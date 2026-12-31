@@ -119,6 +119,7 @@ async fn positive_input_rate_still_checks_the_zero_spend_limit() {
 
 #[tokio::test]
 async fn first_paid_grant_rechecks_the_published_price() {
+    let _held_replies = HeldReplyTimeout::extend();
     for (id, rate) in [("higher", 3.0), ("equal", 2.0), ("lower", 1.0)] {
         let (subject, runner) = setup_with_rates(
             true,
@@ -180,6 +181,7 @@ async fn first_paid_grant_rechecks_the_published_price() {
 
 #[tokio::test]
 async fn whole_run_grant_retries_after_the_catalog_unit_price_increases() {
+    let _held_replies = HeldReplyTimeout::extend();
     use super::budget_request_vectors_tests::{linked_run_request, RUN_PRICE_NANOS};
 
     let (subject, runner) = setup_with_rates(

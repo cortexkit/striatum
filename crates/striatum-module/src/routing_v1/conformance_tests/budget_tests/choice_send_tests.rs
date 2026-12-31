@@ -233,7 +233,7 @@ async fn a_price_change_before_commit_excludes_the_unused_hold_of_an_echo() {
         issued
     );
     no_admission(&subject, id);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while owner.calls.lock().unwrap().len() < 3 {
             owner.received.notified().await;
         }

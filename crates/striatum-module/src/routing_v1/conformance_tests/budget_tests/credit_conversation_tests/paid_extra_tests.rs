@@ -517,6 +517,7 @@ async fn a_new_extra_waits_for_modules_that_can_check_it() {
 /// it admits nothing, and the next attempt costs nothing.
 #[tokio::test]
 async fn an_answer_about_an_extra_does_not_admit_work_that_the_plan_covers() {
+    let _held_replies = HeldReplyTimeout::extend();
     for caller_bearing in [false, true] {
         for (verdict, holds) in [(allow(), true), (no_hold(), false)] {
             let (subject, runner) = setup(false, false).await;

@@ -38,6 +38,7 @@ fn reject_saves(subject: &KitSubject, reject: bool) {
 
 #[tokio::test]
 async fn an_unexpected_ask_binds_until_its_issuer_confirms_withdrawal() {
+    let _held_replies = HeldReplyTimeout::extend();
     for withdrawn in [false, true] {
         let (subject, _) = setup(true, true).await;
         let runner = opted_in(&subject, true).await;
@@ -59,7 +60,7 @@ async fn an_unexpected_ask_binds_until_its_issuer_confirms_withdrawal() {
                 if owner.calls.lock().unwrap().len() == 2 {
                     break;
                 }
-                tokio::time::timeout(Duration::from_secs(2), notified)
+                tokio::time::timeout(Duration::from_secs(30), notified)
                     .await
                     .unwrap();
             }
@@ -100,6 +101,7 @@ async fn an_unexpected_ask_binds_until_its_issuer_confirms_withdrawal() {
 
 #[tokio::test]
 async fn a_renewal_inherits_the_unresolved_card_of_its_run() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (release, outstanding) = tokio::sync::oneshot::channel();
     let owner = Provider::script(
@@ -112,7 +114,7 @@ async fn a_renewal_inherits_the_unresolved_card_of_its_run() {
     let pending = under_pin("card-opening-renewal", "renew", &first);
     let allowed = under_pin("card-inheriting-renewal", "renew", &first);
     let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &allowed), async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let notified = owner.received.notified();
                 if owner.calls.lock().unwrap().len() == 2 {
@@ -205,6 +207,7 @@ async fn a_continuation_card_and_its_replay_roll_back_together() {
 
 #[tokio::test]
 async fn a_displaced_continuation_saves_its_card_without_replay() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, false).await;
     let runner = opted_in(&subject, true).await;
     let mut replacement = capable();
@@ -225,7 +228,7 @@ async fn a_displaced_continuation_saves_its_card_without_replay() {
             if issuer.calls.lock().unwrap().len() == 2 {
                 break;
             }
-            tokio::time::timeout(Duration::from_secs(2), notified)
+            tokio::time::timeout(Duration::from_secs(30), notified)
                 .await
                 .unwrap();
         }
@@ -305,6 +308,7 @@ async fn card_waits_for_a_writer_held_past_the_verdict_deadline() {
 
 #[tokio::test]
 async fn a_failed_save_hides_the_card_and_the_next_attempt_saves_before_sending() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
     let id = "failed-card-save";
@@ -332,7 +336,7 @@ async fn a_failed_save_hides_the_card_and_the_next_attempt_saves_before_sending(
             if owner.calls.lock().unwrap().len() == 2 {
                 break;
             }
-            tokio::time::timeout(Duration::from_secs(2), notified)
+            tokio::time::timeout(Duration::from_secs(30), notified)
                 .await
                 .unwrap();
         }

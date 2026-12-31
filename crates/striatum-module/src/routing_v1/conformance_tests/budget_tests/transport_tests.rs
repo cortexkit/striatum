@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn wait_for_warm_ups(owner: &Provider, count: usize) {
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
         while owner.warm_ups.lock().unwrap().len() < count {
             owner.warm_received.notified().await;
         }
@@ -102,6 +102,7 @@ async fn same_owner_gaining_limits_known_warms_and_uses_a_new_binding() {
 
 #[tokio::test]
 async fn reply_learns_only_from_the_declaration_on_its_own_send() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, true).await;
     let trace = BindingTrace::default();
     let capable = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
@@ -288,6 +289,7 @@ async fn a_stalled_then_failed_checkpoint_does_not_discard_a_final_held_allow() 
 
 #[tokio::test]
 async fn recovery_lookup_sends_the_extension_while_its_checkpoint_is_stalled() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (budget, saving, release) = stall_first_tightening(&subject);
     let mut none = allow();

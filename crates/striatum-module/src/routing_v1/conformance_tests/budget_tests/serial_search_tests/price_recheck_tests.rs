@@ -138,6 +138,7 @@ async fn final_card_after_output_refresh(caller_bearing: bool, restart: bool, ra
 }
 
 async fn assert_rate_rise_vetoes(granted_key: &str, caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     set_input_rate(&subject, 2.0);

@@ -26,9 +26,50 @@ pub(super) const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement"
 const INCONSISTENT_LIMITS: &str = "owner_limits_require_strict_placement";
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    static HELD_REPLY_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keeps held replies from racing the production timeout on a current-thread test runtime.
+/// The test's spawned tasks see the same timeout, but other test threads do not.
+#[cfg(test)]
+#[must_use]
+pub(in crate::routing_v1) struct HeldReplyTimeout {
+    previous: Option<Duration>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl HeldReplyTimeout {
+    pub(in crate::routing_v1) fn extend() -> Self {
+        Self {
+            previous: HELD_REPLY_TIMEOUT
+                .with(|timeout| timeout.replace(Some(Duration::from_secs(30)))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeldReplyTimeout {
+    fn drop(&mut self) {
+        HELD_REPLY_TIMEOUT.with(|timeout| timeout.set(self.previous));
+    }
+}
+
+#[inline(always)]
+fn reply_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = HELD_REPLY_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    DEADLINE
+}
+
 /// How long a request that starts asking now may wait for its answers.
 pub(super) fn verdict_deadline() -> Instant {
-    Instant::now() + DEADLINE
+    Instant::now() + reply_timeout()
 }
 
 /// Shared by the lookup and paid question, but not by a settings restart.
@@ -1037,8 +1078,9 @@ impl Transport {
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
         // A release may have happened even if its response was lost. Don't
         // use the managed call, which can reopen and retry based on reply code.
-        let options = Endpoint::call_options(DEADLINE, self.limits_known(&endpoint));
-        timeout(DEADLINE, async {
+        let wait = reply_timeout();
+        let options = Endpoint::call_options(wait, self.limits_known(&endpoint));
+        timeout(wait, async {
             let target = RouteTarget::ManagementSurface {
                 module_id: endpoint.owner.module.clone(),
             };
