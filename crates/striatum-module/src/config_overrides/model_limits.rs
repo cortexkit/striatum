@@ -21,10 +21,10 @@ pub(crate) struct ModelLimits {
 #[serde(deny_unknown_fields)]
 struct ModelLimitRule {
     /// Cap the total context window in tokens without raising the catalog window.
-    #[schemars(title = "Context tokens")]
+    #[schemars(title = "Most context (tokens)")]
     context_tokens: Option<NonZeroU64>,
     /// Cap generated output in tokens without raising a known catalog limit.
-    #[schemars(title = "Output tokens")]
+    #[schemars(title = "Longest answer (tokens)")]
     output_tokens: Option<NonZeroU64>,
     /// More specific limits for these tasks and their subtasks.
     #[serde(default)]
@@ -38,10 +38,10 @@ struct ModelLimitRule {
 #[serde(deny_unknown_fields)]
 struct TokenLimits {
     /// Cap the total context window in tokens for this task.
-    #[schemars(title = "Context tokens")]
+    #[schemars(title = "Most context (tokens)")]
     context_tokens: Option<NonZeroU64>,
     /// Cap generated output in tokens for this task.
-    #[schemars(title = "Output tokens")]
+    #[schemars(title = "Longest answer (tokens)")]
     output_tokens: Option<NonZeroU64>,
     #[serde(skip)]
     layers: LeafLayers,

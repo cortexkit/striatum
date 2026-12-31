@@ -87,8 +87,7 @@ pub struct PanelPolicy {
     )]
     #[schemars(title = "Selection of additional models")]
     pub extra_by: Option<ExtraRanking>,
-    /// Set the lowest quality score that each model on the panel must have, or omit it to use the
-    /// request's quality rules.
+    /// Set the lowest quality score that each model on the panel must have, or omit it to use the request's quality rules.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -210,9 +209,9 @@ impl PanelPolicies {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SynthesizerPin {
-    /// Route to pin, written as provider/model.
+    /// The model to use, written as provider/model.
     #[schemars(regex(pattern = r"^[^/\s]+/[^\s]+$"))]
-    #[schemars(title = "Pinned model")]
+    #[schemars(title = "Model to use")]
     pub model: String,
     /// Optional named model variant. Omit to use the model's usual variant.
     #[serde(
@@ -383,8 +382,7 @@ pub struct EntityPolicy {
     /// Require an explicitly named model instead of choosing it automatically. Omit to follow the provider or billing policy.
     #[schemars(title = "Require an explicitly named model")]
     pub pin_only: Option<bool>,
-    /// These tasks and their subtasks may choose this provider or model automatically, although it
-    /// otherwise has to be named.
+    /// These tasks and their subtasks may choose this provider or model automatically, although it otherwise has to be named.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Tasks that may choose it automatically")]
     pub automatic_for: Option<Vec<String>>,
@@ -407,14 +405,10 @@ pub struct ProviderPolicy {
     /// Divide the estimated cost of using a subscription by this number. Use a number greater than 0.
     #[schemars(title = "Subscription cost divisor")]
     pub subscription_multiplier: Option<f64>,
-    /// Keeps this share of each account's weekly limit free for your chats, from 0 to 100.
-    /// Background work whose model routing chooses doesn't start on an account that has no more
-    /// than this left. Work that has already started may finish there, and a job that names its
-    /// model may use the reserve, also when a Fonso named it.
+    /// Keeps this share of each account's weekly limit free for your chats, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the reserve, also when a Fonso named it.
     #[schemars(title = "Weekly reserve for your chats (%)")]
     pub keep_free_percent: Option<f64>,
-    /// Count saved resets as extra room in the weekly limit, either always or only when Usage
-    /// Limits can use one by itself to keep work going.
+    /// Count saved resets as extra room in the weekly limit, either always or only when Usage Limits can use one by itself to keep work going.
     #[schemars(title = "When to count saved resets")]
     pub banked_resets: BankedResets,
     /// Models this provider may serve. Omit to allow every model offered by the provider.
@@ -475,15 +469,13 @@ pub struct DefaultAccountsPolicy {
     /// Wait for an account only when its limit resets within this time.
     #[schemars(title = "Longest time to wait for a limit's reset")]
     pub hold_when_reset_within: Option<AccountDuration>,
-    /// This setting has no effect any more: an account whose limit has no known reset time is tried
-    /// again after 15 minutes. You can remove it.
+    /// This setting has no effect any more: an account whose limit has no known reset time is tried again after 15 minutes. You can remove it.
     #[schemars(
         title = "Retry delay when reset time is unknown (no longer used)",
         extend("deprecated" = true)
     )]
     pub unknown_reset_retry: Option<AccountDuration>,
-    /// Allow requests to draw on the account's paid credits. When off, a chat that already uses
-    /// them leaves the account at its next run, or waits for the plan's reset.
+    /// Allow requests to draw on the account's paid credits. When off, a chat that already uses them leaves the account at its next run, or waits for the plan's reset.
     #[schemars(title = "Allow paid credits")]
     pub paid_credits: Option<bool>,
 }
@@ -518,8 +510,7 @@ pub struct AccountPoolFloor {
     /// Name of the plan's limit. Give a name, a length, or both.
     #[schemars(title = "Name of the limit")]
     pub pool: Option<String>,
-    /// Time after which the limit resets, in minutes, for example 300 for five hours. Give a
-    /// length, a name, or both.
+    /// Time after which the limit resets, in minutes, for example 300 for five hours. Give a length, a name, or both.
     #[schemars(title = "Limit resets after (minutes)")]
     pub window_minutes: Option<u32>,
     /// The model this reserve is for. Leave it out for every model that uses the limit.
@@ -556,9 +547,9 @@ pub struct ProjectPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConsumerPolicy {
-    /// Name of the workload this task belongs to. Omit when it does not declare a workload.
+    /// Name of the group this task belongs to. Leave it out when it belongs to none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Workload name")]
+    #[schemars(title = "Name of the task group")]
     pub workload: Option<String>,
     /// Service speed to request for this task. Omit to follow the broader routing policy.
     #[schemars(title = "Service speed")]
@@ -592,8 +583,7 @@ pub struct ConsumerPolicy {
     /// Limit this task to routes priced per token.
     #[schemars(title = "Only use pay-per-token routes")]
     pub pay_per_token: Option<bool>,
-    /// Always use this model for this task, with an optional variant. Requests are refused while it
-    /// can't serve.
+    /// Always use this model for this task, with an optional variant. Requests are refused while it can't serve.
     #[serde(
         default,
         deserialize_with = "present_value",

@@ -1767,13 +1767,11 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
     runners: Vec<RunnerPolicy>,
-    /// These programs may mark a model as chosen by name. The job can then use the weekly reserve
-    /// for your chats, whether you or a Fonso chose the model.
+    /// These programs may mark a model as chosen by name. The job can then use the weekly reserve for your chats, whether you or a Fonso chose the model.
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Programs that may say a model was chosen by name")]
     pin_origin_callers: Vec<String>,
-    /// Names of the agents you chat with that may use the weekly reserve. Capital letters don't
-    /// matter. A list here replaces the built-in names; an empty list means no agent.
+    /// Names of the agents you chat with that may use the weekly reserve. Capital letters don't matter. A list here replaces the built-in names; an empty list means no agent.
     #[serde(default = "default_head_agents")]
     #[schemars(title = "Agents that may use the weekly reserve")]
     head_agents: Vec<String>,
@@ -2235,9 +2233,7 @@ impl Default for ModelRoutingSection {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
-    /// Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing
-    /// multiplies the cost unless you set a starting weight or either extra reasoning score. Then
-    /// it adds the weight.
+    /// Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing multiplies the cost unless you set a starting weight or either extra reasoning score. Then it adds the weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         with = "OverqualificationMode",

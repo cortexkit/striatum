@@ -34,7 +34,7 @@
           "x-ck-required": true
         },
         "window_minutes": {
-          "description": "Time after which the limit resets, in minutes, for example 300 for five hours. Give a\nlength, a name, or both.",
+          "description": "Time after which the limit resets, in minutes, for example 300 for five hours. Give a length, a name, or both.",
           "minimum": 0,
           "title": "Limit resets after (minutes)",
           "type": "integer",
@@ -57,7 +57,7 @@
         "context_tokens": {
           "description": "Cap the total context window in tokens without raising the catalog window.",
           "minimum": 1,
-          "title": "Context tokens",
+          "title": "Most context (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -68,7 +68,7 @@
         "output_tokens": {
           "description": "Cap generated output in tokens without raising a known catalog limit.",
           "minimum": 1,
-          "title": "Output tokens",
+          "title": "Longest answer (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -109,7 +109,7 @@
         "context_tokens": {
           "description": "Cap the total context window in tokens for this task.",
           "minimum": 1,
-          "title": "Context tokens",
+          "title": "Most context (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -120,7 +120,7 @@
         "output_tokens": {
           "description": "Cap generated output in tokens for this task.",
           "minimum": 1,
-          "title": "Output tokens",
+          "title": "Longest answer (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -416,7 +416,7 @@
         },
         "pin": {
           "$ref": "#/$defs/SynthesizerPin",
-          "description": "Always use this model for this task, with an optional variant. Requests are refused while it\ncan't serve.",
+          "description": "Always use this model for this task, with an optional variant. Requests are refused while it can't serve.",
           "title": "Fixed model",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -547,8 +547,8 @@
           "x-ck-required": false
         },
         "workload": {
-          "description": "Name of the workload this task belongs to. Omit when it does not declare a workload.",
-          "title": "Workload name",
+          "description": "Name of the group this task belongs to. Leave it out when it belongs to none.",
+          "title": "Name of the task group",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -753,7 +753,7 @@
         },
         "paid_credits": {
           "default": true,
-          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses\nthem leaves the account at its next run, or waits for the plan's reset.",
+          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses them leaves the account at its next run, or waits for the plan's reset.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -808,7 +808,7 @@
         },
         "unknown_reset_retry": {
           "deprecated": true,
-          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried\nagain after 15 minutes. You can remove it.",
+          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried again after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
@@ -867,7 +867,7 @@
       "description": "Customize catalog details and routing rules for one model; omitted fields keep their usual values.",
       "properties": {
         "automatic_for": {
-          "description": "These tasks and their subtasks may choose this provider or model automatically, although it\notherwise has to be named.",
+          "description": "These tasks and their subtasks may choose this provider or model automatically, although it otherwise has to be named.",
           "items": {
             "description": "One task name, including its subtasks.",
             "type": "string",
@@ -1063,7 +1063,7 @@
         "context_tokens": {
           "description": "Cap the total context window in tokens without raising the catalog window.",
           "minimum": 1,
-          "title": "Context tokens",
+          "title": "Most context (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1076,7 +1076,7 @@
         "output_tokens": {
           "description": "Cap generated output in tokens without raising a known catalog limit.",
           "minimum": 1,
-          "title": "Output tokens",
+          "title": "Longest answer (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1211,7 +1211,7 @@
         },
         "mode": {
           "default": "cost_scaled",
-          "description": "Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing\nmultiplies the cost unless you set a starting weight or either extra reasoning score. Then\nit adds the weight.",
+          "description": "Add the weight, or multiply the estimated cost by it. If you leave this unset, Routing multiplies the cost unless you set a starting weight or either extra reasoning score. Then it adds the weight.",
           "enum": [
             "additive",
             "cost_scaled"
@@ -1365,7 +1365,7 @@
           "x-ck-required": false
         },
         "floor": {
-          "description": "Set the lowest quality score that each model on the panel must have, or omit it to use the\nrequest's quality rules.",
+          "description": "Set the lowest quality score that each model on the panel must have, or omit it to use the request's quality rules.",
           "maximum": 100,
           "minimum": 0,
           "title": "Lowest quality score of a panel's models",
@@ -1834,7 +1834,7 @@
           "x-ck-required": false
         },
         "paid_credits": {
-          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses\nthem leaves the account at its next run, or waits for the plan's reset. Leave unset to use the default account setting.",
+          "description": "Allow requests to draw on the account's paid credits. When off, a chat that already uses them leaves the account at its next run, or waits for the plan's reset. Leave unset to use the default account setting.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -1890,7 +1890,7 @@
         },
         "unknown_reset_retry": {
           "deprecated": true,
-          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried\nagain after 15 minutes. You can remove it.",
+          "description": "This setting has no effect any more: an account whose limit has no known reset time is tried again after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
@@ -1935,7 +1935,7 @@
           ]
         },
         "automatic_for": {
-          "description": "These tasks and their subtasks may choose this provider or model automatically, although it\notherwise has to be named.",
+          "description": "These tasks and their subtasks may choose this provider or model automatically, although it otherwise has to be named.",
           "items": {
             "description": "One task name, including its subtasks.",
             "type": "string",
@@ -1955,7 +1955,7 @@
         },
         "banked_resets": {
           "default": "automatic",
-          "description": "Count saved resets as extra room in the weekly limit, either always or only when Usage\nLimits can use one by itself to keep work going.",
+          "description": "Count saved resets as extra room in the weekly limit, either always or only when Usage Limits can use one by itself to keep work going.",
           "enum": [
             "automatic",
             "capacity"
@@ -1969,7 +1969,7 @@
         },
         "keep_free_percent": {
           "default": 0.0,
-          "description": "Keeps this share of each account's weekly limit free for your chats, from 0 to 100.\nBackground work whose model routing chooses doesn't start on an account that has no more\nthan this left. Work that has already started may finish there, and a job that names its\nmodel may use the reserve, also when a Fonso named it.",
+          "description": "Keeps this share of each account's weekly limit free for your chats, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the reserve, also when a Fonso named it.",
           "title": "Weekly reserve for your chats (%)",
           "type": "number",
           "x-ck-apply": "live",
@@ -2302,9 +2302,9 @@
       "additionalProperties": false,
       "properties": {
         "model": {
-          "description": "Route to pin, written as provider/model.",
+          "description": "The model to use, written as provider/model.",
           "pattern": "^[^/\\s]+/[^\\s]+$",
-          "title": "Pinned model",
+          "title": "Model to use",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-kind": "model_ref",
@@ -2337,7 +2337,7 @@
         "context_tokens": {
           "description": "Cap the total context window in tokens for this task.",
           "minimum": 1,
-          "title": "Context tokens",
+          "title": "Most context (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2350,7 +2350,7 @@
         "output_tokens": {
           "description": "Cap generated output in tokens for this task.",
           "minimum": 1,
-          "title": "Output tokens",
+          "title": "Longest answer (tokens)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2536,7 +2536,7 @@
         "pi",
         "claude-code"
       ],
-      "description": "Names of the agents you chat with that may use the weekly reserve. Capital letters don't\nmatter. A list here replaces the built-in names; an empty list means no agent.",
+      "description": "Names of the agents you chat with that may use the weekly reserve. Capital letters don't matter. A list here replaces the built-in names; an empty list means no agent.",
       "items": {
         "description": "Name of one agent that may use the weekly reserve.",
         "type": "string",
@@ -2675,7 +2675,7 @@
       "default": [
         "reserved:prefrontal"
       ],
-      "description": "These programs may mark a model as chosen by name. The job can then use the weekly reserve\nfor your chats, whether you or a Fonso chose the model.",
+      "description": "These programs may mark a model as chosen by name. The job can then use the weekly reserve for your chats, whether you or a Fonso chose the model.",
       "items": {
         "description": "Full identity of one trusted program.",
         "type": "string",

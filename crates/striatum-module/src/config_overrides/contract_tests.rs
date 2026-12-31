@@ -779,6 +779,14 @@ fn generated_schema_is_current_and_closed() {
         "regenerate using ck-striatum --print-config-schema"
     );
     let schema: serde_json::Value = serde_json::from_str(&generated).unwrap();
+    // The apps show a line break in a description as one, so a wrapped comment
+    // would break its sentence.
+    for line in generated
+        .lines()
+        .filter(|line| line.contains("\"description\": "))
+    {
+        assert!(!line.contains("\\n"), "{line}");
+    }
     assert_eq!(schema["additionalProperties"], false);
     for name in [
         "ConsumerPolicy",
