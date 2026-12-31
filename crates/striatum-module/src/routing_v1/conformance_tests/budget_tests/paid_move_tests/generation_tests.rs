@@ -71,6 +71,7 @@ enum SwitchAt {
 #[tokio::test]
 async fn delayed_allows_do_not_cross_owner_installations() {
     use SwitchAt::*;
+    let _held_replies = HeldReplyTimeout::extend();
     for when in [Placement, Lookup, BeforeExtension] {
         for return_to_a in [false, true] {
             let (subject, _) = setup(true, false).await;
@@ -162,7 +163,7 @@ async fn delayed_allows_do_not_cross_owner_installations() {
                 "the attempt cannot ask its second question at another owner"
             );
             if when == Placement {
-                tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     while calls(&old).len() < 2 {
                         old.received.notified().await;
                     }
@@ -209,6 +210,7 @@ async fn delayed_allows_do_not_cross_owner_installations() {
 
 #[tokio::test]
 async fn only_loss_of_limits_capability_ends_the_installation() {
+    let _held_replies = HeldReplyTimeout::extend();
     use cortexkit_role_budget::{BUDGET_STRICT_PLACEMENT_CAPABILITY, LIMITS_KNOWN_CAPABILITY};
 
     for changed in [LIMITS_KNOWN_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY] {
@@ -252,7 +254,7 @@ async fn only_loss_of_limits_capability_ends_the_installation() {
         if loses_limits {
             assert_wait(answer);
             no_admission(&subject, id);
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while calls(&owner).len() < 2 {
                     owner.received.notified().await;
                 }

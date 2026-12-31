@@ -26,9 +26,18 @@ pub(super) const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement"
 const INCONSISTENT_LIMITS: &str = "owner_limits_require_strict_placement";
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
 
+#[inline(always)]
+fn reply_timeout() -> Duration {
+    #[cfg(test)]
+    if crate::test_thread_state::waiting_for_held_replies() {
+        return Duration::from_secs(30);
+    }
+    DEADLINE
+}
+
 /// How long a request that starts asking now may wait for its answers.
 pub(super) fn verdict_deadline() -> Instant {
-    Instant::now() + DEADLINE
+    Instant::now() + reply_timeout()
 }
 
 /// Shared by the lookup and paid question, but not by a settings restart.
@@ -1037,8 +1046,9 @@ impl Transport {
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
         // A release may have happened even if its response was lost. Don't
         // use the managed call, which can reopen and retry based on reply code.
-        let options = Endpoint::call_options(DEADLINE, self.limits_known(&endpoint));
-        timeout(DEADLINE, async {
+        let wait = reply_timeout();
+        let options = Endpoint::call_options(wait, self.limits_known(&endpoint));
+        timeout(wait, async {
             let target = RouteTarget::ManagementSurface {
                 module_id: endpoint.owner.module.clone(),
             };

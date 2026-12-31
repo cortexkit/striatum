@@ -776,6 +776,7 @@ async fn a_disputed_card_of_another_move_stays_open() {
 /// no answer named it.
 #[tokio::test]
 async fn a_disputed_hold_of_a_run_isnt_given_back_at_its_end() {
+    let _held_replies = HeldReplyTimeout::extend();
     for disputed in [true, false] {
         let (subject, _) = three_keys().await;
         let (verdict, waiting) = tokio::sync::oneshot::channel();

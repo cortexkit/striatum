@@ -52,7 +52,7 @@ impl Transport {
                 state.withdrawal_issuers.get(issuer)?.clone(),
             )
         };
-        let options = Endpoint::call_options(DEADLINE, owner.limits_known);
+        let options = Endpoint::call_options(reply_timeout(), owner.limits_known);
         let expired = || expires_at_ms.is_some_and(|at| at <= crate::now_ms());
         let mut stamped = None;
         // A transport failure can retry once, but not against a different issuer or card.

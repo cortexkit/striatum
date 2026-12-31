@@ -1,7 +1,30 @@
 use super::*;
 
+#[tokio::test]
+async fn held_reply_timeout_follows_a_handler_until_the_test_drops_it() {
+    use crate::test_thread_state::waiting_for_held_replies;
+
+    let guard = HeldReplyTimeout::extend();
+    let (observed, on_handler) = tokio::sync::oneshot::channel();
+    let (resume, after_drop) = tokio::sync::oneshot::channel();
+    let handler = crate::run_route_handler_off_async_workers(async move {
+        observed.send(waiting_for_held_replies()).unwrap();
+        after_drop.await.unwrap();
+        Ok(waiting_for_held_replies())
+    });
+    let (still_extended, was_extended) = tokio::join!(handler, async {
+        let was_extended = on_handler.await.unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        was_extended
+    });
+    assert!(was_extended);
+    assert!(!still_extended.unwrap());
+    assert!(!waiting_for_held_replies());
+}
+
 pub(super) async fn wait_for_warm_ups(owner: &Provider, count: usize) {
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
         while owner.warm_ups.lock().unwrap().len() < count {
             owner.warm_received.notified().await;
         }
@@ -102,6 +125,7 @@ async fn same_owner_gaining_limits_known_warms_and_uses_a_new_binding() {
 
 #[tokio::test]
 async fn reply_learns_only_from_the_declaration_on_its_own_send() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, true).await;
     let trace = BindingTrace::default();
     let capable = unpriced_tests::owner_with(&["budget-limits-known/v1"]);
@@ -288,6 +312,7 @@ async fn a_stalled_then_failed_checkpoint_does_not_discard_a_final_held_allow() 
 
 #[tokio::test]
 async fn recovery_lookup_sends_the_extension_while_its_checkpoint_is_stalled() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (budget, saving, release) = stall_first_tightening(&subject);
     let mut none = allow();

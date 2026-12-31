@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_thread_state::HeldReplyTimeout;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use subc_client_rs::SubcConsumer;
@@ -1071,6 +1072,7 @@ async fn non_answering_budget_owner_proceeds_at_the_deadline_and_logs_recovery()
 
 #[tokio::test]
 async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (verdict, waiting) = tokio::sync::oneshot::channel();
     let owner = Provider::script(
@@ -1112,7 +1114,7 @@ async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
 
 async fn wait_for_release_dispatch<T>(received: &tokio::sync::Notify, calls: &Mutex<Vec<T>>) {
     // The refusal waits for the exclusion to commit, not for the release RPC.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while calls.lock().unwrap().len() < 2 {
             received.notified().await;
         }

@@ -174,6 +174,7 @@ async fn replayed_final_refusal_counts_after_the_sweep_and_requires_the_exhausti
 }
 
 async fn refuse_after_final_answer(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let last = different_limit(A, 300);
@@ -300,6 +301,7 @@ async fn pending_final_question_at_either_stage_survives_retention_and_reopen() 
 }
 
 async fn restore_pending_final_answer(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     for tried_alternate in [false, true] {
         let (subject, runner) = computer_pair().await;
         let harness = subject.harness();
@@ -362,6 +364,7 @@ async fn a_fenced_alternate_leaves_only_the_unstored_final_question() {
 }
 
 async fn fenced_alternate(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let trace = writer_entry_trace::Trace::default();
     let _trace = trace.install();
     let (subject, _) = computer_pair().await;
@@ -413,6 +416,7 @@ async fn settings_that_remove_a_final_target_leave_its_actual_refusal() {
 }
 
 async fn removed_final_target(caller_bearing: bool) {
+    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(&harness, fixture::RUNNER_ONE, &[EXHAUSTED]).await;

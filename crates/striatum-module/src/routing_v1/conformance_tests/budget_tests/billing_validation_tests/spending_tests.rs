@@ -253,6 +253,7 @@ async fn billing_lost_reply_rechecks_the_current_credential() {
 
 #[tokio::test]
 async fn billing_grant_uses_the_price_at_commit_time() {
+    let _held_replies = HeldReplyTimeout::extend();
     use super::super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
 
     // The weekday peak starts at 01:00 UTC, an hour before this fixture's peak timestamp.
@@ -322,6 +323,7 @@ async fn billing_grant_uses_the_price_at_commit_time() {
 
 #[tokio::test]
 async fn first_billing_grant_rechecks_live_price_even_when_unpriced() {
+    let _held_replies = HeldReplyTimeout::extend();
     let _clock = crate::InjectedClock::set(NOW);
     for (before, after) in [(Some(2.0), Some(5.0)), (Some(2.0), None), (None, Some(2.0))] {
         let (subject, _) = setup_billing(true, false, true).await;

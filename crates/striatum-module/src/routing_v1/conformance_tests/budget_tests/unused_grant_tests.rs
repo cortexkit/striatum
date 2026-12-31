@@ -369,6 +369,7 @@ fn restart(subject: &KitSubject) {
 /// can't give back a hold of an admission that hasn't been granted yet.
 #[tokio::test]
 async fn a_concurrent_grant_survives_cancellation_until_its_own_end() {
+    let _held_replies = HeldReplyTimeout::extend();
     for (caller_bearing, release) in [(false, false), (true, false), (false, true)] {
         let (subject, runner) = setup(true, true).await;
         let (verdict, waiting) = tokio::sync::oneshot::channel();
@@ -733,6 +734,7 @@ async fn a_renewal_isnt_granted_on_the_hold_of_a_run_that_ended_meanwhile() {
 /// matched usage to its hold. Even an unused end can't give that hold back.
 #[tokio::test]
 async fn a_hold_named_after_the_run_ended_is_left_to_its_issuer() {
+    let _held_replies = HeldReplyTimeout::extend();
     const NEW_HOLD: &str = "fixture-hold-after-the-end";
     let allowed =
         |hold: &str| json!({"decision":"allow","hold_id":hold,"hold_expires_at_ms":EXPIRES});

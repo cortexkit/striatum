@@ -111,6 +111,7 @@ async fn an_unknown_price_is_left_out_and_the_limit_still_decides() {
 
 #[tokio::test]
 async fn first_placement_rechecks_an_absent_price_without_blocking_a_still_unpriced_model() {
+    let _held_replies = HeldReplyTimeout::extend();
     for (capabilities, first_cost) in [(&[][..], Some(1)), (&[UNPRICED][..], None)] {
         for becomes_priced in [false, true] {
             let (subject, runner) = unpriced_setup(true).await;

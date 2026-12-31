@@ -590,6 +590,7 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
 }
 
 async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _held_replies = HeldReplyTimeout::extend();
     let _guards = install_deterministic_clocks();
     let (subject, _) = setup(true, false).await;
     let runner = bind_sample_head(&subject.harness()).await;

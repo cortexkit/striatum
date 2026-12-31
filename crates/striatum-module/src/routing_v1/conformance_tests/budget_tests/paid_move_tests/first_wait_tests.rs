@@ -29,6 +29,7 @@ async fn the_unchanged_continuation_echo_commits_once_after_a_paid_allow() {
 
 #[tokio::test]
 async fn a_lookup_wait_stops_the_move_and_an_extension_wait_preserves_the_recovered_hold() {
+    let _held_replies = HeldReplyTimeout::extend();
     for form in FORMS {
         let (subject, _) = setup(true, false).await;
         let runner = opted_in(&subject).await;

@@ -349,6 +349,7 @@ async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
 }
 
 async fn check_period_ending_during_the_verdict() {
+    let _held_replies = HeldReplyTimeout::extend();
     let clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
