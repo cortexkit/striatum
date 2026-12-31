@@ -29,7 +29,6 @@ async fn providers(
 
 #[tokio::test]
 async fn superseded_lookup_keeps_the_hold_for_the_original_runs_end() {
-    let _held_replies = HeldReplyTimeout::extend();
     for ended_before_reply in [false, true] {
         let (subject, _) = setup(true, false).await;
         let runner = opted_in(&subject, true).await;

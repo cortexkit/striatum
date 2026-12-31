@@ -136,6 +136,7 @@ async fn withdrawal_retries_a_missing_reply_once() {
         runner.call("route.account_for", &request(id)).await.0,
         FrameType::Error
     );
+    let _deadline = RealVerdictDeadline::keep();
     cancel(&runner, id).await;
     cancel(&runner, id).await;
     let calls = owner.calls.lock().unwrap();

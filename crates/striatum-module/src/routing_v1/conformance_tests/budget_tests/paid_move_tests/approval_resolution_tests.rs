@@ -39,7 +39,6 @@ async fn reopen(subject: &KitSubject, one: bool) -> (KitSubject, Route) {
 
 #[tokio::test]
 async fn cardless_allow_dispatched_before_card_keeps_binding_after_reopen() {
-    let _held_replies = HeldReplyTimeout::extend();
     let _clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, runner) = setup(true, true).await;
     let (allow_x, x) = tokio::sync::oneshot::channel();
@@ -171,7 +170,6 @@ async fn a_resolved_card_reply_cannot_admit_the_next_reassignment() {
 
 #[tokio::test]
 async fn paid_fork_allow_excluded_in_writer_does_not_resolve_or_allocate() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
     let (allow_fork, paid) = tokio::sync::oneshot::channel();
@@ -435,7 +433,6 @@ async fn named_resolution_does_not_remove_another_card_of_the_same_question() {
 
 #[tokio::test]
 async fn late_pending_does_not_reopen_the_resolved_continuation_card() {
-    let _held_replies = HeldReplyTimeout::extend();
     let _clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, false).await;
     let (send_pending, pending) = tokio::sync::oneshot::channel();

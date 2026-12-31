@@ -230,6 +230,7 @@ async fn legacy_warm_up_and_mixed_verdicts_stay_on_their_own_channels() {
 
 #[tokio::test]
 async fn a_cold_open_timeout_is_silence_and_a_separate_warm_up_opens_the_next_channel() {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, legacy) = setup(true, true).await;
     let runner = opted_in(&subject).await;
     let (gate, mut opens) = tokio::sync::mpsc::unbounded_channel();

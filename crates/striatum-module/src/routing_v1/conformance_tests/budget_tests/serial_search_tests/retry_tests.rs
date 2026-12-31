@@ -13,6 +13,7 @@ async fn restarted_unanswered_search_cannot_grant_without_tracker() {
 }
 
 async fn restart_without_tracker(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     let owner = Provider::script(
@@ -111,7 +112,6 @@ fn rates(subject: &KitSubject, rate: f64) {
 }
 
 async fn vetoed_retry(key: &str, caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -179,6 +179,7 @@ async fn an_alternate_key_veto_can_retry_without_asking_the_limited_first_key() 
 }
 
 async fn withdraw_unanswered_key(allowed: bool, caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, _) = final_question_tests::computer_pair().await;
     final_question_tests::set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -280,7 +281,6 @@ async fn the_same_key_can_be_asked_after_its_memory_limit_resets() {
 }
 
 async fn same_key_after_reset(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -362,6 +362,7 @@ async fn a_wider_refusal_when_settling_a_removed_key_does_not_try_another() {
 }
 
 async fn settle_wider_refusal(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = final_question_tests::computer_pair().await;
     final_question_tests::set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -400,7 +401,6 @@ async fn first_key_veto_blocks_new_asks_until_the_hold_is_returned() {
 }
 
 async fn first_veto_blocks_new_asks(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -441,7 +441,6 @@ async fn first_veto_blocks_new_asks(caller_bearing: bool) {
 
 #[tokio::test]
 async fn unused_release_marks_the_first_key_and_negotiates_each_retry() {
-    let _held_replies = HeldReplyTimeout::extend();
     for caller_bearing in [false, true] {
         for (first_capable, retry_capable) in [(true, true), (true, false), (false, false)] {
             let (subject, runner) = final_question_tests::computer_pair().await;
@@ -516,7 +515,6 @@ async fn missing_return_receipt_unblocks_at_the_known_hold_expiry() {
 }
 
 async fn known_hold_expiry(caller_bearing: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -576,6 +574,7 @@ async fn an_unanswered_question_expires_from_its_last_send_across_restart() {
 }
 
 async fn expire_unanswered_question(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = final_question_tests::computer_pair().await;
@@ -620,6 +619,7 @@ async fn expire_unanswered_question(caller_bearing: bool) {
 }
 
 async fn settle_now_free_key(allowed: bool, caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);
@@ -725,6 +725,7 @@ async fn a_card_setting_change_does_not_conflict_with_an_unchanged_request() {
 }
 
 async fn card_setting_change(caller_bearing: bool) {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, _) = final_question_tests::computer_pair().await;
     let harness = subject.harness();
     rates(&subject, 1.0);

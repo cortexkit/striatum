@@ -167,7 +167,6 @@ async fn outage_error_leaves_the_same_continuation_selection_retryable() {
 
 #[tokio::test]
 async fn superseded_placement_allow_cannot_become_an_unchecked_grant() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;
     let (answer_verdict, pending_verdict) = tokio::sync::oneshot::channel();

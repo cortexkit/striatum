@@ -448,7 +448,6 @@ async fn move_from_inherited(runner: &Route, inherited: &Value, form: Form) -> V
 }
 
 async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
-    let _held_replies = HeldReplyTimeout::extend();
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
     let (subject, runner) = if renew {
@@ -597,7 +596,6 @@ async fn a_late_extension_does_not_revive_a_run_with_an_inherited_hold() {
 }
 
 async fn check_late_extension(subject: &KitSubject, runner: &Route) {
-    let _held_replies = HeldReplyTimeout::extend();
     let (verdict, waiting) = tokio::sync::oneshot::channel();
     let owner = tracker(
         subject,
@@ -648,7 +646,6 @@ fn list(subject: &KitSubject, view: &str, rows: Vec<cortexkit_claustrum_client::
 /// for another key must not get the first one's answer.
 #[tokio::test]
 async fn a_repeated_move_keeps_its_id_for_the_same_key_only() {
-    let _held_replies = HeldReplyTimeout::extend();
     for form in FORMS {
         for same_key in [true, false] {
             let (subject, runner) = three_keys().await;
@@ -716,7 +713,6 @@ fn set_input_rate(subject: &KitSubject, rate: f64) {
 /// The tracker looks up the old grant by id regardless of the amount re-asked.
 #[tokio::test]
 async fn a_repeated_move_checks_a_changed_price_even_for_the_same_key() {
-    let _held_replies = HeldReplyTimeout::extend();
     for form in FORMS {
         for recover_first in [false, true] {
             for retry_rate in [2.0, 3.0, 1.0] {
@@ -1278,7 +1274,6 @@ async fn a_move_goes_on_when_the_tracker_doesnt_answer_the_search() {
 /// not establish that the hold it found was unused.
 #[tokio::test]
 async fn a_hold_found_after_the_run_ended_is_left_to_its_issuer() {
-    let _held_replies = HeldReplyTimeout::extend();
     for form in [Reassign, CallerBearing] {
         for named in [false, true] {
             let (subject, runner) = setup(true, false).await;
@@ -1324,7 +1319,6 @@ async fn a_hold_found_after_the_run_ended_is_left_to_its_issuer() {
 /// or a second reservation.
 #[tokio::test]
 async fn a_settings_change_keeps_the_answer_about_an_unchanged_move() {
-    let _held_replies = HeldReplyTimeout::extend();
     let output_limit = |config: &mut Value, tokens: u64| {
         config["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens":tokens});
     };
@@ -1400,6 +1394,7 @@ async fn check_shared_wait(saved_in_grant: bool) {
             }
         }
     };
+    let _deadline = RealVerdictDeadline::keep();
     tokio::time::pause();
     let answer = async {
         let answer = runner.call("route.account_for", &params).await;

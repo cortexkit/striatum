@@ -28,6 +28,7 @@ fn kept_answers() -> Vec<String> {
 
 #[tokio::test]
 async fn no_answer_keeps_a_refusal_until_the_owner_allows_the_run() {
+    let _deadline = RealVerdictDeadline::keep();
     for (case, before) in [
         ("an open card", vec![card()]),
         ("a declined card", vec![card(), refusal()]),
@@ -74,6 +75,7 @@ async fn no_answer_keeps_a_refusal_until_the_owner_allows_the_run() {
 
 #[tokio::test]
 async fn no_answer_projects_the_remembered_refusal_for_the_current_binding() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(EXPIRES - 10_000);
     for first_reads in [false, true] {
         let (subject, old) = setup(true, true).await;
@@ -349,7 +351,6 @@ async fn a_period_ending_during_the_verdict_makes_the_outage_rule_apply() {
 }
 
 async fn check_period_ending_during_the_verdict() {
-    let _held_replies = HeldReplyTimeout::extend();
     let clock = crate::InjectedClock::set(EXPIRES - 1);
     let (subject, _) = setup(true, true).await;
     let runner = opted_in(&subject, true).await;

@@ -217,6 +217,7 @@ async fn a_wider_refusal_or_pending_card_stops_the_finished_retry() {
 
 #[tokio::test]
 async fn a_lost_alternate_answer_in_a_finished_retry_survives_restart() {
+    let _deadline = RealVerdictDeadline::keep();
     for caller_bearing in [false, true] {
         let _clock = crate::InjectedClock::set(crate::now_ms());
         let (subject, _) = computer_pair().await;

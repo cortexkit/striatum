@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_thread_state::HeldReplyTimeout;
+use crate::test_thread_state::RealVerdictDeadline;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use subc_client_rs::SubcConsumer;
@@ -1049,6 +1049,7 @@ async fn paid_admission_proceeds_before_the_catalog_consumer_is_available() {
 
 #[tokio::test]
 async fn non_answering_budget_owner_proceeds_at_the_deadline_and_logs_recovery() {
+    let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = setup(true, true).await;
     let owner = Provider::register(
         &subject.harness(),
@@ -1090,7 +1091,6 @@ async fn non_answering_budget_owner_proceeds_at_the_deadline_and_logs_recovery()
 
 #[tokio::test]
 async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
-    let _held_replies = HeldReplyTimeout::extend();
     let (subject, runner) = setup(true, false).await;
     let (verdict, waiting) = tokio::sync::oneshot::channel();
     let owner = Provider::script(

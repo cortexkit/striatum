@@ -21,7 +21,6 @@ fn bound(subject: &KitSubject, run: &str, hold: Option<&str>, inherited: bool) {
 
 #[tokio::test]
 async fn bound_hold_lookup_commits_replacement_before_extending_it() {
-    let _held_replies = HeldReplyTimeout::extend();
     for form in FORMS {
         let (subject, runner) = setup(true, false).await;
         let _first_owner = owner(&subject, BUDGET_MODULE, vec![Reply::Now(allow())]).await;
@@ -101,7 +100,6 @@ fn seed_binding(subject: &KitSubject, inherited: bool) {
 
 #[tokio::test]
 async fn a_wait_from_before_a_binding_change_keeps_its_delay_and_the_new_binding() {
-    let _held_replies = HeldReplyTimeout::extend();
     use super::super::first_wait_tests::{choice, opted_in, wait};
 
     let (subject, _) = setup(true, false).await;
@@ -139,7 +137,6 @@ async fn a_wait_from_before_a_binding_change_keeps_its_delay_and_the_new_binding
 
 #[tokio::test]
 async fn bound_hold_stale_renewal_cannot_refill_a_cleared_binding() {
-    let _held_replies = HeldReplyTimeout::extend();
     use crate::account_selection::admission::after_roster_prepared;
 
     for inside_writer in [false, true] {

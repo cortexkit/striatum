@@ -45,6 +45,7 @@ async fn continuation_card_is_valid_only_with_both_capabilities() {
 
 #[tokio::test]
 async fn continuation_card_on_kept_priced_and_unpriced_extensions_uses_the_current_request() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     for window in [BILLING_EXHAUSTED, "signed_out"] {
         for rate in [Some(2.0), None] {

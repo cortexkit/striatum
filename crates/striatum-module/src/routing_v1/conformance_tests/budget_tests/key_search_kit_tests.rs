@@ -7,6 +7,7 @@ use cortexkit_role_routing_conformance::{
 
 pub(super) struct SearchBudget {
     script: KeySearchBudget,
+    _unanswered_deadline: Option<RealVerdictDeadline>,
     questions: Vec<Value>,
     cards: BTreeSet<(String, String)>,
     holds: BTreeMap<String, Value>,
@@ -107,14 +108,21 @@ pub(in crate::routing_v1) async fn configure_key_search(
     let fixture = &harness.kit_spend;
     let first = {
         let mut verdicts = fixture.verdicts.lock().unwrap();
+        let unanswered_deadline = script
+            .replies
+            .iter()
+            .any(|(_, reply)| matches!(reply, KeySearchReply::NoAnswer))
+            .then(RealVerdictDeadline::keep);
         match verdicts.key_search.as_mut() {
             Some(search) => {
                 search.script = script.clone();
+                search._unanswered_deadline = unanswered_deadline;
                 false
             }
             None => {
                 verdicts.key_search = Some(SearchBudget {
                     script: script.clone(),
+                    _unanswered_deadline: unanswered_deadline,
                     questions: Vec::new(),
                     cards: BTreeSet::new(),
                     holds: BTreeMap::new(),

@@ -173,6 +173,7 @@ async fn unsettled_replays_admit_fork_and_renew_on_both_surfaces() {
 
 #[tokio::test]
 async fn unsettled_replays_reassign_and_continue_after_physical_reopen() {
+    let _deadline = RealVerdictDeadline::keep();
     let _clock = crate::InjectedClock::set(NOW);
     let mut cases = Vec::new();
     for form in FORMS {

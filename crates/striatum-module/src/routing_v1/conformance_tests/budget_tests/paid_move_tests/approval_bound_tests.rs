@@ -77,7 +77,6 @@ async fn approval_without_a_hold_binds_renewal_and_both_reassignments_after_reop
 
 #[tokio::test]
 async fn in_flight_other_issuer_cannot_grant_and_its_card_creates_a_conflict() {
-    let _held_replies = HeldReplyTimeout::extend();
     for opens_card in [false, true] {
         let _clock = crate::InjectedClock::set(EXPIRES - 1);
         let (subject, runner) = setup(true, true).await;
