@@ -458,7 +458,7 @@ pub struct DefaultAccountsPolicy {
     #[schemars(title = "Main or fallback accounts first")]
     pub ordered: Option<String>,
     /// Prefer accounts that have at least this share of their limits left, from 0 to 100.
-    #[schemars(title = "Prefer accounts with this much left (%)")]
+    #[schemars(title = "Prefer accounts with at least this left (%)")]
     pub soft_quota_remaining_percent: Option<f64>,
     /// Share that has to stay free in single limits of a plan.
     #[schemars(title = "Reserve per limit")]
@@ -520,7 +520,7 @@ pub struct AccountPoolFloor {
     pub pool: Option<String>,
     /// Time after which the limit resets, in minutes, for example 300 for five hours. Give a
     /// length, a name, or both.
-    #[schemars(title = "Length of the limit (minutes)")]
+    #[schemars(title = "Limit resets after (minutes)")]
     pub window_minutes: Option<u32>,
     /// The model this reserve is for. Leave it out for every model that uses the limit.
     #[schemars(title = "Model that this reserve is for")]

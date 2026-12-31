@@ -36,7 +36,7 @@
         "window_minutes": {
           "description": "Time after which the limit resets, in minutes, for example 300 for five hours. Give a\nlength, a name, or both.",
           "minimum": 0,
-          "title": "Length of the limit (minutes)",
+          "title": "Limit resets after (minutes)",
           "type": "integer",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -764,7 +764,7 @@
         },
         "soft_quota_remaining_percent": {
           "description": "Prefer accounts that have at least this share of their limits left, from 0 to 100.",
-          "title": "Prefer accounts with this much left (%)",
+          "title": "Prefer accounts with at least this left (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1846,7 +1846,7 @@
         },
         "soft_quota_remaining_percent": {
           "description": "Prefer accounts that have at least this share of their limits left, from 0 to 100. Leave unset to use the default account setting.",
-          "title": "Prefer accounts with this much left (%)",
+          "title": "Prefer accounts with at least this left (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/soft_quota_remaining_percent",
