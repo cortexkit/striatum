@@ -760,9 +760,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.40"
+version = "0.10.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25adcec741782c0abdfee204b2f088f77eebd1906781d8ee7d9b3caed24cced0"
+checksum = "792452be5478882783ecfad70e501a8e4853d04915a5b8849e49bfb087b3c4a0"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -772,9 +772,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing-conformance"
-version = "0.12.48"
+version = "0.12.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed1515a49d1c0aef2fe553b8ab692b733e0073ab9c6d19d91d90551f338581b9"
+checksum = "9f3f865c032c303051393434fc7fafdf43ac7fcf2c7ed733dd0402f60a02e761"
 dependencies = [
  "async-trait",
  "cortexkit-role-routing",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "striatum-module"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-nats",
  "async-trait",
