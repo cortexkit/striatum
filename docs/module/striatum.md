@@ -1003,7 +1003,7 @@ Run `ck health striatum`. It asks routing at that moment and shows its status, `
 6. The prices from the Model Catalog haven't arrived yet.
 7. Routing has had no new readings from Usage Limits for over 15 minutes, or the last try to get them failed.
 
-During routing's first minute serving, an unreceived login list or prices, an unanswered check of model-list validity, and a failed usage refresh before any reading has arrived are operator notes rather than problems.
+In the first minute after a start, routing waits for the other parts without calling it a problem: for the list of logins, the prices, the check of the model list, and the first readings from Usage Limits. Only the notes for operators name them then.
 
 Two values follow the sentence: `pricingReady` says whether the prices have arrived, and `serving` is `false` while routing still starts or can't use its database at startup.
 

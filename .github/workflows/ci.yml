@@ -54,10 +54,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      # The generated comparisons only compute, for minutes on this machine when
-      # they aren't optimized. That passes the time limit meant for hung tests.
+      # The generated comparisons only compute, for minutes on a Mac when they
+      # aren't optimized. That passes the time limit meant for hung tests on the
+      # Intel Macs, and comes close to the job's limit on the others.
       - name: Optimize the tests on a slow machine
-        if: matrix.partition
+        if: startsWith(matrix.platform, 'macOS')
         run: echo 'CARGO_PROFILE_TEST_OPT_LEVEL=1' >> "$GITHUB_ENV"
 
       - name: Run the routing test gate
