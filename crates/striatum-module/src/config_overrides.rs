@@ -1770,7 +1770,7 @@ struct RoutingConfigFile {
     /// These programs may mark a model as chosen by name. The job can then use the weekly reserve
     /// for your chats, whether you or a Fonso chose the model.
     #[serde(default = "default_pin_origin_callers")]
-    #[schemars(title = "Programs that may mark a model as your choice")]
+    #[schemars(title = "Programs that may say a model was chosen by name")]
     pin_origin_callers: Vec<String>,
     /// Names of the agents you chat with that may use the weekly reserve. Capital letters don't
     /// matter. A list here replaces the built-in names; an empty list means no agent.

@@ -2685,7 +2685,7 @@
         ],
         "x-ck-required": false
       },
-      "title": "Programs that may mark a model as your choice",
+      "title": "Programs that may say a model was chosen by name",
       "type": "array",
       "x-ck-apply": "live",
       "x-ck-layers": [
