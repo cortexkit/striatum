@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing_v1::budget::HeldReplyTimeout;
+use crate::test_thread_state::HeldReplyTimeout;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use subc_client_rs::SubcConsumer;

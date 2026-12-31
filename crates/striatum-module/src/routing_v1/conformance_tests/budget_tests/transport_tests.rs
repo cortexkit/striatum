@@ -1,5 +1,28 @@
 use super::*;
 
+#[tokio::test]
+async fn held_reply_timeout_follows_a_handler_until_the_test_drops_it() {
+    use crate::test_thread_state::waiting_for_held_replies;
+
+    let guard = HeldReplyTimeout::extend();
+    let (observed, on_handler) = tokio::sync::oneshot::channel();
+    let (resume, after_drop) = tokio::sync::oneshot::channel();
+    let handler = crate::run_route_handler_off_async_workers(async move {
+        observed.send(waiting_for_held_replies()).unwrap();
+        after_drop.await.unwrap();
+        Ok(waiting_for_held_replies())
+    });
+    let (still_extended, was_extended) = tokio::join!(handler, async {
+        let was_extended = on_handler.await.unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        was_extended
+    });
+    assert!(was_extended);
+    assert!(!still_extended.unwrap());
+    assert!(!waiting_for_held_replies());
+}
+
 pub(super) async fn wait_for_warm_ups(owner: &Provider, count: usize) {
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         while owner.warm_ups.lock().unwrap().len() < count {
