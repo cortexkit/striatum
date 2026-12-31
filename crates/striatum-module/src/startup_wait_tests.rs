@@ -312,14 +312,14 @@ async fn a_person_hears_what_the_start_waits_for() {
     assert_paired(
         "health-loading-data",
         &assert_says(&mut service, "loads its saved data").await,
-        r#"[{"code":"loading_data","group":"wait"},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+        r#"[{"code":"loading_data","group":"wait"}]"#,
     );
     service.finish_load();
     let declare = service.request("config.declare").await;
     assert_paired(
         "health-loading-settings",
         &assert_says(&mut service, "waits for its settings").await,
-        r#"[{"code":"loading_settings","group":"wait"},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+        r#"[{"code":"loading_settings","group":"wait"}]"#,
     );
     service
         .reply(&declare, json!({"op":"config.declare"}))
@@ -333,7 +333,7 @@ async fn a_person_hears_what_the_start_waits_for() {
     assert_paired(
         "health-startup-settings-withheld",
         &assert_says(&mut service, "doesn't give it its settings").await,
-        r#"[{"code":"settings_not_delivered","group":"connection","values":{"previous":"none"}},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+        r#"[{"code":"settings_not_delivered","group":"connection","values":{"previous":"none"}}]"#,
     );
     crate::managed_settings::set_problem(
         &settings,
@@ -345,7 +345,7 @@ async fn a_person_hears_what_the_start_waits_for() {
     assert_paired(
         "health-startup-settings-invalid",
         &assert_says(&mut service, "can't use its settings").await,
-        r#"[{"code":"settings_invalid","group":"settings","values":{"previous":"none"}},{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
+        r#"[{"code":"settings_invalid","group":"settings","values":{"previous":"none"}}]"#,
     );
     crate::managed_settings::set_problem(&settings, None);
 
@@ -833,10 +833,7 @@ async fn startup_health_relays_a_typed_shared_store_fault() {
     assert_paired(
         "health-startup-disk-full",
         &after,
-        concat!(
-            r#"[{"code":"disk_full","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}},"#,
-            r#"{"code":"logins_loading","group":"wait"},{"code":"prices_pending","group":"wait"}]"#,
-        ),
+        r#"[{"code":"disk_full","group":"disk","module":"cortexkit-store","values":{"module":{"id":"striatum"}}}]"#,
     );
     after.as_object_mut().unwrap().remove("causes");
     assert_eq!(after, before);
