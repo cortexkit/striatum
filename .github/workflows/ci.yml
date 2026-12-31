@@ -25,12 +25,21 @@ jobs:
             runner: ubuntu-latest
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
-          - platform: macOS
+          # A Mac needs almost an hour for the whole suite, so two share it.
+          - platform: macOS, part 1 of 2
             runner: macos-latest
+            partition: --partition count:1/2 --no-fail-fast
+          - platform: macOS, part 2 of 2
+            runner: macos-latest
+            partition: --partition count:2/2 --no-fail-fast
           # The oldest macOS that people may have. Its rules for files and folders
           # differ in places from the newest one's.
-          - platform: macOS 15
+          - platform: macOS 15, part 1 of 2
             runner: macos-15
+            partition: --partition count:1/2 --no-fail-fast
+          - platform: macOS 15, part 2 of 2
+            runner: macos-15
+            partition: --partition count:2/2 --no-fail-fast
           # GitHub's Intel Macs are about four times slower than its newer ones,
           # so two of them share the suite.
           - platform: macOS 15 Intel, part 1 of 2
@@ -54,11 +63,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      # The generated comparisons only compute, for minutes on a Mac when they
-      # aren't optimized. That passes the time limit meant for hung tests on the
-      # Intel Macs, and comes close to the job's limit on the others.
+      # The generated comparisons only compute, for minutes on an Intel Mac when
+      # they aren't optimized. That passes the time limit meant for hung tests.
+      # On the other machines, optimizing takes longer than it saves.
       - name: Optimize the tests on a slow machine
-        if: startsWith(matrix.platform, 'macOS')
+        if: contains(matrix.platform, 'Intel')
         run: echo 'CARGO_PROFILE_TEST_OPT_LEVEL=1' >> "$GITHUB_ENV"
 
       - name: Run the routing test gate
