@@ -217,13 +217,10 @@ pub(crate) fn running_source(
     let Some(current) = tx.search_terms(principal, &effective.admission_id) else {
         return Ok(Source::Missing);
     };
-    let Some(decision_id) = params.model_decision_id.as_ref() else {
-        return Ok(Source::Invalid);
-    };
     if effective.provider != super::normalize(&params.provider)
         || !effective.model.eq_ignore_ascii_case(&params.model)
         || params.service_tier.is_some_and(|tier| tier != current.tier)
-        || terms.decision.as_ref() != Some(decision_id)
+        || terms.decision != params.model_decision_id
         || terms.scope != call.spending_attribution
         || current.scope != terms.scope
         || !current.paid
@@ -248,7 +245,7 @@ pub(crate) fn running_source(
             provider: effective.provider,
             model: effective.model,
             tier: current.tier.as_str().to_owned(),
-            decision_id: decision_id.clone(),
+            decision_id: terms.decision.clone(),
             payer: terms
                 .scope
                 .attributed_agent
@@ -386,10 +383,8 @@ pub(super) fn start_runner_grant(
     let pin = runner_pin(&row.reply_json).ok_or_else(|| {
         RouteStateStoreError::other("the provisional admission has no readable baseline")
     })?;
-    if promote_pin(tx, grant, pin)? {
-        let decision = grant.model_decision_id.as_deref().ok_or_else(|| {
-            RouteStateStoreError::other("stored alternate-key grant has no model decision ID")
-        })?;
+    let promoted = promote_pin(tx, grant, pin)?;
+    if let Some(decision) = grant.model_decision_id.as_deref().filter(|_| promoted) {
         tx.bind_model_account(
             decision,
             &row.provider,

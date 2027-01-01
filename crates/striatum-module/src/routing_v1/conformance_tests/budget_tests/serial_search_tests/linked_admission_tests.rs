@@ -8,6 +8,7 @@ mod provisional_lifecycle_tests;
 
 const SOURCE: &str = "fixture-source";
 const ALTERNATE: &str = "fixture-alternate";
+const C: &str = "credential-3";
 
 fn alternate_allow() -> Value {
     json!({"decision":"allow", "hold_id":"fixture-alternate-hold", "hold_expires_at_ms":EXPIRES})
@@ -55,6 +56,11 @@ fn linked(source: &Value, id: &str, limited: Value) -> Value {
     params["admission_id"] = json!(id);
     params["other_key"] = json!({"admission_id": SOURCE, "limited_keys": limited});
     params
+}
+
+async fn admit_source(runner: &Route, source: &Value, caller_bearing: bool) -> Value {
+    let params = on_account_surface(source.clone(), caller_bearing);
+    answer(runner.call("route.account_for", &params).await)
 }
 
 async fn start(runner: &Route, id: &str) {
@@ -123,6 +129,143 @@ fn assert_latest(harness: &Harness, expected: &str) {
     assert_eq!(indexed.as_deref(), Some(expected));
 }
 
+async fn source_for_search(subject: &KitSubject, with_decision: bool) -> Value {
+    if with_decision {
+        source_request(subject).await
+    } else {
+        set_linked_rates(subject);
+        request(SOURCE)
+    }
+}
+
+async fn search_during_run(
+    caller_bearing: bool,
+    with_decision: bool,
+    verdicts: Vec<Value>,
+    expected_keys: &[&str],
+) -> (FrameType, Value) {
+    let (subject, runner) = computer_pair().await;
+    set_key_roster(&subject, true).await;
+    let harness = subject.harness();
+    let source = source_for_search(&subject, with_decision).await;
+    let owner = Provider::register(
+        &harness,
+        strict_owner(),
+        std::iter::once(allow()).chain(verdicts).map(Some).collect(),
+    )
+    .await;
+    let grant = admit_source(&runner, &source, caller_bearing).await;
+    assert_eq!(grant["account"]["credential_id"], A, "{grant}");
+    start(&runner, SOURCE).await;
+    let params = linked(&source, ALTERNATE, json!([A]));
+    let reply = runner.call("route.account_for", &params).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        1 + expected_keys.len(),
+        "caller_bearing={caller_bearing}, with_decision={with_decision}: {reply:?}; {calls:?}"
+    );
+    for (call, key) in calls[1..].iter().zip(expected_keys) {
+        assert_eq!(call["method"], "budget.verdict");
+        verify_question(&call["params"], ALTERNATE, key);
+    }
+    reply
+}
+
+#[tokio::test]
+async fn linked_search_skips_an_own_limit_and_grants_the_next_key_without_a_card() {
+    for caller_bearing in [false, true] {
+        for with_decision in [true, false] {
+            let grant = answer(
+                search_during_run(
+                    caller_bearing,
+                    with_decision,
+                    vec![own_limit(B), alternate_allow()],
+                    &[B, C],
+                )
+                .await,
+            );
+            assert_eq!(grant["account"]["credential_id"], C, "{grant}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_search_reports_exhaustion_when_both_alternates_hit_their_own_limits() {
+    for caller_bearing in [false, true] {
+        for with_decision in [true, false] {
+            let (ty, refused) = search_during_run(
+                caller_bearing,
+                with_decision,
+                vec![own_limit(B), own_limit(C)],
+                &[B, C],
+            )
+            .await;
+            assert_eq!(ty, FrameType::Error, "{refused}");
+            assert_eq!(refused["code"], "no_other_key", "{refused}");
+            assert_eq!(refused["detail"], json!({"keys_exhausted": true}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_search_stops_at_a_wider_limit_without_asking_about_the_next_key() {
+    for caller_bearing in [false, true] {
+        for with_decision in [true, false] {
+            let mut wider = own_limit(B);
+            wider["limit"]["scope"] = json!("project");
+            wider["limit"]["id"] = json!("fixture-project");
+            let (ty, refused) = search_during_run(
+                caller_bearing,
+                with_decision,
+                vec![wider.clone(), alternate_allow()],
+                &[B],
+            )
+            .await;
+            assert_eq!(ty, FrameType::Error, "{refused}");
+            assert_eq!(refused["code"], "spend_limit_reached", "{refused}");
+            assert_eq!(refused["detail"]["limit"], wider["limit"]);
+            assert!(refused["detail"].get("keys_exhausted").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_search_refuses_mismatched_selection_decisions_before_asking_tracker() {
+    for caller_bearing in [false, true] {
+        for with_decision in [true, false] {
+            check_mismatched_selection_decisions(caller_bearing, with_decision).await;
+        }
+    }
+}
+
+async fn check_mismatched_selection_decisions(caller_bearing: bool, with_decision: bool) {
+    let (subject, runner) = computer_pair().await;
+    let harness = subject.harness();
+    let source = source_for_search(&subject, with_decision).await;
+    let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
+    let grant = admit_source(&runner, &source, caller_bearing).await;
+    assert_eq!(grant["account"]["credential_id"], A, "{grant}");
+    start(&runner, SOURCE).await;
+    let mut params = linked(&source, ALTERNATE, json!([A]));
+    params["decision_id"] = json!("fixture-different-selection");
+    let mut refused = vec![params.clone()];
+    if with_decision {
+        params.as_object_mut().unwrap().remove("decision_id");
+        refused.push(params);
+    }
+    for params in refused {
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "invalid_request", "{reply}");
+        assert_eq!(
+            reply["detail"]["field"], "other_key.admission_id",
+            "{reply}"
+        );
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_raised_own_limit_reopens_a_finished_linked_search() {
     for caller_bearing in [false, true] {
@@ -177,6 +320,12 @@ async fn a_raised_own_limit_reopens_a_finished_linked_search() {
 
 #[tokio::test]
 async fn linked_grant_preserves_source_pin_and_replays_after_source_ends() {
+    for caller_bearing in [false, true] {
+        check_linked_grant_replay(caller_bearing).await;
+    }
+}
+
+async fn check_linked_grant_replay(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let source = source_request(&subject).await;
@@ -186,7 +335,7 @@ async fn linked_grant_preserves_source_pin_and_replays_after_source_ends() {
         vec![Some(allow()), Some(alternate_allow())],
     )
     .await;
-    let kept = answer(runner.call("route.account_for", &source).await);
+    let kept = admit_source(&runner, &source, caller_bearing).await;
     assert_eq!(kept["account"]["credential_id"], A, "{kept}");
     let baseline = current(&harness);
     assert_eq!(baseline.1, A);
@@ -434,6 +583,12 @@ async fn check_restricted_sources(caller_bearing: bool) {
 
 #[tokio::test]
 async fn linked_legacy_owner_gets_one_question_and_no_card() {
+    for caller_bearing in [false, true] {
+        check_linked_legacy_owner(caller_bearing).await;
+    }
+}
+
+async fn check_linked_legacy_owner(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let source = source_request(&subject).await;
@@ -443,7 +598,7 @@ async fn linked_legacy_owner_gets_one_question_and_no_card() {
         vec![Some(allow()), Some(own_limit(B))],
     )
     .await;
-    answer(runner.call("route.account_for", &source).await);
+    admit_source(&runner, &source, caller_bearing).await;
     let reply = runner
         .call("route.account_for", &linked(&source, ALTERNATE, json!([A])))
         .await;
@@ -462,6 +617,12 @@ async fn linked_legacy_owner_gets_one_question_and_no_card() {
 
 #[tokio::test]
 async fn unanswered_first_linked_question_survives_restart_after_the_source_ends() {
+    for caller_bearing in [false, true] {
+        check_unanswered_first_linked_question(caller_bearing).await;
+    }
+}
+
+async fn check_unanswered_first_linked_question(caller_bearing: bool) {
     let (subject, _) = computer_pair().await;
     let harness = subject.harness();
     let runner = bind_reader(
@@ -481,7 +642,7 @@ async fn unanswered_first_linked_question_survives_restart_after_the_source_ends
         ],
     )
     .await;
-    answer(runner.call("route.account_for", &source).await);
+    admit_source(&runner, &source, caller_bearing).await;
     start(&runner, SOURCE).await;
     let params = linked(&source, ALTERNATE, json!([A]));
     let first = runner.call("route.account_for", &params).await;
@@ -588,6 +749,12 @@ pub(in crate::routing_v1) async fn writer_witness() {
 
 #[tokio::test]
 async fn sixty_four_listed_keys_prove_only_the_keys_they_cover() {
+    for caller_bearing in [false, true] {
+        check_sixty_four_listed_keys(caller_bearing).await;
+    }
+}
+
+async fn check_sixty_four_listed_keys(caller_bearing: bool) {
     for (count, asks) in [(64, false), (65, true)] {
         let (subject, runner) = computer_pair().await;
         let mut catalog = fixture::continue_catalog();
@@ -618,7 +785,7 @@ async fn sixty_four_listed_keys_prove_only_the_keys_they_cover() {
             vec![Some(allow()), Some(own_limit(last))],
         )
         .await;
-        let grant = answer(runner.call("route.account_for", &source).await);
+        let grant = admit_source(&runner, &source, caller_bearing).await;
         assert_eq!(grant["account"]["credential_id"], A, "{grant}");
         let keys = (1..=64)
             .map(|n| format!("credential-{n}"))
@@ -642,12 +809,18 @@ async fn sixty_four_listed_keys_prove_only_the_keys_they_cover() {
 
 #[tokio::test]
 async fn omitting_the_sources_key_restriction_does_not_widen_a_linked_admission() {
+    for caller_bearing in [false, true] {
+        check_omitted_key_restriction(caller_bearing).await;
+    }
+}
+
+async fn check_omitted_key_restriction(caller_bearing: bool) {
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
     let mut source = source_request(&subject).await;
     source["requested_account"] = json!({"credential_id": A});
     let owner = Provider::register(&harness, strict_owner(), vec![Some(allow())]).await;
-    answer(runner.call("route.account_for", &source).await);
+    admit_source(&runner, &source, caller_bearing).await;
     let (fresh, runner) = reopen(&harness).await;
     let restored = Provider::register(&fresh.harness(), strict_owner(), vec![]).await;
     let mut params = linked(&source, ALTERNATE, json!([A]));
@@ -662,6 +835,12 @@ async fn omitting_the_sources_key_restriction_does_not_widen_a_linked_admission(
 
 #[tokio::test]
 async fn durable_linked_question_replays_exactly_after_source_ends() {
+    for caller_bearing in [false, true] {
+        check_durable_linked_question_replay(caller_bearing).await;
+    }
+}
+
+async fn check_durable_linked_question_replay(caller_bearing: bool) {
     let (subject, _) = computer_pair().await;
     set_key_roster(&subject, true).await;
     let harness = subject.harness();
@@ -682,7 +861,7 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
         ],
     )
     .await;
-    answer(runner.call("route.account_for", &source).await);
+    admit_source(&runner, &source, caller_bearing).await;
     start(&runner, SOURCE).await;
     let params = linked(&source, ALTERNATE, json!([A]));
     let reply = runner.call("route.account_for", &params).await;
@@ -741,6 +920,12 @@ async fn durable_linked_question_replays_exactly_after_source_ends() {
 
 #[tokio::test]
 async fn upgrading_tracker_does_not_change_a_saved_linked_question() {
+    for caller_bearing in [false, true] {
+        check_upgraded_tracker(caller_bearing).await;
+    }
+}
+
+async fn check_upgraded_tracker(caller_bearing: bool) {
     let _deadline = RealVerdictDeadline::keep();
     let (subject, runner) = computer_pair().await;
     let harness = subject.harness();
@@ -751,7 +936,7 @@ async fn upgrading_tracker_does_not_change_a_saved_linked_question() {
         vec![Reply::Now(allow()), Reply::Never],
     )
     .await;
-    answer(runner.call("route.account_for", &source).await);
+    admit_source(&runner, &source, caller_bearing).await;
     start(&runner, SOURCE).await;
     let params = linked(&source, ALTERNATE, json!([A]));
     assert_eq!(
@@ -775,13 +960,19 @@ async fn upgrading_tracker_does_not_change_a_saved_linked_question() {
 
 #[tokio::test]
 async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge() {
-    for off_pin in [false, true] {
+    for caller_bearing in [false, true] {
+        check_search_grant_commit_across_restarts(caller_bearing).await;
+    }
+}
+
+async fn check_search_grant_commit_across_restarts(caller_bearing: bool) {
+    for (off_pin, with_decision) in [(false, true), (true, true), (true, false)] {
         let (subject, runner) = computer_pair().await;
         if off_pin {
             set_key_roster(&subject, true).await;
         }
         let harness = subject.harness();
-        let source = source_request(&subject).await;
+        let source = source_for_search(&subject, with_decision).await;
         let expected = if off_pin { "credential-3" } else { B };
         let witness = harness.clone();
         let mut replies = if off_pin {
@@ -804,14 +995,14 @@ async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge
         });
         let owner = Provider::script_tracking_bindings(&harness, strict_owner(), replies).await;
         let (params, baseline) = if off_pin {
-            answer(runner.call("route.account_for", &source).await);
+            admit_source(&runner, &source, caller_bearing).await;
             start(&runner, SOURCE).await;
             (
                 linked(&source, ALTERNATE, json!([A])),
                 Some(current(&harness)),
             )
         } else {
-            let mut params = source;
+            let mut params = on_account_surface(source, caller_bearing);
             params["admission_id"] = json!(ALTERNATE);
             (params, None)
         };
@@ -830,6 +1021,13 @@ async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge
         no_admission(&subject, ALTERNATE);
         let outstanding = record(&harness, ALTERNATE).unwrap();
         assert_eq!(outstanding.record.outcome, KeySearchOutcome::Outstanding);
+        if !with_decision {
+            let source = outstanding.record.source.as_ref().unwrap();
+            assert!(serde_json::to_value(source)
+                .unwrap()
+                .get("decision_id")
+                .is_none());
+        }
 
         let (fresh, runner) = reopen(&harness).await;
         set_key_roster(&fresh, off_pin).await;
@@ -868,8 +1066,8 @@ async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge
         assert_eq!(calls.len(), if off_pin { 4 } else { 3 });
         assert_eq!(calls[calls.len() - 2], calls[calls.len() - 1]);
 
-        let (after, runner) = reopen(&fresh_harness).await;
-        let after = after.harness();
+        let (reopened, runner) = reopen(&fresh_harness).await;
+        let after = reopened.harness();
         assert_eq!(
             answer(runner.call("route.account_for", &params).await),
             committed
@@ -902,5 +1100,22 @@ async fn restart_on_both_sides_of_the_search_grant_commit_keeps_terms_and_charge
                 Ok(())
             })
             .unwrap();
+        if !with_decision {
+            set_key_roster(&reopened, true).await;
+            set_linked_rates(&reopened);
+            start(&runner, ALTERNATE).await;
+            assert_eq!(current(&after).0, committed["pin"]["id"]);
+            assert_latest(&after, ALTERNATE);
+
+            let mut renew = request(SOURCE);
+            renew["admission_id"] = json!("fixture-renew-alternate");
+            renew["mode"] = json!("renew");
+            renew["expected_pin"] = json!({
+                "id": committed["pin"]["id"], "generation": committed["pin"]["generation"],
+            });
+            let renewed = answer(runner.call("route.account_for", &renew).await);
+            assert_eq!(renewed["account"], committed["account"]);
+            assert_eq!(renewed["pin"]["id"], committed["pin"]["id"]);
+        }
     }
 }

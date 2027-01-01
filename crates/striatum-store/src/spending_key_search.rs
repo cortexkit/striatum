@@ -68,7 +68,10 @@ pub struct KeySearchSource {
     pub provider: String,
     pub model: String,
     pub tier: String,
-    pub decision_id: String,
+    // Keep named decisions as strings. Older readers must reject an unnamed
+    // source rather than read a placeholder as a selection decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
     pub payer: Option<String>,
     pub project: Option<String>,
     pub payment_class: String,

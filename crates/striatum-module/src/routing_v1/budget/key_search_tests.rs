@@ -244,7 +244,7 @@ fn key_search_retry_state_table() {
                 provider: "fixture-provider".into(),
                 model: "fixture-model".into(),
                 tier: "standard".into(),
-                decision_id: "fixture-decision".into(),
+                decision_id: Some("fixture-decision".into()),
                 payer: None,
                 project: None,
                 payment_class: "fixture-payment".into(),
