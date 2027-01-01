@@ -61,10 +61,13 @@ fn restore_loaded_catalog(harness: &Harness) {
 
 fn legacy_provider_reply(
     harness: &Harness,
-    credentials: BrocaCredentials,
+    mut credentials: BrocaCredentials,
     provider: &str,
     model: &str,
 ) -> OpReply {
+    // The model list counts as loaded, as for the v1 route.
+    restore_loaded_catalog(harness);
+    credentials.restore_catalog_cursor(harness.store()).unwrap();
     let shared = Arc::new(std::sync::Mutex::new(credentials));
     let policy = harness.operator_config().allocator_policy(provider);
     let ctx = account_selection::Ctx {
@@ -1078,8 +1081,9 @@ async fn class_aware_legacy_matches_v1_for_empty_and_fenced() {
     }
     // An unknown provider is a caller error on both entrypoints, not a login.
     {
-        let (harness, credentials) = setup("synthetic", false);
+        let (harness, mut credentials) = setup("synthetic", false);
         restore_loaded_catalog(&harness);
+        credentials.restore_catalog_cursor(harness.store()).unwrap();
         let shared = Arc::new(std::sync::Mutex::new(credentials));
         let runner = harness.bind(reserved(RUNNER), None).await;
         let refused = runner
