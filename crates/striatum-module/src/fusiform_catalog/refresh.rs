@@ -18,6 +18,28 @@ pub(crate) struct ImportCoverage {
     pub(super) applied_providers: HashSet<String>,
 }
 
+impl ImportCoverage {
+    /// Whether the loaded list has models of `provider`, or of the provider
+    /// whose models it borrows, that the store doesn't have yet. The list is
+    /// often there before the logins that say which providers to import.
+    pub(crate) fn awaits(&self, credentials: &BrocaCredentials, provider: &str) -> bool {
+        let waiting = |name: &str| !self.applied_providers.contains(name);
+        let wanted = providers_to_import(credentials, &self.catalog_providers);
+        wanted.contains(provider) && waiting(provider)
+            || credentials
+                .catalog_resolution_for_providers(&self.catalog_providers)
+                .targets
+                .get(provider)
+                .is_some_and(|target| wanted.contains(target) && waiting(target))
+    }
+
+    /// The same for any provider that a login or runner has made usable.
+    pub(crate) fn awaits_any(&self, credentials: &BrocaCredentials) -> bool {
+        !providers_to_import(credentials, &self.catalog_providers)
+            .is_subset(&self.applied_providers)
+    }
+}
+
 pub(super) fn providers_to_import(
     credentials: &BrocaCredentials,
     catalog_providers: &BTreeSet<String>,
@@ -62,10 +84,11 @@ pub(super) fn snapshot_with_new_providers(
     else {
         return Ok(None);
     };
-    let coverage = &guard.catalog_import_coverage;
-    let providers = providers_to_import(&guard, &coverage.catalog_providers);
     // Removing access neither deletes catalog rows nor requires a replay.
-    Ok((!providers.is_subset(&coverage.applied_providers)).then(|| Arc::clone(snapshot)))
+    Ok(guard
+        .catalog_import_coverage
+        .awaits_any(&guard)
+        .then(|| Arc::clone(snapshot)))
 }
 
 pub(super) fn needs_catalog_get(

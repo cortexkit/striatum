@@ -1333,20 +1333,18 @@ fn account_for_inner(
             media.decision_expires_at = decision_expires_at;
             media
         });
-        let record =
-            |request: AccountForRequest, consumer, first_catalog_pending| AdmissionRecord {
-                #[cfg(test)]
-                answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
-                principal,
-                media_caller,
-                request,
-                body_json,
-                bound_tier,
-                first_catalog_pending,
-                limits: limits.clone(),
-                consumer,
-                plain_replay: plain,
-            };
+        let record = |request: AccountForRequest, consumer| AdmissionRecord {
+            #[cfg(test)]
+            answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
+            principal,
+            media_caller,
+            request,
+            body_json,
+            bound_tier,
+            limits: limits.clone(),
+            consumer,
+            plain_replay: plain,
+        };
         let config = super::operator_config(deps);
         let flags = config.account_flags();
         let policy = config.allocator_policy(&request.provider);
@@ -1367,14 +1365,8 @@ fn account_for_inner(
                 consumer.as_deref(),
                 &parsed,
             );
-            return search_other_key(
-                deps,
-                &authority,
-                record(request, consumer, false),
-                parsed,
-                search,
-            )
-            .map(Some);
+            return search_other_key(deps, &authority, record(request, consumer), parsed, search)
+                .map(Some);
         }
         // A store failure while building the shared context is reported by
         // `account_for` as transient unavailability, which callers retry,
@@ -1402,12 +1394,6 @@ fn account_for_inner(
                 crate::broca_credentials::listing_not_ready(params, true),
             )));
         }
-        // Sample readiness before taking the facts view. Otherwise a request
-        // could pair old, empty facts with readiness from the just-applied catalog.
-        let first_catalog_pending = deps
-            .broca_credentials
-            .lock()
-            .is_ok_and(|credentials| credentials.awaiting_first_catalog());
         let mut ctx = super::account_ctx_for(deps, flags, &policy, choice.is_some())
             .map_err(|error| route_refusal(context_unavailable(error)))?;
         withhold_credit(&mut ctx, deps, &request.model, consumer.as_deref());
@@ -1457,7 +1443,7 @@ fn account_for_inner(
             *next = saved_reset::after_refusal(parsed, &ctx);
             return Ok(None);
         }
-        let record = record(request, consumer, first_catalog_pending);
+        let record = record(request, consumer);
         match account_selection::admission::account_for_parsed(
             parsed,
             &authority.principal,
@@ -1733,7 +1719,6 @@ pub(crate) struct AdmissionRecord {
     request: AccountForRequest,
     body_json: String,
     bound_tier: Option<String>,
-    pub(crate) first_catalog_pending: bool,
     limits: AccountLimits,
     consumer: Option<String>,
     plain_replay: bool,

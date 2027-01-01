@@ -419,6 +419,8 @@ impl ClassContext {
             opened: _,
             // Only account requests withhold credit, and they share no answers.
             withheld_credit: _,
+            // Only a refused account request reads it, and none of the answers.
+            catalog_start: _,
             rechecks,
             probe_authorizations,
             account_ids,

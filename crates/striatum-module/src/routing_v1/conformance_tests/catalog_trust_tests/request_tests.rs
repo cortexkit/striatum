@@ -267,6 +267,98 @@ async fn a_pending_first_release_without_a_copy_keeps_the_existing_answers() {
     assert_eq!(answers[1].1 .1["code"], "account_selection_unavailable");
 }
 
+/// A new computer has no stored model list. Until the first one arrives, a
+/// model that routing doesn't know is no reason to end a message for good.
+#[tokio::test]
+async fn an_unknown_model_before_the_first_list_is_temporary_in_both_request_forms() {
+    for caller_bearing in [false, true] {
+        let harness = Harness::new("catalog-first-list");
+        prepare_pick(&harness);
+        assert!(harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .awaiting_first_catalog());
+        let mut params = admission("first-list");
+        params["model"] = json!("not-loaded-yet");
+        if caller_bearing {
+            params["caller"] = json!({ "runner": RUNNER });
+        }
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "Routing hasn't loaded its first model catalog yet. Retry in 3 seconds."
+        );
+        assert_eq!(reply["detail"]["retry_after_ms"], 3000, "{reply}");
+    }
+}
+
+/// The model list can arrive before the vault's list of logins. Its first
+/// import then skips every provider, and the next one follows a moment later.
+#[tokio::test]
+async fn a_provider_whose_models_are_still_loading_is_temporary_in_both_request_forms() {
+    use crate::fusiform_catalog::{apply_mapped_catalog, decode_catalog_get};
+    use crate::routing_v1::conformance_tests::first_release_pending_tests::release_models;
+    let list = json!({"source":"models.dev", "catalog_version":123, "resolved_at_ms":1000,
+        "quality_scores":{"graded_by":"operator","graded_at_ms":1000},
+        "models":release_models()});
+    let list = decode_catalog_get(list.to_string().as_bytes()).unwrap();
+    let harness = Harness::new("catalog-before-logins");
+    let no_logins = Arc::new(std::sync::Mutex::new(
+        crate::broca_credentials::BrocaCredentials::default(),
+    ));
+    apply_mapped_catalog(harness.store(), &list, Some(&no_logins), None).unwrap();
+    prepare_pick(&harness);
+    {
+        let before = no_logins.lock().unwrap();
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.catalog_snapshot = before.catalog_snapshot.clone();
+        credentials.catalog_import_coverage = Arc::clone(&before.catalog_import_coverage);
+        assert!(!credentials.awaiting_first_catalog());
+    }
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let request = |caller_bearing: bool| {
+        let mut params = admission(&format!("before-logins-{caller_bearing}"));
+        if caller_bearing {
+            params["caller"] = json!({ "runner": RUNNER });
+        }
+        params
+    };
+    for caller_bearing in [false, true] {
+        let (ty, reply) = runner
+            .call("route.account_for", &request(caller_bearing))
+            .await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "Routing is still loading this provider's models. Retry in 3 seconds."
+        );
+        assert_eq!(reply["detail"]["retry_after_ms"], 3000, "{reply}");
+    }
+    let (ty, reply) = select(&harness).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "routing_not_ready", "{reply}");
+
+    // After the import, a model that the list doesn't have is a final answer.
+    apply_mapped_catalog(harness.store(), &list, Some(&harness.credentials()), None).unwrap();
+    for caller_bearing in [false, true] {
+        let mut params = request(caller_bearing);
+        params["model"] = json!("not-in-the-list");
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "auth_required", "{reply}");
+        let (ty, reply) = runner
+            .call("route.account_for", &request(caller_bearing))
+            .await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+    }
+}
+
 #[tokio::test]
 async fn without_a_file_the_recorded_statuses_answer_with_the_same_rules() {
     enum Expect {

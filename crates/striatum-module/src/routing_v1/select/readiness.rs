@@ -73,7 +73,17 @@ pub(super) fn not_ready_in(
     credentials: &crate::broca_credentials::BrocaCredentials,
     now: u64,
 ) -> Option<Refusal> {
-    let (message, retry_after_ms, cause) = credentials.unread_for_selection(now)?;
+    let (message, retry_after_ms, cause) =
+        credentials.unread_for_selection(now).or_else(|| {
+            credentials
+                .catalog_import_coverage
+                .awaits_any(credentials)
+                .then_some((
+                    "Routing is still loading the models of a provider that it can use since a moment ago. Ask again in a moment.",
+                    1_000,
+                    Some(&crate::causes::common::CATALOG_RELOADING),
+                ))
+        })?;
     let mut refusal = ask_again((message, retry_after_ms));
     crate::causes::attach_to_fields(
         &mut refusal.detail,

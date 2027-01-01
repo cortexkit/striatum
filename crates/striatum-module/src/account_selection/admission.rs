@@ -1767,17 +1767,26 @@ fn prepare_and_admit(
     {
         if let Some(classes) = ctx.classes.as_ref() {
             let model = parsed.model.as_str();
-            if finish
-                .as_ref()
-                .is_some_and(|record| record.first_catalog_pending)
-                && classes.fact_for(&provider, model).is_none()
+            if let Some(cause) = classes
+                .models_pending(&provider)
+                .filter(|_| classes.fact_for(&provider, model).is_none())
             {
-                let reason = "routing hasn't loaded its first model catalog yet";
+                let (reason, message) = if cause == "first_catalog_pending" {
+                    (
+                        "routing hasn't loaded its first model catalog yet",
+                        "Routing hasn't loaded its first model catalog yet. Retry in 3 seconds.",
+                    )
+                } else {
+                    (
+                        "routing is still loading this provider's models",
+                        "Routing is still loading this provider's models. Retry in 3 seconds.",
+                    )
+                };
                 return Err(because(
-                    "first_catalog_pending",
+                    cause,
                     OpReply::typed(
                         "account_selection_unavailable",
-                        "Routing hasn't loaded its first model catalog yet. Retry in 3 seconds.",
+                        message,
                         service_tier_refusal_detail(&parsed, reason, Some(3_000)),
                     ),
                 ));

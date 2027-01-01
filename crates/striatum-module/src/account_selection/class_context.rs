@@ -72,11 +72,34 @@ impl LoginConditions {
 pub(crate) static SELECT_ELIGIBILITY_PROBES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// What of the model list was in the store when a request began. Sampled before
+/// the facts are read: otherwise a request could pair old, empty facts with the
+/// readiness of a list that was applied in between.
+#[derive(Clone)]
+pub(crate) struct CatalogStart {
+    first_pending: bool,
+    coverage: std::sync::Arc<crate::fusiform_catalog::ImportCoverage>,
+}
+
+impl CatalogStart {
+    fn sample(
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+    ) -> Result<Self, StoreFailure> {
+        let credentials = credentials.lock()?;
+        Ok(Self {
+            first_pending: credentials.awaiting_first_catalog(),
+            coverage: std::sync::Arc::clone(&credentials.catalog_import_coverage),
+        })
+    }
+}
+
 /// One immutable vault/config/catalog view shared by selection and allocation.
 #[derive(Clone)]
 pub(crate) struct ClassContext {
     pub(super) serving_index: std::sync::Arc<crate::serving_index::ServingIndex>,
     pub(super) indexes: RequestIndexes,
+    /// `None` for contexts that answer no admission.
+    pub(super) catalog_start: Option<CatalogStart>,
     // Clones share predicate-validated entries, never references into a clone's
     // credential vector. Every hit rechecks the resolver's effective inputs.
     pub(super) class_memo: std::sync::Arc<std::sync::Mutex<ClassMemo>>,
@@ -1497,6 +1520,20 @@ impl ClassContext {
         (context, output)
     }
 
+    /// Why a model of `provider` that this context doesn't know may exist all
+    /// the same: routing hasn't read its models yet.
+    pub(super) fn models_pending(&self, provider: &str) -> Option<&'static str> {
+        let start = self.catalog_start.as_ref()?;
+        if start.first_pending {
+            Some("first_catalog_pending")
+        } else {
+            start
+                .coverage
+                .awaits(&self.credentials, provider)
+                .then_some("provider_models_pending")
+        }
+    }
+
     pub(crate) fn load(
         store: &SqliteRouteStateStore,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
@@ -1504,8 +1541,9 @@ impl ClassContext {
         accounts: Option<&SharedAccountQuota>,
         now_ms: i64,
     ) -> Result<Self, StoreFailure> {
+        let catalog_start = CatalogStart::sample(credentials)?;
         let snapshot = store.get_selection_catalog()?;
-        Self::read_for_sweep(
+        let mut context = Self::read_for_sweep(
             store,
             credentials,
             config,
@@ -1513,7 +1551,9 @@ impl ClassContext {
             &snapshot,
             now_ms,
             None,
-        )
+        )?;
+        context.catalog_start = Some(catalog_start);
+        Ok(context)
     }
 
     pub(crate) fn load_for_choice(
@@ -1523,8 +1563,9 @@ impl ClassContext {
         accounts: Option<&SharedAccountQuota>,
         now_ms: i64,
     ) -> Result<Self, StoreFailure> {
+        let catalog_start = CatalogStart::sample(credentials)?;
         let snapshot = store.get_selection_catalog()?;
-        Self::read_context(
+        let mut context = Self::read_context(
             store,
             credentials,
             config,
@@ -1534,7 +1575,9 @@ impl ClassContext {
             None,
             true,
             None,
-        )
+        )?;
+        context.catalog_start = Some(catalog_start);
+        Ok(context)
     }
 
     pub(crate) fn read_for_sweep(
@@ -1849,6 +1892,7 @@ impl ClassContext {
             nonpayable_routes: None,
             media_route: false,
             probe_scope,
+            catalog_start: None,
             probe_owner: None,
             holds_due_probes: sweep.is_some_and(|sweep| sweep.holds_due_probes),
             opened: Default::default(),

@@ -95,7 +95,6 @@ fn record(harness: &Harness, params: &Value, media_caller: bool) -> AdmissionRec
         body_json: normalized(&request),
         request,
         bound_tier: None,
-        first_catalog_pending: false,
         limits: AccountLimits::new(
             harness.operator_config(),
             None,
