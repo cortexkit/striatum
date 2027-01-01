@@ -1,6 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use super::{Key, State};
+use cortexkit_role_budget::VerdictRequest;
+use cortexkit_role_routing::account_continue::{ContinueAnswer, ContinueRefusal};
+use cortexkit_role_routing::errors::{AccountUnservableReason, Refusal};
+use serde_json::json;
+
+use super::{AllocationReply, Attempt, Budget, Key, Pass, Phase, State};
+use crate::causes;
 
 /// Far more than a computer has at once. Only settled history counts against
 /// it: a dispute stays while something could still be taken back by mistake.
@@ -221,5 +228,103 @@ impl State {
                 )
             }));
         in_use
+    }
+}
+
+/// The Spending Tracker's earlier answer under this request id was for another
+/// login or cost. A repeat gets the same answer, so this must not look like a
+/// limit or a pause: only a new request is checked afresh.
+fn placement_changed() -> Refusal {
+    let mut refusal = Refusal::account_unservable(
+        AccountUnservableReason::SpendingPlacementChanged,
+        vec![],
+        vec![],
+    );
+    refusal.message = "The spending check made earlier for this request was for another login or cost, so nothing was sent. Start a new request to have it checked again.".into();
+    refusal
+}
+
+impl Budget {
+    /// The Spending Tracker allowed `request`, which may be about a request id
+    /// that is disputed.
+    pub(super) fn note_allowed(
+        &self,
+        principal: &str,
+        request: &VerdictRequest,
+        owner: Option<&str>,
+        hold: Option<&str>,
+    ) {
+        if let Some(owner) = owner.filter(|_| request.hold_id.is_none()) {
+            let placement = (principal.to_owned(), request.request_id.clone());
+            let strict = request.strict_placement.is_some();
+            self.0
+                .lock()
+                .unwrap()
+                .disputes
+                .allowed(&placement, owner, hold, strict);
+        }
+    }
+
+    /// The earlier answer to `request` is for other terms. Forget the question
+    /// of `original`, but neither withdraw its card nor give a hold back: they
+    /// belong to those terms.
+    pub(super) fn refuse_placement<R: AllocationReply>(
+        &self,
+        original: &Key,
+        request: &VerdictRequest,
+        owner: Option<&str>,
+        for_live_run: bool,
+        decision_id: String,
+        continuation: bool,
+        allocate: impl Fn(Pass) -> R,
+    ) -> Attempt<R> {
+        self.remember_placement_dispute(original, request, owner, for_live_run, continuation);
+        let refusal = placement_changed();
+        Attempt::Answered(if continuation {
+            allocate(Pass {
+                search: None,
+                decision_id,
+                phase: Arc::new(Phase::Continue(
+                    ContinueAnswer::Refuse(ContinueRefusal::new(
+                        refusal.code.as_str(),
+                        json!(refusal.detail),
+                    )),
+                    None,
+                    None,
+                )),
+            })
+        } else {
+            R::refused(causes::accounts::attach(
+                refusal,
+                causes::accounts::unservable(&AccountUnservableReason::SpendingPlacementChanged),
+            ))
+        })
+    }
+
+    pub(super) fn remember_placement_dispute(
+        &self,
+        original: &Key,
+        request: &VerdictRequest,
+        owner: Option<&str>,
+        for_live_run: bool,
+        continuation: bool,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.refused.remove(original);
+        state.pending_cards.remove(original, &request.request_id);
+        if continuation {
+            state.continuation_pending.remove(original);
+        } else {
+            state.forget_standing(original);
+        }
+        if let Some(owner) = owner {
+            state.dispute(
+                (original.0.clone(), request.request_id.clone()),
+                owner,
+                request.hold_id.clone(),
+                for_live_run,
+                crate::now_ms(),
+            );
+        }
     }
 }

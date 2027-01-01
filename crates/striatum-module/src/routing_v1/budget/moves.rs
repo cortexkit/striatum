@@ -11,7 +11,9 @@ use cortexkit_role_budget::{CardPolicy, Kind, VerdictReply, VerdictRequest};
 use cortexkit_role_routing::account::BudgetHold;
 use sha2::{Digest, Sha256};
 
-use super::{same_hold, Budget, Key, RunHold, Standing, State};
+use super::{
+    same_hold, AllocationReply, Attempt, Budget, Caller, Change, Key, RunHold, Standing, State,
+};
 
 /// How a run moves, with the id that the runner gave this move.
 #[derive(Clone, Copy)]
@@ -250,5 +252,26 @@ impl Budget {
                 run_owned: true,
             });
         Ok(kept.clone())
+    }
+}
+
+impl Budget {
+    /// An answer about an ended run can't prove the hold is unused. It stays
+    /// with the owner, which also knows about any usage matched to it.
+    pub(super) fn refuse_run_hold<R: AllocationReply>(
+        &self,
+        original: &Key,
+        caller: &Caller,
+        rejected: HoldRejected,
+    ) -> Attempt<R> {
+        if matches!(rejected, HoldRejected::Excluded | HoldRejected::OtherOwner) {
+            return Attempt::Answered(R::refused(self.release_refusal(original, caller, None)));
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            state.forget_standing(original);
+            state.refused.remove(original);
+        }
+        Attempt::Answered(R::refused(Change::Run.into()))
     }
 }

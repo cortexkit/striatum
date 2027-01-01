@@ -1,10 +1,11 @@
+use cortexkit_role_budget::{EstCovers, VerdictRequest};
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
 use striatum_core::price_rates::{plane_rate, resolve_price_rates, PriceBilling, PriceRateRequest};
 use striatum_core::ModelFact;
 
-use super::{Budget, Estimate, Proposal};
+use super::{estimate, transport, Budget, Caller, Estimate, Proposal, QuestionTerms};
 use crate::fusiform_catalog::PlaneCatalog;
 use crate::task_profile_refresh::ProfileSnapshot;
 
@@ -346,5 +347,77 @@ impl Budget {
                 ));
             }
         })
+    }
+}
+
+impl Proposal {
+    pub(super) fn asked_first_step(
+        &self,
+        request: &VerdictRequest,
+        estimate: Estimate,
+    ) -> Option<u64> {
+        self.first_step.as_ref()?;
+        (request.strict_placement == Some(true)
+            && request.est_covers.is_none()
+            && request.hold_id.is_none()
+            && estimate.rule != estimate::UNPRICED_MINIMUM_RULE
+            && estimate.rule != estimate::FALLBACK_CATALOG_RATE_RULE
+            && estimate.nanos == Some(request.est_cost_nanos))
+        .then_some(request.est_cost_nanos)
+    }
+}
+
+impl Proposal {
+    /// Quote the live proposal if the earlier strict question covers it.
+    /// Compare amounts in the earlier question's form: for a step or a whole
+    /// run, or absent when no price was known.
+    pub(super) fn covered_quote(
+        &self,
+        card: &QuestionTerms,
+        agent_id: Option<&str>,
+        project_id: Option<&str>,
+        now: u64,
+        choice_form: Option<bool>,
+        whole_run: Option<estimate::Quote>,
+        profiles: Option<&ProfileSnapshot>,
+        caller: &Caller,
+    ) -> Result<Option<estimate::Quote>, &str> {
+        if self.paid_extra != card.proposal.paid_extra {
+            return Ok(None);
+        }
+        let covers_run = whole_run.is_some();
+        let quote = match whole_run {
+            Some(quote) => quote,
+            None => {
+                self.step_quote_with_output(now, profiles, card.estimate.output_tokens, || {})?
+            }
+        };
+        let nanos = quote.estimate.nanos;
+        // A tracker that needs an amount was sent the minimum in place of an
+        // unknown price. A price that is still unknown is compared the same way.
+        let named_minimum = !card.unpriced
+            && card.request.est_cost_nanos == estimate::UNPRICED_MINIMUM_NANOS
+            && (card.estimate.rule == estimate::UNPRICED_MINIMUM_RULE
+                || card.estimate.nanos.is_none());
+        let mut request = VerdictRequest::new(
+            &card.request.request_id,
+            card.request.kind,
+            nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS),
+        )
+        .with_strict_placement();
+        if covers_run {
+            request = request.with_est_covers(EstCovers::Run);
+        } else if card.request.run.is_some() {
+            request.run = self.placement_run(caller);
+        }
+        request.credential_id = Some(self.credential_id.clone());
+        request.agent_id = agent_id.map(str::to_owned);
+        request.project_id = project_id.map(str::to_owned);
+        Ok(transport::as_sent(
+            &request,
+            choice_form.unwrap_or(nanos.is_none() && !named_minimum),
+        )
+        .strict_placement_is_covered_by(Some(&transport::as_sent(&card.request, card.unpriced)))
+        .then_some(quote))
     }
 }
