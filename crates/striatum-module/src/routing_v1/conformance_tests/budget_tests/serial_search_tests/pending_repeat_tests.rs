@@ -31,6 +31,23 @@ async fn final_pending_repeats_only_refresh_periodically() {
     }
 }
 
+/// Read the same keys and runner lists again at the injected time. Each call
+/// would wait two seconds for a fresh one of a list that has lapsed.
+fn relist(harness: &Harness) {
+    harness.refresh_catalog_fixture_serves(&fixture::continue_catalog());
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    let keys = credentials.listed_credentials().to_vec();
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "fixture".into(),
+            credentials: keys,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+}
+
 async fn repeat_pending(caller_bearing: bool, search: bool) {
     let now = crate::now_ms();
     let _clock = crate::InjectedClock::set(now);
@@ -81,6 +98,8 @@ async fn repeat_pending(caller_bearing: bool, search: bool) {
     assert_eq!(first[0]["code"], waited.1["code"]);
 
     for (offset, changed_rows) in [(0, 0), (SIX_MINUTES_MS, u64::from(search))] {
+        let _phase_clock = crate::InjectedClock::set(now + offset);
+        relist(&harness);
         let before = changes(&harness);
         for poll in 0..30 {
             let _poll_clock = crate::InjectedClock::set(now + offset + poll * 2_000);
@@ -105,6 +124,7 @@ async fn repeat_pending(caller_bearing: bool, search: bool) {
 
     for step in 2..=21 {
         let _poll_clock = crate::InjectedClock::set(now + step * SIX_MINUTES_MS);
+        relist(&harness);
         assert_eq!(runner.call("route.account_for", &params).await, waited);
     }
     let calls = owner.calls.lock().unwrap();
