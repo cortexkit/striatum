@@ -401,6 +401,7 @@ pub fn handle(method: &str, body: &[u8], principal: &str, ctx: &Ctx<'_>) -> OpRe
     });
     let reply = handle_with_call(method, body, principal, ctx, call.clone());
     if let Some(call) = call {
+        call.log_legacy(&params, None, &reply);
         call.finish();
     }
     reply

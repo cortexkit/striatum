@@ -1,7 +1,58 @@
 //! Observe admission pressure without changing allocator inputs or stored replies.
 
 use super::*;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+const REPEAT_LOG_MS: u64 = 5 * 60_000;
+const MAX_LOGGED_ADMISSIONS: usize = 4096;
+type LogKey = (&'static str, String, Option<Arc<(String, String)>>, String);
+
+#[derive(Debug, Default)]
+pub(crate) struct RepeatLog(Mutex<HashMap<LogKey, LastRefusal>>);
+
+#[derive(Debug)]
+struct LastRefusal {
+    signature: [u8; 32],
+    logged_at: u64,
+    suppressed: u64,
+}
+
+impl RepeatLog {
+    fn admit(&self, key: LogKey, signature: Option<[u8; 32]>, now: u64) -> Option<u64> {
+        let mut entries = self.0.lock().unwrap();
+        let Some(signature) = signature else {
+            return Some(entries.remove(&key).map_or(0, |last| last.suppressed));
+        };
+        let next = LastRefusal {
+            signature,
+            logged_at: now,
+            suppressed: 0,
+        };
+        if let Some(last) = entries.get_mut(&key) {
+            if last.signature == signature
+                && now
+                    .checked_sub(last.logged_at)
+                    .is_some_and(|age| age < REPEAT_LOG_MS)
+            {
+                last.suppressed = last.suppressed.saturating_add(1);
+                return None;
+            }
+            return Some(std::mem::replace(last, next).suppressed);
+        }
+        if entries.len() >= MAX_LOGGED_ADMISSIONS {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, last)| last.logged_at)
+                .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, next);
+        Some(0)
+    }
+}
 
 /// Whether the consumer declares work that somebody waits for, or a person
 /// said so in the settings. Work that nobody declared counts as background.
@@ -23,6 +74,8 @@ pub(crate) struct AccountCall {
     runner_module: Option<String>,
     pub(super) spending_attribution: SpendingAttribution,
     pub(crate) head_call: bool,
+    scope_key: Option<Arc<(String, String)>>,
+    line: Arc<Value>,
     attempt: Arc<Mutex<Attempt>>,
 }
 
@@ -102,7 +155,7 @@ impl AccountCall {
         selection: Option<&striatum_store::V1Decision>,
     ) -> Self {
         let scope = caller.scope_authority.as_ref();
-        Self::record(
+        let mut call = Self::record(
             "routing/v1",
             &caller.principal,
             runner,
@@ -114,7 +167,10 @@ impl AccountCall {
                 .filter(|decision| runner == Some(&decision.runner_module))
                 .map(|decision| decision.consumer.clone()),
         )
-        .with_spending_attribution(caller)
+        .with_spending_attribution(caller);
+        call.scope_key =
+            scope.map(|scope| Arc::new((scope.owner.clone(), scope.reference.clone())));
+        call
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -129,20 +185,91 @@ impl AccountCall {
         consumer: Option<String>,
     ) -> Self {
         let head_call = head_call_source.is_some();
-        crate::info_operator(format!(
-            "routing account call {}",
+        let line = Arc::new(
             json!({"surface":surface,"principal":principal,"runner_module":runner,
-                "scope_kind":scope_kind,"scope_owner":scope_owner,"consumer":consumer,
-                "harness":harness,"head_call":head_call,"head_call_source":head_call_source})
-        ));
+            "scope_kind":scope_kind,"scope_owner":scope_owner,"consumer":consumer,
+            "harness":harness,"head_call":head_call,"head_call_source":head_call_source}),
+        );
         Self {
             surface,
             consumer,
             runner_module: runner.map(str::to_owned),
             spending_attribution: SpendingAttribution::default(),
             head_call,
+            scope_key: None,
+            line,
             attempt: Arc::default(),
         }
+    }
+
+    pub(crate) fn log_legacy(&self, params: &Value, log: Option<&RepeatLog>, reply: &OpReply) {
+        match reply {
+            OpReply::Result(_) => self.log(params, log, None, ()),
+            OpReply::Error {
+                code,
+                message,
+                detail,
+            } => {
+                self.log(params, log, Some(code), (message, detail));
+            }
+        }
+    }
+
+    pub(crate) fn log_routing(
+        &self,
+        params: &Value,
+        log: Option<&RepeatLog>,
+        reply: &Result<Value, cortexkit_role_routing::errors::Refusal>,
+    ) {
+        match reply {
+            Ok(_) => self.log(params, log, None, ()),
+            Err(refusal) => self.log(
+                params,
+                log,
+                Some(refusal.code.as_str()),
+                (&refusal.message, &refusal.detail),
+            ),
+        }
+    }
+
+    fn log(
+        &self,
+        params: &Value,
+        log: Option<&RepeatLog>,
+        code: Option<&str>,
+        detail: impl Serialize,
+    ) {
+        let mut suppressed = 0;
+        if let Some((log, id)) = log.zip(params["admission_id"].as_str()) {
+            use sha2::{Digest, Sha256};
+            // The request and reply may contain identifiers that do not belong in diagnostics.
+            let signature = code.map(|code| {
+                Sha256::digest(
+                    serde_json::to_vec(&(self.line.as_ref(), params, code, detail))
+                        .expect("serializable account call"),
+                )
+                .into()
+            });
+            let key = (
+                self.surface,
+                self.line["principal"].as_str().unwrap_or_default().into(),
+                self.scope_key.clone(),
+                id.into(),
+            );
+            let Some(count) = log.admit(key, signature, crate::now_ms()) else {
+                return;
+            };
+            suppressed = count;
+        }
+        let mut line = (*self.line).clone();
+        line["outcome"] = json!(if code.is_some() { "refused" } else { "granted" });
+        if let Some(code) = code {
+            line["code"] = json!(code);
+        }
+        if suppressed != 0 {
+            line["suppressed"] = json!(suppressed);
+        }
+        crate::info_operator(format!("routing account call {line}"));
     }
 
     pub(crate) fn finish(&self) {

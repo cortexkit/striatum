@@ -168,11 +168,16 @@ A workspace or project may set two things: for a consumer, `runners`, `service_t
   routes; membership in `head_agents` alone does not. Internal retries emit no
   extra per-call lines. This event observes classification, not enforcement.
 - Account admission shadow events are informational JSON lines, emitted even
-  while concurrency enforcement is off. `routing account call` has fixed members
+  while concurrency enforcement is off. `routing account call` reports the
+  final outcome of an admission call, not its internal allocation passes. It has members
   `surface` (`route.account_for` for legacy or `routing/v1`), `principal` (the
   authenticated route principal), `runner_module`, `scope_kind`, `scope_owner`,
   `consumer` (the bound decision's consumer), `harness`, `head_call`, and
-  `head_call_source` (`scope`, `head_turn`, or null).
+  `head_call_source` (`scope`, `head_turn`, or null), and `outcome` (`granted`
+  or `refused`). A refusal also names its `code`. Repeating the same request
+  with the same refusal (including an open spending card) emits at most one
+  line every five minutes. The next line reports the number omitted as
+  `suppressed` if any were omitted; changed outcomes and grants log immediately.
   Missing facts are JSON null. Scope facts come from the daemon-provided route
   `scope_authority` (not request metadata), including
   when a runner module authorises the call. Scope kind `head` marks a head

@@ -24,6 +24,7 @@ pub(super) use settlement::Settlement;
 // holds after 30 minutes; allow for the answer window and clock skew.
 pub(super) const UNKNOWN_HOLD_LIFETIME_MS: u64 = 35 * 60_000;
 pub(super) const RETURN_EXPIRY_GRACE_MS: u64 = 60_000;
+const OPEN_CARD_REFRESH_MS: u64 = 5 * 60_000;
 
 pub(super) fn saved_request(
     question: &KeySearchQuestion,
@@ -933,13 +934,24 @@ impl Budget {
         progress: &Mutex<Progress>,
         pending: &super::approvals::PendingSave,
     ) -> RouteStateResult<bool> {
-        let change = progress
-            .lock()
-            .unwrap()
-            .pending_change(pending.issuer_row());
+        let approval = pending.issuer_row();
+        let change = progress.lock().unwrap().pending_change(approval.clone());
         let Some(change) = change else {
             return self.save_card(store, turn, pending).await;
         };
+        if let KeySearchChange::SavePending { expected, .. } = change {
+            if crate::account_state::published_spending_records(store).is_some_and(|records| {
+                pending.repeats_saved_limit(&records)
+                    && matches!(records.key_search(original), Some(KeySearchLoad::OutstandingOrClosed(entry))
+                        if entry.revision == expected
+                            && entry.record.outcome == KeySearchOutcome::Outstanding
+                            && entry.record.issuer == approval.key.issuer
+                            && entry.record.outstanding.body.card.is_none()
+                            && approval.spending_request_id.as_ref() == Some(&entry.record.outstanding.body.request_id))
+            }) && !crate::account_state::published_card_resolution(store, &(&approval.key).into()) {
+                return Ok(true);
+            }
+        }
         let card = pending.clone();
         queue_write(
             store,
@@ -1251,7 +1263,9 @@ impl std::fmt::Debug for WaitingChoice {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn save_send(
+    budget: &Budget,
     progress: &Mutex<Progress>,
     store: &SqliteRouteStateStore,
     turn: &Arc<OwnedMutexGuard<()>>,
@@ -1268,15 +1282,22 @@ pub(super) async fn save_send(
         if !progress.endpoint_matches(endpoint) {
             return Err("key_search_issuer_changed");
         }
-        let question = progress.stamp_question(question, crate::now_ms())?;
+        let now = crate::now_ms();
+        let question = progress.stamp_question(question, now)?;
         if progress.finished_refused && progress.is_final() && progress.wider_refused.is_none() {
             // Limits can be raised without notice. Once the final question is
             // sent again, only refusals in this sweep can exclude other keys.
             progress.clear_own_limits();
             progress.retry_final = Some(Arc::new(question.clone()));
         }
-        let change = progress.change(question.clone());
-        (question, change)
+        if let Some(saved) =
+            unchanged_open_question(budget, store, original, &progress, &question, now)
+        {
+            (saved, None)
+        } else {
+            let change = progress.change(question.clone());
+            (question, change)
+        }
     };
     let Some(change) = change else {
         let mut progress = progress.lock().unwrap();
@@ -1306,6 +1327,44 @@ pub(super) async fn save_send(
         .get_or_insert_with(|| placement_run(&question));
     progress.outstanding = Some(Arc::new(question));
     Ok(())
+}
+
+fn unchanged_open_question(
+    budget: &Budget,
+    store: &SqliteRouteStateStore,
+    original: &Key,
+    progress: &Progress,
+    question: &KeySearchQuestion,
+    now: u64,
+) -> Option<KeySearchQuestion> {
+    if !progress.has_open_question() || !progress.is_final() {
+        return None;
+    }
+    let records = crate::account_state::published_spending_records(store)?;
+    let KeySearchLoad::OutstandingOrClosed(entry) = records.key_search(original)? else {
+        return None;
+    };
+    let saved = &entry.record.outstanding;
+    if progress.revision != Some(entry.revision)
+        || now.checked_sub(saved.sent_at_ms)? >= OPEN_CARD_REFRESH_MS
+    {
+        return None;
+    }
+    // An unanswered question needs its exact last-send time to expire safely.
+    // An open card is exempt from that expiry and from pruning, but only once
+    // its approval and this exact search state have both reached the store.
+    let state = budget.0.lock().unwrap();
+    if !records.approvals_for_work(original, None).any(|row| {
+        !row.resolved
+            && row.key.issuer == progress.issuer
+            && row.spending_request_id.as_ref() == Some(&question.body.request_id)
+            && state.approvals.knows_search_limit(row)
+    }) {
+        return None;
+    }
+    let mut repeated = question.clone();
+    repeated.sent_at_ms = saved.sent_at_ms;
+    (progress.record(repeated.clone()) == *entry.record).then_some(repeated)
 }
 
 fn placement_run(question: &KeySearchQuestion) -> Option<cortexkit_role_budget::PlacementRun> {

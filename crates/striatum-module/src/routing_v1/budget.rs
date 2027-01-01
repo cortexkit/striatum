@@ -2559,6 +2559,7 @@ impl Budget {
             let pricing = sent_terms.get().copied().unwrap_or_default();
             Box::pin(async move {
                 key_search::save_send(
+                    self,
                     search,
                     store,
                     turn,

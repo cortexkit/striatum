@@ -34,7 +34,9 @@ use super::{
     spending_choice, Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
-use crate::account_selection::{self, media_admission, saved_reset, OpReply, RequestDecision};
+use crate::account_selection::{
+    self, call_log::AccountCall, media_admission, saved_reset, OpReply, RequestDecision,
+};
 use crate::broca_credentials::{GATEWAY_KEYS, MEDIA_KEYS};
 use crate::storage_answers::StoreFailure;
 
@@ -414,7 +416,7 @@ pub(super) fn account_for(
         .and_then(|authority| limits_selection(params, caller, authority, &decision));
     let limits = AccountLimits::new(super::operator_config(deps), None, caller);
     account_for_pass(
-        params, caller, deps, None, &limits, selection, &decision, choice,
+        params, caller, deps, None, &limits, selection, &decision, choice, None,
     )
 }
 
@@ -424,14 +426,37 @@ pub(super) async fn account_for_with_budget(
     deps: &Deps<'_>,
     decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
+    let log_params = params;
+    let report = std::sync::OnceLock::new();
     let (params, choice) = spending_choice::separate(params);
     let mut current = deps.under(deps.settings.clone());
     let mut reached = None;
     loop {
-        let attempt =
-            account_for_under(&params, caller, &current, decision, reached.take(), choice).await;
+        let attempt = account_for_under(
+            &params,
+            caller,
+            &current,
+            decision,
+            reached.take(),
+            choice,
+            &report,
+        )
+        .await;
         match attempt {
-            Attempt::Answered(answer) => return answer,
+            Attempt::Answered(answer) => {
+                let call = report.get_or_init(|| {
+                    let selection =
+                        account_caller(caller, &current)
+                            .ok()
+                            .as_ref()
+                            .and_then(|authority| {
+                                limits_selection(&params, caller, authority, decision)
+                            });
+                    account_call(&params, caller, &current, selection)
+                });
+                finish_account_call(call, log_params, &current, &answer);
+                return answer;
+            }
             Attempt::SettingsChanged { settings, verdict } => {
                 current = deps.under(settings);
                 reached = Some(verdict);
@@ -586,11 +611,12 @@ fn account_for_under<'a>(
     decision: &'a RequestDecision,
     reached: Option<Box<Reached>>,
     choice: Option<&'a Value>,
+    report: &'a std::sync::OnceLock<AccountCall>,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = Attempt<Result<Value, Refusal>>> + 'a>> {
     // Build the future in a separate frame so the temporary stack copy is
     // gone by the time polling enters the allocator.
     Box::pin(account_for_under_inner(
-        params, caller, deps, decision, reached, choice,
+        params, caller, deps, decision, reached, choice, report,
     ))
 }
 
@@ -601,6 +627,7 @@ async fn account_for_under_inner(
     decision: &RequestDecision,
     reached: Option<Box<Reached>>,
     choice: Option<&Value>,
+    report: &std::sync::OnceLock<AccountCall>,
 ) -> Attempt<Result<Value, Refusal>> {
     let authority = account_caller(caller, deps).ok();
     let linked = other_key::enabled(params, caller, deps)
@@ -650,7 +677,15 @@ async fn account_for_under_inner(
     let parsed_choice = spending_choice::parse(choice, caller);
     let Ok(echo) = parsed_choice else {
         return Attempt::Answered(account_for_pass(
-            params, caller, deps, None, &limits, selection, decision, choice,
+            params,
+            caller,
+            deps,
+            None,
+            &limits,
+            selection,
+            decision,
+            choice,
+            Some(report),
         ));
     };
     if let (Some((budget, connected)), Some(authority), Some(id)) =
@@ -713,6 +748,7 @@ async fn account_for_under_inner(
                             selection,
                             decision,
                             choice,
+                            Some(report),
                         )
                     },
                 )
@@ -732,7 +768,15 @@ async fn account_for_under_inner(
         }
     }
     Attempt::Answered(account_for_pass(
-        params, caller, deps, None, &limits, selection, decision, choice,
+        params,
+        caller,
+        deps,
+        None,
+        &limits,
+        selection,
+        decision,
+        choice,
+        Some(report),
     ))
 }
 
@@ -818,18 +862,12 @@ fn limits_selection<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub(super) fn account_for_pass(
+fn account_call(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
-    budget: Option<super::budget::Pass>,
-    limits: &AccountLimits,
     selection: Option<&V1Decision>,
-    decision: &RequestDecision,
-    choice: Option<&Value>,
-) -> Result<Value, Refusal> {
+) -> AccountCall {
     let runner = account_caller(caller, deps)
         .ok()
         .filter(|authority| authority.session.is_none());
@@ -853,12 +891,45 @@ pub(super) fn account_for_pass(
     } else {
         None
     };
-    let call = account_selection::call_log::AccountCall::routing(
+    AccountCall::routing(
         caller,
         runner.as_ref().map(|authority| authority.module),
         head_call_source,
         selection,
-    );
+    )
+}
+
+fn finish_account_call(
+    call: &AccountCall,
+    params: &Value,
+    deps: &Deps<'_>,
+    reply: &Result<Value, Refusal>,
+) {
+    let log = deps
+        .broca_credentials
+        .lock()
+        .ok()
+        .map(|creds| creds.account_call_log.clone());
+    call.log_routing(params, log.as_deref(), reply);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn account_for_pass(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    budget: Option<super::budget::Pass>,
+    limits: &AccountLimits,
+    selection: Option<&V1Decision>,
+    decision: &RequestDecision,
+    choice: Option<&Value>,
+    report: Option<&std::sync::OnceLock<AccountCall>>,
+) -> Result<Value, Refusal> {
+    let call = account_call(params, caller, deps, selection);
+    if let Some(report) = report {
+        report.get_or_init(|| call.clone());
+    }
     let budget_trace = budget.clone();
     let reply = crate::account_refusal_log::record_if(
         "route.account_for",
@@ -871,6 +942,9 @@ pub(super) fn account_for_pass(
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     );
+    if report.is_none() {
+        finish_account_call(&call, params, deps, &reply);
+    }
     call.finish();
     reply
 }

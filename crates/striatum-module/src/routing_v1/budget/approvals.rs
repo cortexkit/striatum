@@ -33,6 +33,9 @@ pub(super) struct Approvals {
 struct Binding {
     row: ApprovalIssuer,
     saved: bool,
+    // The limit is a reply, not part of the durable issuer binding. Keep the
+    // last one confirmed by a search save long enough to recognize its polls.
+    saved_search_limit: Option<cortexkit_role_budget::SpendLimit>,
     expires_at_ms: Option<u64>,
     received: Weak<()>,
     cleanup_attempted: bool,
@@ -97,6 +100,7 @@ impl Approvals {
                 Binding {
                     row: row.clone(),
                     saved,
+                    saved_search_limit: None,
                     expires_at_ms: None,
                     received: Weak::new(),
                     cleanup_attempted: false,
@@ -295,6 +299,13 @@ impl Approvals {
             }
         }
     }
+
+    pub(super) fn knows_search_limit(&self, row: &ApprovalIssuer) -> bool {
+        self.by_principal
+            .get(&row.key.principal)
+            .and_then(|rows| rows.get(&row.key))
+            .is_some_and(|binding| binding.row == *row && binding.saved_search_limit.is_some())
+    }
 }
 
 /// A pending continuation and its issuer are written by the same command.
@@ -303,6 +314,8 @@ impl Approvals {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingSave {
     row: ApprovalIssuer,
+    limit: Option<cortexkit_role_budget::SpendLimit>,
+    repeated_limit: bool,
     budget: Budget,
     wait: bool,
     result: Arc<Mutex<Option<RouteStateResult<bool>>>>,
@@ -316,9 +329,22 @@ impl PendingSave {
         self.row.clone()
     }
 
+    pub(super) fn repeats_saved_limit(&self, records: &striatum_store::SpendingRecords) -> bool {
+        self.repeated_limit && records.approvals().get(&self.row.key) == Some(&self.row)
+    }
+
     pub(super) fn search_committed(&self) {
         let mut state = self.budget.0.lock().unwrap();
-        state.approvals.mark_saved(&self.row);
+        if let Some(binding) = state
+            .approvals
+            .by_principal
+            .get_mut(&self.row.key.principal)
+            .and_then(|rows| rows.get_mut(&self.row.key))
+            .filter(|binding| binding.row == self.row)
+        {
+            binding.saved = true;
+            binding.saved_search_limit.clone_from(&self.limit);
+        }
         state.search_questions.remove(&(
             self.row.key.principal.clone(),
             self.row.key.admission_id.clone(),
@@ -751,7 +777,11 @@ impl Budget {
             resolved: false,
         };
         let arrival = Arc::new(());
-        let (row, new_card) = {
+        let limit = match &reply.verdict {
+            Verdict::Pending { limit, .. } => Some(limit.clone()),
+            _ => None,
+        };
+        let (row, new_card, repeated_limit) = {
             let mut state = self.0.lock().unwrap();
             let records = crate::account_state::published_spending_records(store);
             if crate::account_state::published_card_resolution(store, &(&row.key).into()) {
@@ -787,10 +817,13 @@ impl Budget {
             binding.observe_request(request_id);
             binding.expires_at_ms = binding.expires_at_ms.or(reply.card_expires_at_ms);
             binding.received = Arc::downgrade(&arrival);
-            (binding.row.clone(), !known)
+            let repeated_limit = limit.is_some() && limit == binding.saved_search_limit;
+            (binding.row.clone(), !known, repeated_limit)
         };
         Ok(Some(PendingSave {
             row,
+            limit,
+            repeated_limit,
             budget: self.clone(),
             wait,
             result: Arc::default(),

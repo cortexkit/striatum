@@ -5,6 +5,7 @@ mod final_question_tests;
 mod finished_retry_tests;
 mod first_step_search_tests;
 pub(in crate::routing_v1) mod linked_admission_tests;
+mod pending_repeat_tests;
 mod price_recheck_tests;
 mod reader_pairs_tests;
 mod retry_tests;

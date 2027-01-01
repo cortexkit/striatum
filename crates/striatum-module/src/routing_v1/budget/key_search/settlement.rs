@@ -57,6 +57,7 @@ impl Budget {
             let progress = &progress;
             Box::pin(async move {
                 save_send(
+                    self,
                     progress,
                     store,
                     turn,

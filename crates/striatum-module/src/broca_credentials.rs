@@ -108,6 +108,7 @@ impl AuthCatalog {
 #[derive(Debug, Clone, Default)]
 pub struct BrocaCredentials {
     inner: Arc<CredentialData>,
+    pub(crate) account_call_log: Arc<crate::account_selection::call_log::RepeatLog>,
     #[cfg(test)]
     pub(crate) spending_key_search: bool,
 }
@@ -158,6 +159,7 @@ impl BrocaCredentials {
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            account_call_log: Arc::clone(&self.account_call_log),
             #[cfg(test)]
             spending_key_search: self.spending_key_search,
         }
@@ -251,6 +253,7 @@ impl BrocaCredentials {
     pub(crate) fn api_test_credentials(facts: &[ModelFact]) -> Self {
         Self {
             inner: Arc::new(CredentialData::api_test_credentials(facts)),
+            account_call_log: Arc::default(),
             spending_key_search: false,
         }
     }

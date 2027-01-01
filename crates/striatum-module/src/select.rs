@@ -731,6 +731,7 @@ async fn answer_account_request(
         routing_v1::accounts::cleanup_legacy_budget(method, params, caller, deps, &mut reply).await;
         return reply;
     }
+    let log_params = params;
     let (params, echoed) = routing_v1::spending_choice::separate(params);
     let media_provider = caller
         .attested_module()
@@ -835,6 +836,12 @@ async fn answer_account_request(
         match attempt {
             Attempt::Answered(reply) => {
                 call.finish();
+                let log = deps
+                    .broca_credentials
+                    .lock()
+                    .ok()
+                    .map(|creds| creds.account_call_log.clone());
+                call.log_legacy(log_params, log.as_deref(), &reply);
                 return reply;
             }
             Attempt::SettingsChanged {
