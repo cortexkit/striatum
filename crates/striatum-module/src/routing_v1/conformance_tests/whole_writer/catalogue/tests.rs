@@ -139,10 +139,11 @@ impl World {
                 env!("CARGO_MANIFEST_DIR"),
                 "/fixtures/claustrum-list-scoped-claude-org-identity-v1.json"
             ));
-            let current = cortexkit_claustrum_client::decode_list_scoped_reply(
+            let mut current = cortexkit_claustrum_client::decode_list_scoped_reply(
                 serde_json::from_str(wire).unwrap(),
             )
             .unwrap();
+            crate::tests::assign_recorded_login_provider(&mut current.credentials[0], "anthropic");
             let mut prior = current.clone();
             prior.view = format!("before-org-refresh-{nonce}");
             prior.credentials[0].record_version = 1;

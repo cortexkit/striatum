@@ -57,7 +57,6 @@ impl Snapshot {
                 .entry((provider.to_owned(), account.to_owned()))
                 .or_default();
         }
-        let providers = facts.iter().map(|fact| fact.provider_id.clone()).collect();
         let quota = crate::ACCOUNT_QUOTA
             .get()
             .and_then(|quota| quota.lock().ok().map(|quota| quota.clone()))
@@ -68,8 +67,10 @@ impl Snapshot {
                 .get(&row.id)
                 .and_then(Option::as_deref)
                 .unwrap_or(&row.id);
-            for provider in crate::broca_credentials::credential_providers(row, &providers) {
-                models.entry((provider, account.to_owned())).or_default();
+            for provider in &row.provider_ids {
+                models
+                    .entry((provider.clone(), account.to_owned()))
+                    .or_default();
             }
         }
         for ((provider, account), models) in &mut models {

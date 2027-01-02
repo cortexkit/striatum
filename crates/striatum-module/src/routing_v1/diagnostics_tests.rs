@@ -15,6 +15,79 @@ mod reachable;
 const NOW: u64 = 1_800_000_000_000;
 const OP: &str = crate::diagnostics_findings::OP;
 
+#[tokio::test]
+async fn live_diagnostics_group_active_unmapped_logins_as_info() {
+    use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = Harness::new("diagnostics-unmapped-logins");
+    let row = |id: &str, category: &str, state: &str| ListedCredential {
+        id: id.into(),
+        state: state.into(),
+        categories: vec![category.into()],
+        serves: vec!["example".into()],
+        auth_method: Some("apikey".into()),
+        ..Default::default()
+    };
+    let mut listing = ScopedCredentialListing {
+        view: "unmapped-diagnostics".into(),
+        grant_tuples: crate::broca_credentials::every_permission(),
+        credentials: (1..=7)
+            .rev()
+            .map(|n| {
+                row(
+                    &format!("login-{n}"),
+                    if n == 7 {
+                        "llm-gateway"
+                    } else {
+                        "llm-provider"
+                    },
+                    "active",
+                )
+            })
+            .chain([
+                row("disabled", "llm-provider", "disabled"),
+                row("media", "media-provider", "active"),
+                row("search", "web-search", "active"),
+            ])
+            .collect(),
+        ..Default::default()
+    };
+    let mut mapped = row("mapped", "llm-provider", "active");
+    mapped.provider_ids = vec!["example".into()];
+    listing.credentials.push(mapped);
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.apply_listing(&listing, NOW);
+        assert_eq!(
+            credentials.health_report(NOW).status,
+            subc_protocol::session::HealthStatus::Ok
+        );
+    }
+    hosts(&[("prefrontal", true)]);
+    let head = scoped(&harness, "bridge-relay", head_scope("prefrontal")).await;
+    let (ty, reply) = head.call(OP, &json!({})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let findings: Vec<_> = reply["result"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["check"] == "login_without_provider")
+        .collect();
+    assert_eq!(findings.len(), 1, "{reply}");
+    let finding = findings[0];
+    assert_eq!(finding["severity"], "info");
+    assert_eq!(finding["count"], 7);
+    assert_eq!(finding["samples"].as_array().unwrap().len(), 5);
+    assert_eq!(finding["summary"], "These keys or sign-ins name no provider, so routing offers no model from them: login-1, login-2, login-3, login-4, login-5 and 2 more. `ck auth status` shows more about them.");
+    assert_eq!(finding["hint"], "");
+    assert_eq!(
+        finding["causes"],
+        json!([{"code":"login_without_provider","group":"sign_in"}])
+    );
+}
+
 fn assert_vector(name: &str, value: &Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/contracts/diagnostics-findings-v1")

@@ -31,9 +31,8 @@ impl ClassContext {
             .listed_credentials()
             .iter()
             .filter_map(|row| {
-                let credit = self
-                    .credentials
-                    .listed_providers(row)
+                let credit = row
+                    .provider_ids
                     .iter()
                     .filter(|provider| withheld(provider))
                     .find_map(|provider| self.bought_credit(row, provider, model))?;
@@ -144,8 +143,7 @@ impl ClassContext {
             .listed_credentials()
             .iter()
             .filter(|row| {
-                self.credentials
-                    .listed_providers(row)
+                row.provider_ids
                     .iter()
                     .filter_map(|provider| self.latest_balances(row, provider))
                     .any(|(pools, _)| balance_is_used_up(&pools))

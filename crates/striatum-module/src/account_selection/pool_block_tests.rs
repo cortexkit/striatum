@@ -598,15 +598,23 @@ fn paid_path_and_incomplete_vault_are_inconclusive() {
         fixture.set_reading(6, |entry| entry["spend"][0]["spendable"] = json!(false));
         assert_eq!(fixture.check(NOW), Some(RESET), "closed {id}");
     }
-    fixture.listing.view = "with-unblocked-credential".into();
+    fixture.listing.view = "with-unmapped-credential".into();
     let mut unblocked = subscription(7);
     unblocked.provider_ids.clear();
     fixture.listing.credentials.push(unblocked);
     fixture.publish_listing();
     assert_eq!(
         fixture.check(NOW),
+        Some(RESET),
+        "an unmapped sign-in cannot open the provider's pool"
+    );
+    fixture.listing.view = "with-unblocked-credential".into();
+    fixture.listing.credentials.last_mut().unwrap().provider_ids = vec![PROVIDER.into()];
+    fixture.publish_listing();
+    assert_eq!(
+        fixture.check(NOW),
         None,
-        "legacy `serves` can add a credential"
+        "the assigned sign-in has no reading"
     );
     fixture.listing.view = "empty-vault".into();
     fixture.listing.credentials.clear();

@@ -349,11 +349,7 @@ pub(crate) fn prepare_candidates(
             let rows = guard
                 .as_ref()
                 .map_or(&[][..], |guard| guard.listed_credentials());
-            let mut catalog_providers: crate::broca_credentials::AuthCatalog =
-                facts.iter().collect();
-            catalog_providers
-                .providers
-                .retain(|provider| !catalog_targets.contains_key(provider));
+            let auth_catalog = facts.iter().collect();
             // Which providers a login serves doesn't depend on the model.
             let provider_logins: Vec<_> = rows
                 .iter()
@@ -362,11 +358,6 @@ pub(crate) fn prepare_candidates(
                         && row.categories.iter().any(|category| {
                             matches!(category.as_str(), "llm-provider" | "llm-gateway")
                         })
-                })
-                .map(|row| {
-                    let providers =
-                        crate::broca_credentials::credential_providers(row, &catalog_providers);
-                    (row, providers)
                 })
                 .collect();
             let mut metered_accounts = std::collections::HashSet::new();
@@ -379,8 +370,8 @@ pub(crate) fn prepare_candidates(
                 }
                 let provider_rows: Vec<_> = provider_logins
                     .iter()
-                    .filter(|(_, providers)| providers.contains(&fact.provider_id))
-                    .map(|(row, _)| *row)
+                    .copied()
+                    .filter(|row| row.provider_ids.contains(&fact.provider_id))
                     .collect();
                 let serving: Vec<_> = provider_rows
                     .iter()
@@ -389,7 +380,7 @@ pub(crate) fn prepare_candidates(
                         crate::broca_credentials::credential_serves_fact(
                             row,
                             fact,
-                            &catalog_providers,
+                            &auth_catalog,
                             credential_data,
                         )
                     })
@@ -405,7 +396,7 @@ pub(crate) fn prepare_candidates(
                         crate::account_selection::class_context::resolve_class(
                             rows,
                             fact,
-                            &catalog_providers,
+                            &auth_catalog,
                             credential_data,
                             specs,
                             borrowed,
@@ -1505,22 +1496,23 @@ mod candidate_tests {
     }
 
     #[test]
-    fn empty_provider_ids_resolve_only_one_catalog_vendor_from_serves() {
+    fn empty_provider_ids_do_not_resolve_even_one_catalog_vendor_from_serves() {
         let mut credential = row("chatgpt:openai", "oauth", "oauth");
         credential.provider_ids.clear();
         credential.serves = vec!["example".into()];
         let (candidates, snapshot) = prepare(vec![credential.clone()], &[], Default::default());
-        assert!(candidates
+        assert!(!candidates
             .subscription_keys
             .contains(RouteId::from_parts("example", "model", None)));
-        assert!(snapshot
-            .by_capacity
-            .get(&striatum_core::CapacityId::from_parts(
-                "example".to_owned(),
-                "model".to_owned()
-            ))
-            .and_then(|state| state.credential_refusal.as_ref())
-            .is_none());
+        assert_eq!(
+            snapshot.by_capacity
+                [&striatum_core::CapacityId::from_parts("example".to_owned(), "model".to_owned())]
+                .credential_refusal
+                .as_ref()
+                .unwrap()
+                .reason,
+            "no_eligible_account"
+        );
         credential.serves.push("other".into());
         let (_, snapshot) = prepare(vec![credential.clone()], &[], Default::default());
         assert_eq!(

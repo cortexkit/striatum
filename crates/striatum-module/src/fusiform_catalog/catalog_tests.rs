@@ -805,11 +805,11 @@ fn muse_requires_fresh_provider_membership_even_with_catalog_fallback() {
         1,
     );
     assert!(
-        cache
+        !cache
             .served_routes(&facts, 1)
             .0
             .contains(&restricted.into()),
-        "one catalog vendor in serves supplies account-set membership"
+        "a vendor in serves cannot supply provider membership"
     );
     assert!(cache
         .served_routes(&facts, 1)

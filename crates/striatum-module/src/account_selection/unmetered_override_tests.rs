@@ -29,6 +29,7 @@ fn sampled_state() -> AccountQuotaState {
         state: "active".into(),
         categories: vec!["llm-provider".into()],
         credential_type: "oauth".into(),
+        provider_ids: vec!["google".into()],
         refresh_adapter: Some("antigravity".into()),
         record_version: 1,
         operations: vec!["list".into()],

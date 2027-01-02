@@ -125,9 +125,9 @@ pub(super) fn grouped<'a>(
     {
         let account_id = crate::credential_fences::credential_account_id(&account_ids, &row.id)
             .unwrap_or_else(|| row.id.clone());
-        for provider in credentials.listed_providers(row) {
+        for provider in &row.provider_ids {
             grouped
-                .entry(provider)
+                .entry(provider.clone())
                 .or_default()
                 .entry(account_id.clone())
                 .or_default()

@@ -228,7 +228,6 @@ impl LiveQuota {
                 binding_listing: accounts.binding_listing.clone(),
                 seat_accounts: accounts.seat_accounts.clone(),
                 credential_orgs: accounts.credential_orgs.clone(),
-                catalog_providers: accounts.catalog_providers.clone(),
                 ..Default::default()
             }
         };

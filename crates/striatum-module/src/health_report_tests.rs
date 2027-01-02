@@ -177,7 +177,7 @@ fn every_state_of_the_login_list_has_its_own_sentence() {
         ),
         (
             summary(&listed(vec![row(None)], &[]), NOW),
-            "finds no login",
+            "none of your model keys or sign-ins names a provider",
         ),
         (
             summary(&listed(vec![row(Some("example"))], &["second"]), NOW),

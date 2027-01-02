@@ -38,7 +38,12 @@ pub(crate) fn record_document(reply: &Value) {
     ) {
         assert!(arrays.iter().all(Option::is_none), "{reply}");
     }
-    let findings = reply["findings"].as_array().into_iter().flatten();
+    let findings = reply
+        .get("findings")
+        .or_else(|| reply.pointer("/result/findings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
     for array in arrays
         .into_iter()
         .flatten()
@@ -133,6 +138,7 @@ const FIXTURES: &[&str] = &[
     "catalog_health_causes_use_the_same_verdict_as_requests",
     "login_health_distinguishes_unreadable_missing_and_stale_lists",
     "unreadable_entries_are_not_proof_that_the_person_needs_to_sign_in",
+    "live_diagnostics_group_active_unmapped_logins_as_info",
     "usage_health_causes_distinguish_a_failed_refresh_from_stale_readings",
     "a_state_that_only_a_restart_ends_says_so",
     "health_relays_the_shared_cause_of_the_latest_typed_write_failure",

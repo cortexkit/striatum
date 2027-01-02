@@ -360,6 +360,53 @@ async fn a_provider_whose_models_are_still_loading_is_temporary_in_both_request_
 }
 
 #[tokio::test]
+async fn an_unmapped_key_for_a_catalog_provider_without_imported_rows_needs_a_login() {
+    use crate::fusiform_catalog::{apply_mapped_catalog, decode_catalog_get};
+    let list = json!({"catalog_version":123, "resolved_at_ms":1000, "models":release_models()});
+    let list = decode_catalog_get(list.to_string().as_bytes()).unwrap();
+    let harness = Harness::new("catalog-without-mapped-logins");
+    prepare_pick(&harness);
+    let shared = harness.credentials();
+    {
+        let mut credentials = shared.lock().unwrap();
+        let mut row = credentials.listed_credentials()[0].clone();
+        row.provider_ids.clear();
+        row.serves = vec![PROVIDER.into()];
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                view: "unmapped-release-login".into(),
+                credentials: vec![row],
+                grant_tuples: crate::broca_credentials::every_permission(),
+                ..Default::default()
+            },
+            crate::now_ms(),
+        );
+    }
+    apply_mapped_catalog(harness.store(), &list, Some(&shared), None).unwrap();
+    assert!(harness
+        .store()
+        .get_fact_by_route_key(KEY)
+        .unwrap()
+        .is_none());
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    for with_caller in [false, true] {
+        let mut params = admission(&format!("unmapped-{with_caller}"));
+        if with_caller {
+            params["caller"] = json!({"runner": RUNNER});
+        }
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "auth_required", "{reply}");
+        assert_eq!(
+            reply["detail"]["causes"],
+            json!([{"code":"login_needed","group":"sign_in"}]),
+            "{reply}"
+        );
+        assert!(reply["detail"]["retry_after_ms"].is_null(), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn without_a_file_the_recorded_statuses_answer_with_the_same_rules() {
     enum Expect {
         Works,

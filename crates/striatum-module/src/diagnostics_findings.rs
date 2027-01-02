@@ -82,6 +82,7 @@ const CHECK_UNSCORED_ADMISSIBLE_MODEL: &str = "unscored_admissible_model";
 const CHECK_UNSCORED_REACHABLE_MODEL: &str = "unscored_reachable_model";
 const CHECK_DORMANT_MODEL_CONFIG: &str = "dormant_model_config";
 const CHECK_MISSING_MODEL_CHOICE: &str = "missing_model_choice";
+const CHECK_LOGIN_WITHOUT_PROVIDER: &str = crate::causes::doctor::LOGIN_WITHOUT_PROVIDER.code;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,7 +114,7 @@ pub(crate) struct Finding {
     pub hint: String,
 }
 
-/// Everything the checks read, gathered from the store in one pass.
+/// The store and live snapshots that the checks read.
 pub(crate) struct Evidence {
     pub dormant_model_keys: Vec<String>,
     pub manual_upsert_model_keys: BTreeSet<String>,
@@ -121,6 +122,7 @@ pub(crate) struct Evidence {
     pub catalog_version: Option<i64>,
     pub unscored_admissible_models: Vec<striatum_store::UnscoredAdmissibleModel>,
     pub unscored_reachable_models: Vec<crate::unscored_reachable::ReachableModel>,
+    unmapped_logins: Option<(i64, Vec<String>)>,
     pub fences: Vec<CredentialEntitlementFence>,
     pub route_walls: Vec<DiagnosticRouteWall>,
     pub model_retirements: Vec<striatum_store::ModelRetirement>,
@@ -165,6 +167,7 @@ impl Evidence {
             unscored_admissible_models: store
                 .unscored_admissible_models(now_ms.saturating_sub(window_ms), now_ms)?,
             unscored_reachable_models: Vec::new(),
+            unmapped_logins: None,
             fences: store.credential_entitlement_fences()?,
             route_walls: store.diagnostic_route_walls(now_ms)?,
             model_retirements: crate::account_state::snapshot(store)?
@@ -219,6 +222,9 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
     }));
     findings.extend(refusal_rate(evidence));
     findings.extend(empty_candidate_sets(evidence));
+    if let Some((listed_at, ids)) = &evidence.unmapped_logins {
+        findings.extend(login_without_provider(*listed_at, ids));
+    }
     findings.extend(evidence.missing_model_choices.iter().map(|choice| Finding {
         check: CHECK_MISSING_MODEL_CHOICE,
         key: format!("{}={}", choice.setting, choice.model),
@@ -306,6 +312,7 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
             CHECK_UNSCORED_ADMISSIBLE_MODEL,
             CHECK_UNSCORED_REACHABLE_MODEL,
             CHECK_DORMANT_MODEL_CONFIG,
+            CHECK_LOGIN_WITHOUT_PROVIDER,
         ]
         .iter()
         .position(|known| *known == check)
@@ -342,6 +349,13 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
         if finding.check == CHECK_UNSCORED_REACHABLE_MODEL {
             value["routes"] = finding.samples[0]["routes"].clone();
         }
+        if finding.check == CHECK_LOGIN_WITHOUT_PROVIDER {
+            if let Some(cause) =
+                crate::causes::local_cause(&crate::causes::doctor::LOGIN_WITHOUT_PROVIDER, [])
+            {
+                value["causes"] = json!([cause]);
+            }
+        }
         let size = serde_json::to_vec(&value).map_or(usize::MAX, |body| body.len()) + 1;
         if used.saturating_add(size) >= MAX_REPLY_BYTES {
             break;
@@ -353,6 +367,29 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
         "generated_at_ms": now_ms,
         "window_ms": window_ms,
         "findings": kept,
+    })
+}
+
+fn login_without_provider(listed_at: i64, ids: &[String]) -> Option<Finding> {
+    let distinct: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    if distinct.is_empty() {
+        return None;
+    }
+    let shown: Vec<_> = distinct.iter().take(MAX_SAMPLES).copied().collect();
+    let mut names = shown.join(", ");
+    if distinct.len() > shown.len() {
+        names.push_str(&format!(" and {} more", distinct.len() - shown.len()));
+    }
+    Some(Finding {
+        check: CHECK_LOGIN_WITHOUT_PROVIDER,
+        key: CHECK_LOGIN_WITHOUT_PROVIDER.into(),
+        severity: Severity::Info,
+        count: distinct.len() as u64,
+        first_seen_ms: listed_at,
+        last_seen_ms: listed_at,
+        summary: format!("These keys or sign-ins name no provider, so routing offers no model from them: {names}. `ck auth status` shows more about them."),
+        samples: shown.into_iter().map(|id| json!({"credential_id":id})).collect(),
+        hint: String::new(),
     })
 }
 
@@ -1327,6 +1364,12 @@ fn answer(
         window_ms(&request).map_err(|message| ErrorBody::new("invalid_request", message))?;
     let now_ms = crate::now_ms() as i64;
     let mut evidence = Evidence::gather(store, now_ms, window_ms).map_err(store_error)?;
+    evidence.unmapped_logins = credentials.lock().ok().and_then(|credentials| {
+        let (_, listed_at) = credentials.listing_version()?;
+        credentials
+            .listing_is_fresh(now_ms as u64)
+            .then(|| (listed_at as i64, credentials.unmapped_logins().to_vec()))
+    });
     let presence = config
         .model_config_presence(store, Some(credentials))
         .map_err(store_error)?;
@@ -1390,6 +1433,7 @@ mod tests {
             catalog_version: None,
             unscored_admissible_models: Vec::new(),
             unscored_reachable_models: Vec::new(),
+            unmapped_logins: None,
             fences: Vec::new(),
             route_walls: Vec::new(),
             model_retirements: Vec::new(),

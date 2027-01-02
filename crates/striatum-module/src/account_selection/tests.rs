@@ -239,6 +239,7 @@ fn listing() -> ScopedCredentialListing {
         categories: vec!["anthropic-native".into()],
         credential_type: "oauth".into(),
         refresh_adapter: Some("anthropic".into()),
+        provider_ids: vec!["anthropic".into()],
         state: "active".into(),
         record_version: 1,
         operations: vec!["list".into()],
@@ -1113,14 +1114,20 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
     assert!(seat(snapshot).members.is_empty());
 }
 
-fn provider_fixture(label: &str, adapter: &str, entries: Vec<Value>) -> Fixture {
+fn provider_fixture(
+    label: &str,
+    adapter: &str,
+    assignments: [Option<&str>; 2],
+    entries: Vec<Value>,
+) -> Fixture {
     let rig = fixture(label);
     let mut state = AccountQuotaState::default();
     let mut vault = listing();
     vault.credentials.truncate(2);
-    for row in &mut vault.credentials {
+    for (row, assignment) in vault.credentials.iter_mut().zip(assignments) {
         row.refresh_adapter = Some(adapter.into());
         row.id = format!("oauth:{adapter}:{}", row.account_id.as_deref().unwrap());
+        row.provider_ids = assignment.into_iter().map(str::to_owned).collect();
     }
     apply_roster_listing(&mut state, &vault, NOW);
     account_quota::apply_usage_reply(
@@ -1153,6 +1160,7 @@ fn codex_vendor_joins_two_openai_accounts_and_selects_headroom() {
     let rig = provider_fixture(
         "codex",
         "openai",
+        [Some("openai"); 2],
         vec![
             reported_entry("codex", json!("openai"), ACCOUNT_A, "weekly", 10080, 100.0),
             reported_entry("codex", json!("openai"), ACCOUNT_B, "weekly", 10080, 10.0),
@@ -1187,6 +1195,7 @@ fn antigravity_vendor_and_model_pool_select_the_joined_account() {
     let rig = provider_fixture(
         "antigravity",
         "antigravity",
+        [Some("google"); 2],
         vec![entry(ACCOUNT_A, 100.0), entry(ACCOUNT_B, 10.0)],
     );
     let state = rig.accounts.lock().unwrap();
@@ -1249,6 +1258,7 @@ fn antigravity_pro_argon_weekly_limit_gates_argon_only() {
     let pro = provider_fixture(
         "argon-pro",
         "antigravity",
+        [Some("google"); 2],
         vec![
             entry(ACCOUNT_A, 20.0, Some(100.0)),
             entry(ACCOUNT_B, 30.0, Some(100.0)),
@@ -1281,6 +1291,7 @@ fn antigravity_pro_argon_weekly_limit_gates_argon_only() {
     let mixed = provider_fixture(
         "argon-mixed",
         "antigravity",
+        [Some("google"); 2],
         vec![
             entry(ACCOUNT_A, 20.0, None),
             entry(ACCOUNT_B, 10.0, Some(100.0)),
@@ -1294,6 +1305,7 @@ fn antigravity_pro_argon_weekly_limit_gates_argon_only() {
     let ultra_spent = provider_fixture(
         "argon-ultra-spent",
         "antigravity",
+        [Some("google"); 2],
         vec![
             entry(ACCOUNT_A, 100.0, None),
             entry(ACCOUNT_B, 10.0, Some(100.0)),
@@ -1311,6 +1323,7 @@ fn vendorless_reading_is_unmapped_and_never_borrows_a_siblings_vendor() {
     let rig = provider_fixture(
         "vendorless",
         "openai",
+        [None, Some("openai")],
         vec![
             missing,
             reported_entry("codex", json!("openai"), ACCOUNT_B, "weekly", 10080, 10.0),
@@ -1365,6 +1378,7 @@ fn arbitrary_vendor_uses_monthly_and_session_windows_and_unknown_vendor_is_typed
     let rig = provider_fixture(
         "new-vendor",
         "unrelated-adapter",
+        [Some("new-vendor"); 2],
         vec![
             spent,
             reported_entry(
@@ -1416,6 +1430,7 @@ fn account_id_join_does_not_require_one_vendor_per_refresh_adapter() {
     let rig = provider_fixture(
         "shared-adapter",
         "shared-adapter",
+        [Some("vendor-a"), Some("vendor-b")],
         vec![
             reported_entry("feed-a", json!("vendor-a"), ACCOUNT_A, "session", 60, 10.0),
             reported_entry(
@@ -1469,7 +1484,7 @@ fn live_google_shapes_keep_vendorless_antigravity_informational_and_unselectable
     // The live Gemini CLI row has a vendor but no account or usage because
     // its credential is absent. It is not a tracked Google account.
     entries.push(json!({"provider": "gemini", "apiProvider": "google", "errorClass": "credential_absent", "usage": null}));
-    let rig = provider_fixture("live-google", "antigravity", entries);
+    let rig = provider_fixture("live-google", "antigravity", [None; 2], entries);
     let state = rig.accounts.lock().unwrap();
     let report = account_quota::build_report(
         &state.readings,
@@ -1520,12 +1535,13 @@ fn gemini_cli_account_cannot_serve_antigravity_even_with_sticky_affinity() {
     let mut gemini = reported_entry("gemini", json!("google"), INSULA_ONLY, "session", 1440, 0.0);
     gemini["usage"]["extraRateWindows"] = json!([{"id": "gemini-2.5-flash", "title": "gemini-2.5-flash", "window": {"usedPercent": 0.0, "windowMinutes": 1440}}]);
     entries.push(gemini);
-    let rig = provider_fixture("gemini-cli-collision", "antigravity", entries);
+    let rig = provider_fixture("gemini-cli-collision", "antigravity", [None; 2], entries);
     let mut vault = listing();
     vault.credentials.truncate(1);
     let row = &mut vault.credentials[0];
     row.account_id = Some(INSULA_ONLY.into());
     row.refresh_adapter = Some("gemini-cli".into());
+    row.provider_ids = vec!["google".into()];
     row.id = "oauth:gemini-cli".into();
     let gemini_roster = account_quota::build_roster(&vault, None, NOW);
     rig.accounts
@@ -1599,6 +1615,7 @@ fn account_status_codex_uses_openai_vendor_and_reported_weekly_window() {
     let mut fixture = provider_fixture(
         "status-codex",
         "openai",
+        [Some("openai"); 2],
         vec![reported_entry(
             "codex",
             json!("openai"),
@@ -1652,6 +1669,7 @@ fn account_status_antigravity_uses_pools_not_aggregate_windows() {
     let mut fixture = provider_fixture(
         "status-antigravity",
         "antigravity",
+        [Some("google"); 2],
         vec![json!({
             "provider": "antigravity", "apiProvider": "google", "account": ACCOUNT_A,
             "source": "oauth", "fetchedAt": "2026-09-29T11:59:00Z",
@@ -3356,6 +3374,7 @@ fn a_no_pool_refusal_on_a_pooled_account_blocks_and_lifts_by_the_refused_models_
     let rig = provider_fixture(
         "recovery-set",
         "antigravity",
+        [Some("google"); 2],
         vec![pooled_entry(ACCOUNT_A, "2026-09-29T11:59:00Z", &both)],
     );
     let mut params = admit_params("pool-1", "pool-conversation", "broca");
@@ -3426,6 +3445,7 @@ fn a_spent_pool_reading_out_of_the_freshness_band_does_not_suppress_its_probe() 
     let rig = provider_fixture(
         "partial-reading-probe",
         "antigravity",
+        [Some("google"); 2],
         vec![pooled_entry(
             ACCOUNT_A,
             "2026-09-29T11:59:00Z",

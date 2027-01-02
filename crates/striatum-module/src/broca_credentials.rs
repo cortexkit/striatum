@@ -1,7 +1,7 @@
 //! Broca reachability from Claustrum's non-secret credential metadata.
 //!
-//! `provider_ids` supplies explicit provider membership. When that mapping is
-//! empty, exactly one catalog provider named in `serves` supplies membership.
+//! Only `provider_ids` supplies provider membership. An empty list assigns a
+//! credential to no provider; `serves` only describes model vendor coverage.
 //! A mapped provider with no catalog rows (`anthropic-platform`) borrows the
 //! rows of the one catalog provider its credentials' `serves` names; see
 //! [`BrocaCredentials::catalog_resolution`].
@@ -565,40 +565,12 @@ pub(crate) fn lost_health() -> (Health, serde_json::Value) {
     (health, CredentialData::default().health_metrics())
 }
 
-/// Explicit provider mappings win. Without them, infer membership only when
-/// exactly one provider named in `serves` is present in the catalog.
-pub(crate) fn credential_providers(
-    row: &ListedCredential,
-    catalog: &BTreeSet<String>,
-) -> Vec<String> {
-    resolve_provider_mapping(&row.provider_ids, &row.serves, catalog)
-}
-
 /// An API key the vault lists without a provider account id. Its account is
 /// the credential itself, however a quota reading names the provider's own
 /// account for it, so runners and routing agree on the id.
 pub(crate) fn is_credential_keyed_api_key(row: &ListedCredential) -> bool {
     row.account_id.is_none()
         && row.auth_method.as_deref().unwrap_or(&row.credential_type) == "apikey"
-}
-
-pub(crate) fn resolve_provider_mapping(
-    provider_ids: &[String],
-    serves: &[String],
-    catalog: &BTreeSet<String>,
-) -> Vec<String> {
-    if !provider_ids.is_empty() {
-        return provider_ids.to_vec();
-    }
-    let vendors: BTreeSet<_> = serves
-        .iter()
-        .filter(|vendor| catalog.contains(*vendor))
-        .collect();
-    if vendors.len() == 1 {
-        vendors.into_iter().cloned().collect()
-    } else {
-        Vec::new()
-    }
 }
 
 pub(crate) fn credential_serves_fact(
@@ -620,7 +592,7 @@ pub(crate) fn credential_matches_fact(
     row.categories
         .iter()
         .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
-        && credential_providers(row, catalog).contains(&fact.provider_id)
+        && row.provider_ids.contains(&fact.provider_id)
         && catalog.allows(fact, method)
 }
 
@@ -1003,12 +975,6 @@ impl CredentialData {
         &self.listed
     }
 
-    /// The routing providers one listed credential belongs to, by the same
-    /// mapping the listing join and route admission use.
-    pub(crate) fn listed_providers(&self, row: &ListedCredential) -> Vec<String> {
-        credential_providers(row, &self.catalog_providers)
-    }
-
     /// Exact API-key vault ids grouped by the providers they serve, using the same
     /// metadata mapping as route admission. Credential names are not provider ids.
     pub(crate) fn api_key_credentials_by_provider(
@@ -1027,8 +993,11 @@ impl CredentialData {
                     .iter()
                     .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
         }) {
-            for provider in credential_providers(row, &self.catalog_providers) {
-                mapped.entry(provider).or_default().insert(row.id.clone());
+            for provider in &row.provider_ids {
+                mapped
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(row.id.clone());
             }
         }
         mapped
@@ -1036,6 +1005,10 @@ impl CredentialData {
 
     pub(crate) fn listing_version(&self) -> Option<(&str, u64)> {
         Some((self.view.as_deref()?, self.reached_at_ms?))
+    }
+
+    pub(crate) fn unmapped_logins(&self) -> &[String] {
+        &self.unmapped_ids
     }
 
     /// Reprices `fact` on the selected account class's method. `pricing` is the
@@ -1468,12 +1441,12 @@ impl CredentialData {
                 continue;
             }
             self.active += 1;
-            let providers = credential_providers(credential, &self.catalog_providers);
-            if providers.is_empty() {
+            if credential.provider_ids.is_empty() {
                 self.unmapped += 1;
                 self.unmapped_ids.push(credential.id.clone());
             }
-            self.providers.extend(providers);
+            self.providers
+                .extend(credential.provider_ids.iter().cloned());
         }
         // The normal poll can load prices for a new sign-in method or import
         // a newly reachable provider without refetching the whole catalog.
@@ -1528,7 +1501,6 @@ impl CredentialData {
                 if let Some(account) = quota.inferred_account(row) {
                     return (row.id.clone(), account.map(str::to_owned));
                 }
-                let providers = credential_providers(row, &self.catalog_providers);
                 let accounts: BTreeSet<_> = quota
                     .readings
                     .readings
@@ -1541,7 +1513,7 @@ impl CredentialData {
                                 .and_then(serde_json::Value::as_str)
                                 == Some(row.id.as_str())
                             && reading.routing_provider().is_some_and(|provider| {
-                                providers.iter().any(|listed| listed == provider)
+                                row.provider_ids.iter().any(|listed| listed == provider)
                             })
                     })
                     .map(|reading| reading.account_id.clone())
@@ -1571,24 +1543,19 @@ impl CredentialData {
             credential_id,
         )
         .unwrap_or_else(|| credential_id.to_owned());
-        credential_providers(row, &self.catalog_providers)
-            .into_iter()
-            .map(|provider| (provider, account.clone()))
+        row.provider_ids
+            .iter()
+            .map(|provider| (provider.clone(), account.clone()))
             .collect()
     }
 
     pub(crate) fn credential_keyed_api_key_providers(
         &self,
-    ) -> impl Iterator<Item = (&str, Vec<String>)> {
+    ) -> impl Iterator<Item = (&str, &[String])> {
         self.listed
             .iter()
             .filter(|row| is_credential_keyed_api_key(row))
-            .map(|row| {
-                (
-                    row.id.as_str(),
-                    credential_providers(row, &self.catalog_providers),
-                )
-            })
+            .map(|row| (row.id.as_str(), row.provider_ids.as_slice()))
     }
 
     pub(crate) fn credential_conditions(
@@ -1601,11 +1568,7 @@ impl CredentialData {
             .listed
             .iter()
             .filter_map(|row| Some((row, row.condition.as_ref()?)))
-            .filter(|(row, _)| {
-                credential_providers(row, &self.catalog_providers)
-                    .iter()
-                    .any(|id| id == provider)
-            })
+            .filter(|(row, _)| row.provider_ids.iter().any(|id| id == provider))
             .peekable();
         if rows.peek().is_none() {
             return Vec::new();
@@ -1755,32 +1718,13 @@ impl CredentialData {
             self.serving_refresh_builds += 1;
         }
         self.concurrency_caps.publish_roster(state);
-        self.catalog_providers = facts.iter().collect();
-        self.providers.clear();
-        self.unmapped_ids.clear();
-        for row in self.listed.iter().filter(|row| {
-            row.state == "active"
-                && row
-                    .categories
-                    .iter()
-                    .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
-        }) {
-            let providers = credential_providers(row, &self.catalog_providers);
-            if providers.is_empty() {
-                self.unmapped_ids.push(row.id.clone());
-            }
-            self.providers.extend(providers);
-        }
-        self.unmapped = self.unmapped_ids.len();
         // Resolved providers have no stored rows; serve them the borrowed rows
         // selection will see so their credential method is known.
         self.priced_targets = self.catalog_targets(facts);
         let mut facts = facts.to_vec();
         striatum_core::score_alias::append_alias_rows(&mut facts, &self.priced_targets);
         self.concurrency_caps.publish_models(&facts);
-        let mut catalog: AuthCatalog = facts.iter().collect();
-        catalog.providers = self.catalog_providers.providers.clone();
-        self.catalog_providers = catalog;
+        self.catalog_providers = facts.iter().collect();
         self.serving = facts
             .iter()
             .map(|fact| {
@@ -2012,7 +1956,11 @@ impl CredentialData {
             };
             (
                 "no credentials map to catalog providers",
-                "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
+                if self.unmapped > 0 && self.unreadable == 0 {
+                    "AI Model Routing can offer no model, because none of your model keys or sign-ins names a provider; to see them, run `ck auth status`."
+                } else {
+                    "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`."
+                },
                 cause,
             )
         } else {
@@ -2093,8 +2041,7 @@ impl CredentialData {
 
     /// Rows arrive already filtered for catalog withdrawals. When the vault
     /// listing is unknown, stale, or has no mapped providers, unrestricted models
-    /// fall back to that served catalog, never the caller's host list. A fresh
-    /// listing also resolves membership through uniquely matching `serves` vendors.
+    /// fall back to that served catalog, never the caller's host list.
     /// Restricted models cannot use the catalog fallback: an active credential
     /// in a fresh listing must join the provider and satisfy the login allowlist.
     #[cfg(test)]
@@ -2565,7 +2512,6 @@ mod tests {
             BTreeMap::from([
                 ("opencode-go".into(), ["opaque-key".into()].into()),
                 ("another-provider".into(), ["opaque-key".into()].into()),
-                ("kimi-for-coding".into(), ["unrelated-name".into()].into()),
             ])
         );
         assert!(cache
@@ -3162,9 +3108,8 @@ mod tests {
         }
         let accounts = credentials.quota_account_ids(&quota);
         assert_eq!(accounts["fixed"].as_deref(), Some("vault-account"));
-        assert_eq!(accounts["inferred"].as_deref(), Some("inferred-account"));
         assert_eq!(accounts["joined"].as_deref(), Some("joined-account"));
-        for id in ["ambiguous", "wrong", "gone"] {
+        for id in ["inferred", "ambiguous", "wrong", "gone"] {
             assert!(accounts[id].is_none());
         }
         assert!(credentials

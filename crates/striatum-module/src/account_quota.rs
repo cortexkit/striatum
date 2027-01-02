@@ -1520,7 +1520,6 @@ pub struct AccountQuotaState {
     pub(crate) identity_aliases: BTreeMap<String, reconcile::IdentityAlias>,
     pub roster: Option<VaultRoster>,
     pub(crate) provider_mappings: BTreeMap<String, Vec<ProviderMapping>>,
-    pub(crate) catalog_providers: BTreeSet<String>,
     /// The last vault listing, with each split workspace's sign-ins already
     /// carrying their seat keys (see `crate::seat_accounts`).
     pub(crate) binding_listing: Option<Arc<ScopedCredentialListing>>,
@@ -1556,7 +1555,6 @@ impl Default for AccountQuotaState {
             identity_aliases: Default::default(),
             roster: None,
             provider_mappings: BTreeMap::new(),
-            catalog_providers: BTreeSet::new(),
             binding_listing: None,
             seat_accounts: Default::default(),
             roster_write_gate: Default::default(),
@@ -1580,7 +1578,6 @@ pub(crate) struct ProviderMapping {
     adapter: String,
     account: String,
     provider_ids: Vec<String>,
-    serves: Vec<String>,
 }
 
 fn provider_mappings(listing: &ScopedCredentialListing) -> BTreeMap<String, Vec<ProviderMapping>> {
@@ -1589,9 +1586,6 @@ fn provider_mappings(listing: &ScopedCredentialListing) -> BTreeMap<String, Vec<
         let (Some(adapter), Some(account)) = (&row.refresh_adapter, &row.account_id) else {
             continue;
         };
-        if row.provider_ids.is_empty() && row.serves.is_empty() {
-            continue;
-        }
         mappings
             .entry(row.id.clone())
             .or_default()
@@ -1599,15 +1593,15 @@ fn provider_mappings(listing: &ScopedCredentialListing) -> BTreeMap<String, Vec<
                 adapter: adapter.clone(),
                 account: account.clone(),
                 provider_ids: row.provider_ids.clone(),
-                serves: row.serves.clone(),
             });
     }
     mappings
 }
 
 impl AccountQuotaState {
-    /// No mapping means a legacy record. A declared mapping that does not
-    /// resolve to this provider must never fall back to a quota row's vendor.
+    /// With no matching vault record, a legacy roster has no provider evidence.
+    /// A matching record without provider IDs belongs to no provider, even if a
+    /// quota row names one.
     pub(crate) fn vault_credential_serves(
         &self,
         identity: &RosterIdentity,
@@ -1623,15 +1617,11 @@ impl AccountQuotaState {
                     && mapping.account == identity.account_id
             });
         let first = mappings.next()?;
-        Some(std::iter::once(first).chain(mappings).all(|mapping| {
-            crate::broca_credentials::resolve_provider_mapping(
-                &mapping.provider_ids,
-                &mapping.serves,
-                &self.catalog_providers,
-            )
-            .iter()
-            .any(|vendor| vendor == provider)
-        }))
+        Some(
+            std::iter::once(first)
+                .chain(mappings)
+                .all(|mapping| mapping.provider_ids.iter().any(|id| id == provider)),
+        )
     }
 }
 
@@ -2107,16 +2097,7 @@ pub(crate) fn refresh_serving_methods(
     let accounts = state.lock().ok().map(|guard| guard.clone());
     #[cfg(test)]
     after_join_snapshot_for_test();
-    if let (Some(mut accounts), Ok(catalog)) = (accounts, store.get_selection_catalog()) {
-        let providers = catalog
-            .facts
-            .iter()
-            .map(|fact| fact.provider_id.clone())
-            .collect();
-        if let Ok(mut state) = state.lock() {
-            state.catalog_providers = providers;
-            accounts.catalog_providers = state.catalog_providers.clone();
-        }
+    if let (Some(accounts), Ok(catalog)) = (accounts, store.get_selection_catalog()) {
         // The join resolves providers missing their own catalog rows from the
         // cached vault listing and catalog facts, then uses the listed login's
         // authentication method to choose the billing plane.

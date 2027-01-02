@@ -125,13 +125,7 @@ pub(crate) fn stage_new_bindings(
         if !learns_account(row)
             || rows.next().is_some()
             || row.account_id.is_some()
-            || !crate::broca_credentials::resolve_provider_mapping(
-                &row.provider_ids,
-                &row.serves,
-                &state.catalog_providers,
-            )
-            .iter()
-            .any(|provider| provider == vendor)
+            || !row.provider_ids.iter().any(|provider| provider == vendor)
         {
             continue;
         }

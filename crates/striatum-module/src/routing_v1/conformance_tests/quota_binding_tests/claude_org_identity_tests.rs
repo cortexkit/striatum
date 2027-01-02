@@ -20,9 +20,12 @@ const OTHER_LOGIN: &str = "oauth:anthropic:example-other-org";
 const REFRESHED: i64 = NOW + 1_000;
 
 fn decode_list(wire: Value) -> ScopedCredentialListing {
-    let listing = decode_list_scoped_reply(wire).unwrap();
+    let mut listing = decode_list_scoped_reply(wire).unwrap();
     assert!(listing.undecodable_credentials.is_empty(), "{listing:?}");
     assert!(listing.undecodable_grants.is_empty(), "{listing:?}");
+    for row in &mut listing.credentials {
+        crate::tests::assign_recorded_login_provider(row, "anthropic");
+    }
     listing
 }
 
@@ -48,6 +51,33 @@ fn usage(account: &str, credential: &str, at: i64, percent: f64) -> Value {
     reading["usage"]["primary"]["usedPercent"] = json!(percent);
     reading["usage"]["secondary"]["usedPercent"] = json!(percent);
     reading
+}
+
+async fn observe_weekly_wall(
+    fixture: &Fixture,
+    event: &str,
+    admission: &str,
+) -> (FrameType, Value) {
+    let at = NOW + 1;
+    let _clock = crate::InjectedClock::set(at as u64);
+    // The limit report must agree with the weekly poll; headroom would make
+    // routing record only a route-local refusal, not a shared account wall.
+    let mut reading = usage(BARE, LOGIN, at, 20.0);
+    reading["usage"]["secondary"]["usedPercent"] = json!(100.0);
+    fixture.ingest.snapshot(at, &[reading], false).await;
+    fixture
+        .route
+        .as_ref()
+        .unwrap()
+        .call(
+            "route.account_observe",
+            &json!({
+                "event_id":event, "kind":"account_limit_exhausted", "admission_id":admission,
+                "served_account_id":BARE, "credential_id":LOGIN, "limit_window":"seven_day",
+                "observed_at_ms":at, "resets_at_ms":NOW + 7_200_000, "resets_at_source":"body",
+            }),
+        )
+        .await
 }
 
 async fn bare_fixture() -> Fixture {
@@ -185,11 +215,7 @@ async fn assert_weekly_block_carries(restart: bool) {
         BARE,
         LOGIN,
     );
-    let observed = fixture.route.as_ref().unwrap().call("route.account_observe", &json!({
-        "event_id": "weekly-wall", "kind": "account_limit_exhausted", "admission_id": "before-wall",
-        "served_account_id": BARE, "credential_id": LOGIN, "limit_window": "seven_day",
-        "observed_at_ms": NOW, "resets_at_ms": NOW + 7_200_000, "resets_at_source": "body",
-    })).await;
+    let observed = observe_weekly_wall(&fixture, "weekly-wall", "before-wall").await;
     assert_eq!(observed.0, FrameType::Response, "{observed:?}");
     assert_eq!(
         observed.1["result"]["observation"]["bound"], true,
@@ -205,7 +231,7 @@ async fn assert_weekly_block_carries(restart: bool) {
     let fences = active_fences(&fixture);
     assert_eq!(fences.len(), 1, "{fences:?}");
     assert_eq!(fences[0].evidence.account_id, BARE);
-    let blocked = request(&fixture, NOW, "while-blocked", "cold", &[(BARE, LOGIN)]).await;
+    let blocked = request(&fixture, NOW + 1, "while-blocked", "cold", &[(BARE, LOGIN)]).await;
     assert_eq!(blocked.0, FrameType::Error, "{blocked:?}");
 
     if restart {
@@ -408,13 +434,6 @@ async fn quota_recent_pace_follows_the_combined_account() {
 async fn quota_binding_carries_inference_until_combined_account_is_explicit() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = Fixture::empty();
-    crate::ACCOUNT_QUOTA
-        .get()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .catalog_providers
-        .insert("anthropic".into());
     let accountless = before_refresh(None, 1);
     fixture.apply_listing(NOW, &accountless);
     fixture.bind().await;
@@ -708,11 +727,7 @@ async fn account_selection_shared_weekly_wall_survives_each_side_of_an_org_split
             BARE,
             LOGIN,
         );
-        let observed = fixture.route.as_ref().unwrap().call("route.account_observe", &json!({
-            "event_id": "shared-wall", "kind": "account_limit_exhausted", "admission_id": "before-split",
-            "served_account_id": BARE, "credential_id": LOGIN, "limit_window": "seven_day",
-            "observed_at_ms": NOW, "resets_at_ms": NOW + 7_200_000, "resets_at_source": "body",
-        })).await;
+        let observed = observe_weekly_wall(&fixture, "shared-wall", "before-split").await;
         assert_eq!(
             observed.1["result"]["observation"]["bound"], true,
             "{observed:?}"

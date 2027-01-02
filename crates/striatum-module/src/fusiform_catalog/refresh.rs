@@ -19,6 +19,10 @@ pub(crate) struct ImportCoverage {
 }
 
 impl ImportCoverage {
+    pub(crate) fn names_provider(&self, provider: &str) -> bool {
+        self.catalog_providers.contains(provider)
+    }
+
     /// Whether the loaded list has models of `provider`, or of the provider
     /// whose models it borrows, that the store doesn't have yet. The list is
     /// often there before the logins that say which providers to import.

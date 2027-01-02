@@ -68,19 +68,17 @@ impl Logins {
                             matches!(category.as_str(), "llm-provider" | "llm-gateway")
                         })
                 });
-                identity.into_iter().flat_map(|identity| {
+                identity.into_iter().flat_map(move |identity| {
                     let key_version = crate::broca_credentials::api_key_refusal_fingerprint_of(row);
-                    crate::broca_credentials::credential_providers(row, &state.catalog_providers)
-                        .into_iter()
-                        .map(move |provider| {
-                            (
-                                provider,
-                                identity.account_id.clone(),
-                                identity.plan_tier.clone(),
-                                // Replacing a key ends the refusals of the old one.
-                                key_version.clone(),
-                            )
-                        })
+                    row.provider_ids.iter().cloned().map(move |provider| {
+                        (
+                            provider,
+                            identity.account_id.clone(),
+                            identity.plan_tier.clone(),
+                            // Replacing a key ends the refusals of the old one.
+                            key_version.clone(),
+                        )
+                    })
                 })
             })
             .collect();

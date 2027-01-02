@@ -1,4 +1,4 @@
-//! Offline doctor findings owned by routing.
+//! Doctor and live diagnostic findings owned by routing.
 
 use cortexkit_causes::{StaticCauseDefinition as Definition, StaticValueSpec};
 
@@ -38,6 +38,11 @@ pub(crate) const HISTORY_COPY_FOUND: Definition = Definition::new(
     "disk",
     "A separate history file was found. This does not confirm that a new history is in use.",
 );
+pub(crate) const LOGIN_WITHOUT_PROVIDER: Definition = Definition::new(
+    "login_without_provider",
+    "sign_in",
+    "A key or sign-in names no provider, so routing offers no models from it.",
+);
 
 pub(super) const DEFINITIONS: &[Definition] = &[
     SETTINGS_UNREADABLE,
@@ -47,4 +52,5 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     HISTORY_REPAIR_PENDING,
     HISTORY_CHECK_DUE,
     HISTORY_COPY_FOUND,
+    LOGIN_WITHOUT_PROVIDER,
 ];

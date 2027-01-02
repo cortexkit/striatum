@@ -1520,6 +1520,13 @@ impl ClassContext {
         (context, output)
     }
 
+    /// A catalog provider is known even before it has a login that imports its rows.
+    pub(super) fn catalog_names_provider(&self, provider: &str) -> bool {
+        self.catalog_start
+            .as_ref()
+            .is_some_and(|start| start.coverage.names_provider(provider))
+    }
+
     /// Why a model of `provider` that this context doesn't know may exist all
     /// the same: routing hasn't read its models yet.
     pub(super) fn models_pending(&self, provider: &str) -> Option<&'static str> {

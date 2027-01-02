@@ -257,14 +257,14 @@ fn missing_auth_method_never_inherits_a_refresh_adapter_method() {
 }
 
 #[test]
-fn runner_reach_uses_resolved_account_membership_across_manifest_changes() {
+fn runner_reach_uses_only_assigned_providers_across_manifest_changes() {
     let facts = vec![
         fact("vendor-a", "model", Some(&["oauth"])),
         fact("vendor-b", "model", Some(&["oauth"])),
     ];
     for (providers, serves, expected) in [
         (vec!["vendor-a"], vec!["vendor-b"], vec!["vendor-a/model"]),
-        (vec![], vec!["vendor-a"], vec!["vendor-a/model"]),
+        (vec![], vec!["vendor-a"], vec![]),
         (vec![], vec!["vendor-a", "vendor-b"], vec![]),
     ] {
         let mut credentials = credentials(&facts, row(&providers, &serves, Some("oauth")), NOW);
@@ -368,7 +368,7 @@ fn runner_declaration_validation_matches_the_shared_contract_shape() {
 }
 
 #[tokio::test]
-async fn select_then_account_for_keeps_resolved_membership_across_runner_declaration() {
+async fn select_then_account_for_keeps_explicit_membership_across_runner_declaration() {
     let _clock = crate::InjectedClock::set(NOW);
     let facts = vec![
         fact("anthropic", "runner-model", Some(&["oauth"])),
@@ -376,7 +376,7 @@ async fn select_then_account_for_keeps_resolved_membership_across_runner_declara
     ];
     for (providers, serves, reachable) in [
         (vec!["anthropic"], vec![], true),
-        (vec![], vec!["anthropic"], true),
+        (vec![], vec!["anthropic"], false),
         (vec![], vec!["anthropic", "second-vendor"], false),
     ] {
         let harness = Harness::new("runner-membership");

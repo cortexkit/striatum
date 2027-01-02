@@ -32,6 +32,7 @@ mod paid_anthropic_shape_tests;
 mod pinned_keep_free_tests;
 mod sticky_backoff_tests;
 mod transient_backoff_select_tests;
+mod unmapped_credential_tests;
 
 fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &subc_protocol::Frame) {
     let path = harness.store_path().with_extension("caller.jsonc");
@@ -1253,7 +1254,7 @@ async fn migrated_062_decisions_keep_codemode_metered_and_mason_subscription_on_
 }
 
 #[tokio::test]
-async fn the_frozen_empty_mapping_joins_only_its_single_catalog_vendor() {
+async fn the_frozen_empty_mapping_does_not_join_its_single_catalog_vendor() {
     use striatum_core::{FactSource, RouteStateStore};
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, mut credentials) = setup("openai", true);
@@ -1309,10 +1310,10 @@ async fn the_frozen_empty_mapping_joins_only_its_single_catalog_vendor() {
         NOW,
     );
     credentials.refresh_serving_methods(&Default::default(), &[fact.clone()], NOW as i64, &[]);
-    assert!(credentials.mapped_providers().contains("openai"));
+    assert!(!credentials.mapped_providers().contains("openai"));
     assert_eq!(
         credentials.health_report(NOW).metrics.unwrap()["unmappedCredentialIds"],
-        json!([])
+        json!(["chatgpt:openai"])
     );
     harness.set_credentials(credentials.clone());
     let caller = harness.bind(reserved(OWNER), None).await;
@@ -1322,16 +1323,21 @@ async fn the_frozen_empty_mapping_joins_only_its_single_catalog_vendor() {
             &json!({"consumer":"mason","requirements":{"iq":0}}),
         )
         .await;
-    assert_eq!(selection.0, FrameType::Response, "{}", selection.1);
+    assert_eq!(selection.0, FrameType::Error, "{}", selection.1);
     let runner = harness.bind(reserved(RUNNER), None).await;
-    assert_credential(
-        &runner
-            .call(
-                "route.account_for",
-                &account_request("openai", "single-vendor"),
-            )
-            .await,
-        "chatgpt:openai",
+    let reply = runner
+        .call(
+            "route.account_for",
+            &account_request("openai", "single-vendor"),
+        )
+        .await;
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    assert_eq!(reply.1["code"], "auth_required");
+    assert_eq!(
+        reply.1["detail"],
+        json!({"causes":[{"code":"login_needed","group":"sign_in"}]}),
+        "{}",
+        reply.1
     );
     row.serves.push("second-vendor".into());
     let second = crate::tests::fact("second-vendor", "model");

@@ -4,7 +4,7 @@ use super::{
     block_recovery, normalize, roster, ClassContext, Ctx, Fence, GeneralWindow, ResetTime,
 };
 use crate::account_quota::{self, AccountEntry, RosterPoll, VaultRoster};
-use crate::broca_credentials::{credential_serves_fact, AuthCatalog};
+use crate::broca_credentials::credential_serves_fact;
 use cortexkit_claustrum_client::ListedCredential;
 use striatum_core::accounts::{decision::AgeBand, quota_now::age_band, PoolKey};
 
@@ -74,15 +74,12 @@ pub(crate) fn proof(ctx: &Ctx<'_>, provider: &str, model: &str) -> Option<Block>
         return None;
     }
 
-    // Selection and runners resolve legacy `serves` against different
-    // catalogs. Include both sets before any class, tier, or runner filter.
-    let runner_catalog: AuthCatalog = classes.facts().collect();
+    // Include every credential that matches these facts before applying any
+    // account class, service tier, or runner filter.
     let mut earliest = None::<Block>;
     for row in classes.credentials.listed_credentials() {
         if facts.iter().any(|fact| {
-            [&classes.catalog.auth, &runner_catalog]
-                .iter()
-                .any(|catalog| credential_serves_fact(row, fact, catalog, &classes.credentials))
+            credential_serves_fact(row, fact, &classes.catalog.auth, &classes.credentials)
         }) {
             let deadline = credential_deadline(classes, vault, provider, model, row, now)?;
             earliest =

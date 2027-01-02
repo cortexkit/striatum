@@ -477,6 +477,7 @@ fn attach_quota_roster(state: &mut crate::account_quota::AccountQuotaState, now:
         state: "active".into(),
         categories: vec!["llm-provider".into()],
         credential_type: "oauth".into(),
+        provider_ids: vec!["google".into()],
         refresh_adapter: Some("antigravity".into()),
         record_version: 1,
         operations: vec!["list".into()],

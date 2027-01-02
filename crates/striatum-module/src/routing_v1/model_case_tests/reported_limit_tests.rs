@@ -356,7 +356,6 @@ async fn every_report_that_leaves_this_block_moves_the_choice() {
                     ..Default::default()
                 };
                 let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
-                quota.catalog_providers.insert(PROVIDER.into());
                 crate::account_quota::apply_roster_listing(&mut quota, &listing, NOW as i64);
                 (
                     "route.account_observe",

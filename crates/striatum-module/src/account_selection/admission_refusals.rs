@@ -881,12 +881,7 @@ pub(super) fn empty_roster_refusal_scoped(
                 None => Some("unknown_credential"),
                 Some(row)
                     if !paid_rows.iter().any(|paid| paid.id == row.id)
-                        && !crate::broca_credentials::credential_providers(
-                            row,
-                            &classes.catalog.auth,
-                        )
-                        .iter()
-                        .any(|mapped| mapped == provider) =>
+                        && !row.provider_ids.iter().any(|mapped| mapped == provider) =>
                 {
                     Some("wrong_provider")
                 }
@@ -929,14 +924,13 @@ pub(super) fn empty_roster_refusal_scoped(
         // and gateways without their own catalog model rows.
         let known_provider = classes.catalog.auth.contains(provider)
             || classes.catalog.targets.contains_key(provider)
+            || classes.catalog_names_provider(provider)
             || classes.facts().any(|fact| fact.provider_id == provider)
             || classes.credentials.listed_credentials().iter().any(|row| {
                 row.categories
                     .iter()
                     .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
-                    && crate::broca_credentials::credential_providers(row, &classes.catalog.auth)
-                        .iter()
-                        .any(|mapped| mapped == provider)
+                    && row.provider_ids.iter().any(|mapped| mapped == provider)
             });
         if !known_provider {
             checking("unknown_provider");

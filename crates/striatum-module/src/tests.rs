@@ -263,3 +263,12 @@ mod quota_cache_tests;
 mod selection_tests;
 mod startup_tests;
 mod transport_tests;
+/// A recording from a vault that didn't name providers can still exercise an
+/// unrelated routing behavior if the decoded test copy supplies the assignment.
+pub(crate) fn assign_recorded_login_provider(
+    row: &mut cortexkit_claustrum_client::ListedCredential,
+    provider: &str,
+) {
+    assert!(row.provider_ids.is_empty());
+    row.provider_ids.push(provider.to_owned());
+}

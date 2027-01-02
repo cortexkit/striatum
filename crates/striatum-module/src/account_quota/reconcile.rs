@@ -73,13 +73,7 @@ fn changes(state: &AccountQuotaState, listing: &ScopedCredentialListing) -> Vec<
                 old_record_version: prior.record_version,
                 providers: [prior, row]
                     .into_iter()
-                    .flat_map(|row| {
-                        if row.provider_ids.is_empty() {
-                            &row.serves
-                        } else {
-                            &row.provider_ids
-                        }
-                    })
+                    .flat_map(|row| &row.provider_ids)
                     .cloned()
                     .collect(),
             })

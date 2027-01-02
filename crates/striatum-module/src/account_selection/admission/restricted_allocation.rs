@@ -32,12 +32,6 @@ pub(in crate::account_selection) fn only_metered_offers(
                                 return false;
                             }
                             row.provider_ids.iter().any(|id| id == provider)
-                                || crate::broca_credentials::credential_providers(
-                                    row,
-                                    &classes.catalog.auth,
-                                )
-                                .iter()
-                                .any(|id| id == provider)
                         })
                 })
         })

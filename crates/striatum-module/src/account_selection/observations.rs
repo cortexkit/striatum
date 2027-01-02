@@ -352,7 +352,7 @@ pub(super) fn record_observation(
                                 )
                             })
                         })
-                        .flat_map(|row| row.serves.iter().chain(&row.provider_ids).cloned())
+                        .flat_map(|row| row.provider_ids.iter().cloned())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -840,7 +840,7 @@ fn refusal_providers(
         .listed_credentials()
         .iter()
         .filter(|row| row.id == credential)
-        .flat_map(|row| crate::broca_credentials::credential_providers(row, &classes.catalog.auth))
+        .flat_map(|row| row.provider_ids.iter().cloned())
         .collect();
     if let Some(row) = admission.filter(|row| row.credential_id == credential) {
         providers.insert(row.provider.clone());

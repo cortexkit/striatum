@@ -55,11 +55,8 @@ impl Rule<'_> {
         let borrowed = credentials.catalog_target(provider).is_some();
         let specs = &self.config.compiled_routing_policy().subscription;
         let covered = |row| crate::plan_coverage::row_plan_covered(specs, capacity, row, borrowed);
-        let belongs = |row| {
-            credentials
-                .listed_providers(row)
-                .iter()
-                .any(|id| id == provider)
+        let belongs = |row: &cortexkit_claustrum_client::ListedCredential| {
+            row.provider_ids.iter().any(|id| id == provider)
         };
         let rows = credentials.listed_credentials();
         if borrowed {

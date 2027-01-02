@@ -182,7 +182,8 @@ async fn recorded_claude_combined_account_joins_only_exact_usage_and_stays_stick
     const LOGIN: &str = "oauth:anthropic:example";
 
     let _clock = crate::InjectedClock::set(NOW as u64);
-    let listing = decode_list_scoped_reply(serde_json::from_slice(REPLY).unwrap()).unwrap();
+    let mut listing = decode_list_scoped_reply(serde_json::from_slice(REPLY).unwrap()).unwrap();
+    crate::tests::assign_recorded_login_provider(&mut listing.credentials[0], "anthropic");
     assert!(listing.undecodable_credentials.is_empty());
     let [row] = listing.credentials.as_slice() else {
         panic!(

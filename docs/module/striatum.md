@@ -137,7 +137,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 **What it can reach.** Routing makes no network connections of its own and never calls an AI provider; the runners send the requests. It talks only to other CortexKit modules, through the CortexKit service, and it reads only its own settings and store files.
 
-**Credentials.** Routing reads the Credential Vault's list of logins it is allowed to see: login IDs, the providers each serves, the sign-in method, and plan and display labels. It never asks the vault for a key or token, so a secret never passes through routing.
+**Credentials.** Routing reads the Credential Vault's list of logins it is allowed to see: login IDs, assigned provider IDs, model vendors, the sign-in method, and plan and display labels. A login with no assigned provider offers no models, even if it names a model vendor. Routing never asks the vault for a key or token, so a secret never passes through routing.
 
 **Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
 
